@@ -1,8 +1,16 @@
+import { readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../measure.ts";
 import type { LaneStack } from "../lanes.ts";
 
 export const name = "frame";
+
+/**
+ * What an agent-made stage says once its work is queued (Audience after Brief, Constraints after a send back): on an
+ * account that has connected no assistant (the default executor) and chosen no studio executor, nothing can take the
+ * work, so it is held.
+ */
+const PRODUCER_HELD = "This stage is made by the producer agent. Connect an assistant, or choose the studio, to have it made.";
 
 function requireThat(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -63,8 +71,20 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   await page.click('button[data-action="accept"]');
   await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
 
+  // Accepting Brief queues Audience's make work: one record, for the producer agent, still queued, with nothing made yet.
+  const audienceWork = await readStageAgentState(stack.local.deps.db, { accountId: stack.accountId, productionId: stack.productionId }, "audience");
+  const work = audienceWork.work.map((item) => `${item.kind} ${item.role} ${item.state}`);
+  requireThat(work.length === 1 && work[0] === "make producer queued" && audienceWork.candidate === null, `Audience after Brief holds [${work.join(", ")}], not one queued make for the producer agent`);
+  const audience = await get<StudioStageView>(`${api}/stages/audience`);
+  requireThat(audience.status.word === "Held" && audience.call.kind === "waiting" && audience.call.line === PRODUCER_HELD, `Audience after Brief reads "${audience.status.word}: ${audience.call.kind === "waiting" ? audience.call.line : audience.call.kind}"`);
   await visit("audience");
-  requireThat((await page.locator(".stage-call").innerText()).includes("The studio cannot make this stage yet."), "Audience does not show its maker is unavailable after Brief");
+  requireThat((await page.locator(".stage-call").innerText()).includes(PRODUCER_HELD), "Audience does not show that its queued work is held for an executor");
+  // The held stage's one way forward is its primary action, shown once: the sentence keeps its words, the link is the button.
+  const audiencePrimary = page.locator('.stage-call a[data-primary][href="/account/agents"]');
+  requireThat(await page.locator('.stage-call a[href="/account/agents"]').count() === 1 && await audiencePrimary.count() === 1 && (await audiencePrimary.innerText()).trim() === "Connect an assistant", "Audience does not offer Connect an assistant as its one primary action");
+  await audiencePrimary.click();
+  await page.waitForURL(`${origin}/account/agents`);
+  await page.waitForSelector('main[data-screen="agents"][data-ready="true"]');
 
   await visit("constraints");
   const constraints = await get<StudioStageView>(`${api}/stages/constraints`);
@@ -81,7 +101,19 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   await page.waitForSelector('[data-note-state="open"]');
   await page.click('button[data-action="send-back"]');
   await page.waitForSelector('[data-note-state="sent"]');
-  requireThat((await page.locator(".stage-call").innerText()).includes("You sent this back on"), "Constraints did not record send back");
+  // The send back is recorded (its note is sent) and queues the producer's revision, which nothing can take yet.
+  const constraintsWork = await readStageAgentState(stack.local.deps.db, { accountId: stack.accountId, productionId: stack.productionId }, "constraints");
+  const revisions = constraintsWork.work.filter((item) => item.kind === "revise").map((item) => `${item.role} ${item.state}`);
+  requireThat(revisions.length === 1 && revisions[0] === "producer queued", `Constraints after send back holds revisions [${revisions.join(", ")}], not one queued for the producer agent`);
+  const sentBack = await get<StudioStageView>(`${api}/stages/constraints`);
+  requireThat(sentBack.status.word === "Held" && sentBack.call.kind === "waiting" && sentBack.call.line === PRODUCER_HELD, `Constraints after send back reads "${sentBack.status.word}: ${sentBack.call.kind === "waiting" ? sentBack.call.line : sentBack.call.kind}"`);
+  requireThat((await page.locator(".stage-call").innerText()).includes(PRODUCER_HELD), "Constraints does not show that its revision is held for an executor");
+  const constraintsPrimary = page.locator('.stage-call a[data-primary][href="/account/agents"]');
+  requireThat(await page.locator('.stage-call a[href="/account/agents"]').count() === 1 && await constraintsPrimary.count() === 1, "Constraints does not offer Connect an assistant as its one primary action");
+  await constraintsPrimary.focus();
+  await page.keyboard.press("Enter");
+  await page.waitForURL(`${origin}/account/agents`);
+  await page.waitForSelector('main[data-screen="agents"][data-ready="true"]');
 
   await page.goto(`${root}/not-a-stage`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="not-found"][data-ready="true"]');
@@ -111,8 +143,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     "44 stage pages rendered and measured at 5 viewports",
     "audience waits: This stage starts when Brief is accepted.",
     "brief accept held by an open note; accepted after withdraw",
-    "audience after Brief: The studio cannot make this stage yet.",
-    "constraints send back refused without a note; sent back with a note",
+    "audience after Brief: make work queued for the producer agent, held; Connect an assistant is its primary action, followed by pointer",
+    "constraints send back refused without a note; sent back with a note; producer revision queued, held; Connect an assistant followed by keyboard",
     "unknown stage shows the stage index",
     "About lists 3 licences",
   ];

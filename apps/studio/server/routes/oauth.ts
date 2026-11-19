@@ -63,7 +63,7 @@ function decisionOf(body: unknown): "allow" | "deny" {
 }
 
 /**
- * The OAuth 2.1 surface for connected agents (L88). Only S256 PKCE, only the studio:assess scope, and tokens stored as
+ * The OAuth 2.1 surface for connected agents (L88). Only S256 PKCE, only the studio:work scope, and tokens stored as
  * digests. The discovery documents and the token and registration endpoints take no session. Every browser route here
  * refuses a bearer token first, so an agent's token cannot act as a person.
  */
@@ -112,7 +112,7 @@ export const oauthRoutes: StudioRouteModule = [
     path: "/oauth/consent/:requestId",
     handle: async (ctx) => {
       const session = await browserRead(ctx);
-      await oauthGuard(ctx, async () => ctx.json(200, await consentView(ctx.deps, ctx.params["requestId"] ?? "", session.accountId)));
+      await oauthGuard(ctx, async () => ctx.json(200, await consentView(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, ctx.url.searchParams.get("tz") ?? "")));
     },
   },
   {

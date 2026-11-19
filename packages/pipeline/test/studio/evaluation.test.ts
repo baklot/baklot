@@ -23,7 +23,7 @@ import type { Json } from "../../src/hosted/production-state.ts";
 import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState, RunGateStatus } from "../../src/run.ts";
 import type { WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowHumanReview } from "../../src/hosted/workflow-graph.ts";
-import { F1_PRODUCTION_ID, f1Artifacts, f1Policy, f1Release, mediaSnapshot } from "./fixtures/synthetic-production.ts";
+import { F1_PRODUCTION_ID, confirmedProduceRelease, f1Artifacts, f1Policy, f1Release, mediaSnapshot } from "./fixtures/synthetic-production.ts";
 import { declareArtifact, selectorsDeclaring } from "./parity/oracle.ts";
 import { ORACLE_COMPILE_MAP, ORACLE_GRAPH } from "./parity/harness.ts";
 
@@ -70,6 +70,7 @@ const POLICY: StudioPolicySnapshot = (() => {
 })();
 
 const DOCUMENTS = f1Artifacts();
+const CONFIRMED_PRODUCE = confirmedProduceRelease(f1Release());
 
 type Content = Record<string, Json>;
 type Approved = Readonly<Record<string, StudioQualifiedEntry>>;
@@ -81,7 +82,7 @@ interface Approval {
 }
 
 function passState(artifacts: readonly StudioArtifactSnapshot[]): StudioBindingState {
-  return buildStudioBindingState({ productionId: F1, artifacts, policy: POLICY, release: f1Release() });
+  return buildStudioBindingState({ productionId: F1, artifacts, policy: POLICY, release: CONFIRMED_PRODUCE.release });
 }
 
 function tableOf(approved: Approved): StudioQualifiedTable {
@@ -137,8 +138,8 @@ function refOf(unitId: string): StudioUnitRef {
 }
 
 /** The binding a gate has under the state, with the approvals the qualified table of the evaluator would hold. */
-function bindingOf(state: StudioBindingState, unitId: string, gate: EngineGate, approved: Approved = {}): WorkflowBinding {
-  const result = studioGateBinding({ ...state, qualified: tableOf(approved) }, refOf(unitId), gate);
+function bindingOf(state: StudioBindingState, unitId: string, gate: EngineGate, approved: Approved = {}, authority?: "instrument" | "agent"): WorkflowBinding {
+  const result = studioGateBinding({ ...state, qualified: tableOf(approved) }, refOf(unitId), gate, authority);
   if (!result.ok) throw new Error(`${unitId} ${gate} has no binding: ${result.reasons.join("; ")}`);
   return result.binding;
 }
@@ -151,7 +152,7 @@ function passed(state: StudioBindingState, unitId: string, gate: EngineGate, aut
     station: stationOf(unitId),
     unitId,
     gate,
-    binding: bindingOf(state, unitId, gate, approved),
+    binding: bindingOf(state, unitId, gate, approved, authority),
     evidenceId: `${unitId}:${gate}:${authority}`,
     instrumentAvailable: true,
     result: "pass",
@@ -246,7 +247,7 @@ function runOf(statuses: Readonly<Record<string, Readonly<Record<string, RunGate
 }
 
 function evaluate(state: StudioBindingState, run: BacklotRunState, human: StudioHumanAuthority, evidence: readonly WorkflowEvidence[] = []): StudioEvaluation {
-  return evaluateStudio({ state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [...evidence] }, human, policy: POLICY, pipeline, productionId: F1 });
+  return evaluateStudio({ state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [...evidence] }, human, policy: POLICY, pipeline, productionId: F1, confirmed: CONFIRMED_PRODUCE.confirmed });
 }
 
 function gateOf(view: WorkflowGraphView, unitId: string, gate: string) {
@@ -388,6 +389,45 @@ describe("@accepted and the candidate take (L19, L20)", () => {
     expect(entryOf(withReview, "accepted", "shot/f1-s2")).toEqual(approvedOf(state, "take/f1-s2/1"));
   });
 
+  test("a required picture read without its confirmation holds even with passing agent evidence", () => {
+    const { state, approved } = takeState([take("f1-s2", 1)]);
+    const stillApproval = approval(state, "shot/f1-s2", "still", "still");
+    const evidence = [passed(state, "shot/f1-s2", "still", "instrument"),
+    passed(state, "shot/f1-s2", "technical", "instrument", approved),
+    passed(state, "shot/f1-s2", "review", "agent", approved)];
+    const run = runOf({ "shot/f1-s2": { still: "pass", technical: "pass", review: "pass" } });
+    const result = evaluateStudio({
+      state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [] }, human: humanOf([stillApproval], evidence),
+      policy: POLICY, pipeline, productionId: F1, confirmed: new Map([...CONFIRMED_PRODUCE.confirmed].filter(([key]) => !key.startsWith("produce-assessment\u0000")))
+    });
+    expect(gateOf(result.graph, "shot/f1-s2", "review").status).toBe("held");
+    expect(entryOf(result, "accepted", "shot/f1-s2")).toEqual({ unavailable: "@accepted for shot/f1-s2: review is held, not passed" });
+  });
+
+  test("an unarmed picture read does not hold a person-routed take decision", () => {
+    const { state: before, approved } = takeState([take("f1-s2", 1)]);
+    const gates = POLICY.gates.map((gate) => gate.unitKind === "shot" && gate.gate === "review"
+      ? { ...gate, authorities: ["human"], humanStage: "take", minimumHumanApprovals: 1, instruments: [] } : gate);
+    const parsed = validateStudioPolicySnapshot({ ...POLICY, gates });
+    if (!parsed.valid) throw new Error(JSON.stringify(parsed.failures));
+    const reader = before.release!.instruments["produce-assessment"]!;
+    const { armed: _armed, ...unarmedReader } = reader;
+    const release = { ...before.release!, instruments: { ...before.release!.instruments, "produce-assessment": unarmedReader } };
+    const state = { ...before, policy: parsed.value, release };
+    const stillApproval = approval(state, "shot/f1-s2", "still", "still");
+    const takeApproval = approval(state, "shot/f1-s2", "review", "take", approved);
+    const evidence = [passed(state, "shot/f1-s2", "still", "instrument"),
+    passed(state, "shot/f1-s2", "technical", "instrument", approved)];
+    const run = runOf({ "shot/f1-s2": { still: "pass", technical: "pass" } });
+    const result = evaluateStudio({
+      state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [] },
+      human: humanOf([stillApproval, takeApproval], evidence), policy: parsed.value, pipeline, productionId: F1,
+      confirmed: new Map([...CONFIRMED_PRODUCE.confirmed].filter(([key]) => !key.startsWith("produce-assessment\u0000")))
+    });
+    expect(gateOf(result.graph, "shot/f1-s2", "review").status).toBe("passed");
+    expect(entryOf(result, "accepted", "shot/f1-s2")).toEqual(approvedOf(state, "take/f1-s2/1"));
+  });
+
   test("take/f1-s2/10 is the candidate over take/f1-s2/9", () => {
     const { state, approved } = takeState([take("f1-s2", 9), take("f1-s2", 10)]);
     expect(studioCandidate({ ...state, qualified: tableOf(approved) }, "take", "f1-s2")).toMatchObject({ ok: true, artifactId: "take/f1-s2/10", current: true });
@@ -425,8 +465,10 @@ describe("stitched passage qualifiers", () => {
       passed(state, `shot/${shot}`, "review", "agent", approved),
     ]);
     const original = runOf(Object.fromEntries(SHOTS.map((shot) => [`shot/${shot}`, { still: "pass", technical: "pass", review: "pass" }])));
-    const run = { ...original, stations: original.stations.map((station) =>
-      station.slug === "produce" ? { ...station, units: [...station.units].reverse() } : station) };
+    const run = {
+      ...original, stations: original.stations.map((station) =>
+        station.slug === "produce" ? { ...station, units: [...station.units].reverse() } : station)
+    };
     const result = evaluate(state, run, humanOf(approvals, evidence));
     for (const shot of SHOTS) {
       expect(entryOf(result, "approved", `shot/${shot}`)).toEqual(approvedOf(state, `shot-still/${shot}/1`));

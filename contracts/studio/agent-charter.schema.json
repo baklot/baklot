@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-charter.schema.json",
+  "title": "Agent charter",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "role",
+    "charter"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "role": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "charter": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 400
+      },
+      "minItems": 1,
+      "maxItems": 4
+    }
+  },
+  "description": "The role must exist in agent-roles.json and match the entry filename."
+}

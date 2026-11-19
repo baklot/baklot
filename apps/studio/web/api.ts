@@ -1,9 +1,11 @@
 import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
 import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
-import type { StudioAgentsView, StudioNewView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -25,6 +27,15 @@ export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
 
 /** The change request answers, as the server's types: a quote or a hold, the quote screen's view, and what Send answers. */
 export type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
+
+/**
+ * New production's contract (commission-contract.ts, the server's own types): the clients and their project trees the
+ * person may place a production in, the create body with its placement choice, and the codes a refused create answers.
+ */
+export type {
+  StudioCommissionCreateBody, StudioCreateRefusalCode, StudioMedium, StudioNewProductionChoices, StudioPlacementChoice,
+  StudioProductionForm, StudioProductionStory, StudioProjectKind,
+} from "./commission-contract.ts";
 
 /** The session the server reports to the page. `csrfToken` is the value of the x-csrf-token header on every write (L69). */
 export interface SessionView {
@@ -57,12 +68,16 @@ export interface PasskeyStepView {
   readonly webAuthnChallenge: string;
 }
 
-/** The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch milliseconds. */
+/**
+ * The consent screen's view of a connection request (the server's ConsentView, routes/oauth.ts). `expiresAt` is epoch
+ * milliseconds; `expiry` is the server's sentence for when the request ends, printed as sent.
+ */
 export interface ConsentView {
   readonly clientName: string;
   readonly redirectOrigin: string;
   readonly scope: string;
   readonly expiresAt: number;
+  readonly expiry: string;
 }
 
 /** The answer to a consent decision: the location the browser follows next, the agent's registered redirect URI. */
@@ -87,16 +102,22 @@ export const api = {
   stage: (productionId: string, stageId: string) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId))),
   pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
+  pinCandidateNote: (productionId: string, stageId: string, input: { candidateId: string; viewDigest: string; body: string }) =>
+    postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, {
+      viewDigest: input.viewDigest, body: input.body, candidate: { candidateId: input.candidateId, viewDigest: input.viewDigest }, tz: timeZone(),
+    }, sessionToken),
   withdrawStageNote: (productionId: string, stageId: string, noteId: string) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, sessionToken),
   answerStageNote: (productionId: string, stageId: string, noteId: string, input: { viewDigest: string; body: string }) => postJson<{ noteId: string }>(withZone(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/answer`), input, sessionToken),
   requestReviewMedia: (productionId: string, stageId: string, input: { viewDigest: string }) => postJson<{ ids: readonly string[]; started: boolean }>(withZone(`${stagePath(productionId, stageId)}/review-media`), input, sessionToken),
   reviewMedia: (productionId: string, stageId: string, recordId: string) => getJson<{ state: "queued" | "running" | "finished" | "failed"; line: string }>(`${stagePath(productionId, stageId)}/review-media/${encodeURIComponent(recordId)}`),
-  stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back" }) =>
-    postJson<{ callId: string }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
-  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
-    postJson<{ challengeId: string; webAuthnChallenge: string }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
-  recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown }) =>
+  stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back"; candidate?: { candidateId: string; viewDigest: string } }) =>
+    postJson<{ callId: string | null }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
+  makeAgentWorkAgain: (productionId: string, stageId: string, viewDigest: string) =>
+    postJson<{ readonly workId: string | null; readonly line?: string }>(`${stagePath(productionId, stageId)}/work/again`, { viewDigest, tz: timeZone() }, sessionToken),
+  prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; candidate?: { candidateId: string; viewDigest: string } } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
+    postJson<{ challengeId: string; webAuthnChallenge: string; candidate?: { candidateId: string; viewDigest: string } }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
+  recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown; candidate?: { candidateId: string; viewDigest: string } }) =>
     postJson<{ callId: null; decisionIds: readonly string[] }>(`${stagePath(productionId, stageId)}/calls/record`, input, sessionToken),
   notesCalls: (productionId: string) => getJson<StudioNotesCallsView>(withZone(`${productionPath(productionId)}/notes-calls`)),
   history: (productionId: string) => getJson<StudioHistoryView>(withZone(`${productionPath(productionId)}/history`)),
@@ -105,8 +126,8 @@ export const api = {
     postJson<{ invitationId: string }>(`${productionPath(productionId)}/invitations`, input.role === null ? { email: input.email } : input, sessionToken),
   passkeyOptions: (csrfToken: string) => postJson<{ challengeId: string; options: Readonly<Record<string, unknown>> }>("/account/passkeys/options", {}, csrfToken),
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
-  newView: () => getJson<StudioNewView>("/api/studio/new"),
-  createProduction: (csrfToken: string, title: string, createToken: string) => postJson<{ productionId: string }>("/api/studio/productions", { title, createToken }, csrfToken),
+  newProductionChoices: () => getJson<StudioNewProductionChoices>("/api/studio/new"),
+  createProduction: (csrfToken: string, body: StudioCommissionCreateBody) => postJson<{ productionId: string }>("/api/studio/productions", body, csrfToken),
   signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
   keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),
   keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) =>
@@ -122,9 +143,14 @@ export const api = {
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),
   rejectProposal: (csrfToken: string, productionId: string, proposalId: string, reason: string | undefined) =>
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/reject`, reason === undefined ? {} : { reason }, csrfToken),
-  consent: (requestId: string) => getJson<ConsentView>(consentPath(requestId)),
+  consent: (requestId: string) => getJson<ConsentView>(withZone(consentPath(requestId))),
   decideConsent: (csrfToken: string, requestId: string, decision: "allow" | "deny") => postJson<ConsentReply>(consentPath(requestId), { decision }, csrfToken),
-  agents: () => getJson<StudioAgentsView>(AGENTS_PATH),
+  agents: () => getJson<StudioAgentsView>(withZone(AGENTS_PATH)),
+  tools: () => getJson<StudioToolsView>("/api/studio/tools"),
+  tool: (id: string) => getJson<StudioToolView>(`/api/studio/tools/${encodeURIComponent(id)}`),
+  technique: (id: string) => getJson<StudioTechniqueView>(`/api/studio/techniques/${encodeURIComponent(id)}`),
+  saveAgentExecutor: (csrfToken: string, executor: StudioAgentsView["executor"]["choice"], expectedRevision: number) =>
+    postJson<{ readonly revision: number }>("/account/agents/executor", { executor, expectedRevision }, csrfToken),
   revokeAgent: (csrfToken: string, path: string) => postJson<{ status: string }>(path, {}, csrfToken),
 };
 

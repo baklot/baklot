@@ -291,9 +291,23 @@ async function checkKeyboard(page: Page): Promise<string[]> {
     };
     const found = Array.from(document.querySelectorAll(selector)).filter(visible);
     found.forEach((element, index) => element.setAttribute("data-measure-id", String(index)));
+    // A named radio group is one Tab stop, as the platform makes it: its checked radio, or its first radio while none is
+    // checked, and the arrow keys move between its radios. A group is the radios of one name in one form (or outside any
+    // form). Every other control, an unnamed radio included, is its own stop.
+    const groups = new Map<HTMLFormElement | Document, Map<string, HTMLInputElement>>();
+    for (const element of found) {
+      if (!(element instanceof HTMLInputElement) || element.type !== "radio" || element.name === "") continue;
+      const owner = element.form ?? document;
+      const byName = groups.get(owner) ?? new Map<string, HTMLInputElement>();
+      groups.set(owner, byName);
+      const stop = byName.get(element.name);
+      if (stop === undefined || (!stop.checked && element.checked)) byName.set(element.name, element);
+    }
+    const stops = new Set<Element>([...groups.values()].flatMap((byName) => [...byName.values()]));
+    const expected = found.filter((element) => !(element instanceof HTMLInputElement && element.type === "radio" && element.name !== "") || stops.has(element));
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
-    return found.map((element) => element.getAttribute("data-measure-id") ?? "");
+    return expected.map((element) => element.getAttribute("data-measure-id") ?? "");
   });
   const reached = new Set<string>();
   const failures: string[] = [];

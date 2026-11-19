@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-share-up.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["A system proposes a project asset."], "dropped": [] },
+    "valid-assistant-change.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["An agent proposes a project change."], "dropped": [] },
+    "valid-whole-share-up.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json"], "assumptions": ["A whole document moves from a production to an ancestor project."], "dropped": [] },
+    "valid-asset-version.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal.schema.json#/$defs/assetVersion"], "assumptions": ["A use identifies its owning project, asset and immutable layer revision."], "dropped": [], "target": "#/$defs/assetVersion" },
+    "invalid-asset-zero-version.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-asset-version.json"], "assumptions": ["A version is a positive layer revision."], "dropped": [], "target": "#/$defs/assetVersion", "rejects": { "layer": "schema", "instancePath": "/version", "keyword": "minimum" } },
+    "invalid-asset-missing-project.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-asset-version.json"], "assumptions": ["An asset reference names its owner."], "dropped": [], "target": "#/$defs/assetVersion", "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" } },
+    "invalid-asset-digest-without-version.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-asset-version.json"], "assumptions": ["A digest cannot replace a revision."], "dropped": [], "target": "#/$defs/assetVersion", "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" } },
+    "invalid-agent-role.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-assistant-change.json", "packages/core/src/studio/agent-charter.ts"], "assumptions": ["An agent maker must name a role in the registry; brand-steward is not registered."], "dropped": [], "rejects": { "layer": "mirror", "field": "maker.role" } },
+    "invalid-removal-after.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-whole-share-up.json"], "assumptions": ["A removal has no after digest."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/writes/0", "keyword": "oneOf" } },
+    "invalid-no-writes.json": { "class": "synthetic", "sources": ["contracts/studio/shared-proposal/valid-share-up.json"], "assumptions": ["A proposal writes at least one artifact."], "dropped": [], "rejects": { "layer": "schema", "instancePath": "/writes", "keyword": "minItems" } }
+  }
+}

@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "id": "tesseract",
+  "name": "Tesseract",
+  "does": "Reads any text that appears in a frame.",
+  "kind": "installed",
+  "executables": ["tesseract"],
+  "runsOn": [
+    "inspection"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "5.5.0-1+b1",
+  "versionWords": "5.5.0-1+b1",
+  "versionCheck": {
+    "argv": [
+      "tesseract",
+      "--version"
+    ],
+    "expect": "5.5.0"
+  },
+  "versionSource": {
+    "url": "https://packages.debian.org/trixie/tesseract-ocr",
+    "read": "2026-11-16",
+    "quote": "5.5.0-1+b1",
+    "record": "docs/plans/studio-application/research/tools/tesseract.md",
+    "digest": "sha256:577e3e459e039a2e9151172bb4e431a34de058618ca72dac666c44ff5b2867d6"
+  },
+  "artifacts": [],
+  "licence": {
+    "spdx": "Apache-2.0",
+    "words": "Apache-2.0; the Debian copyright file identifies an MIT-licensed helper separately",
+    "source": {
+      "url": "https://metadata.ftp-master.debian.org/changelogs//main/t/tesseract/tesseract_5.5.0-1_copyright",
+      "read": "2026-11-16",
+      "quote": "License: Apache-2.0",
+      "record": "docs/plans/studio-application/research/tools/tesseract.md",
+      "digest": "sha256:88a60e74ee421a24f89b5a33ede6300bf51fc12f0144f41cd311909f9445d346"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/tesseract.md"
+  },
+  "dependencies": [
+    {
+      "name": "tesseract-ocr-eng",
+      "version": "1:4.1.0-2",
+      "spdx": "Apache-2.0",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/t/tesseract-lang/tesseract-lang_4.1.0-2_copyright",
+        "read": "2026-11-16",
+        "quote": "Upstream-Name: tessdata_fast",
+        "record": "docs/plans/studio-application/research/tools/tesseract-ocr-eng.md",
+        "digest": "sha256:33fb8161898e34fcf5c6b8585d6be97642d7e8f34a922e783c6c5c970d0b09ad"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/tesseract-ocr-eng",
+        "read": "2026-11-16",
+        "quote": "1:4.1.0-2",
+        "record": "docs/plans/studio-application/research/tools/tesseract-ocr-eng.md",
+        "digest": "sha256:05d3a9259e56e9606ce780086a1502731ce7f3b0e31d8b39f639b1933d2f50af"
+      },
+      "artifacts": []
+    },
+    {
+      "name": "tesseract-ocr-osd",
+      "version": "1:4.1.0-2",
+      "spdx": "Apache-2.0",
+      "source": {
+        "url": "https://metadata.ftp-master.debian.org/changelogs//main/t/tesseract-lang/tesseract-lang_4.1.0-2_copyright",
+        "read": "2026-11-16",
+        "quote": "Upstream-Name: tessdata_fast",
+        "record": "docs/plans/studio-application/research/tools/tesseract-ocr-osd.md",
+        "digest": "sha256:33fb8161898e34fcf5c6b8585d6be97642d7e8f34a922e783c6c5c970d0b09ad"
+      },
+      "versionSource": {
+        "url": "https://packages.debian.org/trixie/tesseract-ocr-osd",
+        "read": "2026-11-16",
+        "quote": "1:4.1.0-2",
+        "record": "docs/plans/studio-application/research/tools/tesseract-ocr-osd.md",
+        "digest": "sha256:2cdb14289f6052c67d26a1860e3d6faf81a879c75b893d3330d8caf6d00e2cab"
+      },
+      "artifacts": []
+    }
+  ],
+  "usedFor": [
+    "Reads any text that appears in a frame."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "sources",
+    "takes",
+    "titles-captions",
+    "qc"
+  ],
+  "sharedLibrary": false
+}

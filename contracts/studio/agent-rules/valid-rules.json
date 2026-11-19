@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "rules": [
+    "Return one JSON object."
+  ]
+}

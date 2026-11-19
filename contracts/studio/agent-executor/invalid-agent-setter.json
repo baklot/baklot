@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "executor": "assistant",
+  "setAt": "2026-11-15T12:00:00Z",
+  "setBy": {
+    "kind": "agent",
+    "clientId": "assistant",
+    "onBehalfOf": "account_example"
+  }
+}

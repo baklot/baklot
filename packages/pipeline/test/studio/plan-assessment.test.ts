@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -8,11 +9,15 @@ import { gateStatusOf, loadStudioBindingState, readStudioWorkflow } from "../../
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studio/review.ts";
 import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { readStudioAgentReadDetails } from "../../src/hosted/studio/agent-reads.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
+import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 
 /**
  * Phase D slice AG1: the plan assessment by a connected agent (L87), on the starter in MemoryStateDatabase. The loop
@@ -188,7 +193,7 @@ describe("readStudioPlanBound: the pending assessment and its challenge (L87)", 
 });
 
 describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
-  test("complete pass by the owner's agent records evidence with authority agent and evidenceId the action id; the action result names the agent and its principal; the plan gate reads passed", async () => {
+  test("a connected pass is recorded as advice while the plan gate passes on its instruments", async () => {
     const db = await starterWithPendingAssessment();
     const { action } = await pendingAssessment(db);
     const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
@@ -202,17 +207,44 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     expect(stored.evidenceId).toBe(action.id);
     expect(stored.instrumentAvailable).toBe(true);
     expect(stored.actor).toEqual({ kind: "agent", clientId: AGENT.clientId, onBehalfOf: ACCOUNT });
-    expect(stored.detail).toMatch(/digest sha256:[0-9a-f]{64}$/);
+    expect(stored.detail).toMatch(/^agent read read_[0-9a-f]{32}$/);
+    const readId = stored.detail.slice("agent read ".length);
+    const details = await readStudioAgentReadDetails(db, ADDRESS, readId);
+    expect(details?.work).toBeNull();
+    expect(details?.read).toMatchObject({
+      workId: null, text: completion(action.id, bound.challengeId).summary,
+      answerDigest: studioDigest({ outcome: "pass", summary: completion(action.id, bound.challengeId).summary, evidence: completion(action.id, bound.challengeId).evidence }),
+      assessmentDigest: studioDigest({
+        schema: "studio-plan-assessment-v1", actionId: action.id, challengeId: bound.challengeId,
+        outcome: "pass", summary: completion(action.id, bound.challengeId).summary,
+        evidence: completion(action.id, bound.challengeId).evidence, principal: AGENT,
+      }),
+      executor: { kind: "connected", clientId: AGENT.clientId },
+    });
 
     const recorded = (await runOf(db)).evidence.filter((item) => item.gate === "plan" && item.authority === "agent");
     expect(recorded.length).toBe(1);
     expect(recorded[0]!.evidenceId).toBe(action.id);
     expect(recorded[0]!.result).toBe("pass");
     expect(recorded[0]!.instrumentAvailable).toBe(true);
+    expect(recorded[0]!.decides).toBe(false);
     expect(await planGateStatus(db)).toBe("passed");
   });
 
-  test("reject records failed: the action result is fail, the evidence fails and the plan gate reads failed", async () => {
+  test("legacy completion hashes the received summary before text normalization", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    const request = completion(action.id, bound.challengeId, { summary: "One\u2014two." });
+    await completeStudioPlanAssessment(db, ADDRESS, request, COMPLETE_OPTIONS);
+    const id = resultOf(await actionOf(db, action.id)).detail.slice("agent read ".length);
+    const details = await readStudioAgentReadDetails(db, ADDRESS, id);
+    expect(details?.read.text).toBe("One, two.");
+    expect(details?.read.answerDigest).toBe(studioDigest({ outcome: request.outcome, summary: request.summary, evidence: request.evidence }));
+    expect(details?.work).toBeNull();
+  });
+
+  test("a connected rejection is recorded as advice and does not fail the plan gate", async () => {
     const db = await starterWithPendingAssessment();
     const { action } = await pendingAssessment(db);
     const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
@@ -221,10 +253,11 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
 
     expect(resultOf(await actionOf(db, action.id)).result).toBe("fail");
     expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.result).toBe("fail");
-    expect(await planGateStatus(db)).toBe("failed");
+    expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.decides).toBe(false);
+    expect(await planGateStatus(db)).toBe("passed");
   });
 
-  test("inconclusive records held: the action result is env_blocked, the evidence is held and the plan gate reads held", async () => {
+  test("an inconclusive connected read is recorded as advice and leaves the plan gate unchanged", async () => {
     const db = await starterWithPendingAssessment();
     const { action } = await pendingAssessment(db);
     const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
@@ -233,7 +266,28 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
 
     expect(resultOf(await actionOf(db, action.id)).result).toBe("env_blocked");
     expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.result).toBe("env_blocked");
-    expect(await planGateStatus(db)).toBe("held");
+    expect((await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent")?.decides).toBe(false);
+    expect(await planGateStatus(db)).toBe("passed");
+  });
+
+  test("the plan passes before an optional read, and either read remains visible without deciding", async () => {
+    for (const outcome of ["pass", "reject"] as const) {
+      const db = await starterWithPendingAssessment();
+      await db.transaction(async (tx) => { tx.set(studioTitlePath(ACCOUNT, PRODUCTION), { format: STUDIO_TITLE_FORMAT, title: "Plan test" }); });
+      expect(await planGateStatus(db)).toBe("passed");
+      const { action } = await pendingAssessment(db);
+      const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+      await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId, { outcome }), COMPLETE_OPTIONS);
+      expect(await planGateStatus(db)).toBe("passed");
+      const evidence = (await runOf(db)).evidence.find((item) => item.gate === "plan" && item.authority === "agent");
+      expect(evidence?.decides).toBe(false);
+      expect(evidence?.result).toBe(outcome === "pass" ? "pass" : "fail");
+      const view = await readStudioStageView({ db, isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, agentReadiness: fixedAgentReadiness(), interpreter: null }, ADDRESS, PERSON, "script-review",
+        { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
+      expect(view.agents[0]?.status).toBe("pending");
+      expect(view.agents[0]?.read).toBe(`${outcome === "pass" ? "No concerns." : "Raised a concern."} ${completion(action.id, bound.challengeId).summary} This check does not decide yet: it has no confirmed examples. A person is the check here.`);
+      expect(view.agents[0]?.detail.source).toContain(`plan-check (${EVIDENCE_DIGEST})`);
+    }
   });
 
   test("a stale challenge after a new plan revision is refused as stale_challenge and writes nothing", async () => {
@@ -325,7 +379,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
     const { action } = await pendingAssessment(db);
     const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
 
-    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
+    await completeStudioPlanAssessment(db, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: { ...RUNTIME, agentReadiness: fixedAgentReadiness() } });
 
     const planAgentActions = (await outstandingStudioActions(db, ADDRESS)).filter((item) => item.kind === STUDIO_GATE_ACTION_KIND && payloadOf(item).gate === "plan");
     expect(planAgentActions).toEqual([]);
@@ -354,9 +408,21 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
         delete: tx.delete.bind(tx),
       })),
     };
-    await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: RUNTIME });
-    expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
-    expect(await planGateStatus(db)).toBe("passed");
+    const acts: StudioAct[] = [];
+    const agentActs: StudioAct[] = [];
+    const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
+    steps.push({ name: "agent", run: async (_rt, _address, act) => { agentActs.push(act); } });
+    steps.push({ name: "production", run: async (_rt, _address, act) => { acts.push(act); } });
+    try {
+      await completeStudioPlanAssessment(traced, ADDRESS, completion(action.id, bound.challengeId), { ...COMPLETE_OPTIONS, loop: { ...RUNTIME, agentReadiness: fixedAgentReadiness() } });
+      expect(readsAfterFinish).toContain(hostedProductionPath(ACCOUNT, PRODUCTION));
+      expect(await planGateStatus(db)).toBe("passed");
+      expect(acts).toEqual([{ kind: "plan_assessed", actionId: action.id }]);
+      expect(agentActs).toEqual([]);
+    } finally {
+      steps.pop();
+      steps.pop();
+    }
   });
 });
 

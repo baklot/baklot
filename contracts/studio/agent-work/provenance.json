@@ -1,0 +1,236 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-queued.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-done.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-notes.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A routed revision keeps the source stage for its notes."],
+      "dropped": []
+    },
+    "valid-running.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claim binds the executor and lease."],
+      "dropped": []
+    },
+    "valid-running-connected-failure.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A single semantic failure leaves a claim running."],
+      "dropped": []
+    },
+    "invalid-running-two-connected-failures.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Two semantic failures require unusable or superseded work."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/state", "keyword": "enum" }
+    },
+    "invalid-three-connected-failures.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Only one retry is permitted."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/connectedFailures", "keyword": "enum" }
+    },
+    "invalid-running-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claimed work record names its executor."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/executor", "keyword": "enum" }
+    },
+    "invalid-notes-stage-missing.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Named notes need their source stage."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/notesStageId", "keyword": "enum" }
+    },
+    "invalid-queued-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["An unclaimed work record cannot name an executor."],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/executor",
+        "keyword": "type"
+      }
+    },
+    "invalid-start-stage-missing.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "The stage on which the person acted is missing."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/startedBy",
+        "keyword": "required"
+      }
+    },
+    "invalid-done-no-result.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "resultId"
+      }
+    },
+    "invalid-held-no-reason.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "hold"
+      }
+    },
+    "invalid-context-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "contextDigest"
+      }
+    },
+    "valid-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "valid-launch-index.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch failure is persisted on the production index."], "dropped": [], "target": "#/$defs/index"
+    },
+    "valid-launch-leap-day.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A real leap day is a canonical launch time."], "dropped": [], "target": "#/$defs/index"
+    },
+    "invalid-launch-non-leap-day.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A non-leap-year February 29 is invalid."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/at", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-id.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch attempt has a bounded nonce."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/attemptId", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-time.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Launch times use canonical UTC milliseconds."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/at", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
+    "invalid-launch-state.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A launch state describes a request, not a runner."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/state", "keyword": "enum" }, "target": "#/$defs/index"
+    },
+    "valid-running-index.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A claimed index entry names its executor."],
+      "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "invalid-queued-index-executor.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["An unclaimed index entry cannot name an executor."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/open/0/executor", "keyword": "type" },
+      "target": "#/$defs/index"
+    },
+    "valid-open-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/openIndex"
+    },
+    "invalid-index-state.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/open/0/state",
+        "keyword": "enum"
+      },
+      "target": "#/$defs/index"
+    },
+    "invalid-open-index-work-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-work.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/items/0/workId",
+        "keyword": "pattern"
+      },
+      "target": "#/$defs/openIndex"
+    }
+  }
+}

@@ -1,0 +1,2 @@
+#!/usr/local/bin/bun
+import "/app/packages/bridge/render-worker/check-tools.ts";

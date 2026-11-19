@@ -1,6 +1,94 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "valid-consumed-shared-assets.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-human-edit-first.json", "contracts/studio/shared-proposal.schema.json#/$defs/assetVersion"],
+      "assumptions": ["A revision records qualified shared assets it consumed, including distinct versions of the same key."],
+      "dropped": []
+    },
+    "invalid-consumed-missing-version.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-consumed-shared-assets.json"],
+      "assumptions": ["An asset digest does not replace the consumed layer revision."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/consumedSharedAssets/0/ref", "keyword": "required" }
+    },
+    "invalid-consumed-duplicate.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-consumed-shared-assets.json"],
+      "assumptions": ["An identical consumed version is recorded only once."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/consumedSharedAssets", "keyword": "uniqueItems" }
+    },
+    "invalid-consumed-conflicting-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-consumed-shared-assets.json"],
+      "assumptions": ["The same qualified version cannot carry conflicting digests."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "consumedSharedAssets[1].ref" }
+    },
+    "invalid-consumed-extra-ref-field.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-consumed-shared-assets.json"],
+      "assumptions": ["A digest is recorded beside the exact reference, not inside it."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/consumedSharedAssets/0/ref", "keyword": "additionalProperties" }
+    },
+    "valid-change-request-copied.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-change-request.json", "contracts/studio/revision/valid-transform-copied.json"],
+      "assumptions": ["An accepted share-up records the production revision that contributed its copied content."],
+      "dropped": []
+    },
+    "invalid-copied-change-no-proposal.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-change-request-copied.json"],
+      "assumptions": ["A copied change request still names its proposal."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" }
+    },
+    "invalid-copied-change-no-inputs.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-change-request-copied.json"],
+      "assumptions": ["A copied change request names the source among its inputs."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" }
+    },
+    "invalid-copied-change-empty-inputs.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-change-request-copied.json"],
+      "assumptions": ["A copied change request cannot match its source against an empty input list."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/inputs", "keyword": "minItems" }
+    },
+    "invalid-copied-change-wrong-input.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-change-request-copied.json"],
+      "assumptions": ["The copied source digest must match an input."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "copiedFrom" }
+    },
+    "valid-transform-copied.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision.schema.json", "packages/core/src/studio/revision.ts"],
+      "assumptions": ["A scope migration records the production canon revision it copies into the series. The copy source matches one transform input."],
+      "dropped": []
+    },
+    "invalid-copied-on-human-edit.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-human-edit-second.json", "contracts/studio/revision.schema.json"],
+      "assumptions": ["A human edit cannot claim to be a copied revision."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/origin", "keyword": "enum" }
+    },
+    "invalid-copied-not-input.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/revision/valid-transform-copied.json", "packages/core/src/studio/revision.ts"],
+      "assumptions": ["Only copiedFrom.revision differs from the valid fixture. It no longer identifies a transform input."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "copiedFrom" }
+    },
     "invalid-agent-proposal-without-proposal.json": {
       "class": "synthetic",
       "sources": [

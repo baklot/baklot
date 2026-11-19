@@ -3,6 +3,7 @@ import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts
 import type { Json, StateDatabase } from "../../src/hosted/production-state.ts";
 import { AUDIO_UNIT, CUT_UNIT, shotUnit, studioDigest, type StudioArtifactSnapshot, type StudioBindingState, type StudioUnitRef } from "../../src/hosted/studio/contract.ts";
 import { assertStudioArtifactDerivable, enqueueStudioGateAction, openStudioCutReview, readStudioWorkflow } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "../../src/hosted/studio/dependency-graph.ts";
 import { studioArtifactCurrency } from "../../src/hosted/studio/graph.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -114,6 +115,23 @@ async function writeFinishing(db: StateDatabase): Promise<void> {
 }
 
 describe("finishing does not start before the cut lock", () => {
+  test("generation reads the same confirmed intent standing as the workflow", async () => {
+    const { db, release } = await seedWorld();
+    await lockIntent(db, release);
+    const callId = release.instruments["animatic-render-otio"]!.armed!.document!.confirmation.callId;
+    const path = `studioChecks/animatic-render-otio~document/calls/${Buffer.from(callId).toString("base64url")}`;
+    const call = await db.get<Record<string, unknown>>(path);
+    if (call === null) throw new Error("fixture confirmation is missing");
+    await db.transaction(async (tx) => { tx.set(path, { ...call, call: "send_back" }); });
+    const workflow = await readStudioWorkflow(db, ADDRESS, { release });
+    const intent = workflow.graph!.stations.find((station) => station.id === "intent")!.units.find((unit) => unit.id === "intent")!;
+    expect(intent.gates.find((gate) => gate.id === "animatic")?.status).toBe("held");
+    expect(intent.status).toBe("held");
+    await expect(enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { ...OPTIONS, release })).rejects.toThrow("intent has not passed");
+    await db.transaction(async (tx) => { tx.set(path, call); });
+    expect((await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { ...OPTIONS, release })).actionId).toBeTruthy();
+  });
+
   test("assembly is pending and refused, and a master's input digest is unavailable, before the cut lock has passed", async () => {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);

@@ -4,10 +4,12 @@ import path from "node:path";
 import type { Browser, Page } from "playwright";
 import { legacyAccountBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
+import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import type { StudioLimitsView } from "../../../packages/pipeline/src/hosted/studio/limits-view.ts";
 import type { StudioModelPageView, StudioProviderPageView, StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import type { StudioSpendPage } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { createAtlasWireFake } from "../../../packages/providers/test/wire-fakes/atlas.ts";
 import { createElevenLabsWireFake } from "../../../packages/providers/test/wire-fakes/elevenlabs.ts";
 import { createFalWireFake } from "../../../packages/providers/test/wire-fakes/fal.ts";
@@ -37,6 +39,8 @@ const FAL_KEY = "fal-issued-key";
 const FAL_REFERRAL = "https://example.invalid/fal-affiliate";
 const SCREENS = process.env["STUDIO_SCREENS_DIR"] ?? null;
 const DOLLARS = "Enter each budget in dollars, with up to six decimal places.";
+const PRODUCTION_TITLE = "Harbour at dawn";
+const PRODUCTION_ASK = "A two-minute film of a fishing harbour at dawn, with the boats going out.";
 
 interface Person {
   readonly email: string;
@@ -208,7 +212,7 @@ describe("the provider lane's screens on the local stack", () => {
     await page.goto(`${stack.origin}/account/keys`, { waitUntil: "load" });
     await page.waitForURL(`${stack.origin}/account/providers`);
     await page.waitForSelector('main[data-screen="providers"][data-ready="true"]');
-    expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Spending limits"]);
+    expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Tools", "Connected agents", "Spending limits"]);
     expect(await page.getAttribute('#topbar nav[aria-label="Account"] a[href="/account/providers"]', "aria-current")).toBe("page");
     const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
     expect(await page.locator(".spend-pane .rule").evaluateAll((rows) => rows.map((row) => [row.querySelector("strong")?.textContent, row.querySelector(".num")?.textContent])))
@@ -313,6 +317,12 @@ describe("the provider lane's screens on the local stack", () => {
     const page = owner.page;
     await page.goto(`${stack.origin}/studio/new`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
+    // A person names the production, picks where it goes (On its own), picks its form and says what they are asking for.
+    // The screen refuses a create without a title or an ask, so the form is filled before Create is pressed.
+    await page.fill("#new-title", PRODUCTION_TITLE);
+    await page.getByRole("radio", { name: "On its own", exact: true }).check();
+    await page.selectOption("#new-form", "film");
+    await page.fill("#new-ask", PRODUCTION_ASK);
     await page.click('form[data-action="create"] button[type="submit"]');
     await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 30_000 });
     productionId = decodeURIComponent(new URL(page.url()).pathname.split("/")[2] ?? "");
@@ -407,7 +417,9 @@ describe("the provider lane's screens on the local stack", () => {
     expect(await stack.deps.db.get(legacyAccountBudgetPath(accountId))).toBeNull();
 
     await visit(page, `${root()}/operations`, "operations");
-    const activity = await view<StudioActivityView>(page, `/api/studio/productions/${encodeURIComponent(productionId)}/activity`);
+    // The page asks for Activity in its own time zone (web api.ts timeZone); an unzoned read names a different day whenever the local day differs from the UTC day.
+    const pageZone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const activity = await view<StudioActivityView>(page, `/api/studio/productions/${encodeURIComponent(productionId)}/activity?${new URLSearchParams({ tz: pageZone })}`);
     expect(activity.runs).toHaveLength(1);
     const first = activity.runs[0]!;
     expect(first.cost.endsWith(", settled at the amount reserved")).toBe(true);
@@ -430,6 +442,14 @@ describe("the provider lane's screens on the local stack", () => {
     expect(await delegate.page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey"]);
     // A real generation revision on one stage: the owner reads its model on its provider with the provider linked to the
     // provider's page; the delegate reads the same words with no link (07-collaboration-roles: reviewers see no routing).
+    // A board is drawn from shots, and a production started from its brief has none: the starter's records are a local
+    // fixture, not a real commission's. So the starter's one shot is written as the owner's own revision before the board.
+    const shot = STUDIO_STARTER.documents.find((item) => item.artifactId === `shot-contract/${STUDIO_STARTER.shotId}`);
+    if (shot === undefined) throw new Error("the starter has no shot contract");
+    await writeStudioArtifact(stack.deps.db, {
+      accountId, productionId, artifactId: shot.artifactId, type: shot.type, baseRevision: null, content: shot.content,
+      author: { kind: "person", accountId }, origin: "human_edit", summary: "The shot the board is drawn from.",
+    });
     const generated = await addGeneratedRevision(stack.deps.db, { accountId, productionId, now: Date.now() });
     const stagePath = `/api/studio/productions/${encodeURIComponent(productionId)}/stages/${encodeURIComponent(generated.stageId)}`;
     const madeBy = `Made by ${generated.modelName} on ${generated.providerName}`;
@@ -442,7 +462,7 @@ describe("the provider lane's screens on the local stack", () => {
     };
     const ownerStage = await view<StudioStageView>(owner.page, stagePath);
     const delegateStage = await view<StudioStageView>(delegate.page, stagePath);
-    const makerOf = (stage: StudioStageView) => stage.made.kind === "not_applicable" || stage.made.kind === "nothing" ? null : stage.made.madeBy.maker;
+    const makerOf = (stage: StudioStageView) => stage.made.kind === "not_applicable" || stage.made.kind === "nothing" ? null : stage.made.madeBy?.maker ?? null;
     expect(makerOf(ownerStage)).toMatchObject({ kind: "generation", provider: generated.provider, model: generated.model, providerName: generated.providerName, modelName: generated.modelName, link: true });
     expect(makerOf(delegateStage)).toMatchObject({ kind: "generation", providerName: generated.providerName, modelName: generated.modelName, link: false });
     const ownerLine = await drawnMadeBy(owner);

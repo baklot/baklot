@@ -6,6 +6,7 @@ import { Storage } from "@google-cloud/storage";
 import { GoogleAuth } from "google-auth-library";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import { createHostedMediaDownloader } from "../../../packages/cli/src/hosted-media-fetch-client.ts";
 import { signHostedProviderArtifact } from "../../../packages/cli/src/hosted-provider-assets.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
@@ -37,6 +38,8 @@ export interface DeployedInjection {
   readonly providerIo?: StudioProviderIo;
   readonly providerStorage?: Storage;
   readonly providerToken?: (audience: string) => Promise<string>;
+  readonly workToken?: () => Promise<string | null>;
+  readonly workApiOrigin?: string;
   /** One deployed account-document page, or a local fake for a test. */
   readonly studioAccountsPage?: (projectId: string, databaseId: string, after: string | null, limit: number) => Promise<readonly string[]>;
 }
@@ -79,6 +82,14 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     ...(environment.sweeperEmail === undefined ? {} : { sweeperEmail: environment.sweeperEmail }),
     ...(injected.studioAccountsPage === undefined ? {} : { studioAccountsPage: (after, limit) => injected.studioAccountsPage!(environment.gcpProject, environment.firestoreDatabase, after, limit) }),
     pricing: environment.pricing,
+    ...(environment.work === undefined ? {} : {
+      renderUrl: environment.work.renderUrl,
+      workDispatcher: createCloudRunJobDispatcher({
+        job: environment.work.job, fetch: injected.vendorFetch ?? fetch,
+        ...(injected.workToken === undefined ? {} : { getAccessToken: injected.workToken }),
+        ...(injected.workApiOrigin === undefined ? {} : { apiOrigin: injected.workApiOrigin }),
+      }),
+    }),
   };
   const mediaSettings = environment.media;
   const mediaFetchUrl = environment.mediaFetchUrl;

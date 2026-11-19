@@ -3,7 +3,7 @@ import { nonEmptyStringSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/direction-book.schema.json. The mirror agreement test checks this pin. */
-export const DIRECTION_BOOK_SCHEMA_SHA256 = "b8cf7077b6b112a6f09e3dce0ae50e424971d5c8bce50c111192fdd244ee3493";
+export const DIRECTION_BOOK_SCHEMA_SHA256 = "9efadc2926a8e0e6bc526b26a47a25a7ba28cf159949c7f461af7efeb94065b9";
 
 const cameraMoveSchema = z.enum(["static", "push_in", "pull_back", "pan_left", "pan_right", "tilt_up", "tilt_down", "orbit", "tracking"]);
 
@@ -14,7 +14,7 @@ const cameraMoveSchema = z.enum(["static", "push_in", "pull_back", "pan_left", "
 export const directionBookSchema = z
   .object({
     schemaVersion: z.literal(1),
-    scope: z.enum(["production", "series", "campaign", "client"]).default("production"),
+    scope: z.enum(["production", "series", "campaign", "client", "project"]).default("production"),
     look: nonEmptyStringSchema,
     gradeIntent: nonEmptyStringSchema.optional(),
     cameraLanguage: z

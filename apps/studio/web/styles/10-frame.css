@@ -71,25 +71,50 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .row-limits { margin: -10px 0 0; padding: 0 26px 10px 282px; font-size: var(--size-meta); }
 .row-limits a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
 
-/* ---- New production: the starter page and the slate ------------------------------------------------------------------ */
-.new { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px 24px; align-items: start; }
-.new > .screen-head { grid-column: 1 / -1; margin-bottom: 0; }
-.starter { padding-top: 22px; }
-.starter-summary { padding: 0 40px 0 48px; font-size: 17px; font-weight: 650; overflow-wrap: anywhere; }
-.starter .flag { display: flex; align-items: flex-start; gap: 8px; font-weight: 650; padding: 12px 40px 0 48px; }
-.starter .flag svg { flex: none; margin-top: 2px; }
-.starter .page-grid { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); column-gap: 24px; row-gap: 24px; padding: 26px 40px 34px 48px; }
-.starter .margin-id { grid-column: 1; padding-top: 4px; font-size: var(--size-small); line-height: 1.5; color: var(--ink-2); font-variant-numeric: tabular-nums; }
-.starter .margin-id .code { color: var(--ink-2); }
-.starter .page-text { grid-column: 2; min-width: 0; max-width: 70ch; }
-.starter .slug { font-weight: 600; letter-spacing: 0.01em; }
-.slate { overflow: hidden; }
-.clapper { height: 26px; background: repeating-linear-gradient(-45deg, rgb(241 236 226 / 0.85) 0 16px, rgb(6 7 9 / 0.55) 16px 32px); border-bottom: 1px solid rgb(241 236 226 / 0.55); }
-.slate-body { padding: 22px 24px 26px; }
-.slate-body label + input { margin-top: 8px; }
-.slate .spend { display: block; margin: 18px 0 22px; color: var(--ink-2); }
-.slate .create { width: 100%; }
-.slate .status-line { margin-top: 12px; }
+/* ---- New production: one column of fields, each label above its field on the same left edge ------------------------------ */
+.new-production { max-width: 760px; }
+.new-production > .screen-head .lead { margin-top: 6px; }
+.new-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; padding: 24px 28px 28px; }
+.new-form .field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.new-form .field > label + :is(input, select, textarea) { margin-top: 0; }
+.new-form :is(input:not([type="radio"]), select, textarea) { width: 100%; min-width: 0; }
+.new-form .field-group { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; min-width: 0; }
+/* A hidden field or group takes no room: the grid display above would otherwise outrank the attribute. */
+.new-form :is(.field, .field-group)[hidden] { display: none; }
+.new-form > .hint { margin-top: -12px; }
+.new-form .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
+.new-form > .status-line { margin-top: -8px; overflow-wrap: anywhere; }
+/* Part of: each project a choice with its kind beside it, the kinds in one column on the right. A branch hangs from the
+   middle of its parent's well, and its choices start clear of the line. */
+.tree-field { min-width: 0; margin: 0; padding: 0; border: 0; }
+.tree-field legend { padding: 0; margin-bottom: 8px; font-weight: 650; color: var(--ink); }
+.tree-choices, .tree-choices ul { margin: 0; padding: 0; list-style: none; }
+.tree-choices ul { margin-left: 21.25px; padding-left: 10px; box-shadow: inset 1.5px 0 0 var(--hair); }
+.tree-choices > .tree-new { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--hair); }
+.tree-choice { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 2px 12px; min-height: 48px; padding: 2px 0; font-weight: 600; cursor: pointer; }
+/* Each choice is a well cut into the glass, lit when chosen, as the invitation's role choices are. */
+.tree-choice input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  font-size: var(--size-body);
+  cursor: pointer;
+  background: rgb(0 0 0 / 0.4);
+  border: 1.5px solid var(--edge);
+  border-radius: 50%;
+  box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45), 0 1px 0 rgb(255 255 255 / 0.08);
+}
+.tree-choice input[type="radio"]:hover { border-color: var(--ink-2); }
+.tree-choice input[type="radio"]:checked { border-color: var(--xenon); box-shadow: inset 0 0 0 12px rgb(0 0 0 / 0.6), inset 0 0 0 22px var(--xenon), 0 0 14px -4px rgb(241 236 226 / 0.6); }
+.tree-name { min-width: 0; overflow-wrap: anywhere; }
+.tree-kind { justify-self: end; font-size: var(--size-meta); font-weight: 500; color: var(--ink-2); text-align: right; overflow-wrap: anywhere; }
+/* A new project made in the same step: its fields under a line that says what it is and where it goes. */
+.new-form .group-title { padding-top: 16px; border-top: 1px solid var(--hair); font-size: var(--size-h3); font-weight: 700; overflow-wrap: anywhere; }
+/* A form the chosen place does not take: the studio's own sentence, under Form, before Create is pressed. */
+.new-form .fit { padding: 10px 14px; font-weight: 650; color: var(--ink); border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+.new-form .fit:empty { display: none; }
 
 /* ---- A production: phases down the left; the work to their right -------------------------------------------------------- */
 .shell { display: grid; grid-template-columns: 268px minmax(0, 1fr); gap: 20px; align-items: start; }
@@ -149,9 +174,6 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .map-purpose { color: var(--ink-2); font-size: var(--size-meta); }
 
 /* ---- Medium widths -------------------------------------------------------------------------------------------------------- */
-@media (max-width: 1180px) {
-  .new { grid-template-columns: minmax(0, 1fr); }
-}
 @media (max-width: 1100px) {
   .shell { grid-template-columns: 240px minmax(0, 1fr); gap: 16px; }
   .project-row { grid-template-columns: 180px minmax(0, 1fr) auto; }
@@ -167,10 +189,9 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
   .who { width: 100%; margin-left: 0; justify-content: space-between; }
   main { padding: 18px var(--gutter) 64px; }
   h1 { font-size: 26px; }
-  .starter .page-grid { grid-template-columns: minmax(0, 1fr); column-gap: 10px; row-gap: 10px; padding: 18px 18px 24px; }
-  .starter .margin-id { grid-column: 1; padding-top: 8px; }
-  .starter .page-text { grid-column: 1; }
-  .starter-summary, .starter .flag { padding-left: 18px; padding-right: 18px; }
+  .new-form { padding: 20px 18px 22px; }
+  .tree-choice { grid-template-columns: 44px minmax(0, 1fr); }
+  .tree-kind { grid-column: 2; justify-self: start; text-align: left; }
 }
 @media (max-width: 700px) {
   .topbar { gap: 8px; padding: 8px 12px; }

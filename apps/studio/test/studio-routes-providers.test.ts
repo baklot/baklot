@@ -10,12 +10,14 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { hostedActionPath, hostedProductionPath, type Action, type Lease } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { captureProviderPollEvidence } from "../../../packages/pipeline/src/hosted/provider-poll-evidence.ts";
-import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
+import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { readStudioPollResponse, recordStudioProviderFailure } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
-import { STUDIO_PRODUCTION_INDEX_FORMAT, STUDIO_TITLE_FORMAT, studioIndexPath, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import type { StudioActivityView } from "../../../packages/pipeline/src/hosted/studio/activity.ts";
 import { studioModelPageView, type StudioModelPageView, type StudioProviderPageView, type StudioProvidersView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import type { StudioSpendPage } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
@@ -145,7 +147,7 @@ async function addAcknowledgedOxen(w: World, content: ArtifactStore, status: str
  if (!acknowledged) throw new Error("missing acknowledged operation");
  const responseBytes = new TextEncoder().encode(JSON.stringify({ generation_id: "oxen-job-1", status }));
  const pollEvidenceDigest = await captureProviderPollEvidence({ db: w.db, store: content, accountId: ACCOUNT, operation: acknowledged, providerJobId: "oxen-job-1", httpStatus: 200, responseBytes });
- await w.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, actionId), { ...action, status: "failed" }); });
+ await w.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, actionId), { ...action, status: "succeeded", updatedAtMs: NOW, result: { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure that this production cannot attest. The reservation remains until the owner resolves it.", route: "A" } }); });
  return { operation: acknowledged, pollEvidenceDigest };
 }
 
@@ -382,20 +384,66 @@ test("unindexed earlier spend is not presented as an empty history or assigned a
  });
 });
 
-test("a captured Oxen failure without an attestation has no browser settlement offer", async () => {
+test("an unattested Oxen failure on a real route A hold is offered only once the reconcile limit has passed", async () => {
  const w = await world();
  const media = fakeProviderMedia();
  const { operation } = await addAcknowledgedOxen(w, media.content, "failed");
+ const heldAt = w.clock.now();
+ await w.db.transaction(async (tx) => {
+  const path = hostedActionPath(ACCOUNT, `action-${FILM}`);
+  const parent = await tx.get<Action>(path);
+  if (parent === null) throw new Error("missing parent action");
+  tx.set(path, {
+   ...parent, status: "succeeded", updatedAtMs: heldAt,
+   result: { outcome: "held", reason: "submission_unknown", detail: "The provider's failure response could not be attested. The reservation remains until it is resolved.", route: "A" },
+  });
+ });
+ const deps: StudioServerDeps = { ...w.deps, media: { store: media.store, tool: null, jobs: { start: async () => false }, notify: async () => { } } };
+ const path = `/api/studio/productions/${FILM}/spend`;
+ await withServer(deps, [providerRoutes(deps)], async (port) => {
+  w.clock.set(heldAt + STUDIO_POLL_UNUSABLE_LIMIT_MS - 1);
+  const within = await request(port, w, "GET", path, w.session);
+  expect(within.status).toBe(200);
+  expect(parsed<StudioSpendPage>(within).toSettle).toEqual([]);
+  const prepare = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
+  expect(prepare.status).toBe(400);
+  expect(parsed(prepare)).toEqual({ error: "invalid_payload" });
+  w.clock.set(heldAt + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  const after = await request(port, w, "GET", path, w.session);
+  expect(parsed<StudioSpendPage>(after).toSettle).toMatchObject([{ operationId: operation.id, why: "unverified" }]);
+  expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 0, reservedMicros: 60_000 });
+  const accepted = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
+  expect(accepted.status).toBe(200);
+  expect(parsed<{ challengeId: string }>(accepted).challengeId).toEqual(expect.any(String));
+ });
+});
+
+test("a held Oxen route A row that a captured failure verifies is offered at once as a provider failure, inside the six hour window", async () => {
+ const w = await world();
+ const media = fakeProviderMedia();
+ const { operation } = await addAcknowledgedOxen(w, media.content, "failed");
+ const heldAt = w.clock.now();
+ await w.db.transaction(async (tx) => {
+  const path = hostedActionPath(ACCOUNT, `action-${FILM}`);
+  const parent = await tx.get<Action>(path);
+  if (parent === null) throw new Error("missing parent action");
+  tx.set(path, {
+   ...parent, status: "succeeded", updatedAtMs: heldAt,
+   result: { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure that this production cannot attest. The reservation remains until the owner resolves it.", route: "A" },
+  });
+ });
+ const address = { accountId: ACCOUNT, productionId: FILM };
+ const verified = await readStudioPollResponse(w.db, media.store, address, operation);
+ if (!verified) throw new Error("missing poll response");
+ await recordStudioProviderFailure(w.db, address, operation, verified, async () => { });
  const deps: StudioServerDeps = { ...w.deps, media: { store: media.store, tool: null, jobs: { start: async () => false }, notify: async () => { } } };
  const path = `/api/studio/productions/${FILM}/spend`;
  await withServer(deps, [providerRoutes(deps)], async (port) => {
   const spend = await request(port, w, "GET", path, w.session);
   expect(spend.status).toBe(200);
-  expect(parsed<StudioSpendPage>(spend).toSettle).toEqual([]);
-  const prepare = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
-  expect(prepare.status).toBe(400);
-  expect(parsed(prepare)).toEqual({ error: "invalid_payload" });
-  expect(await w.budgets.getProductionBudget(FILM)).toMatchObject({ spentMicros: 0, reservedMicros: 60_000 });
+  expect(parsed<StudioSpendPage>(spend).toSettle).toMatchObject([{ operationId: operation.id, why: "provider_failed", reservedMicros: 60_000 }]);
+  const started = await request(port, w, "POST", `${path}/settle/options`, w.session, { operationIds: [operation.id] });
+  expect(started.status).toBe(200);
  });
 });
 

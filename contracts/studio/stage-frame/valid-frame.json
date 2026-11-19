@@ -241,7 +241,8 @@
     {
       "stage": "series-memory",
       "when": {
-        "form": "film"
+        "form": "film",
+        "placement": "standalone"
       },
       "text": "Standalone films have no series continuity.",
       "go": null

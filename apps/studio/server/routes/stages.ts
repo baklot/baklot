@@ -134,14 +134,26 @@ function callOf(body: Record<string, unknown>): "accept" | "send_back" {
   return call;
 }
 
-function noteBodyOf(body: Record<string, unknown>): { viewDigest: string; body: string; anchor?: StageNoteAnchor } {
+function candidateOf(body: Record<string, unknown>): { readonly candidateId: string; readonly viewDigest: string } | undefined {
+  const value = body["candidate"];
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
+  const fields = value as Record<string, unknown>;
+  if (Object.keys(fields).some((key) => key !== "candidateId" && key !== "viewDigest") ||
+      typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
+      typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
+  return { candidateId: fields["candidateId"], viewDigest: fields["viewDigest"] };
+}
+
+function noteBodyOf(body: Record<string, unknown>): { viewDigest: string; body: string; anchor?: StageNoteAnchor; candidate?: { candidateId: string; viewDigest: string } } {
   const viewDigest = viewDigestOf(body);
   const text = body["body"];
   if (typeof text !== "string" || text.length === 0 || [...text].length > 2000) throw new HttpError(400, "invalid_body");
+  const candidate = candidateOf(body);
   const anchor = body["anchor"];
-  if (anchor === undefined) return { viewDigest, body: text };
+  if (anchor === undefined) return { viewDigest, body: text, ...(candidate === undefined ? {} : { candidate }) };
   const parsed = anchorSchema.safeParse(anchor);
-  if (!parsed.success) throw new HttpError(400, "invalid_body");
+  if (!parsed.success || candidate !== undefined) throw new HttpError(400, "invalid_body");
   return { viewDigest, body: text, anchor: parsed.data };
 }
 
@@ -192,7 +204,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
-          const body = objectBody(ctx, ["viewDigest", "body", "anchor", "tz"]);
+          const body = objectBody(ctx, ["viewDigest", "body", "anchor", "candidate", "tz"]);
           const input = noteBodyOf(body);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(body["tz"]), session.accountId);
           ctx.json(200, await studioPinStageNote(rt, access.address, {
@@ -223,8 +235,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
-          const body = objectBody(ctx, ["viewDigest", "call", "tz"]);
-          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body) };
+          const body = objectBody(ctx, ["viewDigest", "call", "tz", "candidate"]);
+          const candidate = candidateOf(body);
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), ...(candidate === undefined ? {} : { candidate }) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);
@@ -238,20 +251,22 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
-          const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice"]);
+          const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
           // L-PROD's decision handler and front door validate choices when they ship.
           if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
+          const candidate = candidateOf(body);
           const input = {
             person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access,
+            ...(candidate === undefined ? {} : { candidate }),
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };
           const options = await optionsOf(rt, address.accountId, timeZoneOf(body["tz"]), session.accountId);
-          if (access.viewer.kind === "owner" && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
+          if (candidate === undefined && access.viewer.kind === "owner" && STUDIO_STAGE_MODULES[stageId].callReadiness !== undefined) {
             const view = await readStudioStageCallView(rt, address, input.person, stageId, options);
             if (view.decisionStage && view.viewDigest === input.viewDigest) assertStageCallReady(view);
           }
           const prepared = await studioPrepareStageDecision(rt, address, input, options);
-          ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: studioWebAuthnChallenge(prepared.challenge) });
+          ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: studioWebAuthnChallenge(prepared.challenge), ...(prepared.candidate === undefined ? {} : { candidate: prepared.candidate }) });
         }, ctx);
       },
     },
@@ -263,18 +278,19 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
-          const body = objectBody(ctx, ["challengeId", "response"]);
+          const body = objectBody(ctx, ["challengeId", "response", "candidate"]);
           const challengeId = body["challengeId"];
           if (typeof challengeId !== "string" || !CHALLENGE_ID.test(challengeId) || body["response"] === undefined) throw new HttpError(400, "invalid_body");
+          const candidate = candidateOf(body);
           const person = personOf(session.accountId);
           const verifier = createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person });
           const module = STUDIO_STAGE_MODULES[stageId];
-          if (module.callReadiness !== undefined && module.decision !== undefined
+          if (candidate === undefined && module.callReadiness !== undefined && module.decision !== undefined
             && await module.decision.prepared(rt, address, challengeId) !== null) {
             const options = await optionsOf(rt, address.accountId, "", session.accountId);
             assertStageCallReady(await readStudioStageCallView(rt, address, personOf(address.accountId), stageId, options));
           }
-          const recorded = await studioRecordStageDecision(rt, address, { person, stageId, challengeId, response: body["response"] as Json, access }, { verifier });
+          const recorded = await studioRecordStageDecision(rt, address, { person, stageId, challengeId, response: body["response"] as Json, access, ...(candidate === undefined ? {} : { candidate }) }, { verifier });
           ctx.json(200, { callId: null, decisionIds: recorded.decisionIds });
         }, ctx);
       },

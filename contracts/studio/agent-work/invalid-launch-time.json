@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-agent-work-index-v1",
+  "open": [],
+  "runner": null,
+  "launch": { "attemptId": "0123456789abcdef0123456789abcdef", "state": "starting", "at": "2026-11-17T12:00:00Z" }
+}

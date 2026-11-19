@@ -2,14 +2,14 @@ import { z } from "zod";
 import { dateSchema, digestSchema, localIdSchema, nonEmptyStringSchema, principalSchema, recordIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_RIGHTS_SCHEMA_SHA256 = "10b30206279165179202854343a6f15079bb7ddfcb9282d6a9f68ac2e5acbdb2";
+export const STUDIO_RIGHTS_SCHEMA_SHA256 = "db0235ea6c0cff55cb2d1fad3cc3fe2dfd82aee479e05052c413de7d3ab2615c";
 
 export const rightsRecordSchema = z.object({
   schemaVersion: z.literal(1),
   useId: recordIdSchema,
   kind: z.enum(["likeness", "voice", "consent", "source_licence", "music_licence"]),
   subject: nonEmptyStringSchema,
-  scope: z.enum(["production", "shot", "cue", "client", "series", "campaign"]),
+  scope: z.enum(["production", "shot", "cue", "client", "series", "campaign", "project"]),
   scopeId: localIdSchema.optional(),
   evidenceDigest: digestSchema,
   terms: z.object({ commercialUse: z.enum(["allowed", "prohibited"]), territory: nonEmptyStringSchema.optional(), expires: dateSchema.optional() }).strict(),

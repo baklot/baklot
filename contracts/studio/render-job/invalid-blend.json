@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "jobId": "job_one",
+  "command": "whisper/transcribe",
+  "params": {
+    "input": "audio.wav",
+    "output": "transcript"
+  },
+  "inputs": [
+    {
+      "name": "sound",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 10,
+      "mediaType": "application/x-blender"
+    }
+  ],
+  "deadlineMs": 600000
+}

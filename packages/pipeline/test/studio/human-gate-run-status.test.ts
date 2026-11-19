@@ -278,7 +278,7 @@ describe("the greenlight's run status through evaluateStudio (L98)", () => {
   // A recorded human decision on screening, bound to its live binding. No instrument has run on it.
   const human = { ...real, evidence: [...real.evidence, { ...humanRecord("screening"), binding: screening.binding }] };
   expect(withHumanGateRunStatus(run.run, studioUnitPolicies(policy), human.evidence)).toBe(run.run);
-  const evaluation = evaluateStudio({ state, run, human, policy, pipeline: getDefaultPipelineSpec(), productionId: PRODUCTION });
+  const evaluation = evaluateStudio({ state, run, human, policy, pipeline: getDefaultPipelineSpec(), productionId: PRODUCTION, confirmed: new Map() });
   expect(gateIn(evaluation.graph, "screening")).toMatchObject({ status: "pending", reason: "Gate has not run" });
  });
 });

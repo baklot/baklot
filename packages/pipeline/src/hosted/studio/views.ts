@@ -1,31 +1,23 @@
 /** Read models for production creation, account settings and change proposals. */
-import { hostedAccountKey, hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import type { StudioPerson, StudioProposalRecord } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
-import { STUDIO_STARTER } from "./starter.ts";
 import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioProposalPreview } from "./change.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { AgentExecutorChoice } from "./agent-executor.ts";
+import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
-import { studioMoney } from "./stage-view.ts";
+import { studioDayMonth, studioMoney, type StudioLineLink } from "./stage-view.ts";
 
-/** `format` of a production's title record at `<production>/title/current`. */
-export const STUDIO_TITLE_FORMAT = "studio-title-v1";
-/** `format` of an account's production index at `hostedAccounts/<acct>/studioProductions/index`, oldest first. */
-export const STUDIO_PRODUCTION_INDEX_FORMAT = "studio-production-index-v1";
 
-const SCRIPT_ARTIFACT = "script";
 
 /** The copy the M1 screens show that does not come from a document. */
 export const STUDIO_COPY = {
- defaultTitle: "Battery storage card",
- spend: "Spend: none. This production's budget is $0.00.",
- creating: "Creating spends nothing. Changes you ask for are paid from your own model key, within your limits.",
- generatedImageryProhibited: "Generated imagery prohibited: the frame is set type and deterministic shapes",
  changeUnavailable: "No interpreter is available for this account yet.",
 } as const;
 
@@ -60,6 +52,8 @@ export interface StudioAgentGrant {
  readonly clientId: string;
  /** The client's registered name. */
  readonly clientName: string;
+ /** The scope recorded when the person granted access. */
+ readonly scope: string;
  /** When the grant was made, as epoch milliseconds. */
  readonly createdAt: number;
  /** When the grant was revoked, as epoch milliseconds, or null while it is connected. */
@@ -80,6 +74,9 @@ export interface StudioAgentView {
  readonly client: string;
  /** When the grant was made, as an ISO timestamp. */
  readonly grantedAt: string;
+ /** The grant date in the reader's time zone. */
+ readonly granted: string;
+ readonly scope: "studio:work" | "studio:assess";
  readonly status: "connected" | "revoked";
  /** The revoke control's request, or null when the grant is already revoked. */
  readonly revoke: { readonly method: "POST"; readonly path: string } | null;
@@ -88,78 +85,22 @@ export interface StudioAgentView {
 /** The Connected agents screen (screen 10): every grant of the account, in the order the server supplies them. */
 export interface StudioAgentsView {
  readonly agents: readonly StudioAgentView[];
+ readonly executor: AgentExecutorChoice;
+ readonly openWork: { readonly count: number; readonly line: string };
+ readonly keyNotice: { readonly line: string; readonly links: readonly StudioLineLink[] } | null;
+}
+
+/** Inputs read by the server for the Connected agents screen. */
+export interface StudioAgentsViewInput {
+ readonly executor: AgentExecutorChoice;
+ readonly openWorkCount: number;
+ readonly hasModelKey: boolean;
+ readonly timeZone: string;
 }
 
 
-/** The new production screen (screen 6): the starter, shown before the create. */
-export interface StudioNewView {
- /** The episode's title. */
- readonly episode: string;
- /** The shot's id. */
- readonly shotId: string;
- /** The shot's label: its type, its source and its visual status, as one phrase. */
- readonly shotLabel: string;
- /** The shot's exact frame count. */
- readonly frames: number;
- /** The frame rate. */
- readonly fps: number;
- /** The aspect ratio, as "W:H". */
- readonly aspect: string;
- /** The frame width in pixels. */
- readonly width: number;
- /** The frame height in pixels. */
- readonly height: number;
- /** The line that states the shot prohibits generated imagery, or null when it does not. */
- readonly generatedImagery: string | null;
- /** The scene's id and heading. */
- readonly scene: { readonly id: string; readonly heading: string };
- /** The line's id, its beat id and its text. */
- readonly line: { readonly id: string; readonly beatId: string; readonly text: string };
- /** The title field's default. */
- readonly defaultTitle: string;
- /** The production's budget in micro-dollars: zero, so nothing can be spent. */
- readonly budgetMicros: number;
- /** The spend line, verbatim. */
- readonly spend: string;
- /** The line that states creating spends nothing, verbatim. */
- readonly creating: string;
-}
 
 
-/** One account production index entry. */
-export interface StudioIndexEntry {
- /** The production's id. */
- readonly productionId: string;
- /** When the production was created, as an ISO timestamp. */
- readonly createdAt: string;
-}
-
-/** The path of a production's title record. */
-export function studioTitlePath(accountId: string, productionId: string): string {
- return `${hostedProductionPath(accountId, productionId)}/title/current`;
-}
-
-/** The path of an account's production index. */
-export function studioIndexPath(accountId: string): string {
- return `hostedAccounts/${hostedAccountKey(accountId)}/studioProductions/index`;
-}
-
-/** Reads a title record, checking its format. Throws on any other value. */
-export function parseStudioTitle(value: unknown): string {
- const fields = objectOf(value, "title record");
- if (fields.format !== STUDIO_TITLE_FORMAT) throw new Error("title record has an unknown format");
- return textOf(fields.title, "title");
-}
-
-/** Reads an account's production index, checking its format, oldest first. Throws on any other value. */
-export function parseStudioIndex(value: unknown): readonly StudioIndexEntry[] {
- const fields = objectOf(value, "production index");
- if (fields.format !== STUDIO_PRODUCTION_INDEX_FORMAT) throw new Error("production index has an unknown format");
- return listOf(fields.productions, "productions").map((entry) => {
-  const record = objectOf(entry, "production index entry");
-  return { productionId: textOf(record.productionId, "productionId"), createdAt: textOf(record.createdAt, "createdAt") };
- });
-}
 
 /** Reads a production and refuses anything that is not a studio production. Other accounts get the same answer as a miss. */
 export async function studioProductionOf(db: StateDatabase, address: StudioAddress): Promise<Production> {
@@ -175,81 +116,8 @@ export async function readStudioTitle(db: StateDatabase, address: StudioAddress)
  return stored === null ? null : parseStudioTitle(stored);
 }
 
-/** The account's productions, newest first. */
-export async function readStudioIndexNewestFirst(db: StateDatabase, accountId: string): Promise<readonly StudioIndexEntry[]> {
- const stored = await db.get<Json>(studioIndexPath(accountId));
- return stored === null ? [] : [...parseStudioIndex(stored)].reverse();
-}
 
 
-/** The new production screen: the starter, read from the committed starter content. Reads nothing from the store. */
-export function studioNewView(): StudioNewView {
- const constraints = objectOf(starterDocument("constraints"), "constraints");
- const timebase = objectOf(constraints.timebase, "timebase");
- const resolution = objectOf(timebase.resolution, "resolution");
- const envelope = objectOf(timebase.envelope, "envelope");
- const frames = countOf(envelope.minFrames, "minFrames");
- if (frames !== countOf(envelope.maxFrames, "maxFrames")) throw new Error("the starter's frame envelope is not exact");
- const contract = objectOf(starterDocument(shotArtifactId()), "shot contract");
- const script = objectOf(starterDocument(SCRIPT_ARTIFACT), "script");
- const scene = sceneOf(script, STUDIO_STARTER.sceneId);
- return {
-  episode: STUDIO_STARTER.title,
-  shotId: STUDIO_STARTER.shotId,
-  shotLabel: shotLabelOf(contract),
-  frames,
-  fps: countOf(timebase.fps, "fps"),
-  aspect: textOf(timebase.aspect, "aspect"),
-  width: countOf(resolution.width, "width"),
-  height: countOf(resolution.height, "height"),
-  generatedImagery: generatedImageryProhibited(contract) ? STUDIO_COPY.generatedImageryProhibited : null,
-  scene: { id: scene.id, heading: scene.heading },
-  line: lineOf(script, STUDIO_STARTER.beatId),
-  defaultTitle: STUDIO_COPY.defaultTitle,
-  budgetMicros: 0,
-  spend: STUDIO_COPY.spend,
-  creating: STUDIO_COPY.creating,
- };
-}
-
-
-function shotArtifactId(): string {
- return `shot-contract/${STUDIO_STARTER.shotId}`;
-}
-
-function starterDocument(artifactId: string): Json {
- const doc = STUDIO_STARTER.documents.find((candidate) => candidate.artifactId === artifactId);
- if (doc === undefined) throw new Error(`the starter has no ${artifactId}`);
- return doc.content;
-}
-
-function generatedImageryProhibited(contract: Record<string, unknown>): boolean {
- return listOf(contract.prohibitions, "prohibitions").some((entry) => objectOf(entry, "prohibition").kind === "generated_imagery");
-}
-
-const SOURCE_WORDS: Readonly<Record<string, string>> = { composite: "composited" };
-
-function shotLabelOf(contract: Record<string, unknown>): string {
- const grammar = objectOf(contract.grammarRequest, "grammarRequest");
- const shotType = textOf(grammar.shotType, "shotType").replace(/_/g, " ");
- const source = objectOf(objectOf(contract.performance, "performance").source, "source");
- const kind = textOf(source.kind, "source kind");
- const sourceWord = SOURCE_WORDS[kind];
- if (sourceWord === undefined) throw new Error(`the starter's source kind ${kind} has no label`);
- return `${shotType}, ${sourceWord}, ${textOf(contract.visualStatus, "visualStatus")}`;
-}
-
-function sceneOf(script: Record<string, unknown>, sceneId: string): { readonly id: string; readonly heading: string; readonly argumentPurpose: string } {
- const scene = listOf(script.scenes, "scenes").map((entry) => objectOf(entry, "scene")).find((entry) => entry.id === sceneId);
- if (scene === undefined) throw new Error(`the script has no scene ${sceneId}`);
- return { id: textOf(scene.id, "scene id"), heading: textOf(scene.heading, "heading"), argumentPurpose: textOf(scene.argumentPurpose, "argumentPurpose") };
-}
-
-function lineOf(script: Record<string, unknown>, beatId: string): { readonly id: string; readonly beatId: string; readonly text: string } {
- const line = listOf(script.lines, "lines").map((entry) => objectOf(entry, "line")).find((entry) => entry.beatId === beatId);
- if (line === undefined) throw new Error(`the script has no line for beat ${beatId}`);
- return { id: textOf(line.id, "line id"), beatId: textOf(line.beatId, "beatId"), text: textOf(line.text, "line text") };
-}
 
 
 function objectOf(value: unknown, what: string): Record<string, unknown> {
@@ -267,14 +135,10 @@ function textOf(value: unknown, what: string): string {
  return value;
 }
 
-function countOf(value: unknown, what: string): number {
- if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error(`${what} is not an integer`);
- return value;
-}
 
 
-/** The copy the disabled Change control shows when no OpenAI or Gemini key is saved (L80), verbatim. */
-export const STUDIO_NO_KEY_TEXT = "No key is saved for OpenAI or Gemini.";
+/** Shown when no supported language-model provider key is saved. */
+export const STUDIO_NO_KEY_TEXT = "No language-model provider key is saved.";
 
 /** A proposal's status as the proposal screen shows it: the change pipeline's status, or the decision once one is made. */
 export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected";
@@ -317,6 +181,7 @@ export interface StudioProposalView {
  readonly interpreter?: StudioProposalInterpreterView | null;
  /** The refusal's code and message, or null. */
  readonly refusal: { readonly code: string; readonly message: string } | null;
+ readonly inherited?: { readonly title: string; readonly href: string };
  /** The clarification question and its readings, or null when none is needed. */
  readonly clarification: { readonly question: string; readonly readings: readonly { readonly id: string; readonly summary: string; readonly operations: readonly StudioDiffRow[] }[] } | null;
  /** The operations the proposal would apply, with the value before and after. */
@@ -402,6 +267,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
   interpreterLine: interpreterLineOf(preview.interpreter),
   interpreter: interpreterViewOf(preview, record),
   refusal: refusal === null ? null : { code: refusal.code, message: refusal.detail },
+  ...(preview.inherited === undefined ? {} : { inherited: { title: preview.inherited.title, href: preview.inherited.href } }),
   clarification: preview.clarification === null ? null : {
    question: preview.clarification.question,
    readings: preview.clarification.readings.map((reading) => ({ ...reading, operations: readings[reading.id]!.diff })),
@@ -417,16 +283,29 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
  };
 }
 
-/** The Connected agents screen (screen 10), built from the account's grants. Pure: the server reads the grants. */
-export function studioAgentsViewOf(grants: readonly StudioAgentGrant[]): StudioAgentsView {
+/** The Connected agents screen, built from records the server has read. */
+export function studioAgentsViewOf(grants: readonly StudioAgentGrant[], input: StudioAgentsViewInput): StudioAgentsView {
+ const count = input.openWorkCount;
+ const line = count === 0 ? "No agent work is open."
+  : count === 1 ? "1 piece of agent work is open."
+   : `${count.toLocaleString("en-US")} pieces of agent work are open.`;
  return {
+  executor: input.executor,
+  openWork: { count, line },
+  keyNotice: input.executor.choice === "studio" && !input.hasModelKey
+   ? { line: STUDIO_NO_KEY_TEXT, links: [{ text: "Providers", path: "/account/providers" }] }
+   : null,
   agents: grants.map((grant): StudioAgentView => {
    const connected = grant.revokedAt === null;
+   if (grant.scope !== "studio:work" && grant.scope !== "studio:assess") throw new Error("invalid agent grant scope");
+   const grantedAt = new Date(grant.createdAt).toISOString();
    return {
     grantId: grant.grantId,
     clientId: grant.clientId,
     client: grant.clientName,
-    grantedAt: new Date(grant.createdAt).toISOString(),
+    grantedAt,
+    granted: studioDayMonth(grantedAt, input.timeZone),
+    scope: grant.scope,
     status: connected ? "connected" : "revoked",
     revoke: connected ? { method: "POST", path: `/account/agents/${encodeURIComponent(grant.grantId)}/revoke` } : null,
    };

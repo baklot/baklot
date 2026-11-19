@@ -1,0 +1,164 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-candidate.schema.json"],
+      "assumptions": ["A new result records a synthetic pre-normalization answer digest."],
+      "dropped": []
+    },
+    "invalid-answer-digest.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-candidate.schema.json"],
+      "assumptions": ["The recorded answer digest is malformed."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/answerDigest", "keyword": "pattern" }
+    },
+    "valid-made.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-generation.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "invalid-made-generation.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "generation"
+      }
+    },
+    "invalid-made-no-documents.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "documents"
+      }
+    },
+    "invalid-made-no-effects.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "expectedEffects"
+      }
+    },
+    "invalid-request-missing.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "generation"
+      }
+    },
+    "invalid-request-document.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "documents"
+      }
+    },
+    "invalid-page-count.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "documents[0].content.pageCount"
+      }
+    },
+    "invalid-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/candidateId",
+        "keyword": "pattern"
+      }
+    },
+    "valid-head.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/head"
+    },
+    "invalid-head-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-candidate.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/candidateId",
+        "keyword": "pattern"
+      },
+      "target": "#/$defs/head"
+    }
+  }
+}

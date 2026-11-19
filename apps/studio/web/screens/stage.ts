@@ -3,6 +3,7 @@ import { type Child, h } from "../dom.ts";
 import { providerPath } from "../paths.ts";
 import { stagePlayerOf } from "../player/mount.ts";
 import { attachRegionPickers, takeComposerDraft, type ComposerDraft, type PendingRegion } from "../review/anchors.ts";
+import { candidateOf, candidateSection } from "../stage/candidate.ts";
 import { changeWork } from "../stage/change.ts";
 import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
@@ -51,26 +52,33 @@ function inheritedLines(view: StudioStageView): HTMLElement | null {
   );
 }
 
-/** What was made: its head with the Made by line, then the stage module's content. */
-function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
+/**
+ * What was made: its head with the Made by line, then the stage module's content. While a proposal waits on the stage
+ * (`proposed`), the head also says which version is the one in use, so the proposal above is never read as it.
+ */
+function madeSection(view: StudioStageView, session: SessionView, actions: StageScreenActions, proposed: boolean): HTMLElement {
   const made = view.made;
-  const by: Child[] = made.kind === "not_applicable" || made.kind === "nothing" ? [made.text] : madeByLine(made.madeBy);
-  const content = changeWork(view, session, actions, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
-  return h(
-    "section",
-    { class: "stage-made", "aria-labelledby": "made-h" },
-    h("div", { class: "made-head glass-pane" }, h("h2", { id: "made-h" }, "What was made"), h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`])),
-    content,
-    made.kind === "player" ? made.blocks.map(genericBlock) : null,
+  const by: Child[] | null = made.kind === "not_applicable" || made.kind === "nothing" ? [made.text] : made.madeBy === null ? null : madeByLine(made.madeBy);
+  const inUse = proposed && view.version !== null && made.kind !== "not_applicable" && made.kind !== "nothing";
+  const head = h(
+    "div",
+    { class: "made-head glass-pane" },
+    h("h2", { id: "made-h" }, "What was made"),
+    by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`]),
+    inUse ? h("p", { class: "made-in-use" }, `Version ${view.version} is in use.`) : null,
   );
+  const content = changeWork(view, session, actions, head, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
+  return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);
 }
 
 /**
- * The stage page: the head with the call, where inherited content comes from, What was made, Notes, How it was checked,
- * and Details beside them (closed by default), with the Stage and Details tabs on a small window. Every call goes to the
- * server and then `actions.reload`.
+ * The stage page: the head with the call, where inherited content comes from, an agent's proposal when one waits on the
+ * owner's page, What was made, Notes, How it was checked, and Details beside them (closed by default), with the Stage and
+ * Details tabs on a small window. Every call goes to the server and then `actions.reload`.
  */
 export function stageScreen(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
+  const candidate = candidateOf(view);
+  const proposal = candidate === null ? null : candidateSection(view, candidate, actions);
   const kept = takeComposerDraft(view);
   let composer: ComposerState = { open: kept !== null, why: null, pending: null, draft: kept };
   let detailsOpen = false;
@@ -120,8 +128,10 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
       notesNode.querySelector("textarea")?.focus();
     }
   };
-  // A stage with a player pins its notes from the player's own form; the composer is for every other stage.
+  // A stage with a player pins its notes from the player's own form; the composer is for every other stage. While a
+  // proposal waits, the call is on it, so the note the call asks for is the proposal's own.
   const openComposer = (why: string): void => {
+    if (proposal !== null) return proposal.openComposer(why);
     const player = stagePlayerOf(view);
     if (player === null) return showComposer(why, null);
     void player.openNote().then((opened) => {
@@ -129,7 +139,7 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
     });
   };
 
-  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), madeSection(view, session, actions), notesNode, stageEvidence(view));
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), notesNode, stageEvidence(view));
   drawNotes();
   attachRegionPickers(canvas, (pending) => showComposer(null, pending), () => {
     if (composer.pending === null) return;

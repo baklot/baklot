@@ -127,7 +127,7 @@ export function prepareTextRequest(facts: TextModelFacts, request: TextInterpret
   const parts = request.parts ?? [{ kind: "text" as const, text: request.userMessage }];
   if (parts.length === 0 || parts.some((part) => part.kind === "text" && (typeof part.text !== "string" || part.text.length === 0))) throw new Error("user content is required");
   const outputCap = request.maxOutputTokens ?? TEXT_OUTPUT_CAP;
-  if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > 8192 || outputCap > facts.limits.maxOutputTokens) throw new Error("output cap is invalid");
+  if (!Number.isSafeInteger(outputCap) || outputCap < 1 || outputCap > 16384 || outputCap > facts.limits.maxOutputTokens) throw new Error("output cap is invalid");
   for (const part of parts) {
     if (part.kind === "image" && (!/^image\/[a-z0-9.+-]+$/i.test(part.mediaType) || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(part.base64) || part.base64.length === 0 || Buffer.byteLength(part.base64, "base64") > 20_000_000)) throw new Error("image input is invalid or too large");
     if ((part.kind === "video" || part.kind === "audio") && (!new RegExp(`^${part.kind}/[a-z0-9.+-]+$`, "i").test(part.mediaType) || !/^https:\/\/generativelanguage\.googleapis\.com\/v1beta\/files\/[A-Za-z0-9_-]+$/.test(part.fileUri))) throw new Error("file input is invalid");

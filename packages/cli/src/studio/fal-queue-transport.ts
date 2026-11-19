@@ -7,7 +7,7 @@ import type {
 } from "../../../pipeline/src/hosted/studio/contract.ts";
 import { studioClassHold } from "../../../pipeline/src/hosted/studio/class-holds.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
-import { FalQueueClient, FAL_QUEUE_ENDPOINT, falQueueUrl } from "../../../providers/src/fal-queue.ts";
+import { FalQueueClient, FalQueueError, FAL_QUEUE_ENDPOINT, falQueueUrl } from "../../../providers/src/fal-queue.ts";
 
 type FalRequest = Extract<StudioMediaRequest, { readonly kind: "image_edit" | "mesh" }>;
 interface FalQueueHandle {
@@ -28,6 +28,22 @@ export const FAL_RESULT_PHASE = "fal-result";
 
 export class StudioFalQueueRefused extends Error {
   constructor(message: string) { super(message); this.name = "StudioFalQueueRefused"; }
+}
+
+/** Marks a provider answer this transport cannot use. The media poll reads the key by its global name, so the pipeline imports nothing from this package. Network, DNS and timeout failures never carry it. */
+export const UNUSABLE_ANSWER_KEY = Symbol.for("backlot.studio.unusable-answer");
+
+function unusableAnswer(message: string): StudioFalQueueRefused {
+ return Object.assign(new StudioFalQueueRefused(message), { [UNUSABLE_ANSWER_KEY]: true });
+}
+
+/** An answer the provider sent is unusable when its status or body cannot be used. No answer (status 0), or a body that could not be read, stays an ordinary failure. */
+async function readAnswer<T>(read: () => Promise<T>): Promise<T> {
+ try { return await read(); }
+ catch (error) {
+  if (error instanceof FalQueueError && error.status >= 100 && (error.message.startsWith("fal queue returned ") || error.message === "fal queue response contained a credential")) throw unusableAnswer(error.message);
+  throw error;
+ }
 }
 
 const OUTPUT_HOSTS: Readonly<Record<string, true>> = {
@@ -141,31 +157,35 @@ export function createStudioFalQueueTransport(options: StudioFalQueueTransportOp
       if (context.operation.providerJobId !== context.providerJobId) throw new StudioFalQueueRefused("fal poll does not match the acknowledged request");
       const client = new FalQueueClient({ apiKey: context.apiKey, fetch: options.fetch });
       if (context.phase === undefined || context.phase === null) {
-        const status = await client.status(model, context.providerJobId);
+        const status = await readAnswer(() => client.status(model, context.providerJobId));
+        if ("request_id" in status.value && status.value["request_id"] !== context.providerJobId) throw unusableAnswer("fal status answered for another request");
         const state = status.value["status"];
         if (state === "IN_QUEUE" || state === "IN_PROGRESS") return { state: "pending" };
-        if (state === "FAILED" || (state === "COMPLETED" && typeof status.value["error"] === "string")) {
+        // FAILED is not a documented fal queue status (fal-queue.md:182-196), so it is refused below as unknown, never recorded as a failure.
+        if (state === "COMPLETED" && typeof status.value["error"] === "string") {
           return { state: "failed", reason: "fal could not complete the request", evidence: evidenceOf(status) };
         }
-        if (state !== "COMPLETED") throw new StudioFalQueueRefused("fal returned an unknown queue status");
+        if (state !== "COMPLETED") throw unusableAnswer("fal returned an unknown queue status");
         return { state: "pending", nextPhase: FAL_RESULT_PHASE };
       }
       if (context.phase !== FAL_RESULT_PHASE) throw new StudioFalQueueRefused("invalid fal queue poll phase");
-      const result = await client.result(model, context.providerJobId);
+      const result = await readAnswer(() => client.result(model, context.providerJobId));
+      if ("request_id" in result.value && result.value["request_id"] !== context.providerJobId) throw unusableAnswer("fal result answered for another request");
       const field = shape.output;
       const output = result.value[field];
       const file = field === "images" && Array.isArray(output) ? output[0] : output;
-      const url = validateFalOutputUrl(typeof file === "object" && file !== null ? (file as Record<string, unknown>)["url"] : undefined);
+      let url: string;
+      try { url = validateFalOutputUrl(typeof file === "object" && file !== null ? (file as Record<string, unknown>)["url"] : undefined); }
+      catch (error) { throw unusableAnswer(error instanceof Error ? error.message : "fal returned an invalid media URL"); }
       let media: { readonly bytes: Uint8Array; readonly mediaType: string };
+      // Every download failure is an unusable answer, including a network error during the download: the output URL came from the provider, and an owner can always resolve the hold it leads to.
       try {
         media = await context.downloadMedia(FAL_QUEUE_ENDPOINT, url);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (responseContainsCredential(message, context.apiKey)) throw new StudioFalQueueRefused("fal media download failed");
-        throw error;
+      } catch {
+        throw unusableAnswer("fal media download failed");
       }
       if (responseContainsCredential(media.bytes, context.apiKey) || responseContainsCredential(media.mediaType, context.apiKey)) {
-        throw new StudioFalQueueRefused("fal media contained a credential");
+        throw unusableAnswer("fal media contained a credential");
       }
       return { state: "result", bytes: media.bytes, mediaType: media.mediaType, evidence: evidenceOf(result) };
     },

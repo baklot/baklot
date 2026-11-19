@@ -1,5 +1,9 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
+import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.ts";
+import { studioRenderJobSchema } from "../../../packages/core/src/studio/render-job.ts";
+import { asJson } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import type { StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
@@ -21,7 +25,13 @@ import { studioWorkRoutes } from "./routes/work.ts";
 import { studioWorkMountOf } from "./runtime.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
-import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
+import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
+import { studioAgentReviewSource } from "./agent-review-source.ts";
+import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
+import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
+import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
+import { agentWorkRoutes } from "./routes/agent-work.ts";
+import { toolsRoutes } from "./routes/tools.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import type { StudioShellRoute } from "./static.ts";
 
@@ -40,17 +50,32 @@ const MAX_CLOCK_SKEW_MS = 1_000;
  */
 export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   let predicate: IsProvenPredicate | undefined;
+  const media = deps.media;
+  const renderUrl = deps.renderUrl;
+  const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
+    async run(address, job, owner) {
+      const store = media.store.artifactStore({ ...address, ...owner });
+      const outcome = await new RenderWorkerClient(store, { serviceUrl: renderUrl }).render(studioRenderJobSchema.parse(job));
+      return { ...outcome, values: Object.fromEntries(Object.entries(outcome.values).map(([key, value]) => [key, asJson(value)])) };
+    },
+  };
   return {
     db: deps.db,
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
     maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+    ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
+    ...(deps.measure === undefined ? {} : { measure: deps.measure }),
     isProven: (gate, kind, medium) => {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);
     },
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
     ...(deps.media === undefined ? {} : { media: deps.media }),
+    agentReviewSource: studioAgentReviewSource,
+    agentReadiness: providersAgentReadiness,
+    ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
+    ...(tools === undefined ? {} : { tools }),
   };
 }
 
@@ -71,18 +96,12 @@ export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) 
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   const runtime = studioRuntimeOf(deps);
-  const clock = () => deps.clock.now();
-  // The connected agent's assessment completes through the engine, then the loop runs once more (L87).
-  const planAssessment =
-    deps.planAssessment ??
-    createStudioPlanAssessmentAdapter({
-      db: deps.db,
-      leaseMs: LEASE_MS,
-      maxClockSkewMs: MAX_CLOCK_SKEW_MS,
-      clock,
-      release: STUDIO_GATE_RELEASE,
-      loop: { isProven: runtime.isProven, release: STUDIO_GATE_RELEASE, clock, leaseMs: LEASE_MS, maxClockSkewMs: MAX_CLOCK_SKEW_MS },
-    });
+  const agentWork = createStudioAgentWorkAdapter({
+    rt: runtime,
+    taskFor: (stageId) => loadStudioAgentTasks()[stageId],
+    reviewSource: studioAgentReviewSource,
+    onFinished: (address, workId) => afterStudioAct(runtime, address, { kind: "work_finished", workId }),
+  });
   const production: readonly StudioRouteModule[] = [
     healthRoutes,
     authRoutes,
@@ -95,12 +114,14 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     studioMediaRoutes(runtime),
     studioInvitationRoutes(runtime),
     oauthRoutes,
-    mcpRoutes(planAssessment),
+    mcpRoutes(agentWork),
     operatorProofRoutes(deps.proof),
     studioWorkRoutes(studioWorkMountOf(deps, runtime)),
     providerRoutes(deps),
     [studioLimitsViewRoute],
     operatorTariffRoutes(deps),
+    agentWorkRoutes(runtime),
+    toolsRoutes(runtime.release ?? STUDIO_GATE_RELEASE),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   const shells = compileRoutes(shellModules);

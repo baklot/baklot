@@ -15,6 +15,7 @@
 import type { EngineGate, Principal } from "../../../../core/src/studio/common.ts";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import { STUDIO_AGENT_READ_FORMAT, studioAgentReadSchema } from "../../../../core/src/studio/agent-work.ts";
 import { ProductionRepository, hostedActionPath, type Action, type Lease, type Production, type StateDatabase } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
@@ -22,10 +23,15 @@ import { finishStudioGateAction, loadStudioBindingState } from "./controller.ts"
 import { outstandingStudioActions, productionPathOf, readStudioHead, readStudioPlanPointer, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { INTENT_UNIT, studioDigest, type StudioBindingState, type StudioGateActionPayload, type StudioGateBindingResult, type StudioGateOutcome } from "./contract.ts";
 import { studioGateBinding } from "./graph.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
+import { loadStudioCheckCalls, studioCheckStanding } from "./control-standing.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAdvanceRuntime } from "./loop.ts";
+import type { StudioAgentReadinessPort } from "./agent-ports.ts";
 import { readStudioProduction } from "./production.ts";
+import { studioAgentReadWords } from "./agent-context.ts";
+import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 
 export const PLAN_OUTCOMES = ["pass", "reject", "inconclusive"] as const;
@@ -89,8 +95,8 @@ export interface StudioPlanCompleteOptions extends StudioPlanReadOptions {
  readonly clock?: () => number;
  readonly leaseMs: number;
  readonly maxClockSkewMs: number;
- /** The loop's runtime. When given, the loop runs after the assessment is recorded (L87). */
- readonly loop?: StudioAdvanceRuntime;
+ /** The loop's runtime. When given, the loop runs after the assessment is recorded (L87). It carries the caller's readiness port: nothing defaults it. */
+ readonly loop?: StudioAdvanceRuntime & { readonly agentReadiness: StudioAgentReadinessPort };
 }
 
 const PLAN_GATE = "plan" as EngineGate;
@@ -138,10 +144,10 @@ export function planChallengeId(actionId: string, binding: unknown): string {
 
 function validateRequest(request: StudioPlanCompleteRequest): void {
  if (!(PLAN_OUTCOMES as readonly string[]).includes(request.outcome)) refuse("invalid_outcome", "the outcome is not pass, reject or inconclusive");
- if (typeof request.summary !== "string" || request.summary.length === 0 || request.summary.length > SUMMARY_MAX) {
+ if (typeof request.summary !== "string" || request.summary.length === 0 || request.summary.length > SUMMARY_MAX || [...request.summary.replace(/[\u2013\u2014]/g, ", ")].length > SUMMARY_MAX) {
   refuse("invalid_outcome", `the summary is empty or longer than ${SUMMARY_MAX} characters`);
  }
- if (!Array.isArray(request.evidence)) refuse("invalid_outcome", "the evidence is not a list");
+ if (!Array.isArray(request.evidence) || request.evidence.length > 50) refuse("invalid_outcome", "the evidence is not a bounded list");
  for (const item of request.evidence) {
   if (typeof item?.id !== "string" || item.id.length === 0 || item.id.length > EVIDENCE_ID_MAX) refuse("invalid_outcome", "an evidence id is empty or too long");
   if (typeof item.digest !== "string" || !DIGEST_FORM.test(item.digest)) refuse("invalid_outcome", "an evidence digest is not sha256 followed by 64 hex characters");
@@ -188,7 +194,7 @@ async function pendingPlanAction(db: StateDatabase, address: StudioAddress): Pro
 
 async function liveBinding(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<{ readonly state: StudioBindingState; readonly bound: StudioGateBindingResult }> {
  const state = await loadStudioBindingState(db, address, release);
- return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE) };
+ return { state, bound: studioGateBinding(state, INTENT_UNIT, PLAN_GATE, "agent") };
 }
 
 /**
@@ -269,12 +275,33 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   evidence: request.evidence.map((item) => ({ id: item.id, digest: item.digest })),
   principal,
  });
+ const readId = newAgentReadId();
+ const subjectItem = { kind: "subject", id: `production-plan@${payload.planRevision}`, digest: payload.planDigest };
+ const manifest = { items: [subjectItem], digest: studioDigest([subjectItem]) };
+ const cited = request.evidence.filter((item) => item.id === subjectItem.id && item.digest === subjectItem.digest);
+ const read = studioAgentReadSchema.parse({
+  schemaVersion: 1, format: STUDIO_AGENT_READ_FORMAT, readId, workId: null, productionId: address.productionId,
+  stageId: "script-review", role: "story-editor", subject: { kind: "gate", actionId: action.id, gate: payload.gate, unitId: payload.unitId },
+  outcome: request.outcome === "pass" ? "no_concerns" : request.outcome === "reject" ? "concern" : "inconclusive",
+  text: request.summary.replace(/[\u2013\u2014]/g, ", "), evidence: request.evidence,
+  ...studioAgentReadWords(manifest, cited), gate: { actionId: action.id, result: RESULT_OF[request.outcome] },
+  instructionsDigest: null, assessmentDigest: digest, answerDigest: studioDigest({ outcome: request.outcome, summary: request.summary, evidence: request.evidence }),
+  executor: { kind: "connected", provider: null, model: null, clientId: principal.clientId, promptDigest: null },
+  operationIds: [], createdAt: new Date(clock()).toISOString(),
+ });
+ const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+  .find((item) => item.unitKind === INTENT_UNIT.kind && item.gate === PLAN_GATE && item.authority === "agent");
+ const confirmed = await loadStudioCheckCalls(db, release, options.loop?.catalog ?? []);
+ const confirmationDigest = studioDigest([...confirmed.entries()].sort(([a], [b]) => a.localeCompare(b)));
+ const standing = node === undefined || node.media.length !== 1 ? null
+  : studioCheckStanding({ node, medium: node.media[0]!, release, confirmed, judgeModel: null, catalog: options.loop?.catalog ?? [] });
  const result: StudioGateOutcome = {
   result: RESULT_OF[request.outcome],
   evidenceId: action.id,
-  instrumentAvailable: true,
-  detail: `agent assessment ${request.outcome}, digest ${digest}`,
+  instrumentAvailable: standing === null || !("holds" in standing),
+  detail: `agent read ${readId}`,
   actor: principal,
+  ...(standing !== null && "decides" in standing && standing.decides === true ? {} : { decides: false as const }),
  };
 
  const lease = await db.transaction(async (tx) => {
@@ -295,15 +322,22 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  });
 
  try {
-  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, { clock, maxClockSkewMs: options.maxClockSkewMs });
+  await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, {
+   clock, maxClockSkewMs: options.maxClockSkewMs, fence,
+   within: async (tx) => {
+    const current = await loadStudioCheckCalls(tx, release, options.loop?.catalog ?? []);
+    if (studioDigest([...current.entries()].sort(([a], [b]) => a.localeCompare(b))) !== confirmationDigest) refuse("binding_moved", "the confirmed examples moved while the assessment was checked");
+    await recordAgentReadInTransaction(tx, address, read);
+   },
+  });
  } catch (error) {
   // The original error is the one reported. A claim that cannot be released expires and is claimable again.
   await releaseClaim(db, address, lease, clock, options.maxClockSkewMs).catch(() => undefined);
   throw error;
  }
  if (options.loop !== undefined) {
-  const { clock: loopClock, catalog, release: loopRelease, ...loop } = options.loop;
-  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }) }, address, { kind: "work_finished" });
+  const { clock: loopClock, catalog, release: loopRelease, measure, ...loop } = options.loop;
+  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }), ...(measure === undefined ? {} : { measure }) }, address, { kind: "plan_assessed", actionId: action.id });
  }
  return { actionId: action.id, result: result.result === "env_blocked" ? "held" : result.result };
 }

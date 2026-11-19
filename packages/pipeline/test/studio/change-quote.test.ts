@@ -1,15 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { requestStudioChange } from "../../src/hosted/studio/change.ts";
+import { acceptStudioProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange } from "../../src/hosted/studio/change-quote.ts";
 import { studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
-import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
-import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
+import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { ADDRESS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
 import { ADDRESS as CHANGE_ADDRESS, OWNER, STARTER_SCRIPT, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
-import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
+import { answer, literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import type { SpendHoldReason } from "../../../core/src/provider-vocabulary.ts";
 import type { StudioLineLink } from "../../src/hosted/studio/stage-view.ts";
@@ -113,10 +115,8 @@ describe("interpretation quote and ceiling", () => {
 
  test("a target that moves while the quote is held is refused expired without a request write", async () => {
   const db = new MemoryStateDatabase();
-  const created = await createStudioProduction(runtimeOver(db, null), {
-   accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "quote-held-target-moved",
-  });
-  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "quote-held-target-moved");
+  const address = { accountId: OWNER.accountId, productionId };
   const counted = tracking(db);
   const interpreter = {
    ...scriptedInterpreter(() => ({ kind: "held", reason: "quote_unavailable", detail: "not sent" })),
@@ -137,8 +137,8 @@ describe("interpretation quote and ceiling", () => {
 
  test("every held quote carries the reason's server sentence and only its applicable link", async () => {
   const db = new MemoryStateDatabase();
-  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "quote-hold-lines" });
-  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "quote-hold-lines");
+  const address = { accountId: OWNER.accountId, productionId };
   const counted = tracking(db);
   for (const reason of Object.keys(HOLD_CASES) as SpendHoldReason[]) {
    const detail = `internal-detail-${reason}`;
@@ -155,8 +155,8 @@ describe("interpretation quote and ceiling", () => {
  test("catalog holds keep their cost sentence and earlier operation references, including an expired target", async () => {
   for (const move of [false, true]) {
    const db = new MemoryStateDatabase();
-   const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Catalog hold", createToken: `catalog-hold-${move}` });
-   const address = { accountId: OWNER.accountId, productionId: created.productionId };
+   const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Catalog hold", `catalog-hold-${move}`);
+   const address = { accountId: OWNER.accountId, productionId };
    const detail = "The price list changed before this was sent. Earlier work cost $0.0004, from the listed rate. Ask again to see the new price.";
    const operationIds = ["op_earlier_fixture"];
    const interpreter = {
@@ -188,8 +188,8 @@ describe("interpretation quote and ceiling", () => {
 
  test("every held send carries the reason's server sentence and only its applicable link", async () => {
   const db = new MemoryStateDatabase();
-  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "send-hold-lines" });
-  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "send-hold-lines");
+  const address = { accountId: OWNER.accountId, productionId };
   for (const reason of Object.keys(HOLD_CASES) as SpendHoldReason[]) {
    const detail = `internal-detail-${reason}`;
    const interpreter = {
@@ -209,8 +209,8 @@ describe("interpretation quote and ceiling", () => {
 
  test("a held send releases its claim so a later send can produce a proposal", async () => {
   const db = new MemoryStateDatabase();
-  const created = await createStudioProduction(runtimeOver(db, null), { accountId: OWNER.accountId, person: OWNER, title: "Quote", createToken: "send-hold-retry" });
-  const address = { accountId: OWNER.accountId, productionId: created.productionId };
+  const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "send-hold-retry");
+  const address = { accountId: OWNER.accountId, productionId };
   const text = 'Replace "Energy storage" with "Battery storage"';
   let calls = 0;
   const interpreter = {
@@ -226,6 +226,36 @@ describe("interpretation quote and ceiling", () => {
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("held");
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
   expect(calls).toBe(2);
+ });
+
+ test("a quoted change cannot shadow an inherited canon entry", async () => {
+  const db = new MemoryStateDatabase();
+  const inheritedEntry = (structuredClone(STUDIO_STARTER.series.canon) as { entries: Json[] }).entries[0]!;
+  const interpreter = {
+   ...scriptedInterpreter(() => answer({ operations: [{ op: "insert", path: "/entries/-", value: inheritedEntry }] })),
+   quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+  };
+  const rt = runtimeOver(db, interpreter);
+  const productionId = await seedStarterFixture(rt, OWNER.accountId, "Inherited quote", "quote-inherited-canon");
+  const address = { accountId: OWNER.accountId, productionId };
+  const before = await readStudioArtifact(db, { ...address, artifactId: "canon" });
+  const stage = loadStudioStageRegistry().byId.constitution;
+  const previousScope = stage.change;
+  stage.change = { artifactType: "canon", editablePaths: ["/entries/*", "/entries/-", "/entries/*/body"], context: [], maxOperations: 8, maxChangedBytes: 2000 };
+  try {
+   const quoted = await quoteStudioChange(rt, address, {
+    person: OWNER, stageId: "constitution", artifactId: "canon", baseRevision: 1, text: "Put the series rule in this production.",
+   });
+   if (quoted.kind !== "quoted") throw new Error("expected a quote");
+   const sent = await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId });
+   if (sent.kind !== "proposal") throw new Error("expected a proposal");
+   const proposal = await loadStudioProposal(db, address, sent.proposalId);
+   expect(proposal?.validation).toMatchObject({ ok: false, refusal: { code: "inherited" } });
+   await expect(acceptStudioProposal(rt, address, { person: OWNER, proposalId: sent.proposalId })).rejects.toMatchObject({ code: "inherited" });
+   expect(await readStudioArtifact(db, { ...address, artifactId: "canon" })).toEqual(before);
+  } finally {
+   stage.change = previousScope;
+  }
  });
 
  test("a legacy request refuses an unexpected over_quote without writing", async () => {

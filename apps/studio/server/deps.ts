@@ -1,7 +1,7 @@
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
-import type { StudioPlanAssessmentPort } from "./plan-assessment-port.ts";
-import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { AffiliateLink } from "../../../packages/core/src/affiliate-links.ts";
@@ -43,11 +43,13 @@ export interface StudioServerDeps {
   readonly mail?: StudioMail;
   /** The one configured proof account (L75). It never receives a sign-in code. */
   readonly proof?: StudioProofEnvironment;
-  /** The engine port a connected agent's plan assessment completes through (L87). Absent until the loop is wired: then /mcp is not mounted. */
-  readonly planAssessment?: StudioPlanAssessmentPort;
+  readonly catalog?: StudioRuntime["catalog"];
+  readonly measure?: StudioRuntime["measure"];
   readonly media?: StudioMediaRuntime;
   readonly sweeperEmail?: string;
   readonly pricing?: StudioPricing;
+  readonly workDispatcher?: StudioRuntime["workDispatcher"];
+  readonly renderUrl?: string;
   readonly providerIo?: StudioProviderIo;
   /** Optional in-process registry for local proof; production uses the catalog's affiliate registry. */
   readonly providerAffiliates?: Readonly<Record<string, AffiliateLink | null>>;

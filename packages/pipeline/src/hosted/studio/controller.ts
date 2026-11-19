@@ -17,19 +17,24 @@
 import type { ArtifactRef, EngineGate, EngineStation, HumanStage, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { StudioConsumedSharedAsset } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { getDefaultPipelineSpec } from "../../gates.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
 import type { PipelineSpec, StationSlug } from "../../schema.ts";
 import { hostedActionId } from "../controller.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { sameStudioCommitFence, studioCommitFence } from "./controller-core.ts";
-import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase } from "../production-state.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioCommitFence } from "./controller-core.ts";
+import { ProductionRepository, StateConflict, hostedActionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { loadProviderCatalog } from "../provider-catalog.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
-import { loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
+import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
-import { loadStudioSeriesLink } from "./series-store.ts";
+import { loadStudioSeriesLink } from "./scope-store.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
+import { readStudioProjects, studioPlacementOf } from "./projects.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -57,7 +62,9 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
-import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "./graph.ts";
+import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
+import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
@@ -116,6 +123,7 @@ export interface StudioGateRequest {
  readonly gate: EngineGate;
  /** A human gate is never enqueued: its decision is a native review record, not an outbox action. */
  readonly authority: "instrument" | "agent";
+ readonly cost?: "free" | "judged";
 }
 
 export interface StudioGateEnqueued {
@@ -184,6 +192,8 @@ export interface StudioProductionView {
  readonly review: StudioReviewState;
  readonly human: StudioHumanAuthority;
  readonly evaluation: StudioEvaluation | null;
+ readonly checkCalls: StudioConfirmedChecks;
+ readonly checkCatalog: readonly StudioJudgeCatalogOffer[];
 }
 
 /** What a review opening carries beyond its binding: who may decide, what was shown, and the release the bindings read (L26). */
@@ -228,14 +238,81 @@ function hasGraphInputs(type: string): boolean {
 }
 
 /**
- * The binding state of a studio production, read against the current revisions of every artifact and the production's
- * policy snapshot and the gate release the caller runs (L20; null when none is supplied). The reads are not one snapshot; the fence re-checks whatever a transition writes.
+ * A placed production's binding reads one consistent state. Documents hydrate outside transactions, so retain the mutable
+ * records observed while loading and compare them together in a read transaction before returning the binding. Until the
+ * migration places it, a legacy production retains its original transaction-free read.
  */
 export async function loadStudioBindingState(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null = null): Promise<StudioBindingState> {
- const policy = await readStudioPolicy(db, address);
- const artifacts = await loadStudioArtifacts(db, address);
- const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
- return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+ for (let attempt = 0; attempt < 5; attempt++) {
+  const placement = studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId);
+  if (placement === null) {
+   const policy = await readStudioPolicy(db, address);
+   const artifacts = await loadStudioArtifacts(db, address);
+   const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
+   if (studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId) !== null) continue;
+   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series });
+  }
+  const observed = new Map<string, string>();
+  let moved = false;
+  const remember = <T>(path: string, value: T | null): T | null => {
+   // Content-addressed pages and revision records are immutable once published.
+   if (path.includes("/stateValues/") || path.includes("/revisions/")) return value;
+   const canonical = canonicalStateJson(value);
+   const previous = observed.get(path);
+   if (previous !== undefined && previous !== canonical) moved = true;
+   else observed.set(path, canonical);
+   return value;
+  };
+  const reader: StateDatabase = {
+   get: async <T>(path: string) => remember(path, await db.get<T>(path)),
+   transaction: <T>(body: Parameters<StateDatabase["transaction"]>[0]) => db.transaction((tx) => body({
+    ...tx,
+    get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   })) as Promise<T>,
+   listActions: db.listActions.bind(db),
+  };
+  let result: StudioBindingState | undefined;
+  let failure: unknown;
+  let failed = false;
+  try {
+   const policy = await readStudioPolicy(reader, address);
+   const own = await loadStudioArtifacts(reader, address);
+   const layers = await loadStudioLayers(reader, address);
+   const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
+   const series = layers.placement === null
+    ? await loadStudioSeriesLink(reader, address.accountId, own)
+    : layers.series === null ? null : { seriesId: layers.series.seriesId, artifacts: layers.seriesState };
+   result = buildStudioBindingState({
+    productionId: address.productionId, artifacts, policy, release, series,
+    ...(layers.placement === null ? {} : {
+     layers: {
+      placement: {
+       ...layers.placement,
+       chain: layers.chain.map(({ projectId, kind }) => ({ projectId, kind })),
+       seriesId: layers.series?.seriesId ?? null,
+      },
+      sources,
+      freeze: layers.freeze,
+      sourceSnapshots: [
+       ...layers.shared,
+       ...own.map((snapshot) => ({ ...snapshot, layer: { kind: "production" as const, productionId: address.productionId } })),
+      ],
+     }
+    }),
+   });
+  } catch (error) {
+   failed = true;
+   failure = error;
+  }
+  const current = !moved && await db.transaction(async (tx) => {
+   const matches = await Promise.all([...observed].map(async ([path, value]) => canonicalStateJson(await tx.get(path)) === value));
+   return matches.every(Boolean);
+  });
+  if (!current) continue;
+  if (failed) throw failure;
+  return result!;
+ }
+ throw new StateConflict("the binding inputs moved while they were read");
 }
 
 function pointerOf(state: StudioBindingState): StudioPlanPointer | null {
@@ -253,11 +330,46 @@ function emptyQualified(): StudioQualifiedTable {
  ]);
 }
 
+/** Only cast and canon explicitly named by an emitted shot or narration cue are proven uses. */
+function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV3): readonly StudioConsumedSharedAsset[] | undefined {
+ const layers = state.layers;
+ if (layers === undefined) return undefined;
+ const castIds = new Set(plan.narration.map((cue) => cue.speakerId));
+ const canonKeys = new Set<string>();
+ for (const shot of plan.shots) {
+  if (shot.performance.characters.kind === "present") for (const id of shot.performance.characters.ids) castIds.add(id);
+  for (const ref of shot.canonRefs) canonKeys.add(ref.key);
+ }
+ const emittedCast = new Set(plan.cast.map((member) => member.id));
+ const result: StudioConsumedSharedAsset[] = [];
+ for (const source of layers.sources.get("cast") ?? []) {
+  for (const ref of studioAssetVersionRefs(source, "cast")) {
+   if (castIds.has(ref.key) && emittedCast.has(ref.key)) result.push({ ref, digest: source.digest });
+  }
+ }
+ for (const source of layers.sources.get("canon") ?? []) {
+  if (source.layer.kind !== "project" || source.keys === "whole") continue;
+  const projectId = source.layer.projectId;
+  const snapshot = layers.sourceSnapshots?.find((item) => item.layer.kind === "project" && item.layer.projectId === projectId
+   && item.artifactId === source.artifactId && item.revision === source.revision && item.digest === source.digest);
+  const content = snapshot?.content;
+  if (content === null || content === undefined || typeof content !== "object" || Array.isArray(content) || !Array.isArray(content.entries)) continue;
+  const sourceKeys = new Set(source.keys);
+  const usedDomains = new Set(content.entries.flatMap((entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)
+   && typeof entry.key === "string" && typeof entry.domain === "string" && sourceKeys.has(entry.key) && canonKeys.has(entry.key) ? [entry.domain] : []));
+  for (const ref of studioAssetVersionRefs(source, "canon")) {
+   if (usedDomains.has(ref.key)) result.push({ ref, digest: source.digest });
+  }
+ }
+ return result.length === 0 ? undefined : result;
+}
+
 /**
  * Compiles the current contract documents into plan v3. When the plan compiles and its digest differs from the pointer,
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
  */
 export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioRecompile> {
+ const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
  const documents: StudioCompileDocument[] = [];
@@ -287,7 +399,14 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
    inputs: compiled.inputs,
    inputDigest: inputs.digest,
   },
-  options.clock ? { clock: options.clock } : {},
+  {
+   ...(options.clock ? { clock: options.clock } : {}),
+   guard: async (tx) => {
+    if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the artifacts moved since the plan was compiled");
+   },
+  },
+  undefined,
+  consumedByCompiledPlan(state, compiled.plan),
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest }, failures: [] };
 }
@@ -423,13 +542,41 @@ export function gateStatusOf(graph: WorkflowGraphView, unitId: string, gate: str
  * The studio view a decision or a transition reads: the state with its qualified table, the run the head names, the review
  * records and the human authority they give, and the evaluation (evaluation.ts). Reads only.
  */
-async function viewOf(db: StateDatabase, address: StudioAddress, state: StudioBindingState, production: Production): Promise<StudioProductionView> {
- const head = await readHead(db, address);
- const run = head === null ? null : await loadStudioRun(db, address, head);
- const review = await loadStudioReviewState(db, address);
- const human = studioHumanAuthority(review, state.policy, production, address.accountId);
- const evaluation = run === null ? null : evaluateStudio({ state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(), productionId: address.productionId });
- return { production, state: evaluation === null ? state : { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation };
+let checkCatalog: readonly StudioJudgeCatalogOffer[] | undefined;
+
+async function viewOf(db: StateDatabase, address: StudioAddress, initialState: StudioBindingState, initialProduction: Production): Promise<StudioProductionView> {
+ const catalog = checkCatalog ??= loadProviderCatalog().entries;
+ let state = initialState;
+ let production = initialProduction;
+ for (let attempt = 0; attempt < 3; attempt++) {
+  const confirmed = state.release === null ? new Map() : await loadStudioCheckCalls(db, state.release, catalog);
+  const head = await readHead(db, address);
+  const run = head === null ? null : await loadStudioRun(db, address, head);
+  const review = await loadStudioReviewState(db, address);
+  const human = studioHumanAuthority(review, state.policy, production, address.accountId);
+  const evaluation = run === null ? null : evaluateStudio({
+   state, run, human, policy: state.policy, pipeline: getDefaultPipelineSpec(),
+   productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
+    const entry = STUDIO_INSTRUMENTS[node.instrument];
+    if (entry !== undefined && entry.kind === "media") {
+     try { return studioSubjectMedia({ state: current, unit, node, subjects: entry.subject(current, unit) }); }
+     catch { return null; }
+    }
+    return studioSubjectMedia({ state: current, unit, node });
+   }
+  });
+  const again = state.release === null ? new Map() : await loadStudioCheckCalls(db, state.release, catalog);
+  const ordered = (calls: StudioConfirmedChecks) => [...calls.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  if (studioDigest(ordered(confirmed)) === studioDigest(ordered(again))) {
+   return {
+    production, state: evaluation === null ? state : { ...state, qualified: evaluation.qualified }, head, run, review, human, evaluation,
+    checkCalls: confirmed, checkCatalog: catalog
+   };
+  }
+  state = await loadStudioBindingState(db, address, state.release);
+  production = await studioProduction(db, address);
+ }
+ throw new StateConflict("check confirmations changed while the production was read");
 }
 
 /** The studio view of a production, read outside any transaction (see viewOf). */
@@ -489,7 +636,13 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const head = await readHead(db, address);
  if (plan === null || head === null) throw new StateConflict("re-plan required: no plan pointer or controller head");
  if (head.planRevision !== plan.revision || head.planDigest !== plan.digest) throw new StateConflict("re-plan required: the head binds an earlier plan revision");
- if ((await outstandingActions(db, address)).length > 0) throw new StateConflict("an action is outstanding for this production");
+ const outstanding = await outstandingActions(db, address);
+ const canCoexist = (action: Action) => {
+  if (request.authority !== "instrument" || (request.cost ?? "free") !== "free" || action.status !== "pending" || action.kind !== STUDIO_GATE_ACTION_KIND || action.paid) return false;
+  const payload = action.payload as unknown as StudioGateActionPayload;
+  return payload.format === STUDIO_GATE_ACTION_FORMAT && payload.authority === "agent";
+ };
+ if (outstanding.some((action) => !canCoexist(action))) throw new StateConflict("an action is outstanding for this production");
 
  const view = await viewOf(db, address, state, production);
  const { unit, gate, authority } = request;
@@ -499,7 +652,16 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const record = state.policy.gates.find((item) => item.station === UNIT_KIND_STATION[unit.kind] && item.unitKind === unit.kind && item.gate === gate);
  if (record === undefined) reasons.push(`no policy record for ${unit.kind} gate ${gate}`);
  else if (!record.authorities.includes(authority)) reasons.push(`${authority} is not an authority of ${gate}`);
- const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate);
+ const hasInstrumentNodes = studioEvidenceNodes(view.state)
+  .some((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument");
+ const cost = authority === "instrument" && (hasInstrumentNodes || request.cost !== undefined) ? request.cost ?? "free" : undefined;
+ const group = cost === undefined ? undefined : {
+  cost, instruments: studioEvidenceNodes(view.state)
+   .filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
+    && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS }) === cost).map((node) => node.instrument)
+ };
+ if (group !== undefined && group.instruments.length === 0) reasons.push(`${cost} instrument group is empty`);
+ const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate, authority, group);
  if (!bound.ok) reasons.push(...bound.reasons);
  if (inRun && view.evaluation !== null) reasons.push(...gateRunReasons(view, view.evaluation, unit, gate));
  if (!bound.ok || reasons.length > 0) throw new StudioControllerRefused(`gate ${gate} on ${unit.kind} ${unit.id} is not admitted`, reasons);
@@ -510,6 +672,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   unitKind: unit.kind,
   gate,
   authority,
+  ...(cost === undefined ? {} : { cost }),
   binding: bound.binding,
   planRevision: plan.revision,
   planDigest: plan.digest,
@@ -527,6 +690,10 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
   guard: async (tx) => {
    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("the artifacts or the reviews moved since the gate was admitted");
+   for (const prior of outstanding) {
+    const current = await tx.get<Action>(hostedActionPath(address.accountId, prior.id));
+    if (current === null || !canCoexist(current)) throw new StateConflict("an outstanding action began while the gate was admitted");
+   }
   },
  });
  return { production: enqueued.production, action: enqueued.action, binding: bound.binding };
@@ -546,7 +713,7 @@ function gatePayloadOf(action: Action, productionId: string): StudioGateActionPa
  * before anything is published, so it writes nothing. The transaction re-checks the production revision, the lease and the
  * head's run, and re-plans when the pointer moved.
  */
-export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions): Promise<StudioGateFinished> {
+export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence; readonly within?: (tx: StateTransaction) => Promise<void> }): Promise<StudioGateFinished> {
  const { lease, expectedRevision, outcome } = finish;
  const { productionId } = address;
  const scope = scopeOf(address);
@@ -576,6 +743,8 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   instrumentAvailable: outcome.instrumentAvailable,
   result: outcome.result,
   authority: payload.authority,
+  ...(payload.cost === undefined ? {} : { cost: payload.cost }),
+  ...(outcome.decides === false ? { decides: false as const } : {}),
   recordedAt: iso(at),
  };
  const nextRun: StudioRunValue = {
@@ -586,20 +755,31 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
    stations: run.run.stations.map((item) =>
     item.slug !== station
      ? item
-     : { ...item, units: item.units.map((unit) => (unit.id === payload.unitId ? { ...unit, gates: { ...unit.gates, [payload.gate]: { status: outcome.result, detail: outcome.detail } } } : unit)) },
+     : { ...item, units: item.units.map((unit) => (unit.id === payload.unitId && outcome.decides !== false ? { ...unit, gates: { ...unit.gates, [payload.gate]: { status: outcome.result, detail: outcome.detail } } } : unit)) },
    ),
   },
   evidence: [...run.evidence, evidence],
  };
  const published = await publishJsonValue(db, scope, "studio-run", asJson(nextRun));
 
- return db.transaction(async (tx) => {
+ return db.transaction(async (store) => {
+  const writes: ({ readonly kind: "create" | "set"; readonly path: string; readonly value: unknown } | { readonly kind: "delete"; readonly path: string })[] = [];
+  const tx: StateTransaction = {
+   get: <T>(path: string): Promise<T | null> => {
+    if (writes.length !== 0) throw new Error("Firestore transactions require all reads before writes");
+    return store.get<T>(path);
+   },
+   create: (path, value) => { writes.push({ kind: "create", path, value }); },
+   set: (path, value) => { writes.push({ kind: "set", path, value }); },
+   delete: (path) => { writes.push({ kind: "delete", path }); },
+  };
   const production = await tx.get<Production>(productionPath);
   if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
   if (production.revision !== expectedRevision) throw new StateConflict("production revision moved since the claim");
   assertActive(production);
   const action = await tx.get<Action>(actionPath);
   assertLease(action, lease, productionId, nowOf(options), options.maxClockSkewMs);
+  if (options.fence !== undefined && !sameStudioCommitFence(await studioCommitFence(tx, address), options.fence)) throw new StateConflict("the artifacts or reviews moved during gate execution");
   const current = await readHead(tx, address);
   if (current === null) throw new StateConflict("controller head is missing");
   if (current.runRef.digest !== head.runRef.digest) throw new StateConflict("controller run changed; the action is not finished");
@@ -627,9 +807,16 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   const doneAction: Action = { ...action, status: "succeeded", result: asJson(outcome), owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
   const nextProduction: Production = { ...production, revision, state: stateWithEngine(production, engine), updatedAtMs: at };
   const nextHead: StudioControllerHead = { ...current, productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef };
+  if (options.within !== undefined) await options.within(tx);
   tx.set(productionPath, nextProduction);
   tx.set(actionPath, doneAction);
   prepared.commit({ productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef: asJson(runRef) });
+  assertStateMutationBudget(writes.map((write) => write.kind === "delete" ? null : write.value));
+  for (const write of writes) {
+   if (write.kind === "create") store.create(write.path, write.value);
+   else if (write.kind === "set") store.set(write.path, write.value);
+   else store.delete(write.path);
+  }
   return { production: nextProduction, action: doneAction, head: nextHead, evidence, replanned };
  });
 }

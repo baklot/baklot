@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -12,8 +13,9 @@ import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSo
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
-import { createStudioMediaStore, type StudioMediaOwner, type StudioMediaStore } from "../../src/hosted/studio/media-store.ts";
-import { reclaimStudioReviewStaging, requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioReviewRecordDigests, studioViewMediaDigests, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewJobRuntime, type StudioReviewMediaState, type StudioReviewMediaTool, type StudioReviewRequestAuthorization, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner, StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
+import { reclaimStudioReviewStaging, requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioReviewRecordDigests, studioViewMediaDigests, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewJobRuntime, type StudioReviewMediaState, type StudioReviewRequestAuthorization, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import type { StudioMadeBy, StudioStageView } from "../../src/hosted/studio/stage-view.ts";
 
 const ADDRESS = { accountId: "acct_review", productionId: "studio-example" };
@@ -76,7 +78,7 @@ describe("studio review media engine", () => {
       },
     };
     const rt: StudioReviewRuntime = {
-      db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null,
+      db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null,
       media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() { } },
     };
     const source = { ...fixture(), programs: [{ key: "DEFAULT_MEDIA" as const, digest: program.digest, mediaType: "video/mp4" }] };
@@ -103,6 +105,21 @@ describe("studio review media engine", () => {
     expect(w.starts).toEqual([first.id]);
     await runStudioReviewMedia(w.rt, ADDRESS, first.id, { runner: "job" });
     expect((await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null)).started).toBe(false);
+  });
+
+  test("a system request checks its current-source fence before creating or starting a copy", async () => {
+    const w = await world();
+    const marker = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/fixture/current`;
+    await w.db.transaction(async (tx) => { tx.set(marker, { revision: 2 }); });
+    const sourceDigest = `sha256:${createHash("sha256").update(canonicalStateJson(w.source)).digest("hex")}`;
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
+    await expect(requestStudioReviewMedia(w.rt, ADDRESS, w.source, null, async (tx) => {
+      const current = await tx.get<{ revision: number }>(marker);
+      if (current?.revision !== 1) throw new Error("source moved");
+    })).rejects.toThrow("source moved");
+    expect(await studioReviewMediaFor(w.db, ADDRESS, w.source.stageId, w.source.version)).toBeNull();
+    expect(await w.db.get(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`)).toBeNull();
+    expect(w.starts).toEqual([]);
   });
 
   test("a committed attempt survives promotion failure and resumes without a new claim", async () => {

@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "revision": 1,
+  "executor": "assistant",
+  "setAt": "2026-11-15T12:00:00Z",
+  "setBy": {
+    "kind": "person",
+    "accountId": "account_example"
+  }
+}

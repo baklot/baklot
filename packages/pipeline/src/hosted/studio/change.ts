@@ -18,9 +18,10 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewDecision } from "../../../../core/src/studio/review.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
+import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
-import { canonicalStateJson } from "../state-values.ts";
+import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, StudioArtifactGuardRefused, writeStudioArtifact } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
@@ -28,6 +29,10 @@ import { readStudioCommission, studioCommissionPath } from "./commission-store.t
 import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument } from "./effective.ts";
+import { readStudioPlacement } from "./projects.ts";
+import { studioInstrumentCost } from "./control-standing.ts";
+import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
@@ -98,6 +103,7 @@ export type StudioProposalPreview = {
  readonly expired: boolean;
  readonly validation: { readonly ok: true } | { readonly ok: false; readonly refusal: ChangeRefusal };
  readonly refusal: ChangeRefusal | null;
+ readonly inherited?: { readonly title: string; readonly href: string; readonly line: string };
  readonly clarification: { readonly question: string; readonly readings: readonly { readonly id: string; readonly summary: string }[] } | null;
  /** The reading the preview applies, or null when none applies. */
  readonly readingId: string | null;
@@ -258,7 +264,7 @@ function applyOne(doc: Json, op: ChangeOperation): void {
 }
 
 /** The document after the operations, on a copy. Throws when an operation does not apply. */
-function applyOperations(content: Json, operations: readonly ChangeOperation[]): Json {
+export function applyOperations(content: Json, operations: readonly ChangeOperation[]): Json {
  const next = structuredClone(content) as Json;
  for (const op of operations) applyOne(next, op);
  return next;
@@ -289,12 +295,14 @@ function emptyReads(beatIds: ReadonlySet<string>): StudioChangeReads {
  return { commission: null, brief: null, medium: null, beatIds, scriptLineIds: new Set(), referenceIds: new Set(), shotCanonKeys: new Set() };
 }
 
-/** Reads current production documents for the rules, not the interpreter's claims. */
+/** Reads effective production documents for the rules, including inherited sources. */
 export async function loadStudioChangeReads(db: StateDatabase, address: StudioAddress): Promise<StudioChangeReads> {
- const [artifacts, commission] = await Promise.all([
+ const [own, layers, commission] = await Promise.all([
   loadStudioArtifacts(db, address),
+  loadStudioLayers(db, address),
   readStudioCommission(db, address),
  ]);
+ const { artifacts } = effectiveStudioArtifacts(own, layers);
  const document = (type: ArtifactType): Json | null => artifacts.find((artifact) => artifact.type === type)?.content ?? null;
  const shotCanonKeys = new Set<string>();
  for (const artifact of artifacts) {
@@ -552,9 +560,81 @@ function editableLeavesOf(scope: StudioChangeScope, content: unknown): { readonl
  walk(content, "");
  return found;
 }
+type InheritedItem = { readonly key: string; readonly name: string; readonly from: string; readonly href: string };
+
+/** Resolve ownership from the effective binding, never from a store refusal's prose. */
+async function inheritedItems(db: StateDatabase, address: StudioAddress, artifactId: string, type: ArtifactType): Promise<InheritedItem[]> {
+ const definition = sharedAssetDefinitionOf(type);
+ if (definition === undefined) return [];
+ const document = await readStudioEffectiveDocument(db, address, artifactId);
+ const placement = await readStudioPlacement(db, address);
+ if (document === null || placement === null) return [];
+ const content = isRecord(document.content) ? document.content : {};
+ const entries = definition.collection === undefined ? [] : content[definition.collection.slice(1)];
+ const result: InheritedItem[] = [];
+ for (const source of document.sources) {
+  const sourceLayer = source.layer;
+  if (sourceLayer.kind === "production") continue;
+  const project = placement.chain.find((item) => item.projectId === sourceLayer.projectId);
+  if (project === undefined) throw new StateValueIntegrityError("shared source is outside the production's project chain");
+  const from = project.projectId === "own" ? "your own work" : project.title;
+  const keys = source.keys === "whole" ? [artifactId] : source.keys;
+  for (const key of keys) {
+   const entry = Array.isArray(entries) && definition.key !== undefined
+    ? entries.find((item: unknown) => isRecord(item) && item[definition.key!] === key) : undefined;
+   const domain = type === "canon" && isRecord(entry) && typeof entry.domain === "string" ? entry.domain : null;
+   const assetKey = domain ?? (type === "references" ? "references" : key);
+   const name = domain === null ? (isRecord(entry) && typeof entry.name === "string" ? entry.name : definition.name ?? key)
+    : STUDIO_SHARED_ASSETS.types.canon.domains[domain as keyof typeof STUDIO_SHARED_ASSETS.types.canon.domains]?.name ?? domain;
+   result.push({ key, name, from, href: `/projects/${encodeURIComponent(project.projectId)}/shared/${type}/${encodeURIComponent(assetKey)}` });
+  }
+ }
+ return result;
+}
+
+function inheritedTouched(type: ArtifactType, current: Json, operations: readonly ChangeOperation[], items: readonly InheritedItem[]): InheritedItem | undefined {
+ const definition = sharedAssetDefinitionOf(type);
+ if (definition === undefined || items.length === 0) return undefined;
+ if (definition.merge === "one_layer") return operations.length === 0 ? undefined : items[0];
+ if (!isRecord(current) || definition.collection === undefined || definition.key === undefined) return undefined;
+ const collection = current[definition.collection.slice(1)];
+ const keyed = (value: unknown, key: string): boolean => {
+  if (Array.isArray(value)) return value.some((child) => keyed(child, key));
+  if (!isRecord(value)) return false;
+  return value[definition.key!] === key || Object.values(value).some((child) => keyed(child, key));
+ };
+ for (const op of operations) {
+  for (const item of items) {
+   if (keyed(op.value, item.key) || keyed(op.before, item.key)) return item;
+   for (const path of pathsOf(op)) {
+    const parts = segmentsOf(path);
+    if (parts[0] !== definition.collection.slice(1) || parts[1] === undefined) continue;
+    if (parts[1] === item.key) return item;
+    const entry = Array.isArray(collection) && /^[0-9]+$/.test(parts[1]) ? collection[Number(parts[1])] : undefined;
+    if (isRecord(entry) && entry[definition.key] === item.key) return item;
+   }
+  }
+ }
+ return undefined;
+}
+
+function inheritedRefusal(item: InheritedItem): ChangeRefusal {
+ return refusal("inherited", `This comes from ${item.from}. Changing it changes every production that uses it.`);
+}
+
+export async function withInheritedRefusal(db: StateDatabase, address: StudioAddress, target: { readonly artifactId: string; readonly type: ArtifactType },
+ proposal: ChangeProposal, current: Json, validation: Validation): Promise<Validation> {
+ const inherited = await inheritedItems(db, address, target.artifactId, target.type);
+ const alternatives = proposal.status === "needs_clarification" ? proposal.clarification?.readings.map((reading) => reading.operations) ?? [] : [proposal.operations];
+ const touched = alternatives.map((operations) => inheritedTouched(target.type, current, operations, inherited)).find((item) => item !== undefined);
+ return touched === undefined ? validation : { ok: false, refusal: inheritedRefusal(touched) };
+}
+
 
 export async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
  const artifacts = await loadStudioArtifacts(db, address);
+ const series = target.scope.context.some((id) => id.startsWith("series:"))
+  ? (await loadStudioBindingState(db, address)).series : null;
  const items: StudioChangeContextItem[] = [];
  items.push({
   kind: "target",
@@ -573,6 +653,11 @@ export async function assembleContext(db: StateDatabase, address: StudioAddress,
   maxOperations: target.scope.maxOperations,
   maxChangedBytes: target.scope.maxChangedBytes,
  };
+ const inherited = await inheritedItems(db, address, target.artifactId, target.type);
+ if (inherited.length > 0) {
+  const value: Json = inherited.map(({ key, name, from }) => ({ key, name, from }));
+  items.push({ kind: "inherited", id: target.type, digest: studioDigest(value), value });
+ }
  items.push({ kind: "station-scope", id: target.scope.stageId, digest: studioDigest(scopeValue), value: scopeValue });
  if (target.scope.context.includes("constraints")) {
   const constraints = artifacts.find((artifact) => artifact.artifactId === "constraints" && artifact.content !== null);
@@ -589,6 +674,14 @@ export async function assembleContext(db: StateDatabase, address: StudioAddress,
  }
  for (const id of target.scope.context) {
   if (id === "constraints" || id === "beats") continue;
+  if (id.startsWith("series:")) {
+   const artifactId = id.slice("series:".length);
+   const artifact = series?.artifacts.get(artifactId);
+   if (series != null && artifact !== undefined && artifact.content !== null) {
+    items.push({ kind: "document", id: `series:${series.seriesId}:${artifactId}`, digest: artifact.digest, value: artifact.content });
+   }
+   continue;
+  }
   const artifact = artifacts.find((item) => item.artifactId === id && item.content !== null);
   if (artifact !== undefined && artifact.content !== null) {
    items.push({ kind: "document", id, digest: artifact.digest, value: artifact.content });
@@ -736,7 +829,8 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   });
   return { kind: "proposal", proposalId };
  }
- const validation = validateProposal(proposal, target.scope, current?.content ?? target.content, reads);
+ const validation = await withInheritedRefusal(rt.db, address, target, proposal, current?.content ?? target.content,
+  validateProposal(proposal, target.scope, current?.content ?? target.content, reads));
  const proposalId = await writeProposal(rt.db, address, {
   request,
   proposal,
@@ -784,25 +878,31 @@ function readsPlan(state: StudioBindingState, gate: string): boolean {
  * The state after the target's content changes: the plan recompiled from it, as recompileStudioPlan would write it. The
  * before state is never changed.
  */
-function afterChange(before: StudioBindingState, artifactId: string, content: Json): StudioBindingState {
- const replaced: StudioArtifactSnapshot[] = [...before.artifacts.values()]
-  .filter((artifact) => artifact.artifactId !== PLAN_ARTIFACT)
-  .map((artifact) => (artifact.artifactId === artifactId ? { ...artifact, revision: artifact.revision + 1, digest: studioDigest(content), content } : artifact));
- const provisional = buildStudioBindingState({ productionId: before.productionId, artifacts: replaced, policy: before.policy, release: before.release });
- if (!provisional.plan.ok) return provisional;
- const inputs = studioArtifactInputDigest(provisional, PLAN_ARTIFACT);
- const plan: StudioArtifactSnapshot = {
-  artifactId: PLAN_ARTIFACT,
-  type: "production-plan",
-  revision: (before.artifacts.get(PLAN_ARTIFACT)?.revision ?? 0) + 1,
-  digest: provisional.plan.digest,
-  content: asJson(provisional.plan.plan),
-  inputDigest: inputs.ok ? inputs.digest : null,
+export function studioAfterChange(before: StudioBindingState, replacements: readonly StudioArtifactSnapshot[]): StudioBindingState {
+ const changed = new Map(replacements.map((artifact) => [artifact.artifactId, artifact]));
+ const artifacts = [...before.artifacts.values()].filter((artifact) => artifact.artifactId !== PLAN_ARTIFACT).map((artifact) => {
+  const replacement = changed.get(artifact.artifactId);
+  if (replacement !== undefined) changed.delete(artifact.artifactId);
+  return replacement ?? artifact;
+ });
+ artifacts.push(...changed.values());
+ const binding = {
+  productionId: before.productionId, policy: before.policy, release: before.release,
+  ...(before.series === undefined ? {} : { series: before.series === null ? null : { seriesId: before.series.seriesId, artifacts: [...before.series.artifacts.values()] } }),
+  ...(before.layers === undefined ? {} : { layers: before.layers }),
  };
- return buildStudioBindingState({ productionId: before.productionId, artifacts: [...replaced, plan], policy: before.policy, release: before.release });
+ const provisional = buildStudioBindingState({ ...binding, artifacts });
+ if (!provisional.plan.ok) return { ...provisional, ...(before.qualified === undefined ? {} : { qualified: before.qualified }) };
+ const inputs = studioArtifactInputDigest(provisional, PLAN_ARTIFACT);
+ const previous = before.artifacts.get(PLAN_ARTIFACT);
+ const plan: StudioArtifactSnapshot = previous !== undefined && previous.digest === provisional.plan.digest ? previous : {
+  artifactId: PLAN_ARTIFACT, type: "production-plan", revision: (previous?.revision ?? 0) + 1,
+  digest: provisional.plan.digest, content: asJson(provisional.plan.plan), inputDigest: inputs.ok ? inputs.digest : null,
+ };
+ return { ...buildStudioBindingState({ ...binding, artifacts: [...artifacts, plan] }), ...(before.qualified === undefined ? {} : { qualified: before.qualified }) };
 }
 
-async function currentGreenlight(db: StateDatabase, address: StudioAddress): Promise<StudioReviewDecision | null> {
+export async function readStudioCurrentGreenlight(db: StateDatabase, address: StudioAddress): Promise<StudioReviewDecision | null> {
  const head = await db.get<StudioReviewHead>(studioReviewHeadPath(address.accountId, address.productionId));
  const key = studioSubjectKey("board", { kind: "production" });
  const number: number | undefined = head?.current[key];
@@ -818,7 +918,7 @@ async function currentGreenlight(db: StateDatabase, address: StudioAddress): Pro
 }
 
 /** What goes stale when the target changes, by name: gate bindings, the current greenlight and artifact currency. */
-async function staleOf(db: StateDatabase, address: StudioAddress, before: StudioBindingState, after: StudioBindingState): Promise<StudioStaleItem[]> {
+export async function studioStaleOf(db: StateDatabase, address: StudioAddress, before: StudioBindingState, after: StudioBindingState): Promise<StudioStaleItem[]> {
  const stale: StudioStaleItem[] = [];
  const planRevision = before.artifacts.get(PLAN_ARTIFACT)?.revision ?? null;
  const head = await readStudioHead(db, address);
@@ -826,15 +926,29 @@ async function staleOf(db: StateDatabase, address: StudioAddress, before: Studio
  const gates = before.policy.gates.filter((record) => record.station === "intent" && record.unitKind === "intent");
  gates.sort((a, b) => Number(b.gate === "plan") - Number(a.gate === "plan"));
  for (const record of gates) {
-  const was = studioGateBinding(before, INTENT_UNIT, record.gate);
-  if (!was.ok || !evidence.some((item) => item.unitId === INTENT_UNIT.id && item.station === record.station
-   && item.gate === record.gate && item.authority !== "human" && sameBinding(item.binding, was.binding))) continue;
-  const now = studioGateBinding(after, INTENT_UNIT, record.gate);
-  if (now.ok && sameBinding(was.binding, now.binding)) continue;
+  const moved = evidence.some((item) => {
+   if (item.unitId !== INTENT_UNIT.id || item.station !== record.station || item.gate !== record.gate || item.authority === "human") return false;
+   const legacyInstrument = item.authority === "instrument" && item.cost === undefined;
+   if (legacyInstrument && studioEvidenceNodes(before).some((node) =>
+    node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
+    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS }) === "judged")) return false;
+   const aggregate = legacyInstrument ? studioGateBinding(before, INTENT_UNIT, record.gate) : null;
+   const useAggregate = aggregate !== null && aggregate.ok && sameBinding(item.binding, aggregate.binding);
+   const groupOf = (state: StudioBindingState) => item.authority === "instrument" && item.cost !== undefined
+    ? {
+     cost: item.cost, instruments: studioEvidenceNodes(state)
+      .filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
+       && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === item.cost).map((node) => node.instrument)
+    } : undefined;
+   const was = studioGateBinding(before, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(before));
+   const now = studioGateBinding(after, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(after));
+   return was.ok && sameBinding(item.binding, was.binding) && (!now.ok || !sameBinding(was.binding, now.binding));
+  });
+  if (!moved) continue;
   const name = readsPlan(before, record.gate) && planRevision !== null ? `${record.gate} gate evidence on plan revision ${planRevision}` : `${record.gate} gate evidence`;
   stale.push({ kind: "gate", name });
  }
- const greenlight = await currentGreenlight(db, address);
+ const greenlight = await readStudioCurrentGreenlight(db, address);
  const previousDecision = studioDecisionBinding(before, "board", { kind: "production" });
  if (greenlight !== null && previousDecision.ok && HUMAN_CURRENCY_KEYS.every((key) => greenlight.digests[key] === previousDecision.binding[key])) {
   const now = studioDecisionBinding(after, "board", { kind: "production" });
@@ -918,19 +1032,27 @@ export async function studioProposalPreview(
   const reads = await loadStudioChangeReads(rt.db, address);
   const check = scope === null ? null : refuseOperations(scope, operations, baseContent, reads);
   if (check === null) {
-   const before = await loadStudioBindingState(rt.db, address, input.release ?? null);
-   const after = afterChange(before, target.artifactId, applyOperations(baseContent, operations));
-   stale = await staleOf(rt.db, address, before, after);
+   const before = await loadStudioBindingState(rt.db, address, input.release ?? rt.release ?? null);
+   const old = before.artifacts.get(target.artifactId);
+   const content = applyOperations(baseContent, operations);
+   const replacements = old === undefined ? [] : [{ ...old, revision: old.revision + 1, digest: studioDigest(content), content }];
+   const after = studioAfterChange(before, replacements);
+   stale = await studioStaleOf(rt.db, address, before, after);
    if (after.plan.ok) preflight = runPlanPreflight(after.plan.plan, { isProven: rt.isProven });
    else compileFailures = after.plan.failures.map((failure) => ({ ...failure }));
   }
  }
+ const inheritedItemsForTarget = base === null ? [] : await inheritedItems(rt.db, address, target.artifactId, base.revision.type);
+ const inheritedOperations = record.proposal.status === "needs_clarification"
+  ? record.proposal.clarification?.readings.flatMap((reading) => reading.operations) ?? [] : record.proposal.operations;
+ const inherited = baseContent === null ? undefined : inheritedTouched(base!.revision.type, baseContent, inheritedOperations, inheritedItemsForTarget);
 
  return {
   proposalId: record.proposal.proposalId,
   status: record.proposal.status,
   expired,
   validation: record.validation.ok ? { ok: true } : { ok: false, refusal: record.validation.refusal },
+  ...(inherited === undefined ? {} : { inherited: { title: inherited.name, href: inherited.href, line: inheritedRefusal(inherited).detail } }),
   refusal: record.proposal.refusal ?? null,
   clarification:
    clarification === null
@@ -1001,6 +1123,8 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  }
  const scope = changeScopeOf(current.type);
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${target.artifactId} is a ${current.type}, which no change request may edit in this phase`);
+ const inherited = inheritedTouched(current.type, current.content, operations, await inheritedItems(rt.db, address, target.artifactId, current.type));
+ if (inherited !== undefined) throw new StudioChangeRefused("inherited", inheritedRefusal(inherited).detail);
  const refused = refuseOperations(scope, operations, current.content, await loadStudioChangeReads(rt.db, address));
  if (refused !== null) throw new StudioChangeRefused(refused.code, refused.detail);
  const content = applyOperations(current.content, operations);

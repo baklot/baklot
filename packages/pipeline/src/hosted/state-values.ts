@@ -7,7 +7,7 @@ export const JSON_VALUE_PAGE_BYTES = 65_536;
 export const JSON_VALUE_PUBLICATION_BATCH = 32;
 export const STATE_MUTATION_MAX_BYTES = 4 * 1024 * 1024;
 export const STATE_MUTATION_MAX_DOCUMENTS = 64;
-export type StateScope = { kind: "production" | "bootstrap"; accountId: string; productionId: string } | { kind: "review"; accountId: string; reviewId: string } | { kind: "series"; accountId: string; seriesId: string };
+export type StateScope = { kind: "production" | "bootstrap"; accountId: string; productionId: string } | { kind: "review"; accountId: string; reviewId: string } | { kind: "series"; accountId: string; seriesId: string } | { kind: "project"; accountId: string; projectId: string };
 export type StateValueKind = "plan" | "plan-evidence" | "rubric" | "episode-scope" | "series-snapshot" | "graph" | "sound" | "provider-assets" | "action-payload" | "action-result" | "agent-review" | "gate-receipt" | "diagnostic" | "review-version" | "review-comment" | "review-decisions" | "operation-membership" | "studio-document" | "studio-run";
 export interface JsonValueRef { format: "json-pages-v1"; kind: StateValueKind; digest: string; bytes: number; pageCount: number }
 interface Manifest { format: "json-pages-manifest-v1"; scope: string; ref: JsonValueRef }
@@ -40,8 +40,16 @@ export function stateScopePath(scope: StateScope): string {
  if (scope.kind === "production" && validId(scope.productionId)) return hostedProductionPath(scope.accountId, scope.productionId);
  if (scope.kind === "bootstrap" && validId(scope.productionId)) return `${hostedProductionPath(scope.accountId, scope.productionId)}/bootstrap/current`;
  if (scope.kind === "series" && validId(scope.seriesId)) return `hostedAccounts/${hostedAccountKey(scope.accountId)}/series/${Buffer.from(scope.seriesId, "utf8").toString("base64url")}`;
+ if (scope.kind === "project" && validId(scope.projectId)) return `hostedAccounts/${hostedAccountKey(scope.accountId)}/projects/${Buffer.from(scope.projectId, "utf8").toString("base64url")}`;
  if (scope.kind === "review" && validId(scope.reviewId) && scope.accountId === scope.accountId.trim().toLowerCase()) return `backlot_native_reviews/${createHash("sha256").update(JSON.stringify([scope.accountId, scope.reviewId])).digest("hex")}`;
  throw new StateValueIntegrityError("invalid state scope");
+}
+
+/** Legacy series slugs retain their published series storage, including the starter bible. */
+export function studioProjectStateScope(accountId: string, projectId: string): StateScope {
+ return /^[a-z][a-z0-9-]{0,63}$/.test(projectId) && projectId !== "own"
+  ? { kind: "series", accountId, seriesId: projectId }
+  : { kind: "project", accountId, projectId };
 }
 
 /** Canonical JSON uses sorted object keys and preserves array order. */

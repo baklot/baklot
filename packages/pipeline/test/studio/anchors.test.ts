@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { readTimeline } from "../../../../apps/studio/web/player/otio.ts";
@@ -9,7 +10,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { studioAnchorPointsAt, studioAnchorShot, studioAnchorWords, validateStudioAnchor, type StudioAnchorTargets } from "../../src/hosted/studio/anchors.ts";
 import { studioArtifactPointerPath, studioDigest } from "../../src/hosted/studio/contract.ts";
-import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { buildStudioReviewTimeline } from "../../src/hosted/studio/review-timeline.ts";
 import { pinStageNote, readStageNotes, type StudioStageBinding } from "../../src/hosted/studio/stage-calls.ts";
@@ -206,9 +207,9 @@ describe("stage note anchors", () => {
 
   test("review source ids with spaces and slashes round-trip through the stored note", async () => {
     const db = new MemoryStateDatabase();
-    const rt = { db, clock: () => Date.UTC(2026, 10, 16), leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null };
+    const rt = { db, clock: () => Date.UTC(2026, 10, 16), leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
     const person = { kind: "person" as const, accountId: "source_id_owner" };
-    const { productionId } = await createStudioProduction(rt, { accountId: person.accountId, person, title: "Source ids", createToken: "source-id-regression" });
+    const productionId = await seedStarterFixture(rt, person.accountId, "Source ids", "source-id-regression");
     const production = { accountId: person.accountId, productionId };
     const view = await readStudioStageCallView(rt, production, person, "brief", {
       reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import Ajv2020 from "ajv/dist/2020";
+import type { ValidateFunction } from "ajv";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { selectProvider, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
@@ -18,7 +19,7 @@ import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
-import type { StudioGenerationClaim } from "./generation.ts";
+import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import type { StudioReviewHead } from "./review.ts";
@@ -100,8 +101,12 @@ export interface StudioModelCallOptions {
  readonly maxClockSkewMs?: number;
 }
 
+export type StudioModelAnswerFailure =
+ | { readonly kind: "parse" }
+ | { readonly kind: "schema"; readonly keyword: string; readonly schemaPath: string };
+
 export class StudioModelCallRefused extends Error {
- constructor(readonly code: "submission_unknown" | "invalid_answer" | "cost_unknown", readonly operationId: string, message: string) {
+ constructor(readonly code: "submission_unknown" | "invalid_answer" | "cost_unknown", readonly operationId: string, message: string, readonly failure?: StudioModelAnswerFailure) {
   super(message);
   this.name = "StudioModelCallRefused";
  }
@@ -255,7 +260,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const actionId = claim.lease.actionId;
  const definition = OPERATION_CLASSES[request.operationClass];
  if (!definition || !(request.operationClass === "model-review" || request.operationClass === "gate-instrument" || (request.operationClass as string) === "agent-authoring")) throw new StateConflict("the operation class is not a hosted model call");
- if (!Number.isSafeInteger(request.maxOutputTokens) || request.maxOutputTokens < 1 || request.maxOutputTokens > 8192) throw new StateConflict("the output cap must be from 1 to 8192");
+ if (!Number.isSafeInteger(request.maxOutputTokens) || request.maxOutputTokens < 1 || request.maxOutputTokens > 16384) throw new StateConflict("the output cap must be from 1 to 16384");
  if (typeof request.instructions !== "string" || !request.instructions || !Array.isArray(request.parts) || request.parts.length === 0) throw new StateConflict("the model request is incomplete");
  if (!request.stationId ? request.stationId !== null : !creativeStationSchema.safeParse(request.stationId).success) throw new StateConflict("invalid stage");
  const scope = request.scope ?? null;
@@ -266,7 +271,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  if (!options.logicalStepId || Buffer.byteLength(options.logicalStepId) > 500) throw new StateConflict("invalid logical step");
  if (!isRecord(request.schema)) throw new StateConflict("the answer schema must be an object");
  if (request.schema["$async"] === true) throw new StateConflict("asynchronous answer schemas are not supported");
- let validate: (answer: unknown) => boolean;
+ let validate: ValidateFunction;
  try { validate = new Ajv2020({ strict: false, allErrors: false }).compile(request.schema); }
  catch { throw new StateConflict("the answer schema is invalid"); }
  const authorize = async () => {
@@ -516,6 +521,18 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (begun.disposition !== "send") throw new StateConflict(`the model step already holds an operation in state ${begun.operation.state}`);
   const operation = begun.operation;
   if (operation.transportDigest !== prepared.transportDigest) throw new StateConflict("the model step is already reserved under another transport");
+  /** The lease or production may have moved, but this cancellation still owns only its admitted terms and permit. */
+  const releaseOwnReservation = (nonce: string | null, extra: { readonly unconsumedDispatch?: boolean; readonly reason?: "catalog_changed" } = {}): Promise<void> =>
+   operations.cancelReservedOperation(operation.id, {
+    ...extra,
+    guard: async (_tx, current) => {
+     if (current.id !== operation.id || current.productionId !== operation.productionId || current.parentActionId !== operation.parentActionId ||
+      current.logicalStepId !== operation.logicalStepId || current.inputBindingDigest !== operation.inputBindingDigest ||
+      current.requestDigest !== operation.requestDigest || current.transportDigest !== operation.transportDigest || current.quoteDigest !== operation.quoteDigest ||
+      current.credentialRevision !== operation.credentialRevision || current.maximumMicros !== operation.maximumMicros || current.stationId !== operation.stationId ||
+      current.dispatchNonce !== nonce) throw new StateConflict("the reserved model operation moved");
+    },
+   });
   let key: string | null;
   try {
    key = await options.keys(address.accountId, operation.provider, operation.credentialRevision);
@@ -527,11 +544,11 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     }
    }
   } catch (error) {
-   try { await operations.cancelReservedOperation(operation.id, { guard }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
+   try { await releaseOwnReservation(null); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw error;
   }
   if (!key) {
-   try { await operations.cancelReservedOperation(operation.id, { guard }); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
+   try { await releaseOwnReservation(null); } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw new StudioAdmissionHeld("credential_unavailable", `no saved key for ${operation.provider}`);
   }
   let permit;
@@ -541,7 +558,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   } catch (error) {
    try {
     const current = await operations.getOperation(operation.id);
-    if (current?.state === "reserved" || (current?.state === "dispatching" && current.dispatchConsumed === false && permit?.nonce === current.dispatchNonce)) await operations.cancelReservedOperation(operation.id, { guard, unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+    if (current?.state === "reserved" || (current?.state === "dispatching" && current.dispatchConsumed === false && permit?.nonce === current.dispatchNonce)) await releaseOwnReservation(permit?.nonce ?? null, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
    } catch { reportCleanup("studio_model_reservation_release_failed", 1, operation.id); }
    throw error;
   }
@@ -616,7 +633,13 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
   let answer: unknown;
   try { answer = outcome.answer === null ? undefined : JSON.parse(outcome.answer); } catch { answer = undefined; }
-  if (answer === undefined || !validate(answer)) throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema");
+  if (answer === undefined) throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "parse" });
+  if (!validate(answer)) {
+   const first = validate.errors?.[0];
+   const keyword = first && /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(first.keyword) ? first.keyword : "schema";
+   const schemaPath = first && /^#[A-Za-z0-9_~./%-]{0,240}$/.test(first.schemaPath) ? first.schemaPath : "#";
+   throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "schema", keyword, schemaPath });
+  }
   return { answer: answer as Json, operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
  } finally {
   const cleanup = await Promise.allSettled(uploaded.map(async (file) => withHostedExecution(() => port.delete(file.name, file.key))));

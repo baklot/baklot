@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-agent-work-open-v1",
+  "items": [
+    {
+      "productionId": "production-example",
+      "workId": "work_1111111111111111111111111111111111111111111111111111111111111111"
+    }
+  ]
+}

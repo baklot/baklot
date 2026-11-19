@@ -9,8 +9,8 @@
   "properties": {
     "schemaVersion": { "const": 1 },
     "scope": {
-      "enum": ["production", "series", "campaign", "client"],
-      "description": "Canon can be scoped to a production, series, campaign or client."
+      "enum": ["production", "series", "campaign", "client", "project"],
+      "description": "Canon can be scoped to a production or project. Legacy scopes remain readable."
     },
     "entries": {
       "type": "array",

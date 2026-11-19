@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
 import { OPERATION_CLASSES } from "../../../packages/core/src/operation-classes.ts";
@@ -13,7 +14,7 @@ import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio
 import type { StudioMediaRequest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { seedStudioStarter } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
-import { readStudioIndexNewestFirst } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { studioModelPageView, studioProviderPageView } from "../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import { studioRequestShape } from "../../../packages/pipeline/src/hosted/studio/request-shape.ts";
 import { studioFetchPolicy } from "../server/runtime.ts";
@@ -48,7 +49,7 @@ test("the local proof commissions its own idle production without modifying the 
   const now = Date.UTC(2026, 10, 12, 9);
   const clock = () => now;
   const starter = { accountId: ACCOUNT, productionId: "starter-existing" };
-  const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
+  const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
   await seedStudioStarter(db, starter, { kind: "person", accountId: ACCOUNT }, { clock });
   await afterStudioAct(runtime, starter, { kind: "commission" });
   const pending = await outstandingStudioActions(db, starter);
@@ -58,7 +59,7 @@ test("the local proof commissions its own idle production without modifying the 
   expect(await outstandingStudioActions(db, proof)).toEqual([]);
   expect((await new BudgetRepository(db, ACCOUNT).getProductionBudget(proof.productionId))?.limitMicros).toBe(0);
   expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
-  expect((await readStudioIndexNewestFirst(db, ACCOUNT)).map((entry) => entry.productionId)).toContain(proof.productionId);
+  expect(parseStudioIndex(await db.get(studioIndexPath(ACCOUNT))).map((entry) => entry.productionId)).toContain(proof.productionId);
   for (const operationClass of ["shot-still", "still-edit", "model-3d", "scratch-narration", "temp-score", "model-review"]) {
     expect(await readStudioArtifact(db, { ...proof, artifactId: `routing/class/${operationClass}` })).not.toBeNull();
   }

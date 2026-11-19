@@ -21,6 +21,7 @@
 .change-entry textarea { flex: 1; min-width: 0; min-height: 84px; }
 .change .off { margin-top: 14px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; font-weight: 650; overflow-wrap: anywhere; }
 .change .off p:empty { display: none; }
+@container (min-width: 900px) { .change .off p { flex: 1 1 0; } }
 
 /* ---- Script review: the review's points as checks ------------------------------------------------------------ */
 .review-checks { list-style: none; margin: 0; padding: 0; }

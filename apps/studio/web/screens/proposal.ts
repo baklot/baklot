@@ -1,5 +1,5 @@
 import type { StudioDiffRow, StudioProposalPageView as StudioProposalView } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
-import { CHANGE_REFUSALS } from "../../../../packages/core/src/studio/change-refusals-data.ts";
+import { CHANGE_REFUSAL_MESSAGES } from "../../../../packages/core/src/studio/change-refusals-data.ts";
 import { api, type SessionView } from "../api.ts";
 import { type Child, h, replaceChildren, timeElement } from "../dom.ts";
 import { proposalRefusal } from "../refusals.ts";
@@ -69,7 +69,7 @@ function memoBody(view: StudioProposalView, productionId: string, stage: Proposa
         stageLink(view, productionId, stage),
       );
     case "expired":
-      return h("div", { class: "refusal", "data-status": "stale" }, h("p", null, h("span", { class: "code" }, "expired")), h("p", { class: "refusal-message read" }, CHANGE_REFUSALS.expired.message), stageLink(view, productionId, stage));
+      return h("div", { class: "refusal", "data-status": "stale" }, h("p", null, h("span", { class: "code" }, "expired")), h("p", { class: "refusal-message read" }, CHANGE_REFUSAL_MESSAGES.expired), stageLink(view, productionId, stage));
     case "accepted":
     case "rejected": {
       const decision = view.decision;

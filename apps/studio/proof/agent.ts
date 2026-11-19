@@ -17,8 +17,8 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 export const PROOF_AGENT_CLIENT_NAME = "backlot-studio-path-proof-agent";
 export const PROOF_AGENT_SUMMARY = "deterministic proof agent: no model judgement";
 export const PROOF_AGENT_REDIRECT_URI = "http://127.0.0.1:53682/callback";
-export const PROOF_AGENT_SCOPE = "studio:assess";
-export const PROOF_AGENT_TOOLS: readonly string[] = ["studio_plan_read_bound", "studio_plan_complete"];
+export const PROOF_AGENT_SCOPE = "studio:work";
+export const PROOF_AGENT_TOOLS: readonly string[] = ["studio_work_list", "studio_work_read", "studio_work_submit", "studio_read_submit"];
 
 const SUMMARY_MAX = 2000;
 const FAILURES_IN_SUMMARY = 10;
@@ -54,7 +54,7 @@ export interface ConnectedProofAgent {
 export interface ProofAgentResult {
   readonly clientId: string;
   readonly productionId: string;
-  readonly actionId: string;
+  readonly workId: string;
   readonly challengeId: string;
   readonly planRevision: number;
   readonly outcome: "pass" | "reject";
@@ -74,14 +74,14 @@ export class ProofAgentRefused extends Error {
   }
 }
 
-/** The bound read as the server returns it. Only the fields the agent reads are typed. */
+/** The read subject and its manifest identity, as returned by the studio. The challenge is opaque. */
 export interface BoundPlanRead {
-  readonly actionId: string;
+  readonly workId: string;
   readonly challengeId: string;
   readonly planRevision: number;
-  readonly binding: unknown;
+  readonly subjectId: string;
+  readonly subjectDigest: string;
   readonly plan: unknown;
-  readonly references: readonly unknown[];
 }
 
 export interface PlanJudgement {
@@ -89,28 +89,6 @@ export interface PlanJudgement {
   readonly failures: readonly string[];
 }
 
-/** Canonical JSON: sorted object keys and array order kept. The same form the studio hashes, reproduced here so the agent checks it. */
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) throw new Error("a non-finite number is not canonical JSON");
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (typeof value === "object") {
-    const object = value as Record<string, unknown>;
-    return `{${Object.keys(object)
-      .sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`)
-      .join(",")}}`;
-  }
-  throw new Error("a value that is not JSON has no canonical form");
-}
-
-/** The studio's digest of a JSON value: sha256 over its canonical JSON, prefixed `sha256:`. */
-export function digestOf(value: unknown): string {
-  return `sha256:${createHash("sha256").update(canonicalJson(value), "utf8").digest("hex")}`;
-}
 
 function fieldOf(value: unknown, name: string): unknown {
   return typeof value === "object" && value !== null ? Reflect.get(value, name) : undefined;
@@ -122,13 +100,11 @@ function arrayOf(value: unknown): readonly unknown[] {
 
 /**
  * The agent's own deterministic checks (L89). A pass needs every `requiredVisible` clause of every shot to have exactly one
- * measure with the same text, every prohibition to be typed, and the challenge to name the binding it read. Anything else
- * is a reject. The agent never judges content; it only checks what the plan declares.
+ * measure with the same text and every prohibition to be typed. The agent never judges content; it checks what the plan declares.
  */
 export function judgePlan(bound: BoundPlanRead): PlanJudgement {
   const failures: string[] = [];
-  const recomputed = digestOf({ actionId: bound.actionId, binding: bound.binding });
-  if (recomputed !== bound.challengeId) failures.push("the challenge does not name the binding that was read");
+  if (!bound.challengeId) failures.push("the read has no challenge");
   const shots = arrayOf(fieldOf(bound.plan, "shots"));
   if (shots.length === 0) failures.push("the plan has no shots");
   for (const shot of shots) {
@@ -290,25 +266,46 @@ export async function openProofMcp(agent: ConnectedProofAgent): Promise<Client> 
   return client;
 }
 
-/** Reads the bound plan over MCP. A refusal throws ProofAgentRefused with the server's code. */
+/** Lists the production's Script review work and reads its subject over MCP. */
 export async function readBoundPlan(client: Client, productionId: string): Promise<BoundPlanRead> {
-  const result: unknown = await client.callTool({ name: "studio_plan_read_bound", arguments: { productionId } });
-  const bound = parseToolResult(result);
-  requiredString(fieldOf(bound, "actionId"), "actionId");
-  requiredString(fieldOf(bound, "challengeId"), "challengeId");
-  return bound as BoundPlanRead;
+  const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId } }));
+  const reads = arrayOf(fieldOf(listed, "items")).filter((item) =>
+    fieldOf(item, "productionId") === productionId && fieldOf(item, "stageId") === "script-review" && fieldOf(item, "kind") === "read");
+  if (reads.length !== 1) throw new Error("the production does not have exactly one Script review read");
+  const workId = requiredString(fieldOf(reads[0], "workId"), "workId");
+  const bound = parseToolResult(await client.callTool({ name: "studio_work_read", arguments: { workId } }));
+  if (fieldOf(bound, "workId") !== workId || fieldOf(bound, "kind") !== "read") throw new Error("the studio returned different work");
+  const challengeId = requiredString(fieldOf(bound, "challengeId"), "challengeId");
+  const subject = arrayOf(fieldOf(fieldOf(bound, "material"), "items")).find((item) => fieldOf(item, "kind") === "subject");
+  const subjectId = requiredString(fieldOf(subject, "id"), "subject id");
+  const subjectDigest = requiredString(fieldOf(subject, "digest"), "subject digest");
+  const match = /^(.+)@([1-9][0-9]*)$/.exec(subjectId);
+  if (match === null) throw new Error("the subject has no artifact revision");
+  const planRevision = Number(match[2]);
+  if (!Number.isSafeInteger(planRevision)) throw new Error("the subject has an invalid artifact revision");
+  const plan = fieldOf(subject, "value");
+  if (plan === undefined || plan === null || typeof plan !== "object" || Array.isArray(plan)) throw new Error("the plan subject has no document");
+  return { workId, challengeId, planRevision, subjectId, subjectDigest, plan };
 }
 
-/** Submits the verdict over MCP. Every argument is the agent's own; the server checks the challenge and the binding. */
+/** Submits a read against the opaque challenge and exact manifest evidence. */
 export async function submitPlanVerdict(
   client: Client,
-  input: { readonly productionId: string; readonly actionId: string; readonly challengeId: string; readonly outcome: "pass" | "reject"; readonly summary: string; readonly evidence: readonly { readonly id: string; readonly digest: string }[] },
-): Promise<{ readonly actionId: string; readonly result: "pass" | "fail" | "held" }> {
-  const result: unknown = await client.callTool({ name: "studio_plan_complete", arguments: { ...input } });
-  const completed = parseToolResult(result);
-  const outcome = fieldOf(completed, "result");
-  if (outcome !== "pass" && outcome !== "fail" && outcome !== "held") throw new Error("the studio's answer has no result");
-  return { actionId: requiredString(fieldOf(completed, "actionId"), "actionId"), result: outcome };
+  input: { readonly workId: string; readonly challengeId: string; readonly outcome: "pass" | "reject"; readonly summary: string; readonly evidence: readonly { readonly id: string; readonly digest: string }[] },
+): Promise<{ readonly workId: string; readonly result: "pass" | "fail" | "held" }> {
+  const completed = parseToolResult(await client.callTool({
+    name: "studio_read_submit",
+    arguments: { workId: input.workId, challengeId: input.challengeId, outcome: input.outcome === "pass" ? "no_concerns" : "concern", text: input.summary, evidence: input.evidence },
+  }));
+  const result = fieldOf(completed, "result");
+  if (result === "refused") {
+    const code = fieldOf(fieldOf(completed, "refusal"), "code");
+    throw new ProofAgentRefused(typeof code === "string" ? code : "unknown_error");
+  }
+  if (result !== "pass" && result !== "fail" && result !== "held") throw new Error("the studio's answer has no gate result");
+  const workId = requiredString(fieldOf(completed, "workId"), "workId");
+  if (workId !== input.workId) throw new Error("the studio returned different work");
+  return { workId, result };
 }
 
 /**
@@ -321,18 +318,11 @@ export async function runProofAgent(run: ProofAgentRun): Promise<ProofAgentResul
   try {
     const bound = await readBoundPlan(client, run.productionId);
     const judged = judgePlan(bound);
-    const bindingDigest = digestOf(bound.binding);
-    const planDigest = digestOf(bound.plan);
-    const evidence = [
-      { id: "binding", digest: bindingDigest },
-      { id: "plan", digest: planDigest },
-      { id: "challenge", digest: bound.challengeId },
-    ];
+    const evidence = [{ id: bound.subjectId, digest: bound.subjectDigest }];
     const verdict = judged.outcome === "pass" ? "Every requiredVisible clause has exactly one measure and every prohibition is typed." : `Not met: ${judged.failures.slice(0, FAILURES_IN_SUMMARY).join("; ")}.`;
-    const summary = `${PROOF_AGENT_SUMMARY}. Client ${PROOF_AGENT_CLIENT_NAME} is a scripted proof agent. Read binding ${bindingDigest}, plan ${planDigest}, challenge ${bound.challengeId}. ${verdict}`.slice(0, SUMMARY_MAX);
+    const summary = `${PROOF_AGENT_SUMMARY}. Client ${PROOF_AGENT_CLIENT_NAME} is a scripted proof agent. Read ${bound.subjectId}, digest ${bound.subjectDigest}. ${verdict}`.slice(0, SUMMARY_MAX);
     const completed = await submitPlanVerdict(client, {
-      productionId: run.productionId,
-      actionId: bound.actionId,
+      workId: bound.workId,
       challengeId: bound.challengeId,
       outcome: judged.outcome,
       summary,
@@ -341,7 +331,7 @@ export async function runProofAgent(run: ProofAgentRun): Promise<ProofAgentResul
     return {
       clientId: agent.clientId,
       productionId: run.productionId,
-      actionId: completed.actionId,
+      workId: completed.workId,
       challengeId: bound.challengeId,
       planRevision: bound.planRevision,
       outcome: judged.outcome,

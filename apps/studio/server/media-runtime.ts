@@ -6,7 +6,7 @@ import { localInspectionRunner, localStudioMediaProbe } from "../../../packages/
 import { CloudGcsStorageDriver, MemoryGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import type { StudioMediaRuntime, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaRuntime, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStudioTitle } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import { studioRuntimeOf } from "./app.ts";

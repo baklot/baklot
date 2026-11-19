@@ -28,6 +28,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { ProductionRepository, StateConflict, hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadHistory } from "../../src/hosted/state-history.ts";
 import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
+import { placeF1Fixture } from "./fixtures/fixture-placement.ts";
 
 /** Phase C3 slice P0b: the shared fence of the studio controller, and the unit and review-path helpers, on fixture F1. */
 
@@ -48,6 +49,7 @@ const PLAN_GATE = { unit: INTENT_UNIT, gate: "plan" as const, authority: "instru
 /** Commissions F1 and writes its contract documents and series state. Nothing is compiled yet. */
 async function seedF1(db: StateDatabase): Promise<void> {
   await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
+  await placeF1Fixture(db, ADDRESS, PERSON, clock);
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       db,

@@ -356,6 +356,7 @@
             "type": "string",
             "enum": [
               "artifact",
+              "binding",
               "policy",
               "release"
             ]

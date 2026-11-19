@@ -1,5 +1,6 @@
 /**
- * Generates packages/core/src/studio/change-refusals-data.ts from contracts/change-refusals.json.
+ * Generates packages/core/src/studio/change-refusals-data.ts from contracts/change-refusals.json: the rows the server
+ * reads, and each row's message alone for the client, which prints messages and bundles nothing else of a row.
  *
  *   bun scripts/studio/change-refusals.ts           writes the generated file
  *   bun scripts/studio/change-refusals.ts --check   exits 1 when the committed file differs from the generated text
@@ -46,7 +47,15 @@ export function renderChangeRefusals(source: { readonly refusals: Readonly<Recor
   const rows = Object.fromEntries(
     Object.entries(source.refusals).map(([code, row]) => [code, { message: row.message, pointer: row.pointsTo, detectedBy: row.detectedBy }]),
   );
-  return [...HEADER, `export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = ${JSON.stringify(rows, null, 2)};`, ""].join("\n");
+  const messages = Object.fromEntries(Object.entries(source.refusals).map(([code, row]) => [code, row.message]));
+  return [
+    ...HEADER,
+    `export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = ${JSON.stringify(rows, null, 2)};`,
+    "",
+    "/** Each refusal's message alone: what the page prints, so the client bundles nothing else of a row. */",
+    `export const CHANGE_REFUSAL_MESSAGES: Record<RefusalCode, string> = ${JSON.stringify(messages, null, 2)};`,
+    "",
+  ].join("\n");
 }
 
 function main(argv: readonly string[]): number {

@@ -25,6 +25,7 @@ import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
+import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
@@ -53,20 +54,8 @@ const INSTRUCTIONS =
  "Propose operations only on the paths and values the context gives, inside the target. " +
  "When the request has more than one reasonable reading, return needs_clarification with each reading. When it cannot be done, return refused with a code and a detail.";
 
-const OPERATION_OPS = ["set", "insert", "remove", "move", "replace_text"] as const;
-const VALUE_TYPES = ["string", "number", "boolean", "object", "array", "null"];
-const OPERATION_SCHEMA = {
- type: "object",
- additionalProperties: false,
- required: ["op", "path", "from", "before", "value"],
- properties: {
-  op: { type: "string", enum: [...OPERATION_OPS] },
-  path: { type: "string" },
-  from: { type: ["string", "null"] },
-  before: { type: VALUE_TYPES },
-  value: { type: VALUE_TYPES },
- },
-};
+const OPERATION_SCHEMA = CHANGE_OPERATION_ANSWER_SCHEMA;
+export { CHANGE_OPERATION_ANSWER_SCHEMA };
 
 /** The strict schema the answer must match (the model part of ChangeProposal; the server fills the ids, target and interpreter). */
 export const MODEL_ANSWER_SCHEMA: Record<string, unknown> = {

@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
-import type { StudioMediaJobs, StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaJobs } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import type { StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import type { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { executeStudioMediaJob } from "./media-job.ts";
@@ -24,7 +25,7 @@ export function cloudRunMediaJobs(input: {
       try {
         await startStudioCloudRunJob({
           taskTimeoutSeconds: MEDIA_JOB_TIMEOUT_SECONDS,
-          fetch: input.fetch as typeof fetch,
+          fetch: input.fetch,
           ...(input.token === undefined ? {} : { getAccessToken: input.token }),
           ...(input.apiOrigin === undefined ? {} : { apiOrigin: input.apiOrigin }),
         }, job, ["--account", target.accountId, "--production", target.productionId, "--record", target.id]);

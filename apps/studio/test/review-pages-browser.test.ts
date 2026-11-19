@@ -6,6 +6,7 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
+import { seedLocalStarterProduction } from "../proof/local-starter.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS, type MeasureOptions } from "../proof/measure.ts";
 import { isLoopbackHost } from "../server/config.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
@@ -49,11 +50,9 @@ beforeAll(async () => {
   session = await openBrowserSession();
   owner = await personIn(browserOf(session), OWNER);
   await signIn(owner);
-  await owner.page.goto(`${stack.origin}/studio/new`, { waitUntil: "load" });
-  await owner.page.waitForSelector('main[data-screen="new"][data-ready="true"]');
-  await owner.page.click('form[data-action="create"] button[type="submit"]');
-  await owner.page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 30_000 });
-  productionId = decodeURIComponent(new URL(owner.page.url()).pathname.split("/")[2] ?? "");
+  // The review stages read the starter episode's records, so the production is the starter, seeded into this stack's store.
+  const ownerSession = await read<{ readonly accountId: string }>(owner.page, "/auth/session");
+  productionId = await seedLocalStarterProduction(stack, ownerSession.body.accountId, "Battery storage card");
   title = (await read<StudioProductionFrameView>(owner.page, apiRoot())).body.title;
 }, BROWSER_TIMEOUT_MS);
 

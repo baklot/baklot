@@ -1,16 +1,18 @@
+import { studioProjectIdSchema } from "../../../core/src/studio/asset-ref.ts";
 import type { Reservation } from "./budget-state.ts";
 import { validateOperationAccounting } from "./operation-accounting.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "./production-state.ts";
 
-/** A shared-library layer to which an operation's spend belongs. */
+/** A project attribution for new work, or a legacy client/series layer retained in history. */
 export interface OperationLedgerLayer {
- readonly kind: "client" | "series";
+ readonly kind: "project" | "client" | "series";
  readonly id: string;
 }
 
 function validLayer(layer: unknown): layer is OperationLedgerLayer {
  if (typeof layer !== "object" || layer === null || Array.isArray(layer)) return false;
  const value = layer as Record<string, unknown>;
+ if (value.kind === "project") return Object.keys(value).every((key) => key === "kind" || key === "id") && studioProjectIdSchema.safeParse(value.id).success;
  return (value.kind === "client" || value.kind === "series") && typeof value.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._~-]{0,199}$/.test(value.id);
 }
 
@@ -122,6 +124,6 @@ export function ledgerAmounts(reservation: Reservation): { spentMicros: number; 
  if (amount === null || !Number.isSafeInteger(amount) || amount < 0 || reservation.accounting?.basis === "pending") throw new StateConflict("invalid settled accounting");
  if (reservation.accounting?.basis === "metered_list_price" && reservation.actualMicros !== null) throw new StateConflict("invalid provisional accounting");
  if (reservation.accounting?.basis === "proven_not_submitted" && amount !== 0) throw new StateConflict("invalid non-submission accounting");
- if (reservation.accounting?.basis === "owner_write_off" && amount !== reservation.maximumMicros) throw new StateConflict("invalid write-off accounting");
+ if ((reservation.accounting?.basis === "owner_write_off" || reservation.accounting?.basis === "owner_unverified") && amount !== reservation.maximumMicros) throw new StateConflict("invalid write-off accounting");
  return { spentMicros: amount, reservedMicros: 0 };
 }

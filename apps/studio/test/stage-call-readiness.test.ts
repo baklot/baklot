@@ -8,7 +8,8 @@ import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { studioReviewMediaFor, studioViewingDigests, type StudioMediaRuntime, type StudioReviewMediaRead } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStageCalls, readStageCallsHead, readStageNotesHead, readStageSourceFence, STUDIO_PLAYER_CALL_NOT_READY, type StudioStageCallView } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -58,10 +59,15 @@ async function world(token: string): Promise<World> {
   const callWrites: string[] = [];
   let beforeCall: (() => Promise<void>) | null = null;
   let barrierFired = false;
-  const db: StateDatabase = {
-    get: <T>(path: string) => actual.get<T>(path),
-    listActions: actual.listActions.bind(actual),
-    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+  // The starter guard takes only a MemoryStateDatabase, so the hooks sit on one that forwards every call to `actual`.
+  class HookedDatabase extends MemoryStateDatabase {
+    override get<T>(path: string): Promise<T | null> {
+      return actual.get<T>(path);
+    }
+    override listActions(accountKey: string, productionId?: string) {
+      return actual.listActions(accountKey, productionId);
+    }
+    override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
       // Bun drops the caller frame after async validation; name the committing callback instead of counting transactions.
       if (beforeCall !== null && body.name === "recordStageCallMutation") {
         const run = beforeCall;
@@ -89,8 +95,9 @@ async function world(token: string): Promise<World> {
         if (state?.state === "finished" || state?.state === "failed") signal.resolve();
       }
       return result;
-    },
-  };
+    }
+  }
+  const db: StateDatabase = new HookedDatabase();
   const stack = await startChangeStack({ accounts: [LISTED], db });
   try {
     const owner = await signIn(stack, LISTED);

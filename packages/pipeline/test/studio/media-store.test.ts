@@ -12,7 +12,8 @@ import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSo
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaOwner, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner } from "../../src/hosted/studio/media-ports.ts";
 
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };

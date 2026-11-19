@@ -3,6 +3,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { storedText } from "./browser-acts.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import {
+ createProduction,
  GEMINI_KEY,
  LISTED,
  LITERAL_TEXT,
@@ -114,8 +115,7 @@ describe("a hosted change over a real loopback server (M2)", () => {
   const stack = await start({ db, accounts: [LISTED] });
   const session = await signIn(stack, LISTED);
   const auth = await enrollPasskey(stack, session);
-  const created = await send(stack, "POST", "/api/studio/productions", { ...session, json: { title: "Held card", createToken: "held-1" } });
-  const productionId = textOf(created, "productionId");
+  const productionId = await createProduction(stack, session, "held-1");
 
   const requested = await quoteChange(stack, session, productionId, "script", 1, LITERAL_TEXT);
   expect(requested.status).toBe(200);

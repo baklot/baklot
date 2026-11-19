@@ -136,11 +136,64 @@
         "note": "A transform records the artifact revisions it was computed from; the list shape is the answer to 02 section 6."
       }
     },
+    "consumedSharedAssets": {
+      "description": "Proven positive citations of shared asset versions consumed by this revision, with digests as consistency checks. This list is not exhaustive: uncited uses may exist. An absent field means unknown lineage. The mirror rejects repeated qualified refs, including conflicting digests.",
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["ref", "digest"],
+        "properties": {
+          "ref": { "$ref": "https://backlot.local/contracts/studio/shared-proposal.schema.json#/$defs/assetVersion" },
+          "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+        }
+      }
+    },
+    "copiedFrom": {
+      "description": "The production revision that contributed copied content. The writer verifies the source; the mirror checks an input matches its artifact id, revision and digest. Absent on revisions written before it was recorded.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["productionId", "artifactId", "revision", "digest"],
+      "properties": {
+        "productionId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+        },
+        "artifactId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId"
+        },
+        "revision": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "digest": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+        }
+      }
+    },
     "summary": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
     }
   },
   "allOf": [
+    {
+      "if": {
+        "properties": {
+          "copiedFrom": {}
+        },
+        "required": ["copiedFrom"]
+      },
+      "then": {
+        "additionalProperties": true,
+        "description": "A copy source is recorded on a transform or accepted change request and requires inputs. The mirror checks that it matches an input.",
+        "required": ["origin", "inputs"],
+        "properties": {
+          "origin": {
+            "enum": ["transform", "change_request"]
+          },
+          "inputs": { "type": "array", "minItems": 1 }
+        }
+      }
+    },
     {
       "if": {
         "properties": {

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "graphSha256": "a97cdb05a435e5045886317e9f35e57147dc9e34882e13056426c43197203bee",
+  "graphSha256": "f22840d1424f753e904aacfb381c547992530139105519fb97de38f84f311f3b",
   "instruments": {
     "audio-plan-preflight": {
       "implementationDigest": "sha256:143a0933c0cf793e55bead4d07afc09b99d1c714fa97fc319575208d0a0be4c6",
@@ -100,6 +100,26 @@
         "image": "sha256:21334c8bff9fab924b7dfe88c6292312f6e2429431940851cce03f4918d1fd12",
         "audio": "sha256:6ffaad1e7a958a485523904665e9d6334e147ea555f4adc2e30a31ff47714607",
         "document": "sha256:3197de3efbe13dfbd74eb62a67a65d492b327cfbecf74b7c9c993f2d60669c0d"
+      }
+    },
+    "shared-inheritance-digest": {
+      "implementationDigest": "sha256:101aa201118a6d5abd71547a2383d51e738d9cf4b6c69df4f17aa87ddaf1a618",
+      "controls": {
+        "cel_animation": "sha256:cb6e908bdcfff2868066ccf12c70a11bcd19e954aa37c4b56985becc9fc7ca2b",
+        "photoreal": "sha256:99258aa1fa1372fd1cdf4fa4875ab1c9a861601b6bfe1f659b6594acaa222848",
+        "image": "sha256:730a7764c4bddfc06dcba40b7134261eceb11f62e125b3dfe09941d49e57c4d5",
+        "audio": "sha256:b337196dddfec90c6bb711bd807587d07534d3670887cfb5b3af5ee046ec4c9a",
+        "document": "sha256:376ceb813b4b07c1960119c294ae2b11883f2f27aad81011c0c2bec4f2769a83"
+      }
+    },
+    "intro-conformance": {
+      "implementationDigest": "sha256:40ed3314277e7a8a07c67ad8d936ecf28629e82b6afde50132d85709fc6c1710",
+      "controls": {
+        "cel_animation": "sha256:46f022a80375c7d548119a19ee73288c0c9b7f9b02dd817d87176e9b78805d66",
+        "photoreal": "sha256:6d667b6bb1c4b0af5b94e85b857b349937a32c12cd5d117a5197d7e4361bb3c7",
+        "image": "sha256:9a435d8f4ca77df5c3fab1c9ddcb11eab193a0f8b1ee877ea7de68605c2973de",
+        "audio": "sha256:d762a0d8e4a38c58049edcda2b94231dc0a5973e591ae54f0362eb8deb84d177",
+        "document": "sha256:54a01729656d69592fd10d748a657cddefb451479ef793a9305bfb1ccfb94729"
       }
     },
     "board-index": {
@@ -270,6 +290,16 @@
         "image": "sha256:9cf67a4fb4d8d8a617cec4603fb757302c106c63884c94019616a3ab0f3b3952",
         "audio": "sha256:ce7fe80e714d550c2412852abb4ca3d04bf04cd379777b20de261e28c5dc8481",
         "document": "sha256:9b3b7db1f0c501e5f5581eb3d20fbce0df24d789a843d9a004765cb20f7ed9b6"
+      }
+    },
+    "intro-cut-conformance": {
+      "implementationDigest": "sha256:3bc81061b2a54ce2625cba7788347ee09b014e9f913359d3b78304caa41e3378",
+      "controls": {
+        "cel_animation": "sha256:90cd83667a19600c9584e83784f7bf56e484e855940fa45ca2009027605126c0",
+        "photoreal": "sha256:b1359b0ed35e106880445d0b49b347bc6e3c6bc85387d6a051d8b7c8cb741061",
+        "image": "sha256:fd428be633bb9cd1c41cc898c6e69d73514460f119e7047eba541ab8669fa463",
+        "audio": "sha256:5ee1431cd64c5586d03e81f2e5116dd515269440c519c190f203312885f23b64",
+        "document": "sha256:3efc9f0c8912cccd85f13abb4718196dbc0d5194effe053dbc81022905070844"
       }
     },
     "identity-garment-continuity": {

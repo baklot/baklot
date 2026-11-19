@@ -101,7 +101,7 @@ export function quoteRefusal(facts: InterpretationFacts, today: string, options:
  if (rates.cacheWriteMicros !== null && !isWhole(rates.cacheWriteMicros)) return "the cache-write rate is not an integer micro-USD";
  if (rates.validUntil !== null && today > rates.validUntil) return `the stated rates end ${rates.validUntil}`;
  const outputCap = options.outputCap ?? INTERPRETATION_OUTPUT_CAP;
- if (!isWhole(outputCap) || outputCap < 1 || outputCap > 8192 || !isWhole(limits.maxOutputTokens) || limits.maxOutputTokens < outputCap) return "the output cap exceeds the model's output limit";
+ if (!isWhole(outputCap) || outputCap < 1 || outputCap > 16384 || !isWhole(limits.maxOutputTokens) || limits.maxOutputTokens < outputCap) return "the output cap exceeds the model's output limit";
  for (const kind of options.modalities ?? []) {
   const rate = facts.mediaInputRates?.[kind];
   if (!sourcedMediaRate(rate)) return `no sourced ${kind} input rate`;

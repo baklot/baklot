@@ -1,10 +1,13 @@
 import { createHash, type KeyLike } from "node:crypto";
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType, AspectRatio, AudioMode, ControlMedium, CreativeStation, EngineGate, EngineStation, HumanStage, ModelCapability, OperationClass, Principal, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
+import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { BacklotRunState } from "../../run.ts";
 import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
+import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
@@ -15,7 +18,9 @@ import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioMediaRuntime } from "./media-ports.ts";
+import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import {
   STUDIO_ADMISSION,
@@ -73,6 +78,8 @@ export type StudioGateActionPayload = {
   readonly unitKind: UnitKind;
   readonly gate: EngineGate;
   readonly authority: "instrument" | "agent";
+  /** Instrument actions bind and run one cost group; absent denotes a stored legacy action. */
+  readonly cost?: "free" | "judged";
   readonly binding: WorkflowBinding;
   readonly planRevision: number;
   readonly planDigest: string;
@@ -128,6 +135,8 @@ export type StudioInstrumentCheck = {
   readonly reasons: readonly string[];
   /** False when this check is recorded as advice rather than a deciding result. */
   readonly decides?: false;
+  /** The measured subject's medium; absent in results written before media checks existed. */
+  readonly medium?: ControlMedium;
   /** Present on media checks and on document checks that record a command. */
   readonly measured?: StudioInstrumentMeasured;
 };
@@ -147,6 +156,38 @@ export type StudioArtifactSnapshot = {
   readonly digest: string;
   readonly content: Json | null;
   readonly inputDigest: string | null;
+};
+
+type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
+
+type StudioBindingFreeze = {
+  readonly schemaVersion: 1;
+  readonly productionId: string;
+  readonly decisionId: string;
+  readonly frozenAt: string;
+  readonly layers: readonly {
+    readonly layer: StudioBindingLayer;
+    readonly artifactId: string;
+    readonly type: ArtifactType;
+    readonly revision: number;
+    readonly digest: string;
+  }[];
+};
+
+/** The layer and keys that supplied an effective artifact, kept outside its content digest. */
+export interface StudioEffectiveSource {
+  readonly layer: StudioBindingLayer | { readonly kind: "production"; readonly productionId: string };
+  readonly artifactId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly keys: readonly string[] | "whole";
+  /** Canon domains present in this particular source revision, for versioned asset provenance. */
+  readonly domains?: readonly string[];
+}
+
+/** The original content of one source included in a bound effective document. */
+export type StudioBindingSourceSnapshot = StudioArtifactSnapshot & {
+  readonly layer: StudioEffectiveSource["layer"];
 };
 
 /** One shot's compiled contract: the authored contract plus its inherited pointers (L5). */
@@ -184,6 +225,21 @@ export interface StudioBindingState {
   readonly qualified?: StudioQualifiedTable;
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;
+  /** Provenance for effective documents is kept separately from their content digests. */
+  readonly layers?: {
+    readonly placement: {
+      readonly productionId: string;
+      readonly projectId: string;
+      readonly chain: readonly { readonly projectId: string; readonly kind: StudioProjectKind }[];
+      readonly seriesId: string | null;
+      readonly placedAt: string;
+      readonly placedBy: Principal;
+    };
+    readonly sources: ReadonlyMap<string, readonly StudioEffectiveSource[]>;
+    /** Original revisions captured in the same fenced read as the effective documents. */
+    readonly sourceSnapshots?: readonly StudioBindingSourceSnapshot[];
+    readonly freeze: StudioBindingFreeze | null;
+  };
 }
 
 /** A unit the studio runs: its kind, id and the parameters its selectors substitute. */
@@ -350,7 +406,10 @@ export interface StudioMediaActionPayload {
   readonly operationClass: OperationClass;
   readonly unit: { readonly kind: string; readonly id: string };
   readonly stationId: CreativeStation | null;
-  readonly scope: null | { readonly kind: "client" | "series"; readonly id: string };
+  readonly scope: OperationLedgerLayer | null;
+  /** Present only on freeform work issued under a durable project asset request. */
+  readonly assetGenerationRequestId?: string;
+  readonly assetRef?: StudioAssetVersionRef;
   readonly draft: StudioMediaRequestDraft;
   readonly technique: string | null;
   readonly pin: null | { readonly provider: string; readonly model: string };
@@ -371,10 +430,11 @@ export type StudioMediaOutcome =
 
 export interface StudioMediaJobView {
   readonly actionId: string;
-  readonly state: "queued" | "running" | "done" | "held" | "failed";
+  readonly state: "queued" | "running" | "waiting_approval" | "done" | "held" | "failed";
   readonly outcome: StudioMediaOutcome | null;
   readonly operationId: string | null;
   readonly quotedMicros: number | null;
+  readonly fee?: null | { readonly revision: number; readonly maximumMicros: number; readonly provider: string; readonly model: string; readonly status: "waiting_approval" | "approved" | "declined" };
 }
 
 /** A transport prepared for one class: the wire request the adapter will send, and the handle its send needs. */
@@ -717,6 +777,11 @@ export interface StudioRuntime {
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;
+  /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */
+  agentReadiness: StudioAgentReadinessPort;
+  agentReviewSource?: StudioAgentReviewSourcePort;
+  media?: StudioMediaRuntime;
+  measure?: StudioMeasurePort;
   tools?: StudioToolPort;
   production?: StudioProductionPort;
 }

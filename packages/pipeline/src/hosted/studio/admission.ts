@@ -167,7 +167,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
  }
  const budgets = new BudgetRepository(db, address.accountId);
  const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
- const productionBudget = await budgets.getProductionBudget(address.productionId);
+ const productionBudget = library || checks ? null : await budgets.getProductionBudget(address.productionId);
  const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {
   accountId: address.accountId,

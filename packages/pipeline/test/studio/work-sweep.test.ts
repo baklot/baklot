@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { holdArtifactScope } from "../../../core/src/gcs-store.ts";
@@ -180,7 +181,7 @@ describe("studio work sweep", () => {
    const runtime = h.runtime({
     async stepMedia(target, id) { steps++; await finishAction(h.db, target, id); return "held"; },
     async afterWork(target, id) {
-     await afterStudioAct({ db: h.db, clock: h.clock, leaseMs: 300_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null }, target, { kind: "action_finished", actionId: id });
+    await afterStudioAct({ db: h.db, clock: h.clock, leaseMs: 300_000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null }, target, { kind: "action_finished", actionId: id });
      after++;
     },
     async settle() { settlements++; return 0; },

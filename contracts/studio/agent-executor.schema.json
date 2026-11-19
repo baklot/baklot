@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/agent-executor.schema.json",
+  "title": "Agent executor choice",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "revision",
+    "executor",
+    "setAt",
+    "setBy"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "revision": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "executor": {
+      "enum": [
+        "assistant",
+        "studio"
+      ]
+    },
+    "setAt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+    },
+    "setBy": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal"
+    }
+  },
+  "description": "Only a person may set the executor."
+}

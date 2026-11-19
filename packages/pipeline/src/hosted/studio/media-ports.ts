@@ -1,0 +1,65 @@
+import type { GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
+import type { ArtifactCapacity } from "../../../../core/src/gcs-store.ts";
+import type { ArtifactStore } from "../../../../core/src/ports.ts";
+import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
+import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
+import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
+import type { StateTransaction } from "../production-state.ts";
+import type { StudioAddress } from "./controller-core.ts";
+
+export interface StudioMediaOwner {
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly unitId: string;
+  readonly operation: string;
+  readonly staging?: { readonly recordId: string; readonly generation: number };
+}
+
+export interface StudioStoredMedia {
+  readonly digest: string;
+  readonly bytes: number;
+  readonly mediaType: string;
+  /** Null for untimed media or a timed record made before duration measurement. */
+  readonly durationSeconds: number | null;
+}
+
+export type StudioMediaWriteGuard = ArtifactWriteGuard;
+export interface StudioStagedReviewFile { readonly digest: string; readonly bytes: number; readonly mediaType: string }
+export interface StudioStagedReviewSource { readonly generation: number; readonly bytes: number; readonly mediaType: string }
+export interface StudioReviewPromotionProof { readonly storeGeneration: number; readonly bytes: number; readonly mediaType: string; readonly verifiedAtMs: number }
+export interface StudioReviewStagingStore {
+  list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
+  remove(name: string, generation: number): Promise<"deleted" | "gone">;
+  stored(file: StudioStagedReviewFile): Promise<boolean>;
+  storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
+  source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
+  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean): Promise<StudioReviewPromotionProof | null>;
+}
+export interface StudioMediaStore {
+  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
+  stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
+  readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
+  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
+  readonly staging?: StudioReviewStagingStore;
+  reserveCapacity?(bytes: number, untilMs: number): Promise<ArtifactCapacity>;
+  dispose?(): Promise<void>;
+}
+
+export interface StudioReviewMediaTool {
+  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<ReviewMediaOutcome>;
+}
+export interface StudioMediaJobs {
+  start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
+}
+export interface StudioReviewOpened {
+  readonly address: StudioAddress;
+  readonly stageId: CreativeStation;
+  readonly version: StudioReviewVersion;
+}
+export interface StudioMediaRuntime {
+  readonly store: StudioMediaStore;
+  readonly tool: StudioReviewMediaTool | null;
+  readonly jobs: StudioMediaJobs;
+  readonly notify: (event: StudioReviewOpened) => Promise<void>;
+}

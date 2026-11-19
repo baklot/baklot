@@ -10,6 +10,7 @@ import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
+import { readStudioPlacement } from "./projects.ts";
 import {
   loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends,
   readStageSourceFence, stageBindingFrom, StudioStageCallRefused,
@@ -20,7 +21,7 @@ import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
   readStudioHomeView, readStudioProductionFrame, readStudioStageView, studioDayMonth, studioNothingMade,
   type StageId, type StageLink, type StudioHomeView, type StudioMediaRef, type StudioProductionFrameView,
-  type StudioStageCall, type StudioStageMade, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
+  type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
 
@@ -421,16 +422,18 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
   return { kind: "player", madeBy, player: rebuilt, blocks: [] };
 }
 
+function memberMadeBy(madeBy: StudioMadeBy, input: StudioMemberProjectionInput): StudioMadeBy {
+  if (madeBy.at === null) return madeBy;
+  const maker = madeBy.maker.kind === "person"
+    ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
+    : madeBy.maker.kind === "agent"
+      ? { ...madeBy.maker, label: memberAgentLabel(madeBy.maker.label), client: null }
+      : madeBy.maker.kind === "generation" ? { ...madeBy.maker, link: false } : madeBy.maker;
+  return { maker, at: madeBy.at };
+}
+
 function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>): StudioStageMade {
   if (made.kind === "nothing" || made.kind === "not_applicable") return made;
-  const madeBy = made.madeBy.at === null ? made.madeBy : {
-    maker: made.madeBy.maker.kind === "person"
-      ? { kind: "person" as const, name: personName(input.madeAuthor, input) }
-      : made.madeBy.maker.kind === "agent"
-        ? { ...made.madeBy.maker, label: memberAgentLabel(made.madeBy.maker.label), client: null }
-        : made.madeBy.maker.kind === "generation" ? { ...made.madeBy.maker, link: false } : made.madeBy.maker,
-    at: made.madeBy.at,
-  };
   switch (made.kind) {
     case "document":
     case "table":
@@ -445,10 +448,12 @@ function memberMade(made: StudioStageMade, input: StudioMemberProjectionInput, v
           return note === null ? block : { ...block, note };
         })
         : made.blocks;
-      return { kind: made.kind, madeBy, blocks };
+      return made.kind === "document"
+        ? { kind: "document", madeBy: made.madeBy === null ? null : memberMadeBy(made.madeBy, input), blocks }
+        : { kind: made.kind, madeBy: memberMadeBy(made.madeBy, input), blocks };
     }
-    case "board": return { kind: "board", madeBy, board: made.board };
-    case "player": return memberPlayer(made, input, visible, madeBy);
+    case "board": return { kind: "board", madeBy: memberMadeBy(made.madeBy, input), board: made.board };
+    case "player": return memberPlayer(made, input, visible, memberMadeBy(made.madeBy, input));
   }
 }
 
@@ -475,10 +480,11 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
     const documents = [...selected.values()];
     const first = documents[0];
     if (first === undefined || documents.some((document) => document.made.kind !== first.made.kind)) return studioNothingMade();
-    return memberMade({
-      kind: first.made.kind, madeBy: first.made.madeBy,
-      blocks: documents.flatMap((document) => document.made.blocks)
-    }, input, visible);
+    const blocks = documents.flatMap((document) => document.made.blocks);
+    const made = first.made;
+    return memberMade(made.kind === "document"
+      ? { kind: "document", madeBy: made.madeBy, blocks }
+      : { kind: made.kind, madeBy: made.madeBy, blocks }, input, visible);
   }
   const made = memberMade(input.stage.made, input, visible);
   if (made.kind !== "document" && made.kind !== "table" && made.kind !== "checks") return studioNothingMade();
@@ -488,7 +494,11 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
   if (made.blocks.some((block) => block.type !== "list")) return studioNothingMade();
   const allowed = new Set(currentShown.map((ref) => `${ref.artifactId}, version ${ref.revision}`));
   const items = made.blocks.flatMap((block) => block.type === "list" ? block.items.filter((item) => allowed.has(item)) : []);
-  return items.length === 0 ? studioNothingMade() : { kind: made.kind, madeBy: made.madeBy, blocks: [{ type: "list", items }] };
+  if (items.length === 0) return studioNothingMade();
+  const blocks: StudioBlock[] = [{ type: "list", items }];
+  return made.kind === "document"
+    ? { kind: "document", madeBy: made.madeBy, blocks }
+    : { kind: made.kind, madeBy: made.madeBy, blocks };
 }
 
 /** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
@@ -504,6 +514,9 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   const currentShown = documentRefs.filter((ref) => binding.artifacts.some((current) =>
     current.artifactId === ref.artifactId && current.revision === ref.revision && current.digest === ref.digest));
   const decision = eligible(access.viewer, id) && registry.byId[id].decision !== null;
+  const maySeeInherited = access.viewer.role === "delegate" || decision || (binding.artifacts.length > 0
+    && binding.artifacts.every((ref) => currentShown.some((shownRef) =>
+      shownRef.artifactId === ref.artifactId && shownRef.revision === ref.revision && shownRef.digest === ref.digest)));
   const made = access.viewer.role === "delegate" || decision ? memberMade(stage.made, input, visible)
     : primary === null ? memberPatternMade(input, visible, currentShown)
       : currentShown.some((ref) => ref.artifactId === primary) ? memberMade(stage.made, input, visible) : studioNothingMade();
@@ -521,8 +534,8 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
     stage: stage.stage, status: memberStatus(input, visible), version: stage.version, call: memberCall(input, visible), made,
-    madeWhen: made.kind === "nothing" || made.kind === "not_applicable" || made.madeBy.at === null ? null : stage.madeWhen,
-    inherited: stage.inherited.flatMap((from) => {
+    madeWhen: made.kind === "nothing" || made.kind === "not_applicable" || made.madeBy === null || made.madeBy.at === null ? null : stage.madeWhen,
+    inherited: (maySeeInherited ? stage.inherited : []).flatMap((from) => {
       if (from.links.length === 0) return [{ scope: from.scope, line: from.line, links: [], note: from.note }];
       if (from.links.some((link) => link.text !== "Change it there") || !from.line.endsWith(" Change it there.")) return [];
       return [{ scope: from.scope, line: from.line.slice(0, -" Change it there.".length), links: [], note: from.note }];
@@ -669,7 +682,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string | null }> {
   await checkAccess(rt, access);
   const agentGrants = await ownerAgentGrants(access.address.accountId);
-  const options = { ...personOptions, reads: { ...personOptions.reads, agentGrants } };
+  const options = { ...personOptions, includeCandidate: false, reads: { ...personOptions.reads, agentGrants } };
   const address = access.address;
   const registry = loadStudioStageRegistry();
   const definition = registry.byId[stageId];
@@ -693,7 +706,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   const [records, calls] = await Promise.all([
     readStageNotes(rt.db, address, stageId, notesHead), readStageCalls(rt.db, address, stageId),
   ]);
-  const notes = noteStates(records, await readStageNoteSends(rt.db, address, stageId, calls));
+  const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(rt.db, address, stageId, calls));
   const heads = new Map<StageId, unknown>([[stageId, notesHead]]);
   const callHeads = new Map<StageId, unknown>([[stageId, callsHead]]);
   const mediaFences: { stageId: StageId; version: number; read: StudioReviewMediaRead | null }[] = [];
@@ -722,7 +735,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       callHeads.set(sourceStage, sourceCallsHead);
       const sourceRecords = sourceStage === stageId ? records : await readStageNotes(rt.db, address, sourceStage, sourceHead);
       const sourceCalls = sourceStage === stageId ? calls : await readStageCalls(rt.db, address, sourceStage);
-      const sourceNotes = noteStates(sourceRecords, await readStageNoteSends(rt.db, address, sourceStage, sourceCalls));
+      const sourceNotes = noteStates(sourceRecords.filter(({ note }) => note.target === undefined), await readStageNoteSends(rt.db, address, sourceStage, sourceCalls));
       const player = stage.made.player;
       const numbers = new Set([player.current, ...player.timelines.map((timeline) => timeline.version)]);
       for (let offset = 1; offset < 5 && player.current - offset > 0; offset++) numbers.add(player.current - offset);
@@ -745,6 +758,8 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   }
   const patternDocuments: StudioMemberPatternDocument[] = [];
   if (primary === null && access.viewer.role !== "delegate" && !eligible(access.viewer, stageId)) {
+    const bindingState = (await source.productionView()).state;
+    const placement = await readStudioPlacement(rt.db, address);
     for (const ref of shownAt(registry, stageId, shown)) {
       if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) continue;
       const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
@@ -754,6 +769,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       const made = await STUDIO_STAGE_MODULES[stageId].made({
         rt, address, person: owner, reads: options.reads,
         definition, artifacts: [artifact], primary: null, effective: null,
+        binding: bindingState, placement,
         madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy
       });
       try { patternDocuments.push(studioPatternDocument(ref, made)); } catch (error) {

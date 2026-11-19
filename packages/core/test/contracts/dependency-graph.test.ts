@@ -710,6 +710,19 @@ describe("schema rejections (inline mutations of the committed graph)", () => {
     expect(validatorFor(schemaId)(loadGraph())).toBe(true);
   });
 
+  test("the bound-layer projection has the binding source and rejects an unknown source", () => {
+    expect(loadGraph().projections["production-plan#shared-layers"]).toEqual({
+      source: "binding", args: "none",
+      description: "The placement and normalized effective shared content used by the inheritance check.",
+    });
+    const graph = mutated((g) => {
+      const projection = g.projections["production-plan#shared-layers"];
+      check(projection !== undefined, "no shared layers projection");
+      projection.source = "external";
+    });
+    expectRejected(schemaId, graph, { instancePath: "/projections/production-plan#shared-layers/source", keyword: "enum" });
+  });
+
   test("an artifact type key outside the enum is rejected", () => {
     const graph = mutated((g) => {
       const brief = g.artifactTypes["brief"];
@@ -1159,13 +1172,15 @@ describe("audio and passage graph contracts", () => {
 });
 
 describe("PG0: applicability (L84) and series inputs (L95) in the committed graph", () => {
-  test("claim-integrity is requiredFor commercial and series-inheritance-digest requiredFor episodic; no other node has requiredFor", () => {
+  test("commercial and episodic checks name their applicable forms", () => {
     const required = loadGraph()
       .evidence.filter((node) => node.requiredFor !== undefined)
       .map((node) => ({ instrument: node.instrument, requiredFor: node.requiredFor }));
     expect(required).toStrictEqual([
       { instrument: "claim-integrity", requiredFor: ["commercial"] },
       { instrument: "series-inheritance-digest", requiredFor: ["episodic"] },
+      { instrument: "intro-conformance", requiredFor: ["episodic"] },
+      { instrument: "intro-cut-conformance", requiredFor: ["episodic"] },
     ]);
   });
 
@@ -1192,6 +1207,7 @@ describe("evidence decision policy", () => {
       "audio-review": true, "inspect-cut-windows": true, "text-integrity-titled-windows": true, "final-evaluation-report": true,
       "passage-join-instruments": true, "join-review-agent": true, "identity-garment-continuity": true,
       "score-duration-continuity": true, "sound-duration-continuity": true, "voice-continuity": true,
+      "shared-inheritance-digest": true, "intro-conformance": true, "intro-cut-conformance": true,
       "join-sound-timing": true, "technique-starts-on-still": true,
     };
     for (const node of loadGraph().evidence) {

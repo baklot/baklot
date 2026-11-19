@@ -8,7 +8,7 @@ import { BudgetRepository, productionBudgetPath, reservationPath, type Budget, t
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, ledgerAmounts, operationLedgerHeadPath, operationLedgerPagePath, readOperationLedger, type OperationLedgerEntry, type OperationLedgerHead, type OperationLedgerLayer, type OperationLedgerPage } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport } from "../../src/hosted/operation-state.ts";
-import { hostedAccountKey, hostedActionPath, ProductionRepository, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { admitStudioRequest, loadStudioAdmissionFacts, selectionDraftOver, studioReadmissionRemaining, StudioAdmissionHeld, type StudioAdmissionFacts } from "../../src/hosted/studio/admission.ts";
 import { studioInterpretationAvailability, PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
@@ -445,17 +445,22 @@ describe("studio admission and lasting operation ledger", () => {
   await expect(db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, FILM, { ...entry(0), stationId: "takes" })).commit(); })).rejects.toThrow("membership conflict");
  });
 
- test("layer-filtered ledger reads distinguish clients, series and legacy entries", async () => {
+ test("layer-filtered ledger reads distinguish project, historical client, series and unscoped entries", async () => {
   const db = new MemoryStateDatabase();
   const rows: OperationLedgerEntry[] = [
    { operationId: "old", actionId: "a", operationClass: "model-review", stationId: null, createdAtMs: 1 },
    { operationId: "client", actionId: "b", operationClass: "model-review", stationId: null, createdAtMs: 2, scope: { kind: "client", id: "acme" } },
    { operationId: "series", actionId: "c", operationClass: "model-review", stationId: null, createdAtMs: 3, scope: { kind: "series", id: "acme" } },
+   { operationId: "project", actionId: "d", operationClass: "shot-still", stationId: null, createdAtMs: 4, scope: { kind: "project", id: "own" } },
   ];
   for (const row of rows) await db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, FILM, row)).commit(); });
   expect(await readOperationLedger(db, ACCOUNT, FILM)).toEqual(rows);
   expect((await readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "client", id: "acme" } })).map((row) => row.operationId)).toEqual(["client"]);
   expect((await readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "series", id: "acme" } })).map((row) => row.operationId)).toEqual(["series"]);
+  expect((await readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "project", id: "own" } })).map((row) => row.operationId)).toEqual(["project"]);
+  await expect(readOperationLedger(db, ACCOUNT, FILM, { layer: { kind: "project", id: "../other" } })).rejects.toThrow("invalid operation ledger layer");
+  await expect(db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, FILM, { ...rows[3]!, operationId: "bad-project", scope: { kind: "project", id: "../other" } })).commit(); })).rejects.toThrow("invalid operation ledger entry");
+  expect(await readOperationLedger(db, ACCOUNT, FILM)).toEqual(rows);
  });
 
  test("a missing ledger page refuses reads and appends instead of silently losing entries", async () => {
@@ -495,9 +500,18 @@ describe("studio admission and lasting operation ledger", () => {
   await expect(loadStudioAdmissionFacts(library.db, studioLibraryAddress(ACCOUNT), "shot-still", () => NOW, catalogOf([]), STAGE)).rejects.toThrow("requires no station");
   await expect(loadStudioAdmissionFacts(library.db, studioLibraryAddress(ACCOUNT), "shot-video", () => NOW, catalogOf([]), null)).rejects.toThrow("not permitted at the shared library");
   expect(home.items).toEqual([]);
-  await expect(begin(library, 0)).rejects.toThrow("missing or invalid budget");
+  let refusal: unknown;
+  try { await begin(library, 0); } catch (error) { refusal = error; }
+  expect(refusal).toBeInstanceOf(StateConflict);
+  expect((refusal as StateConflict).message).toBe("asset generation request is unavailable");
+  const operationId = hostedOperationId("studio-library", "step-0", 0);
+  expect(await library.operations.getOperation(operationId)).toBeNull();
+  expect(await library.budget.getReservation(operationId)).toBeNull();
+  await expect(library.operations.authorizeDispatch({ operationId, productionId: "studio-library", expectedRevision: 0, lease: library.leases[0]! })).rejects.toBeInstanceOf(StateConflict);
   expect(await library.budget.getProductionBudget("studio-library")).toBeNull();
   expect(await readOperationLedger(library.db, ACCOUNT, "studio-library")).toEqual([]);
+  await library.db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, "studio-library"), { limitMicros: 1000, spentMicros: 0, reservedMicros: 0, breached: true }); });
+  expect((await loadStudioAdmissionFacts(library.db, studioLibraryAddress(ACCOUNT), "shot-still", () => NOW, catalogOf([]), null)).budgets.production).toEqual({ availableMicroUsd: 0, breached: false });
   const disallowed = await harness({ productionId: "studio-library", state: { format: "studio-library-v1" }, station: null, operationClass: "shot-video" });
   await expect(begin(disallowed, 0)).rejects.toThrow("not permitted at the shared library");
   expect(await readOperationLedger(disallowed.db, ACCOUNT, "studio-library")).toEqual([]);
@@ -510,6 +524,8 @@ describe("studio admission and lasting operation ledger", () => {
   await expect(begin(checks, 0)).rejects.toThrow("missing or invalid budget");
   expect(await checks.budget.getProductionBudget("studio-checks")).toBeNull();
   expect(await readOperationLedger(checks.db, ACCOUNT, "studio-checks")).toEqual([]);
+  await checks.db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, "studio-checks"), { limitMicros: 1000, spentMicros: 0, reservedMicros: 0, breached: true }); });
+  expect((await loadStudioAdmissionFacts(checks.db, studioChecksAddress(ACCOUNT), "gate-instrument", () => NOW, catalogOf([]), null)).budgets.production).toEqual({ availableMicroUsd: 0, breached: false });
  });
 
  test("change interpretation is available and settles without a pages budget", async () => {

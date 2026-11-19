@@ -217,3 +217,23 @@ export const CHANGE_REFUSALS: Record<RefusalCode, ChangeRefusalRow> = {
     ]
   }
 };
+
+/** Each refusal's message alone: what the page prints, so the client bundles nothing else of a row. */
+export const CHANGE_REFUSAL_MESSAGES: Record<RefusalCode, string> = {
+  "authority_request": "No request can make a decision. The decision is made by an eligible person, here",
+  "out_of_scope": "This stage cannot change that field. It is changed on the named stage",
+  "prohibited_content": "The contract prohibits this, with the prohibition quoted",
+  "canon_conflict": "This contradicts a rule, with the rule quoted",
+  "likeness_or_identity": "A named person's likeness or voice needs a rights record",
+  "claim_without_source": "An audience-facing assertion needs a source in the ledger",
+  "simulated_audience": "Predicting or scoring audience reaction is not something this product does (decision 0012)",
+  "needs_contract_change": "The contract would have to change, on shot-plan, with what that would void",
+  "missing_requirements": "What is missing",
+  "over_budget": "The amount, the cap, and where caps are changed",
+  "locked": "What is locked and what unlocking would void",
+  "read_only": "Imported productions cannot be changed",
+  "too_large": "The request needs more context than the interpreter can hold. Narrow the selection",
+  "expired": "The target changed. Ask again against the current revision",
+  "unsupported": "The request could not be turned into a change to this artifact",
+  "inherited": "This comes from the production's series, campaign or client, so it is changed there, for every production that uses it"
+};

@@ -1,0 +1,166 @@
+/* Lane L-AGENTS: who does the agent work, on Connected agents. Page layout only: material, type, controls, statuses and
+   focus come from identity.css. The pane speaks the Keys screen's language, a head over ruled rows, one row for each who
+   can do the work. The tools screens (slice V2) append their rules after this file's, and an agent's proposal on its stage
+   page follows them. Selectors are written out rather than grouped with :is(): the bundler prints every :is() rule three
+   times (with :-webkit-any() and :-moz-any() copies for old browsers), and each list here has one specificity. */
+
+/* ---- Connected agents: who does the agent work ------------------------------------------------------------------------ */
+.executor-pane { margin-bottom: 20px; padding: 0 24px 22px; }
+.executor-head { padding: 18px 0 16px; border-bottom: 1px solid var(--hair); }
+.executor-head .meta { margin-top: 4px; max-width: 64ch; }
+.executor-choices { min-width: 0; margin: 0; padding: 0; border: 0; }
+/* A choice: its lens beside its name, what it means under the name, and a notice the studio option may carry. */
+.executor-option { display: grid; grid-template-columns: 44px minmax(0, 1fr); column-gap: 16px; padding: 16px 0 18px; border-bottom: 1px solid var(--hair); }
+.executor-option > label { grid-column: 2; grid-row: 1; align-self: end; font-size: var(--size-h3); line-height: 1.35; cursor: pointer; }
+.executor-option > .meta { grid-column: 2; grid-row: 2; margin-top: 4px; max-width: 64ch; }
+.executor-option > .key-notice { grid-column: 2; grid-row: 3; margin-top: 6px; color: var(--ink); }
+.executor-option:has(> input:checked) > label { color: var(--xenon); }
+/* The choice itself is a lens cut into the glass, as a field is a well: dark, edged, and lit in xenon when it is chosen.
+   The whole lens is the 44 px target. */
+.executor-option > input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  grid-column: 1;
+  grid-row: 1 / 3;
+  align-self: center;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  font-size: var(--size-body);
+  background: rgb(0 0 0 / 0.4);
+  border: 1.5px solid var(--edge);
+  border-radius: 50%;
+  box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45), 0 1px 0 rgb(255 255 255 / 0.08);
+  cursor: pointer;
+  transition: border-color var(--dur-1) var(--ease), background-color var(--dur-1) var(--ease);
+}
+.executor-option > input[type="radio"]:hover, .executor-option > input[type="radio"].is-hover { border-color: var(--ink-2); }
+.executor-option > input[type="radio"]:checked { border-color: var(--xenon); background: radial-gradient(circle at center, var(--xenon) 0 8px, transparent 9px), rgb(0 0 0 / 0.4); }
+/* A short link at the end of a line keeps its 44 px target in padding the margins give back, so the line keeps its
+   leading: the target reaches into the lines around it and the text does not move. */
+.key-notice a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; padding-inline: 8px; margin-inline: -8px; margin-block: -11px; }
+.executor-foot { display: grid; gap: 12px; padding-top: 16px; }
+.executor-foot > .meta { margin-top: 0; max-width: 64ch; }
+.executor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+
+@media (max-width: 760px) {
+  .executor-pane { padding: 0 18px 20px; }
+  .executor-option { column-gap: 14px; }
+}
+
+/* ---- Tools, a tool and a technique (slice V2) --------------------------------------------------------------------------- */
+/* The approved mock's tools and techniques pages, kept to these three screens. The software and the techniques are each a
+   ruled list in a pane of its own, read in two columns from 900px. A tool's record is a ruled row for each fact, what it is
+   on the left and the fact on the right. A technique's kind is a plate, not a status: a squared tag in ink. */
+.account.tools, .account.tool, .account.technique { display: grid; gap: 20px; max-width: 1040px; }
+.account.tools > .screen-head, .account.tool > .screen-head, .account.technique > .screen-head { margin-bottom: 0; }
+.account.tools .list-pane { padding: 4px 24px 8px; }
+.account.tools .list-pane > h2 { margin-top: 18px; }
+.account.tools .list-lead { margin-top: 6px; }
+.account.tools .technique-list { margin-top: 8px; }
+.account.tools .tool-item, .account.tools .technique-item { padding: 12px 0 16px; }
+.account.tools .tool-item h2 { font-size: var(--size-h3); line-height: 1.3; }
+.account.tools .tool-item .meta { margin-top: 2px; overflow-wrap: anywhere; }
+/* A name in a list is a target the size of a fingertip; so is a tool named inside a step or a check, whose target reaches
+   round it into the padding the margins give back, so the sentence keeps its spacing and its leading. */
+.account.tools .tool-list a, .account.tools .technique-list a, .account.tools .link-list a,
+.account.tool .tool-list a, .account.tool .technique-list a, .account.tool .link-list a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.account.technique .steps a, .account.technique .guarantees a { display: inline-block; padding: 11px 14px; margin: -11px -14px; }
+/* Its focus ring keeps to the word inside that target, so it never crosses the step's number or the line below. */
+.account.technique .steps a:focus-visible, .account.technique .guarantees a:focus-visible { outline-offset: -12px; }
+.account.tools .tag, .account.technique .tag { justify-self: start; width: fit-content; margin-top: 8px; padding: 2px 10px; font-size: var(--size-small); font-weight: 650; color: var(--ink-2); background: rgb(255 255 255 / 0.04); border-radius: var(--r-patch); box-shadow: inset 0 0 0 1px rgb(238 234 227 / 0.3); }
+.account.technique > .screen-head > .tag, .account.technique > .screen-head > .meta { margin-top: 0; }
+.account.tool .facts-pane, .account.tool .body-pane, .account.technique .body-pane { padding: 20px 24px 16px; }
+.account.tool .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.account.tool .rules > .rule:first-child { border-top: 0; padding-top: 0; }
+.account.tool .rule > dt { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
+.account.tool .rule > dd { min-width: 0; overflow-wrap: anywhere; }
+.account.tool .part h2, .account.technique .part h2 { margin-bottom: 8px; font-size: 19px; }
+.account.tool .part + .part, .account.technique .part + .part { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--hair); }
+.account.tool .plain-list, .account.technique .plain-list { padding-left: 22px; }
+.account.tool .plain-list > li + li, .account.technique .plain-list > li + li { margin-top: 6px; }
+.account.tool .link-list { list-style: none; padding: 0; }
+/* Stage labels are names, not links: one row, a middle dot after each but the last, so a wrapped line never opens on one.
+   The dot is drawn, not read. */
+.account.tool .label-row, .account.technique .label-row { list-style: none; display: flex; flex-wrap: wrap; row-gap: 6px; padding: 0; }
+.account.tool .label-row > li:not(:last-child)::after, .account.technique .label-row > li:not(:last-child)::after { content: "\00B7"; content: "\00B7" / ""; padding: 0 10px; color: var(--ink-2); }
+.account.tool .commands > li { padding: 10px 0; }
+.account.tool .commands code { display: block; padding: 10px 12px; font-size: var(--size-small); line-height: 1.5; white-space: pre-wrap; background: rgb(0 0 0 / 0.35); border-radius: var(--r-control); }
+/* A command line wraps between its words; a word breaks only when it is wider than the line. */
+.account.tool .commands code > span { display: inline-block; max-width: 100%; }
+.account.tool .commands code + p { margin-top: 6px; }
+.account.tool .sources { margin-top: 14px; border-top: 1px solid var(--hair); }
+.account.tool .sources > p { padding: 4px 0 12px 24px; overflow-wrap: anywhere; }
+.account.technique .steps { padding-left: 26px; }
+.account.technique .steps > li { padding: 4px 0; }
+.account.technique .steps > li::marker { font-weight: 700; color: var(--ink-2); }
+.account.technique .guarantees > li { padding: 10px 0; }
+.account.technique .guarantees .meta { margin-top: 2px; }
+/* While a guarantee's check is not armed, its notice says a person is the check: lit down its left in the held colour, the
+   words carrying the meaning. Each pending guarantee carries its own, so the box keeps to its sentence and reads as that
+   guarantee's mark rather than a bar across the page. */
+.account.technique .person-check { width: fit-content; max-width: 100%; margin-top: 10px; padding: 10px 14px; font-weight: 650; border-radius: var(--r-control); background: rgb(242 166 94 / 0.06); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1.5px rgb(242 166 94 / 0.55); }
+
+@media (min-width: 900px) {
+  .account.tools .tool-list, .account.tools .technique-list { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); column-gap: 40px; }
+  .account.tools .tool-list > li, .account.tools .technique-list > li { border-top: 1px solid var(--hair); }
+  .account.tools .tool-list > li:nth-child(-n + 2), .account.tools .technique-list > li:nth-child(-n + 2) { border-top: 0; }
+}
+@media (max-width: 760px) {
+  .account.tools, .account.tool, .account.technique { gap: 14px; }
+  .account.tools .list-pane, .account.tool .facts-pane, .account.tool .body-pane, .account.technique .body-pane { padding-left: 18px; padding-right: 18px; }
+}
+@media (max-width: 480px) {
+  .account.tool .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+}
+
+/* ---- An agent's proposal on its stage --------------------------------------------------------------------------------- */
+/* Drawn on the owner's stage page above What was made. It keeps the stage's anatomy, a head over what it made with its notes
+   after it, and each of its panes carries the edge the identity draws for Proposed, so no part of it reads as the version
+   in use. Rows, note cards and the composer are the stage page's (30-stage.css). */
+.stage-candidate { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
+.stage-candidate > * { min-width: 0; }
+/* The head: what it is, who made it, what it says it does, and the check it passed when it arrived. */
+.candidate-head { padding: 16px 22px 20px 24px; }
+.candidate-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; }
+.candidate-title h2 { font-size: var(--size-h2); }
+.candidate-by { margin-top: 6px; color: var(--ink-2); font-weight: 500; overflow-wrap: anywhere; }
+.candidate-lead { margin-top: 10px; max-width: 64ch; font-weight: 650; overflow-wrap: anywhere; }
+.candidate-part { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--hair); }
+.candidate-part > h3 { font-size: var(--size-body); color: var(--ink-2); }
+.candidate-part > * + * { margin-top: 8px; }
+.candidate-list { margin: 0; padding-left: 22px; overflow-wrap: anywhere; }
+.candidate-list > li + li { margin-top: 6px; }
+/* An answer reads as a note card does: the note it answers, then the agent's answer under the answered edge. */
+.candidate-answers { margin: 0; padding: 0; list-style: none; display: grid; gap: 12px; }
+.candidate-answers > li { padding: 14px 16px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.32); box-shadow: inset 0 0 0 1px var(--hair); overflow-wrap: anywhere; }
+.candidate-answers > li > * + * { margin-top: 6px; }
+.candidate-answers .note-reply:first-child { margin-top: 0; }
+/* What it made: each document, field by field. A field that holds a list or a record gives it the whole width, its name
+   above it. */
+.candidate-doc { padding: 22px 28px 26px; }
+.candidate-document + .candidate-document { margin-top: 22px; padding-top: 20px; border-top: 1px solid var(--hair); }
+.candidate-document-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin-bottom: 14px; }
+.candidate-document-head h3 { font-size: var(--size-h3); overflow-wrap: anywhere; }
+.stage-candidate .rule:has(> div > .rules, > div > .candidate-records, > div > .candidate-values) { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.candidate-records, .candidate-values { margin: 0; padding: 0; list-style: none; }
+.candidate-records > li, .candidate-values > li { padding: 10px 0 10px 16px; border-top: 1px solid var(--hair); box-shadow: inset 3px 0 0 var(--edge); overflow-wrap: anywhere; }
+.candidate-records > li:first-child, .candidate-values > li:first-child { border-top: 0; }
+.candidate-values > li > * + * { margin-top: 4px; }
+.stage-candidate .candidate-records .rule { padding: 8px 0; }
+.candidate-text { white-space: pre-line; }
+/* Its notes. */
+.candidate-notes { padding: 18px 24px 22px 26px; }
+.candidate-notes > * + * { margin-top: 14px; }
+.candidate-notes > h3 { font-size: var(--size-h3); }
+/* While a proposal waits, What was made names the version in use on a line of its own. */
+.made-head .made-in-use { flex-basis: 100%; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+
+@media (max-width: 700px) {
+  .stage-candidate { gap: 10px; }
+  .candidate-head { padding: 12px 16px 16px 18px; }
+  .candidate-doc { padding: 20px 18px 22px; }
+  .candidate-notes { padding: 16px 16px 18px 18px; }
+  .candidate-answers > li { padding: 12px 14px; }
+  .candidate-records > li, .candidate-values > li { padding-left: 12px; }
+}

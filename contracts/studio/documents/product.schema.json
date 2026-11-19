@@ -24,7 +24,8 @@
       "enum": [
         "client",
         "campaign",
-        "production"
+        "production",
+        "project"
       ]
     },
     "id": {

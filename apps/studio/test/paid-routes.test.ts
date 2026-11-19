@@ -22,7 +22,7 @@ import { advanceStudioMediaJob, type StudioMediaJobInput, type StudioMediaRuntim
 import { commissionStudioProduction } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { readStudioLedger } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
 import { settleStudioOpenOperations } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
-import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import type { StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { MemoryArtifacts } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Policy, f3Release } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";

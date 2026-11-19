@@ -283,6 +283,21 @@ function documentField(state: StudioBindingState, document: string, key: string,
  return { selector: text, entries: [{ id: document, digest: value === undefined ? null : studioDigest(value) }] };
 }
 
+/** The placement and normalized effective content, independent of which layer holds each entry. */
+function sharedLayers(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const layers = state.layers;
+ const placement = layers === undefined ? null : {
+  productionId: layers.placement.productionId, projectId: layers.placement.projectId,
+  chain: layers.placement.chain, seriesId: layers.placement.seriesId,
+ };
+ const documents = layers === undefined ? [] : [...layers.sources].map(([artifactId, entries]) => ({
+  artifactId,
+  digest: state.artifacts.get(artifactId)?.digest ?? null,
+  keys: entries.some((item) => item.keys === "whole") ? "whole" : [...new Set(entries.flatMap((item) => item.keys === "whole" ? [] : item.keys))].sort(),
+ })).sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+ return { selector: text, entries: [{ id: "shared-layers", digest: studioDigest({ placement, documents, available: layers?.sourceSnapshots !== undefined }) }] };
+}
+
 function acceptedTake(state: StudioBindingState, shotId: string): { id: string; digest: string } | Unavailable {
  const entry = state.qualified?.get("accepted")?.get(`shot/${shotId}`);
  if (entry === undefined) return unavailable(`@accepted for shot/${shotId}: no entry`);
@@ -321,6 +336,7 @@ function passagePrevious(state: StudioBindingState, parsed: StudioSelector, para
 }
 
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
+ "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
  "passage#takes": passageTakes,
  "passage#previous": passagePrevious,
@@ -363,6 +379,17 @@ function currentDigest(state: StudioBindingState, type: string, artifactId: stri
  const snapshot: StudioArtifactSnapshot | undefined = state.artifacts.get(artifactId);
  if (snapshot === undefined) return unavailable(`${artifactId} has no current revision`);
  return { digest: snapshot.digest };
+}
+
+/** The stored source of a resolution entry. A shot contract contributes its compiled digest (L5). */
+export function studioEntrySnapshot(state: StudioBindingState, entry: { readonly id: string; readonly digest: string | null }): StudioArtifactSnapshot | undefined {
+ if (entry.digest === null) return undefined;
+ const stored = state.artifacts.get(entry.id);
+ if (stored === undefined) return undefined;
+ if (stored.digest === entry.digest) return stored;
+ if (stored.type !== "shot-contract") return undefined;
+ const compiled = state.shotContracts.get(matchStudioArtifactId("shot-contract", entry.id)?.shotId ?? "");
+ return compiled !== undefined && !("unavailable" in compiled) && compiled.digest === entry.digest ? stored : undefined;
 }
 
 /** An artifact-sourced selector: the current revisions of the type's artifacts that its pattern matches. */
@@ -470,7 +497,7 @@ export function resolveStudioSelector(
  if (parsed.projection !== undefined && projection === undefined) {
   return unavailable(`${parsed.projectionKey} is not a declared projection`);
  }
- if (projection !== undefined && projection.source !== "artifact") {
+ if (projection !== undefined && projection.source !== "artifact" && projection.source !== "binding") {
   const home = projection.source === "policy" ? "the gate record (L3)" : "the release the process runs (L19)";
   return unavailable(`${parsed.projectionKey} is a ${projection.source} slot, which studioGateBinding reads from ${home}`);
  }
@@ -493,7 +520,7 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 /** A bind selector whose projection is a policy or release slot. studioGateBinding reads slots, never as inputs (L21). */
 function isSlot(selector: string): boolean {
  const source = projectionNode(parseStudioSelector(selector).projectionKey)?.source;
- return source !== undefined && source !== "artifact";
+ return source === "policy" || source === "release";
 }
 
 /**
@@ -502,7 +529,7 @@ function isSlot(selector: string): boolean {
  * instrument then medium; a judged medium the release holds no digest for contributes null. An instrument the release
  * does not name makes the slots unavailable, and the reason names it.
  */
-function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidenceNode[]): ReleaseSlots | { readonly unavailable: string[] } {
+function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidenceNode[], authority?: "instrument" | "agent" | "human", cost?: "free" | "judged"): ReleaseSlots | { readonly unavailable: string[] } {
  const judging = nodes.filter((node) => node.authority !== "human");
  const entries = new Map<string, InstrumentRelease>();
  const missing: string[] = [];
@@ -516,16 +543,23 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
  const implementation = [...entries]
   .sort(([a], [b]) => byText(a, b))
   .map(([instrument, entry]) => ({ instrument, implementationDigest: entry.implementationDigest }));
- const controls = new Map<string, { instrument: string; medium: ControlMedium; controlDigest: string | null }>();
+ const controls = new Map<string, { instrument: string; medium: ControlMedium; controlDigest: string | null; armingDigest?: string }>();
  for (const node of judging) {
   for (const medium of node.media) {
    const key = `${node.instrument}/${medium}`;
    if (controls.has(key)) continue;
-   controls.set(key, { instrument: node.instrument, medium, controlDigest: entries.get(node.instrument)?.controls[medium] ?? null });
+   const entry = entries.get(node.instrument);
+   const arming = entry?.armed?.[medium];
+   controls.set(key, {
+    instrument: node.instrument, medium, controlDigest: entry?.controls[medium] ?? null,
+    ...(arming === undefined ? {} : { armingDigest: studioDigest(arming) })
+   });
   }
  }
  const controlSlot = [...controls.values()].sort((a, b) => byText(a.instrument, b.instrument) || byText(a.medium, b.medium));
- return { implementationDigest: studioDigest(implementation), controlDigest: studioDigest(controlSlot) };
+ return authority === undefined || authority === "human"
+  ? { implementationDigest: studioDigest(implementation), controlDigest: studioDigest(controlSlot) }
+  : { implementationDigest: studioDigest({ authority, ...(cost === undefined ? {} : { cost }), entries: implementation }), controlDigest: studioDigest({ authority, ...(cost === undefined ? {} : { cost }), entries: controlSlot }) };
 }
 
 /**
@@ -534,7 +568,7 @@ function releaseSlots(release: StudioGateRelease, nodes: readonly StudioEvidence
  * gate). The implementation and control slots come from the release the process runs. Slots are not inputs: a membership
  * moves no binding, and a release moves only the slots it names.
  */
-export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate): StudioGateBindingResult {
+export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef, gate: EngineGate, authority?: "instrument" | "agent" | "human", group?: { readonly cost: "free" | "judged"; readonly instruments: readonly string[] }): StudioGateBindingResult {
  const nodes = studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.gate === gate);
  if (nodes.length === 0) return { ok: false, reasons: [`no evidence node for ${unit.kind} gate ${gate}`] };
  const station = UNIT_KIND_STATION[unit.kind];
@@ -562,7 +596,8 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
   else firstResolutions.push(judged);
  }
 
- const slots: ReleaseSlots | { readonly unavailable: string[] } = state.release === null ? { unavailable: [NO_RELEASE] } : releaseSlots(state.release, nodes);
+ const slotNodes = authority === undefined ? nodes : nodes.filter((node) => node.authority === authority && (group === undefined || group.instruments.includes(node.instrument)));
+ const slots: ReleaseSlots | { readonly unavailable: string[] } = state.release === null ? { unavailable: [NO_RELEASE] } : releaseSlots(state.release, slotNodes, authority, group?.cost);
  if ("unavailable" in slots) for (const reason of slots.unavailable) reasons.add(reason);
  if (reasons.size > 0 || "unavailable" in slots) return { ok: false, reasons: [...reasons] };
 

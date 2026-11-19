@@ -8,16 +8,25 @@ import {
   nonEmptyStringSchema,
   positiveIntegerSchema,
   principalSchema,
+  productionIdSchema,
   providerIdSchema,
   recordIdSchema,
   timestampSchema,
 } from "./common.ts";
+import { studioAssetVersionRefSchema, type StudioAssetVersionRef } from "./asset-ref.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/revision.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_REVISION_SCHEMA_SHA256 = "c21d84adeaec4e1cdc2888c3463d8b736062e333ca683ff04c14967b2c7da576";
+export const STUDIO_REVISION_SCHEMA_SHA256 = "63608033b79896fd6e85985da963adb82a3ba3e35be7540c84c5db756d7ba348";
 
 const operationIdSchema = z.string().regex(/^operation-[a-f0-9]{64}$/);
+
+const copySourceSchema = z.object({
+  productionId: productionIdSchema,
+  artifactId: artifactIdSchema,
+  revision: positiveIntegerSchema,
+  digest: digestSchema,
+}).strict();
 
 const generatorSchema = z
   .object({
@@ -28,6 +37,15 @@ const generatorSchema = z
     catalogRevision: digestSchema,
   })
   .strict();
+export const studioConsumedSharedAssetSchema = z.object({
+  ref: studioAssetVersionRefSchema,
+  digest: digestSchema,
+}).strict();
+
+export type StudioConsumedSharedAsset = {
+  readonly ref: StudioAssetVersionRef;
+  readonly digest: string;
+};
 
 const revisionFieldsSchema = z
   .object({
@@ -46,6 +64,8 @@ const revisionFieldsSchema = z
     generator: generatorSchema.optional(),
     inputDigest: digestSchema.optional(),
     inputs: z.array(artifactRefSchema).optional(),
+    consumedSharedAssets: z.array(studioConsumedSharedAssetSchema).optional(),
+    copiedFrom: copySourceSchema.optional(),
     summary: nonEmptyStringSchema,
   })
   .strict();
@@ -70,6 +90,33 @@ export const studioRevisionSchema = revisionFieldsSchema.superRefine((revision, 
     if (revision.parentRevision === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["parentRevision"], message: "must be set after revision 1" });
     if (revision.baseDigest === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["baseDigest"], message: "must be set after revision 1" });
   }
+
+  const copySource = revision.copiedFrom;
+  if (copySource !== undefined) {
+    if (revision.origin !== "transform" && revision.origin !== "change_request") {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["origin"], message: "a copy source requires a transform or accepted change request" });
+    } else {
+      requireField("inputs", "a copy source requires inputs");
+      if (!revision.inputs?.some((input) => input.artifactId === copySource.artifactId
+        && input.revision === copySource.revision && input.digest === copySource.digest)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["copiedFrom"], message: "a copy source must match an input" });
+      }
+    }
+  }
+  const consumed = new Map<string, string>();
+  revision.consumedSharedAssets?.forEach(({ ref, digest }, index) => {
+    const identity = JSON.stringify([ref.projectId, ref.type, ref.key, ref.version]);
+    const previous = consumed.get(identity);
+    if (previous !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["consumedSharedAssets", index, "ref"],
+        message: previous === digest ? "a shared asset revision is recorded once" : "a shared asset revision cannot have conflicting digests",
+      });
+    } else {
+      consumed.set(identity, digest);
+    }
+  });
 
   switch (revision.origin) {
     case "transform":
@@ -107,7 +154,11 @@ export const studioPointerSchema = z
   })
   .strict();
 
-export type StudioRevision = z.infer<typeof studioRevisionSchema>;
+export type StudioRevision = Omit<z.infer<typeof studioRevisionSchema>, "consumedSharedAssets"> & {
+  /** Proven positive citations, not a complete inventory. Uncited uses may exist; absence means unknown lineage. */
+  readonly consumedSharedAssets?: readonly StudioConsumedSharedAsset[] | undefined;
+};
+export type StudioRevisionCopySource = z.infer<typeof copySourceSchema>;
 export type StudioPointer = z.infer<typeof studioPointerSchema>;
 
 export function validateStudioRevision(value: unknown): StudioValidationResult<StudioRevision> {

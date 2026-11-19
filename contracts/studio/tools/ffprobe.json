@@ -1,0 +1,66 @@
+{
+  "schemaVersion": 1,
+  "id": "ffprobe",
+  "name": "ffprobe",
+  "does": "Reads how long, how big and how fast a file is.",
+  "kind": "installed",
+  "executables": ["ffprobe"],
+  "runsOn": [
+    "inspection",
+    "assembly",
+    "render"
+  ],
+  "runsOnWords": "On the studio's servers",
+  "version": "7:7.1.5-0+deb13u1",
+  "versionWords": "7:7.1.5-0+deb13u1",
+  "versionCheck": {
+    "argv": [
+      "ffprobe",
+      "-version"
+    ],
+    "expect": "7.1.5-0+deb13u1"
+  },
+  "versionSource": {
+    "url": "https://packages.debian.org/trixie/ffmpeg",
+    "read": "2026-11-16",
+    "quote": "7:7.1.5-0+deb13u1",
+    "record": "docs/plans/studio-application/research/tools/ffprobe.md",
+    "digest": "sha256:855e95935ef3554cb122b1f218d57e5125527c55ad74ed405c137799d9432e1a"
+  },
+  "artifacts": [],
+  "licence": {
+    "spdx": "GPL-2.0-or-later",
+    "words": "GPL-2.0-or-later; Debian notes extra library flavors may be GPL-3.0-or-later",
+    "source": {
+      "url": "https://metadata.ftp-master.debian.org/changelogs//main/f/ffmpeg/ffmpeg_7.1.5-0+deb13u1_copyright",
+      "read": "2026-11-16",
+      "quote": "For building the default Debian packages some of the GPL licensed files are used,\n so the resulting binaries are licensed under GPL v2+.",
+      "record": "docs/plans/studio-application/research/tools/ffprobe.md",
+      "digest": "sha256:28700587b4c278cd4e24adf4174a6fbe2510f27af962966d9ff15144b0b9ddbb"
+    }
+  },
+  "commercialUse": {
+    "value": "allowed",
+    "condition": null,
+    "met": null,
+    "source": "docs/plans/studio-application/research/tools/ffprobe.md"
+  },
+  "dependencies": [],
+  "usedFor": [
+    "Reads how long, how big and how fast a file is."
+  ],
+  "neverFor": [],
+  "howItRuns": null,
+  "stages": [
+    "animatic",
+    "sources",
+    "takes",
+    "voice",
+    "score",
+    "sound",
+    "picture",
+    "mix",
+    "qc"
+  ],
+  "sharedLibrary": false
+}

@@ -19,6 +19,7 @@ import {
 } from "../../src/hosted/studio/controller.ts";
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
+import { placeF1Fixture } from "./fixtures/fixture-placement.ts";
 
 /** Phase C1 slice S8: the controller's refusals, its fences and its view, on fixture F1 in MemoryStateDatabase. */
 
@@ -39,6 +40,7 @@ const PERSON: Principal = { kind: "person", accountId: "f1-owner" };
 /** Commissions F1 and writes its contract documents. Nothing is compiled yet. */
 async function seedF1(db: StateDatabase): Promise<void> {
   await commissionStudioProduction(db, { accountId: ACCOUNT, productionId: PRODUCTION, budgetLimitMicros: BUDGET, policy: f1Policy() }, { clock });
+  await placeF1Fixture(db, ADDRESS, PERSON, clock);
   for (const doc of f1Documents()) {
     await writeStudioArtifact(
       db,
@@ -144,17 +146,19 @@ describe("controller", () => {
     await expect(replanStudioProduction(db, ADDRESS, { clock })).rejects.toBeInstanceOf(StateConflict);
   });
 
-  test("enqueue refuses when re-plan is required or an action is outstanding, and its payload binding equals studioGateBinding(loadStudioBindingState(db, release))", async () => {
+  test("enqueue refuses when re-plan is required or an action is outstanding, and its payload binds the free instrument nodes", async () => {
     const db = new MemoryStateDatabase();
     await seedF1(db);
     await recompileStudioPlan(db, ADDRESS, { clock });
     await startStudioIntent(db, ADDRESS, { clock });
 
     const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, GATE);
-    const expected = studioGateBinding(await loadStudioBindingState(db, ADDRESS, RELEASE), INTENT_UNIT, "plan");
+    const instruments = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === "intent" && node.gate === "plan" && node.authority === "instrument").map((node) => node.instrument);
+    const expected = studioGateBinding(await loadStudioBindingState(db, ADDRESS, RELEASE), INTENT_UNIT, "plan", "instrument", { cost: "free", instruments });
     if (!expected.ok) throw new Error(`plan binding unavailable: ${expected.reasons.join("; ")}`);
     const payload = enqueued.action.payload as Record<string, Json>;
     expect(payload.format).toBe(STUDIO_GATE_ACTION_FORMAT);
+    expect(payload.cost).toBe("free");
     expect(payload.binding).toEqual(JSON.parse(JSON.stringify(expected.binding)) as Json);
 
     await expect(enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "board", authority: "instrument" }, GATE)).rejects.toBeInstanceOf(StateConflict);

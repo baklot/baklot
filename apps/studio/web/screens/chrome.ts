@@ -6,7 +6,7 @@ import { spendBlock } from "./studio.ts";
  * The page the person is on, for `aria-current`. The studio's own link is current on Productions only; Providers is
  * current on the providers list, a provider's page and a model's page.
  */
-export type ChromePlace = "studio" | "passkey" | "providers" | "limits" | null;
+export type ChromePlace = "studio" | "passkey" | "providers" | "limits" | "agents" | "tools" | null;
 
 export interface ChromeOptions {
   /** The email of the signed-in person, or null when signed out. */
@@ -67,6 +67,8 @@ export function renderChrome(topbar: Element, options: ChromeOptions): void {
         h("a", { href: "/account/passkey", "aria-current": current(options.place === "passkey") }, "Passkey"),
         options.standing === "member" ? null : [
           h("a", { href: "/account/providers", "aria-current": current(options.place === "providers") }, "Providers"),
+          h("a", { href: "/tools", "aria-current": current(options.place === "tools") }, "Tools"),
+          h("a", { href: "/account/agents", "aria-current": current(options.place === "agents") }, "Connected agents"),
           h("a", { href: "/account/limits", "aria-current": current(options.place === "limits") }, "Spending limits"),
         ],
       )

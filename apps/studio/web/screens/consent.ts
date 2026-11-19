@@ -1,12 +1,13 @@
 import { api, type ConsentView, type SessionView } from "../api.ts";
-import { h, timeElement } from "../dom.ts";
+import { h } from "../dom.ts";
 import { consentRefusal } from "../refusals.ts";
 import { door } from "./sign-in.ts";
 
 /**
  * Screen 9, Connect an agent, at the door. It names the agent's registered client and the host the answer returns to, says
- * what the agent may do and what it may not, and offers Allow and Deny. Both are CSRF-protected writes; the browser then
- * follows the location the server returns. It is passkey-free: a consent is not a change to the studio.
+ * what the agent may do and what it may not, when the request ends in the server's words, and offers Allow and Deny. Both
+ * are CSRF-protected writes; the browser then follows the location the server returns. It is passkey-free: a consent is not
+ * a change to the studio.
  */
 export function consentScreen(requestId: string, view: ConsentView, session: SessionView): HTMLElement {
   const status = h("p", { class: "status-line", role: "alert", id: "consent-status" });
@@ -38,10 +39,10 @@ export function consentScreen(requestId: string, view: ConsentView, session: Ses
         "dl",
         { class: "record consent-facts" },
         fact("Returns to", h("dd", { class: "code" }, view.redirectOrigin)),
-        fact("It may", h("dd", null, "read the bound plan of your productions and record an assessment")),
-        fact("It may not", h("dd", null, "accept changes, decide, change keys or limits")),
+        fact("It may", h("dd", null, "make and read the work your stages give it")),
+        fact("It may not", h("dd", null, "accept, send back, decide, change keys or limits")),
       ),
-      expiry(view.expiresAt),
+      h("p", { class: "meta" }, view.expiry),
       h("div", { class: "consent-actions" }, allow, deny),
       status,
     ),
@@ -63,10 +64,4 @@ export function consentUnavailable(error: unknown): HTMLElement {
 
 function fact(term: string, definition: HTMLElement): HTMLElement {
   return h("div", null, h("dt", null, term), definition);
-}
-
-function expiry(expiresAt: number): HTMLElement {
-  const when = new Date(expiresAt);
-  if (Number.isNaN(when.getTime())) return h("p", { class: "meta" }, "This request is open for a limited time.");
-  return h("p", { class: "meta" }, "This request ends ", timeElement(when.toISOString()), ".");
 }

@@ -34,7 +34,8 @@ import { readStudioLedger } from "../../../../packages/pipeline/src/hosted/studi
 import { studioRequestShape } from "../../../../packages/pipeline/src/hosted/studio/request-shape.ts";
 import { commissionStudioProduction } from "../../../../packages/pipeline/src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../../../packages/pipeline/src/hosted/studio/starter.ts";
-import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, STUDIO_TITLE_FORMAT, studioIndexPath, studioTitlePath } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../../packages/pipeline/src/hosted/studio/production-index.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../../packages/pipeline/src/hosted/studio/title.ts";
 import type { StudioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
 import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { readStudioOpenWork, sweepStudioWork } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
@@ -514,10 +515,10 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const shared: StudioMediaJobInput = { ...stillEditInput(libraryImage, "library-control"), stationId: null, scope: { kind: "client", id: "provider-proof" } };
   const sendsBeforeShared = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
   const jobsBeforeShared = stack.providers.fal.jobs.length;
-  const sharedResult = await drive(stack, library, shared);
-  requireThat(sharedResult.result.outcome?.outcome === "held" && sharedResult.result.outcome.reason === "spend_refused" && sharedResult.result.outcome.detail.includes("budget_exceeded") && sharedResult.result.operationId === null && stack.providers.fal.requests.filter((item) => item.method === "POST").length === sendsBeforeShared && stack.providers.fal.jobs.length === jobsBeforeShared && (await readOperationLedger(db, stack.accountId, library.productionId)).length === 0, `fee-less shared work did not stop before send and reservation: ${JSON.stringify(sharedResult.result)}`);
-  requireThat(await db.get(`${hostedProductionPath(stack.accountId, library.productionId)}/studioWork/afterWork`) === null && !(await readStudioOpenWork(db)).some((entry) => entry.accountId === stack.accountId && entry.productionId === library.productionId), "held library work did not complete its bookkeeping");
-  lines.push("shared work: held with zero sends and no reservation; the fee-approval flow remains a dependency");
+  const refusal = await enqueueStudioMediaJob(db, library, shared).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error));
+  requireThat(refusal === "library media job is not permitted without a verified asset generation request" && stack.providers.fal.requests.filter((item) => item.method === "POST").length === sendsBeforeShared && stack.providers.fal.jobs.length === jobsBeforeShared && (await readOperationLedger(db, stack.accountId, library.productionId)).length === 0, `shared work was not refused before send and reservation: ${String(refusal)}`);
+  requireThat((await outstandingDetails(db, library)).length === 0 && !(await readStudioOpenWork(db)).some((entry) => entry.accountId === stack.accountId && entry.productionId === library.productionId), "refused library work left an action or open work behind");
+  lines.push("shared work: a direct library job is refused before any send, reservation or open work; only a verified asset generation request may start one (the fee flow is proven by asset-fee-flow, not by this lane)");
 
   const mesh: StudioMediaJobInput = { operationClass: "model-3d", unit: { kind: "test", id: "mesh" }, stationId: "sources", scope: null, draft: { kind: "mesh", images: [image], textured: true }, technique: null, pin: { provider: "fal", model: "fal-ai/trellis" }, attempt: 1, result: { artifactId: "source/provider-proof-mesh/1", type: "source", summary: "Local mesh request", inputs: [] } };
   const beforeMesh = stack.providers.fal.jobs.length + stack.providers.atlasCloud.jobs.length;
@@ -572,7 +573,9 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   lines.push(`Keys & spend: ${before.headline.spentMicros} spent and ${before.headline.reservedMicros} held micro-USD; stage and category totals agree`);
 
   await visit(page, `${root}/operations`, "operations");
-  const activity = await view<StudioActivityView>(page, `${api}/activity`);
+  // The page asks for Activity in its own time zone (web api.ts timeZone). The server defaults to UTC, so an unzoned read names a different day whenever the local day differs from the UTC day.
+  const pageZone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const activity = await view<StudioActivityView>(page, `${api}/activity?${new URLSearchParams({ tz: pageZone })}`);
   ledger = await readStudioLedger(db, address);
   const activityRows = await page.locator("table.activity tbody tr").evaluateAll((items) => items.map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent)));
   requireThat(activity.runs.length === ledger.rows.length && activity.runs.length >= 3 && activity.note === null && JSON.stringify(activityRows) === JSON.stringify(activity.runs.map((item) => [item.what, item.who, item.when, item.cost])), "finished ledger operations are missing from Activity");

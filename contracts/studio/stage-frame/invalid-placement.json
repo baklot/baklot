@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "phases": [],
+  "forms": { "audio": {}, "commercial": {} },
+  "notApplicable": [
+    { "stage": "series-memory", "when": { "form": "film", "placement": "series" }, "text": "Standalone films have no series continuity.", "go": null }
+  ],
+  "formWords": { "film": "Film", "commercial": "Commercial", "episodic": "Episode", "podcast": "Podcast" },
+  "storyWords": { "scripted fiction": "fiction", "factual essay": "factual essay", "documentary/interview": "documentary interview" }
+}

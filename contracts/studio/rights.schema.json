@@ -53,7 +53,8 @@
         "cue",
         "client",
         "series",
-        "campaign"
+        "campaign",
+        "project"
       ]
     },
     "scopeId": {
@@ -61,7 +62,7 @@
       "x-finding": {
         "ref": "docs/plans/studio-application/02-contracts.md section 3.4",
         "status": "closed_by_schema",
-        "note": "A non-production scope names its client, series, campaign, shot or cue. The rule that requires it is in allOf."
+        "note": "A non-production scope names its project, client, series, campaign, shot or cue. The rule that requires it is in allOf."
       }
     },
     "evidenceDigest": {

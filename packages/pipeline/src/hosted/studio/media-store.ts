@@ -5,25 +5,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import { GcsPreconditionError, type GcsObjectMetadata, type GcsStorageDriver } from "../../../../core/src/gcs-driver.ts";
-import { GcsArtifactStore, type ArtifactCapacity } from "../../../../core/src/gcs-store.ts";
+import { GcsArtifactStore } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
-import { createOwnedArtifactStore, type ArtifactWriteGuard, type OwnedArtifact } from "../artifact-registry-v2.ts";
+import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
+import type { StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
 
 export const STUDIO_MEDIA_PREFIX = "store-v2";
 export const STUDIO_MEDIA_TYPES = ["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav", "image/png", "image/jpeg", "image/webp", "application/json"] as const;
 export const STUDIO_MEDIA_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
-export interface StudioMediaOwner {
-  readonly accountId: string;
-  readonly productionId: string;
-  readonly unitId: string;
-  readonly operation: string;
-  readonly staging?: { readonly recordId: string; readonly generation: number };
-}
 
 export interface StudioReviewStagingName {
   readonly accountId: string;
@@ -67,49 +61,6 @@ export function studioReviewStagingObjectName(owner: StudioMediaOwner, digest: s
     throw new StateConflict("invalid review staging identity");
   }
   return name;
-}
-export interface StudioStoredMedia {
-  readonly digest: string;
-  readonly bytes: number;
-  readonly mediaType: string;
-  /** Null for untimed media or a timed record made before duration measurement.
-   * The review media engine measures a legacy timed record when it makes the review copy. */
-  readonly durationSeconds: number | null;
-}
-/** An optional transactional fence for each record or grant written by a media put. */
-export type StudioMediaWriteGuard = ArtifactWriteGuard;
-export interface StudioStagedReviewFile {
-  readonly digest: string;
-  readonly bytes: number;
-  readonly mediaType: string;
-}
-export interface StudioStagedReviewSource {
-  readonly generation: number;
-  readonly bytes: number;
-  readonly mediaType: string;
-}
-export interface StudioReviewPromotionProof {
-  readonly storeGeneration: number;
-  readonly bytes: number;
-  readonly mediaType: string;
-  readonly verifiedAtMs: number;
-}
-export interface StudioReviewStagingStore {
-  list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
-  remove(name: string, generation: number): Promise<"deleted" | "gone">;
-  stored(file: StudioStagedReviewFile): Promise<boolean>;
-  storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
-  source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
-  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean): Promise<StudioReviewPromotionProof | null>;
-}
-export interface StudioMediaStore {
-  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
-  stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
-  readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
-  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
-  readonly staging?: StudioReviewStagingStore;
-  reserveCapacity?(bytes: number, untilMs: number): Promise<ArtifactCapacity>;
-  dispose?(): Promise<void>;
 }
 
 /** The isolated decoder measures the exact bytes before they are stored. */

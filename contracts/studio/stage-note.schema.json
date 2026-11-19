@@ -19,10 +19,34 @@
       }
     },
     "anchor": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/anchor" }, { "type": "null" }] },
+    "target": {
+      "type": "object", "additionalProperties": false, "required": ["kind", "candidateId", "digest"],
+      "description": "For a candidate, madeOn.bindingDigest equals target.digest; the runtime mirror enforces this cross-field equality.",
+      "properties": {
+        "kind": { "const": "candidate" },
+        "candidateId": { "type": "string", "pattern": "^cand_[a-f0-9]{32}$" },
+        "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    },
     "author": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/person" },
     "body": { "$ref": "https://backlot.local/contracts/studio/stage-note.schema.json#/$defs/body" },
     "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
   },
+  "allOf": [{
+    "if": { "properties": { "target": {} }, "required": ["target"] },
+    "then": {
+      "type": "object", "additionalProperties": true,
+      "description": "The root schema governs all other note fields.",
+      "properties": {
+        "anchor": { "type": "null" },
+        "madeOn": {
+          "type": "object", "additionalProperties": true,
+          "description": "The madeOn schema governs the remaining fields.",
+          "properties": { "version": { "type": "null" } }
+        }
+      }
+    }
+  }],
   "$defs": {
     "person": {
       "type": "object", "additionalProperties": false, "required": ["kind", "accountId"],

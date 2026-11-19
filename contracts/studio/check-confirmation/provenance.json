@@ -1,0 +1,275 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-measurement.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "All records, media digests, decisions and times in this fixture are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-read.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "All records, media digests, decisions and times in this fixture are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-old-no-counts.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "All records, media digests, decisions and times in this fixture are synthetic."
+      ],
+      "dropped": []
+    },
+    "invalid-version.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-version.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/schemaVersion",
+        "keyword": "const"
+      }
+    },
+    "invalid-instrument.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-instrument.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/instrument",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-medium.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-medium.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/medium",
+        "keyword": "enum"
+      }
+    },
+    "invalid-call-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-call-id.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/callId",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-record-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-record-digest.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/recordDigest",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-manifest-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-manifest-digest.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/manifestDigest",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-run-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-run-id.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/runId",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-run-digest.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-run-digest.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/runDigest",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-confirmed-at.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-confirmed-at.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/confirmedAt",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-confirmed-by.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-confirmed-by.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/confirmedBy",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-check-id.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-check-id.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/checks/0",
+        "keyword": "pattern"
+      }
+    },
+    "invalid-check-duplicate.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-check-duplicate.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/checks",
+        "keyword": "uniqueItems"
+      }
+    },
+    "invalid-judge.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-judge.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/judge",
+        "keyword": "anyOf"
+      }
+    },
+    "invalid-count.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-count.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/goodCount",
+        "keyword": "minimum"
+      }
+    },
+    "invalid-missing-judge.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-missing-judge.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "required"
+      }
+    },
+    "invalid-extra.json": {
+      "class": "synthetic",
+      "sources": [
+        "L-G specification sections 5, 6 and 9; L-G shapes sections 2.3 and 4"
+      ],
+      "assumptions": [
+        "Synthetic invalid-extra.json exercises the named rule; it is not an actual control or confirmation."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "additionalProperties"
+      }
+    }
+  }
+}

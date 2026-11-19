@@ -8,7 +8,7 @@
   "required": ["schemaVersion", "entries"],
   "properties": {
     "schemaVersion": { "const": 1 },
-    "scope": { "enum": ["production", "series", "campaign"], "description": "An absent scope is the production scope of a record written before scopes were introduced." },
+    "scope": { "enum": ["production", "series", "campaign", "project"], "description": "An absent scope is the production scope of a record written before scopes were introduced." },
     "seriesId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
     "entries": {
       "type": "array",

@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-charter.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-charter.schema.json"
+      ],
+      "assumptions": [
+        "Record and identifiers are synthetic."
+      ],
+      "dropped": []
+    },
+    "invalid-role.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-charter.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "role"
+      }
+    },
+    "invalid-extra.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/agent-charter.schema.json"
+      ],
+      "assumptions": [
+        "One contract rule is violated."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "additionalProperties"
+      }
+    }
+  }
+}

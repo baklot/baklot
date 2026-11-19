@@ -2,21 +2,20 @@
  * The studio service facade: production, account and stage operations used by the server.
  * Create and proposal acceptance advance the production's intent after their writes.
  */
-import { createHash } from "node:crypto";
-import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
+import type { StudioAgentCandidate } from "../../../../core/src/studio/agent-work.ts";
 import { creativeStationSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
-import { hostedProductionPath, type Json, type Production, type StateDatabase } from "../production-state.ts";
-import { studioDigest, type StudioAssertionVerifier, type StudioChangeInterpreter, type StudioPerson } from "./contract.ts";
-import type { StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
+import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
+import { readStageAgentState } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { changeScopeOf } from "./change-scope.ts";
+import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
 import { afterStudioAct } from "./after-act.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { recompileStudioPlan } from "./controller.ts";
-import { isStudioState } from "./kind.ts";
-import { seedStudioStarter } from "./starter.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
@@ -29,95 +28,33 @@ import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, ope
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import type { PreparedStudioDecision } from "./review.ts";
-import type { StudioMediaRuntime } from "./review-media.ts";
+import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import {
- parseStudioIndex,
- parseStudioTitle,
  studioAgentsViewOf,
  studioProductionOf,
  StudioViewRefused,
- STUDIO_PRODUCTION_INDEX_FORMAT,
- STUDIO_TITLE_FORMAT,
- studioIndexPath,
  studioProposalViewOf,
- studioTitlePath,
  type StudioAgentGrant,
  type StudioAgentsView,
+ type StudioAgentsViewInput,
  type StudioProposalView,
 } from "./views.ts";
 
-export { studioNewView } from "./views.ts";
-export type { StudioAgentGrant, StudioAgentsView, StudioNewView, StudioProposalView } from "./views.ts";
+export { studioNewProductionChoices, studioProductionIdOf } from "./commission.ts";
+export type { StudioAgentGrant, StudioAgentsView, StudioProposalView } from "./views.ts";
 export type { StageId, StudioHomeView, StudioProductionFrameView, StudioStageView, StudioStageViewOptions } from "./stage-view.ts";
 export type { PreparedStudioDecision } from "./review.ts";
 
-/**
- * The runtime the server builds once per process (spec section 5). `interpreter` is the hosted change interpreter, or null
- * when Change is unavailable. `isProven`, the lease fields and `release` are the loop's (loop.ts): create and accept advance
- * the intent with them.
- */
-export interface StudioRuntime {
- readonly db: StateDatabase;
- readonly clock?: () => number;
- readonly leaseMs: number;
- readonly maxClockSkewMs: number;
- readonly isProven: IsProvenPredicate;
- /** Null means Change is unavailable for this account. */
- readonly interpreter: StudioChangeInterpreter | null;
- /** The gate release the bindings read. Absent: the generated release (release-data.ts). */
- readonly release?: StudioGateRelease;
- readonly agentExecutor?: StudioHostedExecutor;
- readonly workDispatcher?: StudioWorkDispatcher;
- readonly tools?: StudioToolPort;
- readonly media?: StudioMediaRuntime;
-}
+/** The runtime the server builds once per process (spec section 5). Its contract is in contract.ts. */
+export type { StudioRuntime };
 
 
-export interface CreateStudioProductionInput {
- /** The account the production belongs to. Opaque; minted by the identity layer, never read from the request body. */
- readonly accountId: string;
- /** The person who creates it. Must hold the account. */
- readonly person: StudioPerson;
- /** The title the create form carries. Trimmed; 1 to 200 bytes. */
- readonly title: string;
- /** A random value the create form carries, so a double submit replays to the same production. 1 to 200 bytes. */
- readonly createToken: string;
-}
+export type CreateStudioProductionInput = CreateStudioCommissionInput & { readonly from: "brief" };
 
-const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
-
-/**
- * The production id of a create: `studio-` plus the first 26 base32 characters of sha256(accountId, newline, createToken)
- * (decision L43). The same account and token always name the same production.
- */
-export function studioProductionIdOf(accountId: string, createToken: string): string {
- const digest = createHash("sha256").update(`${accountId}\n${createToken}`, "utf8").digest();
- return `studio-${base32(digest).slice(0, 26)}`;
-}
-
-/**
- * Creates the studio production from the starter (L42 to L46), or replays a create with the same account and token. Writes
- * the starter, then the title and the account's index entry; a replay writes nothing it has already written. Refuses an
- * outbox-v2 production with the same id, a title that differs from the stored one, and a person outside the account.
- */
+/** Creates a production from the person's commission. */
 export async function createStudioProduction(rt: StudioRuntime, input: CreateStudioProductionInput): Promise<{ readonly productionId: string }> {
- const title = input.title.trim();
- if (!boundedText(title)) throw new StudioViewRefused("invalid_input", "a title is 1 to 200 bytes");
- if (!boundedText(input.createToken)) throw new StudioViewRefused("invalid_input", "a create token is 1 to 200 bytes");
- if (input.person.accountId !== input.accountId) throw new StudioViewRefused("forbidden", "only the account's own person creates its productions");
- const productionId = studioProductionIdOf(input.accountId, input.createToken);
- const address: StudioAddress = { accountId: input.accountId, productionId };
- const existing = await rt.db.get<Production>(hostedProductionPath(input.accountId, productionId));
- if (existing !== null && !isStudioState(existing.state)) throw new StudioViewRefused("not_studio", "the production id belongs to another kind of production");
- const clock = rt.clock ?? Date.now;
- await seedStudioStarter(rt.db, address, input.person, { clock });
- const compiled = await recompileStudioPlan(rt.db, address, { clock });
- if (compiled.failures.length > 0) throw new StudioViewRefused("conflict", "the starter does not compile");
- await ensureTitle(rt.db, address, title);
- await ensureIndexEntry(rt.db, input.accountId, productionId, new Date(clock()).toISOString());
- await afterStudioAct(rt, address, { kind: "commission" });
- return { productionId };
+ if (input.from !== "brief") throw new StudioViewRefused("invalid_input", "a commission is required");
+ return createStudioCommission(rt, input);
 }
 
 export function studioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson, options: StudioStageViewOptions): Promise<StudioHomeView> {
@@ -134,15 +71,45 @@ export async function studioStageView(rt: StudioRuntime, address: StudioAddress,
  return readStudioStageView(rt, address, person, stageId, options);
 }
 
-export interface StudioStageCallInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string }
-export async function studioStageCall(rt: StudioRuntime, address: StudioAddress, input: StudioStageCallInput, options: StudioStageViewOptions): Promise<{ readonly callId: string }> {
+export interface StudioStageCallInput {
+ readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string;
+ readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
+}
+export async function studioStageCall(rt: StudioRuntime, address: StudioAddress, input: StudioStageCallInput, options: StudioStageViewOptions): Promise<{ readonly callId: string | null }> {
  const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
- return recordStageCall(rt, address, { person: input.person, call: input.call, clientViewDigest: input.viewDigest, view });
+ const agent = await readStageAgentState(rt.db, address, input.stageId);
+ if (input.candidate === undefined && agent.candidate?.state === "current") throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
+ if (input.candidate !== undefined) {
+  if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
+  if (agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("view_changed", "the candidate changed");
+  const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+  const candidate = { person: input.person, ...input.candidate, ...(ports === undefined ? {} : { ports }) };
+  if (input.call === "send_back") {
+   const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
+   await afterStudioAct(rt, address, { kind: "stage_call", stageId: input.stageId, callId: sent.callId });
+   return sent;
+  }
+  const accepted = await acceptStudioAgentCandidate(rt, address, candidate);
+  const first = accepted.revisions[0];
+  if (first === undefined) throw new StateConflict("candidate acceptance returned no revisions");
+  await afterStudioAct(rt, address, { kind: "version", stageId: input.stageId, artifactId: first.artifactId, revision: first.revision });
+  return { callId: null };
+ }
+ const recorded = await recordStageCall(rt, address, {
+  person: input.person, call: input.call, clientViewDigest: input.viewDigest, view,
+  guard: async (tx) => {
+   const current = await readStageAgentState(tx, address, input.stageId);
+   if (current.candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for a call");
+  },
+ });
+ await afterStudioAct(rt, address, { kind: "stage_call", stageId: input.stageId, callId: recorded.callId });
+ return recorded;
 }
 
 export interface StudioPinStageNoteInput {
  readonly person: StudioPerson; readonly stageId: StageId; readonly viewDigest: string; readonly body: string; readonly anchor?: StageNoteAnchor;
+ readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
  readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>;
 }
 export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddress, input: StudioPinStageNoteInput, options: StudioStageViewOptions): Promise<{ readonly noteId: string }> {
@@ -156,6 +123,26 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  const ownerOptions = ownerGrants === null ? options : { ...options, reads: { ...options.reads, agentGrants: ownerGrants } };
  const owner = { kind: "person" as const, accountId: address.accountId };
  const before = await readStudioStageCallView(rt, address, owner, input.stageId, ownerOptions);
+ if (input.candidate !== undefined) {
+  if (member !== undefined) throw new StudioStageCallRefused("not_eligible", "the candidate is not available to this member");
+  if (input.anchor !== undefined) throw new StudioStageCallRefused("invalid_body", "a candidate note cannot use an ordinary-version anchor");
+  if (input.viewDigest !== input.candidate.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate changed while it was being read");
+  const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+  const candidate = await prepareStudioCandidateNoteTarget(rt, address, {
+   person: owner, stageId: input.stageId, ...input.candidate, ...(ports === undefined ? {} : { ports }),
+  });
+  return pinStageNote(rt, address, {
+   person: input.person, clientViewDigest: before.viewDigest, view: before, body: input.body, candidateTarget: candidate.target,
+   ...(access === undefined ? {} : { access }),
+   authorize: async (tx) => {
+    if (access !== undefined) {
+     await assertStudioNoteStageAccess(tx, access, input.stageId);
+     await assertStudioReviewFence(tx, access, before);
+    }
+    await candidate.guard(tx);
+   }
+  });
+ }
  const shown = member === undefined
   ? await readStudioStageView(rt, address, input.person, input.stageId, ownerOptions)
   : await readScopedStudioStageView(rt, member, input.stageId, ownerOptions, async () => ownerGrants!);
@@ -239,49 +226,7 @@ export async function studioWithdrawStageNote(rt: StudioRuntime, address: Studio
 }
 
 
-function boundedText(value: string): boolean {
- return value.length > 0 && Buffer.byteLength(value, "utf8") <= 200;
-}
 
-/** Writes the production's title once. A replay with the same title writes nothing; a different one refuses. */
-async function ensureTitle(db: StateDatabase, address: StudioAddress, title: string): Promise<void> {
- const path = studioTitlePath(address.accountId, address.productionId);
- await db.transaction(async (tx) => {
-  const stored = await tx.get<Json>(path);
-  if (stored === null) {
-   tx.create(path, { format: STUDIO_TITLE_FORMAT, title });
-   return;
-  }
-  if (parseStudioTitle(stored) !== title) throw new StudioViewRefused("conflict", "the production already has a different title");
- });
-}
-
-/** Appends the production to the account's index once, in creation order. */
-async function ensureIndexEntry(db: StateDatabase, accountId: string, productionId: string, createdAt: string): Promise<void> {
- const path = studioIndexPath(accountId);
- await db.transaction(async (tx) => {
-  const stored = await tx.get<Json>(path);
-  const entries = stored === null ? [] : [...parseStudioIndex(stored)];
-  if (entries.some((entry) => entry.productionId === productionId)) return;
-  tx.set(path, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt }] });
- });
-}
-
-function base32(bytes: Uint8Array): string {
- let buffered = 0;
- let bits = 0;
- let out = "";
- for (const byte of bytes) {
-  buffered = ((buffered << 8) | byte) & 0xffffff;
-  bits += 8;
-  while (bits >= 5) {
-   out += BASE32_ALPHABET[(buffered >>> (bits - 5)) & 31];
-   bits -= 5;
-  }
- }
- if (bits > 0) out += BASE32_ALPHABET[(buffered << (5 - bits)) & 31];
- return out;
-}
 
 /** Requests a change to the script at a revision the person saw (L78 to L82). A held interpretation returns its hold and writes nothing. */
 export async function studioRequestChange(rt: StudioRuntime, address: StudioAddress, input: RequestStudioChangeInput): Promise<RequestStudioChangeResult> {
@@ -314,7 +259,7 @@ export async function studioAcceptProposal(rt: StudioRuntime, address: StudioAdd
  const accepted = await acceptStudioProposal(rt, address, input);
  await afterStudioAct(rt, address, target !== undefined && stageId !== null
   ? { kind: "version", stageId, artifactId: target.artifactId, revision: accepted.revision }
-  : { kind: "work_finished" });
+  : { kind: "proposal_accepted", proposalId: input.proposalId });
  return accepted;
 }
 
@@ -323,10 +268,10 @@ export async function studioRejectProposal(rt: StudioRuntime, address: StudioAdd
  return rejectStudioProposal(rt, address, input);
 }
 
-/** The Connected agents screen (screen 10) of a signed-in person's account. Reads nothing: the server passes the account's grants. */
-export function studioAgentsView(person: StudioPerson, grants: readonly StudioAgentGrant[]): StudioAgentsView {
+/** The Connected agents screen, built from records the server has read. */
+export function studioAgentsView(person: StudioPerson, grants: readonly StudioAgentGrant[], input: StudioAgentsViewInput): StudioAgentsView {
  accountOf(person);
- return studioAgentsViewOf(grants);
+ return studioAgentsViewOf(grants, input);
 }
 
 function accountOf(person: StudioPerson): string {
@@ -334,8 +279,8 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
-export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]> }
-export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision> {
+export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]> }
+export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision & { readonly candidate?: { readonly candidateId: string; readonly viewDigest: string } }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const definition = loadStudioStageRegistry().byId[input.stageId];
@@ -348,7 +293,22 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const view = await readStudioStageCallView(rt, address, member === undefined ? input.person : { kind: "person", accountId: address.accountId }, input.stageId, options);
  if (!view.decisionStage) throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
  if (member === undefined && view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
- const notes = await decisionNotes(rt.db, address, input.stageId, view);
+ const agent = await readStageAgentState(rt.db, address, input.stageId);
+ if (member === undefined && agent.candidate?.state === "current" && input.candidate === undefined) throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
+ let candidateBinding: StudioCandidateDecisionBinding | undefined;
+ let candidateDecisionDigest: string | undefined;
+ let decisionCandidate: StudioAgentCandidate | undefined;
+ if (input.candidate !== undefined) {
+  if (member !== undefined || agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("not_eligible", "the candidate is not available for this decision");
+  const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+  const shown = await readStudioAgentCandidateView(rt, address, { person: input.person, candidateId: input.candidate.candidateId, ...(ports === undefined ? {} : { ports }) });
+  if (shown.viewDigest !== input.candidate.viewDigest || shown.candidate.stageId !== input.stageId) throw new StudioStageCallRefused("view_changed", "the candidate changed while it was being read");
+  decisionCandidate = shown.candidate;
+  if (input.call === "accept" && shown.candidate.kind !== "made") throw new StudioStageCallRefused("not_ready", "a generation request cannot be accepted as a document");
+  candidateDecisionDigest = shown.decisionDigest;
+  candidateBinding = { stageId: input.stageId, ...input.candidate };
+ }
+ const notes = await decisionNotes(rt.db, address, input.stageId, view, decisionCandidate);
  let reason: string | null = null;
  if (input.call === "accept") assertStageNotesCanAccept(notes);
  else {
@@ -363,31 +323,80 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
   }, rt.clock === undefined ? {} : { clock: rt.clock });
  }
- return handler.prepare(rt, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason });
+ let prepared = await handler.prepare(rt, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
+ if (candidateBinding !== undefined) {
+  const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+  const refresh = () => readStudioAgentCandidateView(rt, address, { person: input.person, candidateId: candidateBinding!.candidateId, ...(ports === undefined ? {} : { ports }) });
+  const refreshed = await refresh();
+  if (refreshed.decisionDigest !== candidateDecisionDigest || refreshed.candidate.stageId !== candidateBinding.stageId) throw new StudioStageCallRefused("view_changed", "the candidate changed while the decision was prepared");
+  if (refreshed.viewDigest !== candidateBinding.viewDigest) {
+   if ((await handler.view(rt, address, input.person, options.reads)).viewDigest !== shownDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
+   candidateBinding = { ...candidateBinding, viewDigest: refreshed.viewDigest };
+   prepared = await handler.prepare(rt, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, candidateBinding });
+   const final = await refresh();
+   if (final.decisionDigest !== candidateDecisionDigest || final.viewDigest !== candidateBinding.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate changed while the decision was prepared");
+  }
+  return { ...prepared, candidate: { candidateId: candidateBinding.candidateId, viewDigest: candidateBinding.viewDigest } };
+ }
+ if (member === undefined && (await readStageAgentState(rt.db, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate appeared while the decision was prepared");
+ return prepared;
 }
 
-export interface StudioRecordStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly challengeId: string; readonly response: Json; readonly access?: StudioAccess }
+export interface StudioRecordStageDecisionInput {
+ readonly person: StudioPerson; readonly stageId: StageId; readonly challengeId: string; readonly response: Json; readonly access?: StudioAccess;
+ readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
+}
 export async function studioRecordStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioRecordStageDecisionInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const handler = decisionHandler(input.stageId);
  const prepared = await handler.prepared(rt, address, input.challengeId);
- if (prepared?.call === "accept") {
-  const notes = await decisionNotes(rt.db, address, input.stageId);
-  // A note pinned between this check and the handler's transaction is not caught.
-  assertStageNotesCanAccept(notes);
+ const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+ const binding = challenge?.candidateBinding;
+ if (input.candidate === undefined ? binding !== undefined : binding?.stageId !== input.stageId ||
+   binding?.candidateId !== input.candidate.candidateId || binding?.viewDigest !== input.candidate.viewDigest) {
+  throw new StudioStageCallRefused("view_changed", "the decision was prepared for a different candidate");
  }
- if (member === undefined) return handler.record(rt, address, { person: input.person, challengeId: input.challengeId, response: input.response }, options);
- const db: StateDatabase = {
-  get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
-  transaction: (body) => rt.db.transaction(async (tx) => { await assertStudioAccessCurrent(tx, member); return body(tx); })
+ let candidateWrites: StudioDecisionWritePreparation | undefined;
+ let decisionCandidate: StudioAgentCandidate | undefined;
+ if (input.candidate !== undefined) {
+  if (member !== undefined || prepared === null) throw new StudioStageCallRefused("not_eligible", "the candidate is not available for this decision");
+  const candidate = await readStudioAgentCandidate(rt.db, address, input.candidate.candidateId);
+  if (!candidate || candidate.stageId !== input.stageId) throw new StudioStageCallRefused("not_found", "candidate not found on this stage");
+  decisionCandidate = candidate;
+  const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
+  const candidateInput = { person: input.person, ...input.candidate, ...(ports === undefined ? {} : { ports }) };
+  candidateWrites = prepared.call === "accept" ? await prepareStudioAgentCandidateAccept(rt, address, candidateInput)
+   : await prepareStudioAgentCandidateSendBack(rt, address, candidateInput);
+ }
+ if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(rt.db, address, input.stageId, undefined, decisionCandidate));
+ const prepareWrites: StudioDecisionWritePreparation = async (reader, decisions) => {
+  const currentChallenge = await readStudioReviewChallenge(reader, address, input.challengeId);
+  if (studioDigest(currentChallenge?.candidateBinding ?? null) !== studioDigest(binding ?? null)) throw new StudioStageCallRefused("view_changed", "the candidate decision binding changed");
+  if (member === undefined && input.candidate === undefined && (await readStageAgentState(reader, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for this decision");
+  if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
+  return candidateWrites === undefined ? [] : candidateWrites(reader, decisions);
  };
- if (handler.id === "greenlight") {
-  const decisions = await recordStudioGreenlight(db, address, { challengeId: input.challengeId, actor: input.person, response: input.response, access: member },
-   { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }) });
-  return { decisionIds: decisions.map((decision) => decision.id) };
+ const recordOptions = { ...options, prepareWrites };
+ let recorded: { readonly decisionIds: readonly string[] };
+ if (member === undefined) {
+  recorded = await handler.record(rt, address, { person: input.person, challengeId: input.challengeId, response: input.response }, recordOptions);
+ } else {
+  const db: StateDatabase = {
+   get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+   transaction: (body) => rt.db.transaction(async (tx) => { await assertStudioAccessCurrent(tx, member); return body(tx); })
+  };
+  if (handler.id === "greenlight") {
+   const decisions = await recordStudioGreenlight(db, address, { challengeId: input.challengeId, actor: input.person, response: input.response, access: member },
+    { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...(prepareWrites === undefined ? {} : { prepareWrites }) });
+   recorded = { decisionIds: decisions.map((decision) => decision.id) };
+  } else {
+   recorded = await handler.record({ ...rt, db }, address, { person: input.person, challengeId: input.challengeId, response: input.response }, recordOptions);
+  }
  }
- return handler.record({ ...rt, db }, address, { person: input.person, challengeId: input.challengeId, response: input.response }, options);
+ if (input.candidate !== undefined && prepared?.call === "accept") await recompileStudioPlan(rt.db, address, rt.clock === undefined ? {} : { clock: rt.clock });
+ await afterStudioAct(rt, address, { kind: "decision", stageId: input.stageId, decisionIds: recorded.decisionIds });
+ return recorded;
 }
 
 function decisionHandler(stageId: StageId): StudioStageDecisionHandler {
@@ -401,16 +410,16 @@ function decisionHandler(stageId: StageId): StudioStageDecisionHandler {
 }
 
 
-async function decisionNotes(db: StateDatabase, address: StudioAddress, stageId: StageId, view?: StudioStageCallView): Promise<readonly StudioNoteState[]> {
+async function decisionNotes(db: StudioReader, address: StudioAddress, stageId: StageId, view?: StudioStageCallView, candidate?: StudioAgentCandidate): Promise<readonly StudioNoteState[]> {
  if (view !== undefined) await assertDecisionFence(db, address, view);
  const [callsHead, notesHead] = await Promise.all([readStageCallsHead(db, address, stageId), readStageNotesHead(db, address, stageId)]);
  const [calls, records] = await Promise.all([readStageCalls(db, address, stageId, callsHead), readStageNotes(db, address, stageId, notesHead)]);
  const sends = await readStageNoteSends(db, address, stageId, calls);
  if (view !== undefined) await assertDecisionFence(db, address, view);
- return noteStates(records, sends);
+ return noteStates(candidate === undefined ? records.filter(({ note }) => note.target === undefined) : candidateNotes(records, candidate), sends);
 }
 
-async function assertDecisionFence(db: StateDatabase, address: StudioAddress, view: StudioStageCallView): Promise<void> {
+async function assertDecisionFence(db: StudioReader, address: StudioAddress, view: StudioStageCallView): Promise<void> {
  const [calls, notes, source] = await Promise.all([
   readStageCallsHead(db, address, view.stageId), readStageNotesHead(db, address, view.stageId),
   readStageSourceFence(db, address, view.fence.source.series?.id ?? null),

@@ -3,6 +3,7 @@ import { validateStageNoteAnswer, validateStageNoteWithdrawal } from "../../../.
 import type { StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { readStageAgentState, studioCandidateTargetDigest } from "./agent-records.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioReader } from "./controller-core.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
@@ -79,6 +80,14 @@ export async function writeStudioNoteAnswer(tx: StateTransaction, access: Studio
   if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
   const record = (await readStageNotes(tx, access.address, input.stageId, head)).find((item) => item.note.id === input.noteId);
   if (record === undefined) throw new StudioReviewRefused("not_found");
+  if (record.note.target !== undefined && access.viewer.kind !== "owner") throw new StudioReviewRefused("not_found");
+  if (record.note.target !== undefined) {
+    const candidate = (await readStageAgentState(tx, access.address, input.stageId)).candidate;
+    if (candidate === null || (candidate.state !== "current" && candidate.state !== "sent_back")
+      || candidate.candidateId !== record.note.target.candidateId || studioCandidateTargetDigest(candidate) !== record.note.target.digest) {
+      throw new StudioReviewRefused("view_changed");
+    }
+  }
   if (access.viewer.kind !== "owner" && access.viewer.role !== "delegate" && record.note.author.accountId !== access.person.accountId) throw new StudioReviewRefused("not_allowed");
   if (entry.withdrawal) throw new StudioReviewRefused("not_open");
   if (entry.answer) throw new StudioReviewRefused("already_answered");
@@ -102,6 +111,7 @@ export async function writeStudioNoteWithdrawal(tx: StateTransaction, access: St
   if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
   const record = (await readStageNotes(tx, access.address, input.stageId, head)).find((item) => item.note.id === input.noteId);
   if (record === undefined) throw new StudioReviewRefused("not_found");
+  if (record.note.target !== undefined && access.viewer.kind !== "owner") throw new StudioReviewRefused("not_found");
   if (record.note.author.accountId !== access.person.accountId) throw new StudioReviewRefused("not_author");
   if (entry.answer || entry.withdrawal) throw new StudioReviewRefused("not_open");
   const withdrawal = validateStageNoteWithdrawal({ by: access.person, at: input.at });
@@ -132,7 +142,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
     const records = await Promise.all(stages.map(async (stage) => {
       const [notesHead, callsHead] = await Promise.all([readStageNotesHead(tx, access.address, stage.id), readStageCallsHead(tx, access.address, stage.id)]);
       const calls = await readStageCalls(tx, access.address, stage.id, callsHead);
-      const notes = await readStageNotes(tx, access.address, stage.id, notesHead);
+      const notes = (await readStageNotes(tx, access.address, stage.id, notesHead)).filter(({ note }) => note.target === undefined);
       return { stage, notesHead, callsHead, calls, notes };
     }));
     return { review, records };

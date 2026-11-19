@@ -5,12 +5,14 @@ import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import {
  answerStageNote,
  assertStageNotesCanAccept,
@@ -302,7 +304,12 @@ describe("ordinary stage calls and immutable notes", () => {
  });
 
  test("an invalid stored series-state still refuses a stage binding", async () => {
+  // A placed production takes its series from its placement. Once the placement is removed, the binding reads the stored series-state.
   const db = await startedProduction();
+  await db.transaction(async (tx) => {
+   const projects = await readStudioProjects(tx, ADDRESS.accountId);
+   tx.set(studioProjectsPath(ADDRESS.accountId), { ...projects, placements: projects.placements.filter((entry) => entry.productionId !== ADDRESS.productionId) });
+  });
   const series = await readStudioArtifact(db, { ...ADDRESS, artifactId: "series-state" });
   if (series === null) throw new Error("starter series-state missing");
   const invalid = await publishJsonValue(db, studioProductionScope(ADDRESS.accountId, ADDRESS.productionId), "studio-document", { schemaVersion: 1, scope: "episode", seriesId: 42 });
@@ -367,7 +374,10 @@ describe("ordinary stage calls and immutable notes", () => {
   };
   const loaded = await loadStageBindingSource(counted, ADDRESS, release);
   expect(briefIndexReads).toBe(3);
-  expect(loaded.snapshots).toEqual(await loadStudioArtifacts(db, ADDRESS));
+  const own = await loadStudioArtifacts(db, ADDRESS);
+  const effective = effectiveStudioArtifacts(own, await loadStudioLayers(db, ADDRESS)).artifacts;
+  expect(loaded.snapshots).toEqual(effective);
+  expect(effective.find((item) => item.artifactId === "canon")?.digest).not.toBe(own.find((item) => item.artifactId === "canon")?.digest);
   const briefBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId.brief);
   const scriptBinding = await stageBindingFrom(counted, ADDRESS, loaded, registry.byId["script-review"]);
   const boardBinding = await stageBindingFrom(counted, ADDRESS, loaded, stage);
@@ -427,6 +437,20 @@ describe("ordinary stage calls and immutable notes", () => {
   const states = noteStates(records, [{ kind: "decision", decisionId: "decision-example", at: "2026-11-15T12:01:00.000Z" }]);
   expect(states.map((item) => item.state)).toEqual(["sent", "open"]);
   expect(openNoteBodies(states)).toEqual(["Also change this."]);
+ });
+
+ test("a passkey rejection sends only notes for its own candidate or ordinary stage", () => {
+  const digest = studioDigest("candidate content");
+  const note = { schemaVersion: 1 as const, id: "note_stage", productionId: ADDRESS.productionId, stageId: "brief" as const, madeOn: { version: 1, bindingDigest: digest }, anchor: null, author: OWNER, body: "Change this.", createdAt: "2026-11-15T12:00:00.000Z" };
+  const candidateId = `cand_${"1".repeat(32)}`;
+  const records = [
+   { note, answer: null, withdrawal: null },
+   { note: { ...note, id: "note_candidate", madeOn: { version: null, bindingDigest: digest }, target: { kind: "candidate" as const, candidateId, digest } }, answer: null, withdrawal: null },
+   { note: { ...note, id: "note_other", madeOn: { version: null, bindingDigest: digest }, target: { kind: "candidate" as const, candidateId: `cand_${"2".repeat(32)}`, digest } }, answer: null, withdrawal: null },
+  ];
+  const at = "2026-11-15T12:01:00.000Z";
+  expect(noteStates(records, [{ kind: "decision", decisionId: "ordinary", at }]).map((item) => item.state)).toEqual(["sent", "open", "open"]);
+  expect(noteStates(records, [{ kind: "decision", decisionId: "candidate", candidateId, at }]).map((item) => item.state)).toEqual(["open", "sent", "open"]);
  });
 
  test("every record and head path is a Firestore document path", () => {
