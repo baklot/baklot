@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { agentBoundedText } from "../../../../core/src/studio/agent-rules.ts";
 import { digestSchema } from "../../../../core/src/studio/common.ts";
-import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./interpretation.ts";
+import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 
 /** One initial send and, after a settled schema failure, one retry. */
 export const AGENT_WORK_ATTEMPT_LIMIT = 2;

@@ -450,12 +450,16 @@ setInterval(() => {}, 60000);
    const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
    command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
    command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+   // A silent or truncated clip would make the transcript empty for a reason that is not the recognizer's; fail on that precondition with its measurement.
+   const heard = spawnSync("ffmpeg", ["-nostdin", "-i", wav, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr;
+   const meanVolume = Number(/mean_volume:\s*(-?[0-9.]+) dB/.exec(heard)?.[1] ?? "NaN");
+   expect(meanVolume, `say produced an inaudible clip (mean volume ${meanVolume} dB, ${(await readFile(wav)).length} bytes)`).toBeGreaterThan(-45);
    const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
    const source = await input.put(await readFile(wav), "audio/wav");
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
    const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
-   expect(result.transcription.text.toLowerCase()).toContain("hello");
+   expect(result.transcription.text.toLowerCase(), `the recognizer returned no words for an audible clip (mean volume ${meanVolume} dB, ${result.transcription.words.length} words)`).toContain("hello");
    expect(result.transcription.words.length).toBeGreaterThan(0);
    expect(result.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
    expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
