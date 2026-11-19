@@ -165,8 +165,14 @@ describe("inspection transcription", () => {
     const source = await input.put(await readFile(path), mediaType);
     const result = await client.transcribe({ sourceDigest: source.digest, mediaType, measuredSourceDurationMs }, output);
     expect(result.outcome.durationMs).toBeLessThanOrEqual(measuredSourceDurationMs + TRANSCRIBE_DURATION_TOLERANCE_MS);
-    if (filename === "low-rate.m4a") expect(result.outcome.durationMs - measuredSourceDurationMs).toBeGreaterThan(1);
    }
+   // A one-second source decodes to exactly 1000 ms of 16 kHz PCM, whatever the probe says. Decoded AAC overshoot is not a
+   // property of this fixture: ffmpeg 8 decodes past the probed edit list, ffmpeg 9 trims to it, so it is not asserted here.
+   const exact = await input.put(await readFile(join(dir, "source.wav")), "audio/wav");
+   const transcribeWith = (measuredSourceDurationMs: number) => client.transcribe({ sourceDigest: exact.digest, mediaType: "audio/wav", measuredSourceDurationMs }, output);
+   expect((await transcribeWith(1000 - 60)).outcome.durationMs).toBe(1000);
+   await transcribeWith(1000 - TRANSCRIBE_DURATION_TOLERANCE_MS);
+   await expect(transcribeWith(1000 - TRANSCRIBE_DURATION_TOLERANCE_MS - 1)).rejects.toThrow("exceeds measured source duration");
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
  }, 60_000);
 

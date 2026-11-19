@@ -27,6 +27,7 @@ import { hostedActionId } from "../controller.ts";
 import { prepareOperationIndexTransition } from "../operation-index.ts";
 import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, type DispatchPermit, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../operation-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
+import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
@@ -107,11 +108,7 @@ export interface StudioGenerationRuntime {
  readonly clock?: () => number;
 }
 
-/** The claim the caller holds: the lease its claim issued, and the production revision the claim read. */
-export interface StudioGenerationClaim {
- readonly lease: Lease;
- readonly expectedRevision: number;
-}
+export type { StudioGenerationClaim } from "./generation-claim.ts";
 
 export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }

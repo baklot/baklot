@@ -18,7 +18,7 @@ import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { OperationTransport, ProviderOperation } from "../operation-state.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import type { StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
+import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
@@ -777,6 +777,8 @@ export interface StudioRuntime {
   catalog?: readonly CatalogEntry[];
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher;
+  /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */
+  agentReadiness: StudioAgentReadinessPort;
   agentReviewSource?: StudioAgentReviewSourcePort;
   media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;

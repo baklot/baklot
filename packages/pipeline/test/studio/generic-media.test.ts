@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,7 +29,7 @@ const madeBy = { maker: { kind: "system" as const, label: "Studio" }, at: "2026-
 async function world() {
   const dir = await mkdtemp(join(tmpdir(), "studio-generic-media-")); dirs.push(dir);
   const db = new MemoryStateDatabase();
-  const plain: StudioRuntime = { db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), interpreter: null };
+  const plain: StudioRuntime = { db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), agentReadiness: fixedAgentReadiness(), interpreter: null };
   const productionId = await seedStarterFixture(plain, accountId, "Generic media", "generic-media");
   const address = { accountId, productionId };
   const store = createStudioMediaStore({ db, bucket: "generic-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });

@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
 import { legacyAccountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
@@ -306,7 +307,7 @@ describe("lasting spend and activity views", () => {
    tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "shot-video": { maxOperationMicroUsd: 3_000_000 }, "shot-still": { maxOperationMicroUsd: 500_000 } } });
    for (const provider of ["kie", "fal"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
   });
-  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [video, still] };
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, catalog: [video, still] };
   const take = { operationClass: "shot-video" as const, stageId: "takes" as const, quantity: 2, attempts: 2 };
   const stills = { operationClass: "shot-still" as const, stageId: "sources" as const, quantity: 3, attempts: 2 };
   expect(await studioClassCeiling(runtime, ADDRESS, [take])).toEqual({ kind: "priced", maximumMicros: 12_000_000, withinLimits: true });
@@ -347,7 +348,7 @@ describe("lasting spend and activity views", () => {
    ...judgeBase, capabilities: { ...judgeBase.capabilities, structuredOutput: { value: true as const, source } },
    licence: { commercialUse: { value: "allowed" as const, source } }, deprecation: { value: { status: "active" as const }, source }
   };
-  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, catalog: [edit, judge] };
+  const runtime = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, catalog: [edit, judge] };
   const item = { operationClass: "still-edit" as const, stageId: "sources" as const, quantity: 2, attempts: 2 };
   await db.transaction(async (tx) => { tx.set(studioPolicyPath(ACCOUNT, ADDRESS.productionId, 1), { ...savedPolicy, nonCommercial: true }); });
   expect(await studioClassCeiling(runtime, ADDRESS, [item])).toEqual({ kind: "held", reason: "spend_refused" });

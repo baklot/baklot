@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
 import { OPERATION_CLASSES } from "../../../packages/core/src/operation-classes.ts";
@@ -48,7 +49,7 @@ test("the local proof commissions its own idle production without modifying the 
   const now = Date.UTC(2026, 10, 12, 9);
   const clock = () => now;
   const starter = { accountId: ACCOUNT, productionId: "starter-existing" };
-  const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
+  const runtime = { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
   await seedStudioStarter(db, starter, { kind: "person", accountId: ACCOUNT }, { clock });
   await afterStudioAct(runtime, starter, { kind: "commission" });
   const pending = await outstandingStudioActions(db, starter);

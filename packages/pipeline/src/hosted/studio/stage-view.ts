@@ -21,7 +21,7 @@ import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import type { StudioAgentWorkRecord } from "./agent-ports.ts";
 import { agentReadPath, readAgentWork, readStageAgentReadHead, readStageAgentState } from "./agent-records.ts";
-import { agentWorkAvailability, studioAgentReadiness } from "./agent-availability.ts";
+import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { readStudioAgentCandidateView } from "./agent-candidates.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
@@ -1767,7 +1767,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         };
       } else if (override === null && selected.definition.maker.kind === "agent" && options.includeCandidate !== false) {
         const available = await agentWorkAvailability(rt, address, stageId, "make", {
-          taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+          taskFor: (id) => loadStudioAgentTasks()[id],
         });
         if (available.state !== "ready") call = { ...call, line: available.line, links: available.links };
       } else if (override === null) {
@@ -1840,7 +1840,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
     if (pending !== undefined && agent.candidate?.state !== "current") {
       const availability = await agentWorkAvailability(rt, address, stageId, pending.kind, {
-        taskFor: (id) => loadStudioAgentTasks()[id], readiness: studioAgentReadiness,
+        taskFor: (id) => loadStudioAgentTasks()[id],
       });
       const active = pending.state === "running";
       const line = active ? (pending.executor === "assistant"

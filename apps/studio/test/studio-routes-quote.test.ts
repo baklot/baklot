@@ -22,7 +22,7 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
-import { assessPlan } from "./greenlight-support.ts";
+import { completePlanAssessment } from "../../../packages/pipeline/test/studio/fixtures/plan-agent.ts";
 
 const started: StudioLocalStack[] = [];
 afterEach(async () => { for (const stack of started.splice(0)) await stack.close(); });
@@ -240,7 +240,7 @@ describe("change quote routes", () => {
 
  test("takeover retires an enqueued unreserved action and leaves replanning unblocked", async () => {
   const w = await world();
-  await assessPlan(w.stack, w.session, w.productionId);
+  await completePlanAssessment(w.counted.db, { accountId: w.session.accountId, productionId: w.productionId }, "takeover-plan-client", w.stack.deps.clock.now());
   const quoted = await quote(w.stack, w.session, w.productionId);
   const person = { kind: "person" as const, accountId: w.session.accountId };
   const address = { accountId: w.session.accountId, productionId: w.productionId };

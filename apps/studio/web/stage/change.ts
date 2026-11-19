@@ -56,12 +56,13 @@ function changeControl(view: StudioStageView, change: StudioStageChange, session
 }
 
 /**
- * What was made on a stage with a change scope: the stage module's artifact and the stage's Change form in one work area,
- * the form beside the artifact when the work area is at least 900 px wide and under it when narrower, so at desktop width
- * the artifact starts in the first viewport and the whole form is in it (W1-SETTLEMENTS 17d). The work area's own width
- * decides, so Details open beside it stacks them again. A stage with no change scope keeps the content its module drew.
+ * What was made on a stage with a change scope: the made head and the stage module's artifact in one artifact column, and the
+ * stage's Change form beside it when the work area is at least 900 px wide and under it when narrower. The column is the
+ * artifact, so it starts in the first viewport with the form at its top, and at desktop width the whole form is in the
+ * viewport with it (W1-SETTLEMENTS 17d). The work area's own width decides, so Details open beside it stacks them again.
+ * A stage with no change scope keeps the head and the content its module drew.
  */
-export function changeWork(view: StudioStageView, session: SessionView, actions: StageScreenActions, content: readonly HTMLElement[] | null): readonly HTMLElement[] | null {
-  if (view.change === null) return content;
-  return [h("div", { class: "change-work" }, h("div", { class: "change-work-grid" }, h("div", { class: "change-artifact" }, content), changeControl(view, view.change, session, actions)))];
+export function changeWork(view: StudioStageView, session: SessionView, actions: StageScreenActions, head: HTMLElement, content: readonly HTMLElement[] | null): readonly HTMLElement[] {
+  if (view.change === null) return [head, ...(content ?? [])];
+  return [h("div", { class: "change-work" }, h("div", { class: "change-work-grid" }, h("div", { class: "change-artifact", "data-artifact": true }, head, content), changeControl(view, view.change, session, actions)))];
 }

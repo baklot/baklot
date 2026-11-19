@@ -12,7 +12,7 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import type { StudioBindingState, StudioInputRef, StudioMediaActionPayload, StudioStartFrame } from "./contract.ts";
 import { studioArtifactPointerPath, studioDigest } from "./contract.ts";
 import { assertStudioLease, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioClockOptions, type StudioCommitFence } from "./controller-core.ts";
-import type { StudioGenerationClaim } from "./generation.ts";
+import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { STUDIO_MEDIA_MAX_BYTES } from "./media-store.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 

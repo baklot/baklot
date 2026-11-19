@@ -1,3 +1,4 @@
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
@@ -415,7 +416,7 @@ describe("freeform asset fee worker", () => {
     },
    })),
   };
-  const afterRuntime = { db, clock, leaseMs: 1_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null };
+  const afterRuntime = { db, clock, leaseMs: 1_000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
   const runtime: StudioWorkRuntime = {
    db, clock, leaseMs: 1_000, maxClockSkewMs: 0, workerId: "fee-sweep", releaseKey: `sha256:${"a".repeat(64)}`,
    async stepMedia(address, actionId) { return (await advanceStudioMediaJob(db, address, actionId, { ...w.runtime, clock })).kind; },
