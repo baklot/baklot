@@ -599,7 +599,7 @@ describe("studio work composition", () => {
    const store = createStudioMediaStore({ db: w.db, bucket: "oxen-test", driver, cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
    const operation: ProviderOperation = { ...w.current, state: "acknowledged", providerJobId: "job-failure", acknowledgementDigest: "ack" };
    await w.db.transaction(async (tx) => {
-    tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "failed" });
+    tx.set(hostedActionPath(address.accountId, actionId), { ...w.pendingParent, status: "succeeded", result: { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure that this production cannot attest. The reservation remains until the owner resolves it.", route: "A" } });
     tx.set(hostedOperationPath(address.accountId, operation.id), operation);
    });
    let calls = 0;

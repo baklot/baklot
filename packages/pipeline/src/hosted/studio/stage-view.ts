@@ -351,7 +351,7 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   route_unavailable: "No allowed model can do this with the keys saved.",
   credential_unavailable: "A key this needs is missing or was changed.",
   provider_unavailable: "The provider is not answering.",
-  submission_unknown: "A paid request may have reached the provider. It is checked before anything else runs.",
+  submission_unknown: "The provider did not confirm how this job ended.",
   feedback_unresolved: "Each open note needs an answer first.",
   not_started: "",
   upstream_not_passed: "Something it is made from changed.",

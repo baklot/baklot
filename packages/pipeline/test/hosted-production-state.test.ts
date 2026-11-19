@@ -82,6 +82,32 @@ function behavior(name: string, database: () => StateDatabase): void {
       expect(result.action.status).toBe("succeeded");
     });
 
+    test("a finish fence runs before any write or next-action reservation, while unguarded finish is unchanged", async () => {
+      const db = database();
+      let reservations = 0;
+      const repo = new ProductionRepository(db, "finish-fence", { maxClockSkewMs: 0, clock: () => 10_000, reservePaid: async (tx, input) => { reservations++; await reservePaid(tx, input); } });
+      await repo.create("film", null);
+      await repo.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "one", kind: "generate", paid: false, payload: null } });
+      const lease = await repo.claim("film", "one", 1, "worker", "claim", 100);
+      if (lease === null) throw new Error("claim missing");
+      const production = await repo.getProduction("film"), action = await repo.getAction("one");
+      const request = { productionId: "film", expectedRevision: 1, lease, outcome: "succeeded" as const, result: null, nextStatus: "active" as const, nextState: null, nextAction: { id: "two", kind: "generate", paid: true, payload: null } };
+      await expect(repo.finish({ ...request, async guard(tx, current, currentProduction) {
+        expect(current.id).toBe("one");
+        expect(currentProduction.id).toBe("film");
+        expect(await tx.get("finish-fence/marker")).toBeNull();
+        throw new Error("fence refused");
+      } })).rejects.toThrow("fence refused");
+      expect(await repo.getProduction("film")).toEqual(production);
+      expect(await repo.getAction("one")).toEqual(action);
+      expect(await repo.getAction("two")).toBeNull();
+      expect(reservations).toBe(0);
+      await repo.finish(request);
+      expect((await repo.getAction("one"))?.status).toBe("succeeded");
+      expect((await repo.getAction("two"))?.status).toBe("pending");
+      expect(reservations).toBe(1);
+    });
+
     test("paid enqueue fails closed and reservation rolls back with a failure", async () => {
       const db = database();
       const request = { productionId: "film", expectedRevision: 0, nextStatus: "active" as const, nextState: null, action: { id: "paid", kind: "generate", paid: true, payload: null } };

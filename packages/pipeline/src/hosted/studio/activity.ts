@@ -35,6 +35,8 @@ export const STUDIO_ACTIVITY_SOURCES: readonly StudioActivitySource[] = [{
     cost = `${studioMoney(row.spentMicros)}, from the listed rate`;
    } else if (row.basis === "write_off") {
     cost = `${studioMoney(row.spentMicros)}, settled at the amount reserved`;
+  } else if (row.basis === "unverified") {
+   cost = "Written off without confirmation. The full reserved amount was charged.";
    } else if (row.basis === "actual") {
     cost = studioMoney(row.spentMicros);
    }

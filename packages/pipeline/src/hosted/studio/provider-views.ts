@@ -83,7 +83,7 @@ export interface LedgerRow {
  readonly quoteRef: string;
  readonly maximumMicros: number;
  readonly settledMicros: number | null;
- readonly basis: "pending" | "provisional" | "actual" | "write_off" | null;
+ readonly basis: "pending" | "provisional" | "actual" | "write_off" | "unverified" | null;
  readonly spentMicros: number;
  readonly reservedMicros: number;
  readonly stationId: string | null;
@@ -193,10 +193,11 @@ export async function readStudioLedger(db: StateDatabase, address: StudioAddress
   }
   const payload = action?.kind === STUDIO_GENERATE_ACTION_KIND && isGeneratePayload(action.payload) ? action.payload : null;
   const amounts = reservation === null ? { spentMicros: 0, reservedMicros: 0 } : ledgerAmounts(reservation);
-  const basis: LedgerRow["basis"] = reservation === null ? null
-   : reservation.status === "reserved" ? "pending"
-    : reservation.accounting?.basis === "metered_list_price" ? "provisional"
-     : reservation.accounting?.basis === "owner_write_off" ? "write_off" : "actual";
+ const basis: LedgerRow["basis"] = reservation === null ? null
+  : reservation.status === "reserved" ? "pending"
+   : reservation.accounting?.basis === "metered_list_price" ? "provisional"
+    : reservation.accounting?.basis === "owner_write_off" ? "write_off"
+     : reservation.accounting?.basis === "owner_unverified" ? "unverified" : "actual";
   const studio: StudioOperationRecord = op;
   const settled = settledMicrosOf(op, reservation);
   const row: LedgerRow = {

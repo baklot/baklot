@@ -110,6 +110,7 @@ function settleSection(view: StudioSpendPage, status: HTMLElement, session: Sess
         h("td", { "data-label": "Why" }, row.whyLine),
       ))),
     )),
+    view.toSettle.some((row) => row.why === "unverified") ? h("p", { class: "hint" }, "Charge the full reserved amount and close this job. The provider never confirmed whether it failed or finished, so nothing is refunded and the job is not sent again.") : null,
     h("div", { class: "actions" }, button),
     h("p", { class: "hint" }, "Settling asks for your passkey. It records the reserved amounts as spent."),
   );

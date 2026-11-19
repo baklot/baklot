@@ -130,6 +130,32 @@ export const STUDIO_SETTLEMENT_HOLD_LINES: Readonly<Record<StudioSettlementHold[
  unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
 };
 
+/** The routes an owner may write off without provider proof. Each names one hold site in media-jobs.ts. */
+export type UnverifiedHoldRoute = "A" | "B" | "C" | "D" | "E";
+/** A: unattested terminal failure (library). B: fetch refused while polling. C: poll answers unusable past the limit. D: fetch refused after the provider acknowledged the submit. E: a send that reported failure after the provider returned a job id. */
+export const UNVERIFIED_HOLD_REASON: Readonly<Record<UnverifiedHoldRoute, "submission_unknown" | "route_unavailable">> = {
+ A: "submission_unknown", B: "route_unavailable", C: "submission_unknown", D: "route_unavailable", E: "submission_unknown",
+};
+
+export interface UnverifiedHold { readonly route: UnverifiedHoldRoute; readonly reason: "submission_unknown" | "route_unavailable"; readonly detail: string }
+
+/** The hold a finished media action recorded, when it is a route an owner may write off. Any other result is null. */
+export function unverifiedHoldOf(result: unknown): UnverifiedHold | null {
+ if (typeof result !== "object" || result === null || Array.isArray(result)) return null;
+ const value = result as Record<string, unknown>;
+ const route = value["route"];
+ if (typeof route !== "string" || !Object.prototype.hasOwnProperty.call(UNVERIFIED_HOLD_REASON, route)) return null;
+ const reason = UNVERIFIED_HOLD_REASON[route as UnverifiedHoldRoute];
+ const detail = value["detail"];
+ if (value["outcome"] !== "held" || value["reason"] !== reason || typeof detail !== "string") return null;
+ return { route: route as UnverifiedHoldRoute, reason, detail };
+}
+
+/** The evidence an owner write-off records: the hold it settles, the operation and action it binds, the admission ordinal, and the signed challenge. */
+export function unverifiedWriteOffEvidence(input: { readonly challengeId: string; readonly operationId: string; readonly actionId: string; readonly admissionOrdinal: number; readonly hold: UnverifiedHold }): string {
+ return studioDigest({ schema: "owner-unverified-write-off-v1", challengeId: input.challengeId, operationId: input.operationId, actionId: input.actionId, admissionOrdinal: input.admissionOrdinal, route: input.hold.route, reason: input.hold.reason, detail: input.hold.detail });
+}
+
 export interface StudioModelUsageEvidence {
  readonly format: "studio-model-usage-evidence-v1";
  readonly accountId: string;
@@ -349,6 +375,14 @@ async function verifiedPollEvidence(reader: Pick<StateDatabase, "get">, accountI
 
 export type StudioOxenPollStatus = "failed" | "cancelled" | "succeeded" | "pending" | "unparseable";
 
+type StudioFailureEndpoint = "oxen.video" | "fal.queue" | "atlas.image";
+
+function supportsFailureEvidence(operation: ProviderOperation): operation is ProviderOperation & { readonly endpointId: StudioFailureEndpoint; readonly operationClass: string } {
+ return (operation.provider === "oxen" && operation.endpointId === "oxen.video" && operation.operationClass === "shot-video") ||
+  (operation.provider === "fal" && operation.endpointId === "fal.queue" && operation.operationClass === "still-edit") ||
+  (operation.provider === "atlasCloud" && operation.endpointId === "atlas.image" && operation.operationClass === "still-edit");
+}
+
 export interface StudioVerifiedPollResponse {
  readonly pollEvidenceDigest: string;
  readonly responseDigest: string;
@@ -362,7 +396,7 @@ export interface StudioProviderFailureRecord {
  readonly productionId: string;
  readonly operationId: string;
  readonly parentActionId: string;
- readonly endpointId: "oxen.video";
+ readonly endpointId: StudioFailureEndpoint;
  readonly provider: string;
  readonly model: string;
  readonly operationClass: string;
@@ -406,38 +440,76 @@ export function studioProviderFailureSnapshotDigest(snapshot: StudioProviderFail
  return studioDigest(snapshot);
 }
 
+function describesTimeout(value: Record<string, unknown>): boolean {
+ const error = value["error"];
+ const details = isObject(error) ? [error["message"], error["code"], error["type"]] : [error];
+ return [...details, value["error_type"]].some((part) => typeof part === "string" && /time(?:d)?[ _-]*out|deadline[ _-]*exceeded/i.test(part));
+}
+
+/** Parse only the failure shapes used by the matching provider transport. A missing body ID is
+ * permitted for fal and Atlas because their authenticated, authorized poll is bound to the job;
+ * an ID supplied by the provider must still agree. No response proves an amount charged. */
+function providerPollStatus(endpointId: StudioFailureEndpoint, providerJobId: string, bytes: Uint8Array): StudioOxenPollStatus {
+ let value: unknown;
+ try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+ catch { return "unparseable"; }
+ if (!isObject(value)) return "unparseable";
+ if (endpointId === "oxen.video") {
+  if (value["generation_id"] !== providerJobId) return "unparseable";
+  const status = value["status"];
+  return status === "failed" || status === "cancelled" || status === "succeeded" ? status : status === "queued" || status === "processing" ? "pending" : "unparseable";
+ }
+ if (endpointId === "fal.queue") {
+  if ("request_id" in value && value["request_id"] !== providerJobId) return "unparseable";
+  const status = value["status"];
+  if (status === "IN_QUEUE" || status === "IN_PROGRESS") return "pending";
+  // fal documents a failure only as COMPLETED with a non-empty error (fal-queue.md:182-196). Its FAILED status is undocumented, so it is held.
+  const error = value["error"];
+  if (status !== "COMPLETED" || typeof error !== "string" || error.trim().length === 0 || describesTimeout(value)) return "unparseable";
+  return "failed";
+ }
+ if ("code" in value && value["code"] !== 200 && value["code"] !== "200") return "unparseable";
+ const nested = value["data"];
+ const data: Record<string, unknown> = isObject(nested) ? nested : value;
+ if ("id" in data && data["id"] !== providerJobId) return "unparseable";
+ const rawStatus = data["status"];
+ const status = typeof rawStatus === "string" ? rawStatus.toLowerCase() : "";
+ if (status === "created" || status === "pending" || status === "processing") return "pending";
+ return status === "failed" && !describesTimeout(value) && !describesTimeout(data) ? "failed" : "unparseable";
+}
+
 /** Read and hash a bounded, production-granted response without creating a cache file. */
-export async function readStudioUnknownFailureResponse(media: Pick<StudioMediaStore, "stat" | "readRange">, address: StudioAddress, providerJobId: string, responseDigest: string): Promise<{ readonly responseBytes: number; readonly status: StudioOxenPollStatus }> {
+async function readProviderPollResponse(media: Pick<StudioMediaStore, "stat" | "readRange">, address: StudioAddress, endpointId: StudioFailureEndpoint, providerJobId: string, responseDigest: string): Promise<{ readonly responseBytes: number; readonly status: StudioOxenPollStatus }> {
  if (!providerJobId || !isSha256Digest(responseDigest)) throw new StateConflict("invalid provider response binding");
  const item = await media.stat(address, responseDigest);
  if (item === null || item.digest !== responseDigest || !Number.isSafeInteger(item.bytes) || item.bytes < 1 || item.bytes > 1_048_576) throw new StateConflict("provider response is unavailable or too large");
  const bytes = await media.readRange(address, responseDigest, { start: 0, end: item.bytes - 1 });
  if (bytes === null || bytes.byteLength !== item.bytes || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== responseDigest) throw new StateConflict("provider response does not match its digest");
- let value: unknown;
- try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
- catch { return { responseBytes: item.bytes, status: "unparseable" }; }
- if (!isObject(value) || value["generation_id"] !== providerJobId) return { responseBytes: item.bytes, status: "unparseable" };
- const status = value["status"];
- return { responseBytes: item.bytes, status: status === "failed" || status === "cancelled" || status === "succeeded" ? status : status === "queued" || status === "processing" ? "pending" : "unparseable" };
+ return { responseBytes: item.bytes, status: providerPollStatus(endpointId, providerJobId, bytes) };
+}
+
+/** Oxen reconciliation also reads captured responses before a job is acknowledged. */
+export async function readStudioUnknownFailureResponse(media: Pick<StudioMediaStore, "stat" | "readRange">, address: StudioAddress, providerJobId: string, responseDigest: string): Promise<{ readonly responseBytes: number; readonly status: StudioOxenPollStatus }> {
+ return readProviderPollResponse(media, address, "oxen.video", providerJobId, responseDigest);
 }
 
 /** Resolve an operation-bound poll response outside the state transaction. */
 export async function readStudioPollResponse(db: StateDatabase, media: Pick<StudioMediaStore, "stat" | "readRange">, address: StudioAddress, operation: ProviderOperation): Promise<StudioVerifiedPollResponse | null> {
- if (operation.productionId !== address.productionId || operation.provider !== "oxen" || operation.endpointId !== "oxen.video" ||
-  operation.state !== "acknowledged" || operation.dispatchConsumed !== true || !operation.providerJobId || !operation.dispatchNonce) throw new StateConflict("invalid Oxen poll operation");
+ if (operation.productionId !== address.productionId || !supportsFailureEvidence(operation) ||
+  operation.state !== "acknowledged" || operation.dispatchConsumed !== true || !operation.providerJobId || !operation.dispatchNonce) throw new StateConflict("invalid provider poll operation");
  const pointer = await db.get<StudioPollEvidencePointer>(studioPollEvidencePointerPath(address.accountId, operation.id));
  if (pointer === null) return null;
  const poll = await verifiedPollEvidence(db, address.accountId, operation, pointer.pollEvidenceDigest);
  if (poll === null) throw new StateConflict("studio poll evidence does not bind this operation");
- const response = await readStudioUnknownFailureResponse(media, address, operation.providerJobId, poll.responseDigest);
+ const response = await readProviderPollResponse(media, address, operation.endpointId, operation.providerJobId, poll.responseDigest);
  return { pollEvidenceDigest: pointer.pollEvidenceDigest, responseDigest: poll.responseDigest, ...response };
 }
 
-function sameFailureOperation(current: ProviderOperation | null, expected: ProviderOperation, address: StudioAddress): current is ProviderOperation {
- return current !== null && current.id === expected.id && current.productionId === address.productionId && current.productionId === expected.productionId &&
+function sameFailureOperation(current: ProviderOperation | null, expected: ProviderOperation, address: StudioAddress): current is ProviderOperation & { readonly endpointId: StudioFailureEndpoint; readonly operationClass: string } {
+ return current !== null && supportsFailureEvidence(current) && current.id === expected.id && current.productionId === address.productionId && current.productionId === expected.productionId &&
   current.parentActionId === expected.parentActionId && current.logicalStepId === expected.logicalStepId && current.state === "acknowledged" &&
-  current.provider === "oxen" && current.provider === expected.provider && current.endpointId === "oxen.video" && current.endpointId === expected.endpointId &&
-  current.model === expected.model && current.operationClass === "shot-video" && current.operationClass === expected.operationClass &&
+  current.provider === expected.provider && current.endpointId === expected.endpointId &&
+  current.model === expected.model && current.operationClass === expected.operationClass &&
   typeof current.transportDigest === "string" && current.transportDigest.length > 0 && current.transportDigest === expected.transportDigest &&
   typeof current.providerJobId === "string" && current.providerJobId.length > 0 && current.providerJobId === expected.providerJobId &&
   typeof current.dispatchNonce === "string" && current.dispatchNonce.length > 0 && current.dispatchNonce === expected.dispatchNonce &&
@@ -447,13 +519,13 @@ function sameFailureOperation(current: ProviderOperation | null, expected: Provi
 
 function matchesFailureRecord(record: StudioProviderFailureRecord | null, address: StudioAddress, operation: ProviderOperation): record is StudioProviderFailureRecord {
  return record !== null && record.format === "studio-provider-failure-v1" && record.accountId === address.accountId && record.productionId === address.productionId &&
-  record.operationId === operation.id && record.parentActionId === operation.parentActionId && record.provider === "oxen" && record.provider === operation.provider &&
-  record.endpointId === "oxen.video" && record.endpointId === operation.endpointId && record.model === operation.model &&
+  supportsFailureEvidence(operation) && record.operationId === operation.id && record.parentActionId === operation.parentActionId && record.provider === operation.provider &&
+  record.endpointId === operation.endpointId && record.model === operation.model &&
   record.operationClass === operation.operationClass && record.transportDigest === operation.transportDigest &&
   record.providerJobId === operation.providerJobId && record.dispatchNonce === operation.dispatchNonce && record.credentialRevision === operation.credentialRevision &&
   isSha256Digest(record.pollEvidenceDigest) && isSha256Digest(record.responseDigest) && Number.isSafeInteger(record.responseBytes) &&
   record.responseBytes > 0 && record.responseBytes <= 1_048_576 && Number.isSafeInteger(record.recordedAtMs) && record.recordedAtMs >= 0 &&
-  (record.status === "failed" || record.status === "cancelled");
+  (record.status === "failed" || (record.status === "cancelled" && operation.provider === "oxen"));
 }
 
 /** Store a claim-fenced attestation referring to the already captured poll response. */
@@ -465,6 +537,7 @@ export async function recordStudioProviderFailure(db: StateDatabase, address: St
  return db.transaction(async (tx) => {
   const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
   if (!sameFailureOperation(current, operation, address)) throw new StateConflict("provider failure operation changed");
+  if (status === "cancelled" && current.provider !== "oxen") throw new StateConflict("provider failure status changed");
   const poll = await verifiedPollEvidence(tx, address.accountId, current, verified.pollEvidenceDigest);
   const path = studioProviderFailurePath(address.accountId, operation.id);
   const existing = await tx.get<StudioProviderFailureRecord>(path);
@@ -472,7 +545,7 @@ export async function recordStudioProviderFailure(db: StateDatabase, address: St
   await guard(tx);
   const record: StudioProviderFailureRecord = {
    format: "studio-provider-failure-v1", accountId: address.accountId, productionId: address.productionId,
-   operationId: current.id, parentActionId: current.parentActionId, endpointId: "oxen.video", provider: current.provider, model: current.model,
+   operationId: current.id, parentActionId: current.parentActionId, endpointId: current.endpointId, provider: current.provider, model: current.model,
    operationClass: current.operationClass!, transportDigest: current.transportDigest!,
    providerJobId: current.providerJobId!, dispatchNonce: current.dispatchNonce!, credentialRevision: current.credentialRevision,
    pollEvidenceDigest: verified.pollEvidenceDigest, responseDigest: verified.responseDigest, responseBytes: verified.responseBytes,
@@ -482,6 +555,18 @@ export async function recordStudioProviderFailure(db: StateDatabase, address: St
   if (existing === null) tx.create(path, record);
   return studioDigest(record);
  });
+}
+
+/** Attest the exact response captured by an authorized poll while its worker lease still holds. */
+export async function recordStudioCapturedProviderFailure(db: StateDatabase, address: StudioAddress, operation: ProviderOperation, pollEvidenceDigest: string, responseBytes: Uint8Array, guard: (tx: StateTransaction) => Promise<void>): Promise<boolean> {
+ if (!supportsFailureEvidence(operation) || !operation.providerJobId || !(responseBytes instanceof Uint8Array) || responseBytes.byteLength < 1 || responseBytes.byteLength > 1_048_576) return false;
+ const status = providerPollStatus(operation.endpointId, operation.providerJobId, responseBytes);
+ if (status !== "failed" && status !== "cancelled") return false;
+ const responseDigest = `sha256:${createHash("sha256").update(responseBytes).digest("hex")}`;
+ const poll = await verifiedPollEvidence(db, address.accountId, operation, pollEvidenceDigest);
+ if (poll === null || poll.responseDigest !== responseDigest) return false;
+ await recordStudioProviderFailure(db, address, operation, { pollEvidenceDigest, responseDigest, responseBytes: responseBytes.byteLength, status }, guard);
+ return true;
 }
 function failureParentTerminal(action: Action, production: Production): StudioProviderFailureSnapshot["parentTerminal"] | null {
  if (action.status === "succeeded" || action.status === "failed") return action.status;

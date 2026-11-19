@@ -26,6 +26,10 @@ export type OperationAccounting =
  | {
   schema: 1;
   basis: "owner_write_off";
+ }
+ | {
+  schema: 1;
+  basis: "owner_unverified";
  };
 
 export interface VerifiedAccountingObservation {
@@ -34,6 +38,7 @@ export interface VerifiedAccountingObservation {
  | "provider_billed"
  | "operator_invoice"
  | "proven_not_submitted"
+ | "owner_unverified"
  | "owner_write_off";
  micros: number;
  evidenceDigest: string;
@@ -62,6 +67,7 @@ export function isOperationAccounting(value: unknown): value is OperationAccount
   }
   case "proven_not_submitted":
   case "owner_write_off":
+  case "owner_unverified":
    return true;
   default:
    return false;
@@ -76,7 +82,7 @@ export function validateOperationAccounting(accounting: unknown): asserts accoun
 
 export interface AccountedOperationLike {
  state: string;
- /** Reserved maximum. Checked only for an owner write-off, which must settle at exactly this amount. */
+ /** Reserved maximum. Checked only for an owner write-off or an owner unverified write-off, which must settle at exactly this amount. */
  maximumMicros?: number;
  actualMicros: number | null;
  costEvidenceDigest: string | null;
@@ -294,18 +300,19 @@ export function validateAccountedOperation(
    break;
   }
 
+  case "owner_unverified":
   case "owner_write_off": {
    if (operation.state !== "settled") {
-    throw new StateConflict("owner_write_off accounting requires settled operation state");
+    throw new StateConflict(`${accounting.basis} accounting requires settled operation state`);
    }
    if (operation.actualMicros === null || !Number.isSafeInteger(operation.actualMicros) || operation.actualMicros < 1) {
-    throw new StateConflict("owner_write_off accounting requires a positive safe integer actualMicros");
+    throw new StateConflict(`${accounting.basis} accounting requires a positive safe integer actualMicros`);
    }
    if (operation.maximumMicros !== undefined && operation.actualMicros !== operation.maximumMicros) {
-    throw new StateConflict("owner_write_off accounting requires actualMicros equal to the reserved maximum");
+    throw new StateConflict(`${accounting.basis} accounting requires actualMicros equal to the reserved maximum`);
    }
    if (typeof operation.costEvidenceDigest !== "string" || operation.costEvidenceDigest.trim().length === 0) {
-    throw new StateConflict("owner_write_off accounting requires non-empty costEvidenceDigest");
+    throw new StateConflict(`${accounting.basis} accounting requires non-empty costEvidenceDigest`);
    }
    if (reservation) {
     if (
@@ -313,10 +320,10 @@ export function validateAccountedOperation(
      reservation.actualMicros !== operation.actualMicros ||
      reservation.settlementEvidence !== operation.costEvidenceDigest
     ) {
-     throw new StateConflict("reservation does not mirror owner_write_off operation");
+     throw new StateConflict(`reservation does not mirror ${accounting.basis} operation`);
     }
-    if (reservation.accounting!.basis !== "owner_write_off") {
-     throw new StateConflict("reservation accounting does not mirror owner_write_off");
+    if (reservation.accounting!.basis !== accounting.basis) {
+     throw new StateConflict(`reservation accounting does not mirror ${accounting.basis}`);
     }
    }
    break;
@@ -418,15 +425,15 @@ export function computeAccountingTransition(
      provisionalDebitToCover: null,
     };
    }
-   if (observation.basis === "owner_write_off") {
+   if (observation.basis === "owner_write_off" || observation.basis === "owner_unverified") {
     if (observation.micros !== maximumMicros) {
-     throw new StateConflict("owner write-off must settle at the reserved maximum");
+     throw new StateConflict(observation.basis === "owner_write_off" ? "owner write-off must settle at the reserved maximum" : "owner unverified write-off must settle at the reserved maximum");
     }
     return {
      isNoop: false,
      nextAccounting: {
       schema: 1,
-      basis: "owner_write_off",
+      basis: observation.basis,
      },
      nextActualMicros: maximumMicros,
      nextEvidenceDigest: observation.evidenceDigest,
@@ -557,9 +564,10 @@ export function computeAccountingTransition(
    throw new StateConflict("non-submission accounting conflict");
   }
 
+  case "owner_unverified":
   case "owner_write_off": {
    if (
-    observation.basis === "owner_write_off" &&
+    observation.basis === existingAccounting.basis &&
     observation.micros === existingActualMicros &&
     observation.evidenceDigest === existingEvidenceDigest
    ) {
@@ -575,7 +583,7 @@ export function computeAccountingTransition(
      provisionalDebitToCover: null,
     };
    }
-   throw new StateConflict("owner write-off accounting conflict");
+   throw new StateConflict(existingAccounting.basis === "owner_write_off" ? "owner write-off accounting conflict" : "owner unverified write-off accounting conflict");
   }
  }
 }
