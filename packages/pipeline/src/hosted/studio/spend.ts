@@ -2,12 +2,13 @@ import { OPERATION_CLASSES, owningStation, type OperationClass } from "../../../
 import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
 import { readOperationLedger, type OperationLedgerLayer } from "../operation-ledger.ts";
-import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase } from "../production-state.ts";
 import { verifyPublishedJsonValueByDigest, type StateScope, type StateValueKind } from "../state-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
 import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
 import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
+import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, studioStageFigures, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
 import { readStudioIndexNewestFirst } from "./views.ts";
@@ -55,7 +56,7 @@ export interface StudioSpendPage {
  readonly byStageRoundingNote: string | null;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
- readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
+ readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
 }
@@ -194,7 +195,9 @@ function categoryRows(rows: readonly LedgerRow[], headline: Figures): { rows: St
  return { rows: result, missing: nonzero(earlier) };
 }
 
-async function pageFrom(db: StateDatabase, address: StudioAddress, failures: ReadonlyMap<string, StudioProviderFailureSnapshot>): Promise<StudioSpendPage> {
+/** Provisional owner copy for an acknowledged held route with no verified failure. Jason reviews it in the PR. */
+const UNVERIFIED_SETTLE_LINE = "The provider has this job but did not confirm how it ended. You can write it off at the full reserved amount.";
+async function pageFrom(db: StateDatabase, address: StudioAddress, failures: ReadonlyMap<string, StudioProviderFailureSnapshot>, unverifiable: ReadonlySet<string>, failuresChecked: boolean, nowMs: number | null): Promise<StudioSpendPage> {
  const [headline, ledger] = await Promise.all([
   readStudioProductionSpend(db, address), readStudioLedger(db, address),
  ]);
@@ -223,19 +226,28 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
  const eligible = ledger.rows.filter((row) => row.reservedMicros > 0 && (row.actionStatus === "succeeded" || row.actionStatus === "failed" || (row.state === "acknowledged" && failures.has(row.operationId))));
  const toSettle: StudioSpendPage["toSettle"][number][] = [];
  for (const row of eligible) {
+  if (row.state === "acknowledged" && (!failuresChecked || unverifiable.has(row.operationId))) continue;
   const hold = row.state === "unknown" ? null : await readStudioSettlementHold(db, address.accountId, row.operationId);
+ // Unknown Oxen rows wait the same six hours: with the Oxen target repo set, the reconcile adopts a job by transport digest, then polls it.
+ const operation = ledger.operations.get(row.operationId)?.op;
+ const parent = operation === undefined || (row.state !== "unknown" && row.state !== "acknowledged") ? null : await db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+ if (row.state === "unknown" && (parent === null || (operation !== undefined && oxenWriteOffHeldBack(operation, parent.updatedAtMs, nowMs)))) continue;
   let why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
   const failure = row.state === "acknowledged" ? failures.get(row.operationId) : undefined;
-  if (failure !== undefined && failure.accountId === address.accountId && failure.productionId === address.productionId && failure.operationId === row.operationId) {
+  if (failure !== undefined) {
+   if (failure.accountId !== address.accountId || failure.productionId !== address.productionId || failure.operationId !== row.operationId) continue;
    try { await verifyStudioProviderFailureInTransaction(db, failure); why = "provider_failed"; }
-   catch (error) { if (!(error instanceof StateConflict)) throw error; }
+   catch (error) { if (!(error instanceof StateConflict)) throw error; continue; }
+  } else if (row.state === "acknowledged") {
+  if (operation !== undefined && unverifiedWriteOffHold(operation, parent, nowMs) !== null) why = "unverified";
   }
   if (why === null) continue;
   toSettle.push({
    operationId: row.operationId, what: studioRunWhat(row), providerName: studioProviderName(row.provider),
    reservedMicros: row.reservedMicros, reserved: studioMoney(row.reservedMicros), why,
    whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." :
-    why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why]
+    why === "unverified" ? UNVERIFIED_SETTLE_LINE :
+    why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
   });
  }
  return {
@@ -253,9 +265,10 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
 }
 
 /** The headline, stage budgets and lasting ledger are one transaction's view. */
-export async function studioSpendPage(db: StateDatabase, address: StudioAddress, options: { readonly providerFailure?: (address: StudioAddress, operationId: string) => Promise<StudioProviderFailureSnapshot | null> } = {}): Promise<StudioSpendPage> {
+export async function studioSpendPage(db: StateDatabase, address: StudioAddress, options: { readonly providerFailure?: (address: StudioAddress, operationId: string) => Promise<StudioProviderFailureSnapshot | null>; readonly now?: number } = {}): Promise<StudioSpendPage> {
  productionAddress(address);
  const failures = new Map<string, StudioProviderFailureSnapshot>();
+ const unverifiable = new Set<string>();
  if (options.providerFailure !== undefined) {
   const ledger = await readStudioLedger(db, address);
   for (const row of ledger.rows) {
@@ -265,10 +278,11 @@ export async function studioSpendPage(db: StateDatabase, address: StudioAddress,
     if (failure !== null) failures.set(row.operationId, failure);
    } catch (error) {
     if (!(error instanceof StateConflict)) throw error;
+    unverifiable.add(row.operationId);
    }
   }
  }
- return withStudioSpendRead(db, (snapshot) => pageFrom(snapshot, address, failures));
+ return withStudioSpendRead(db, (snapshot) => pageFrom(snapshot, address, failures, unverifiable, options.providerFailure !== undefined, options.now ?? null));
 }
 
 async function libraryRowsFrom(db: StateDatabase, accountId: string, layers: readonly OperationLedgerLayer[]): Promise<readonly LedgerRow[]> {

@@ -27,6 +27,8 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationPath, operationInputDigest, operationTransportDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { OperationRepository } from "../../src/hosted/operation-state.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused } from "../../src/hosted/studio/owner-acts.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -40,7 +42,7 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
@@ -316,6 +318,253 @@ describe("studio media jobs", () => {
   expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
   expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId))[0]).toMatchObject({ operationClass: "still-edit" });
  });
+
+test("a send the provider accepted with a job id, then reported as failed, is held as route E: submission unknown, operation acknowledged", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-e", failed: "scripted failure after acceptance" }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "E" });
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("acknowledged");
+});
+
+test("a send that fails with no provider job id is held unknown with no route, and never becomes route E", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: null, failed: "scripted failure with no job id" }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
+  expect(view.outcome).not.toHaveProperty("route");
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.state).toBe("unknown");
+});
+
+const OWNER_PRINCIPAL = { kind: "person" as const, accountId: ACCOUNT };
+const ownerVerifier = { async verify({ response }: { response: unknown }) { if (response !== "passkey-ok") throw new Error("the assertion does not verify"); return { credentialId: "owner-passkey-1" }; } };
+const ownerPrepareOptions = { authority: personAccountAuthority, clock: () => NOW };
+const ownerRecordOptions = { ...ownerPrepareOptions, verifier: ownerVerifier };
+const unusedOperationAuthority = { quote: async () => { throw new Error("unused"); }, dispatch: async () => { throw new Error("unused"); }, cost: async () => { throw new Error("unused"); } };
+
+/** A still edit whose send returned a provider job id and then failed: route E, held and acknowledged. */
+async function heldRouteE(): Promise<{ w: Harness; operationId: string }> {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-e", failed: "scripted failure after acceptance" }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+  return { w, operationId: (await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).operationId! };
+}
+
+test("an owner write-off of a held route E operation settles it at its maximum under owner_unverified, and a replayed or second act is refused", async () => {
+  const { w, operationId } = await heldRouteE();
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions);
+  await recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions);
+  const settled = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId));
+  expect(settled).toMatchObject({ state: "settled", accounting: { schema: 1, basis: "owner_unverified" } });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.spentMicros).toBe(settled!.maximumMicros);
+  await expect(recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions)).rejects.toBeInstanceOf(StudioOwnerActRefused);
+  await expect(prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions)).rejects.toBeInstanceOf(StudioOwnerActRefused);
+});
+
+test("a late provider result after an owner write-off cannot settle or reopen the operation, and the spend stays at the maximum", async () => {
+  const { w, operationId } = await heldRouteE();
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions);
+  await recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions);
+  const before = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId));
+  const operations = new OperationRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, authority: unusedOperationAuthority });
+  await operations.recordResultPendingCost({ operationId, nonce: before!.dispatchNonce ?? "" }, "late-result-digest");
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId))).toEqual(before);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.spentMicros).toBe(before!.maximumMicros);
+});
+
+test("a batch write-off settles every named held operation in either id order, and a replayed batch is refused", async () => {
+  for (const reversed of [false, true]) {
+    const w = await world("still-edit", ["fal"]);
+    const runtime: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-e", failed: "scripted failure after acceptance" }) } };
+    const operationIds: string[] = [];
+    const input = await inputFor(w, "still-edit");
+    for (const attempt of [1, 2]) {
+      const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, technique: "stage-real-product", attempt });
+      expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
+      operationIds.push((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).operationId!);
+    }
+    const ordered = reversed ? [...operationIds].reverse() : operationIds;
+    const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off_many", operationIds: ordered } }, ownerPrepareOptions);
+    await recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions);
+    for (const id of operationIds) expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, id))).toMatchObject({ state: "settled", accounting: { schema: 1, basis: "owner_unverified" } });
+    await expect(recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions)).rejects.toBeInstanceOf(StudioOwnerActRefused);
+  }
+});
+
+/** Prepares and records an owner write-off of one operation, then checks it settled at its maximum under owner_unverified. */
+async function ownerWriteOffSettles(w: Harness, operationId: string): Promise<void> {
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions);
+  await recordOwnerAct(w.db, ACCOUNT, { challengeId: prepared.challengeId, actor: OWNER_PRINCIPAL, response: "passkey-ok" }, ownerRecordOptions);
+  const settled = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId));
+  expect(settled).toMatchObject({ state: "settled", accounting: { schema: 1, basis: "owner_unverified" } });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.spentMicros).toBe(settled!.maximumMicros);
+}
+
+test("a route B hold, where the bound download of a poll is refused, settles under an owner write-off at its maximum", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const submitted: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-b", pending: true }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, submitted)).kind).toBe("sent");
+  const refusedPoll: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, poll: async (context) => { await context.downloadMedia("wrong.endpoint", "https://fal.media/x.png").catch(() => undefined); return { state: "pending" }; } } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, refusedPoll)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable", route: "B" });
+  await ownerWriteOffSettles(w, view.operationId!);
+});
+
+test("a route C hold, where unusable poll answers passed the limit, settles under an owner write-off at its maximum", async () => {
+  const { w, fake, queued, step } = await unusableFalStep();
+  const failed = JSON.stringify({ status: "FAILED", request_id: fake.jobs[0]!.requestId });
+  const first = NOW + 1_000;
+  w.setNow(first);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  expect(await step(failed)).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "C" });
+  await ownerWriteOffSettles(w, view.operationId!);
+});
+
+test("a route D hold, where a submit acknowledged with a job id has its bound download refused, settles under an owner write-off at its maximum", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const refusedSend: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async (_prepared, context) => { await context?.downloadMedia("wrong.endpoint", "https://fal.media/x.png").catch(() => undefined); return { providerJobId: "job-d", pending: true }; } } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, refusedSend)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "route_unavailable", route: "D" });
+  await ownerWriteOffSettles(w, view.operationId!);
+});
+
+test("a batch write-off with one ineligible operation refuses as a whole and writes nothing", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const input = await inputFor(w, "still-edit");
+  const held: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-e", failed: "scripted failure after acceptance" }) } };
+  const pending: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-p", pending: true }) } };
+  const first = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, technique: "stage-real-product", attempt: 1 });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, first.actionId, held)).kind).toBe("held");
+  const second = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, technique: "stage-real-product", attempt: 2 });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, pending)).kind).toBe("sent");
+  const operationIds = [(await readStudioMediaJob(w.db, ADDRESS, first.actionId)).operationId!, (await readStudioMediaJob(w.db, ADDRESS, second.actionId)).operationId!];
+  await expect(prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off_many", operationIds } }, ownerPrepareOptions)).rejects.toBeInstanceOf(StudioOwnerActRefused);
+  for (const id of operationIds) expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, id)))?.state).toBe("acknowledged");
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.spentMicros).toBe(0);
+});
+
+test("a non-library terminal poll failure with no captured evidence is held as route A, and an owner write-off settles it at its maximum under owner_unverified", async () => {
+  const w = await world("still-edit", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  const submitted: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, send: async () => ({ providerJobId: "job-f", pending: true }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, submitted)).kind).toBe("sent");
+  const failedPoll: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, poll: async () => ({ state: "failed", reason: "provider reported failure", evidence: null }) } };
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, failedPoll)).kind).toBe("held");
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "A" });
+  await ownerWriteOffSettles(w, view.operationId!);
+});
+
+ async function unusableFalStep() {
+  const w = await world("still-edit", ["fal"]);
+  const key = "fal-test-key";
+  const fake = createFalWireFake({ apiKey: key });
+  const mounted = mountStudioWireFakes({ fal: fake });
+  const answer: { body: string | null } = { body: null };
+  const outage = { on: false };
+  const fetcher: typeof mounted = async (input, init) => {
+   if (outage.on && String(input).endsWith("/status")) throw new TypeError("fetch failed");
+   return answer.body !== null && String(input).endsWith("/status") ? new Response(answer.body, { status: 200, headers: { "content-type": "application/json" } }) : mounted(input, init);
+  };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, transport: createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) }),
+   credentials: { forOperation: async () => key, forRead: async () => key },
+   providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
+  };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...await inputFor(w, "still-edit"), technique: "stage-real-product" });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+  const step = async (body: string) => {
+   answer.body = body;
+   return (await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind;
+  };
+  return { w, fake, queued, step, outage };
+ }
+
+ test("an unusable fal poll is released and re-polled, then holds once it stays unusable past the limit, with no resend", async () => {
+  for (const bodyOf of [(requestId: string) => JSON.stringify({ status: "FAILED", request_id: requestId }), () => "<html>bad gateway</html>"]) {
+   const { w, fake, queued, step } = await unusableFalStep();
+   const body = bodyOf(fake.jobs[0]!.requestId);
+   const first = NOW + 1_000;
+   w.setNow(first);
+   expect(await step(body)).toBe("polled");
+   w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS - 1);
+   expect(await step(body)).toBe("polled");
+   w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+   expect(await step(body)).toBe("held");
+   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
+   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "C" });
+   expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+   const budget = await w.budget.getProductionBudget(ADDRESS.productionId);
+   expect(budget?.spentMicros).toBe(0);
+   expect(budget?.reservedMicros).toBeGreaterThan(0);
+  }
+ });
+
+ test("a usable poll answer restarts the unusable window before it can hold", async () => {
+  const { w, fake, step } = await unusableFalStep();
+  const requestId = fake.jobs[0]!.requestId;
+  const failed = JSON.stringify({ status: "FAILED", request_id: requestId });
+  const inQueue = JSON.stringify({ status: "IN_QUEUE", request_id: requestId });
+  const first = NOW + 1_000;
+  w.setNow(first);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS - 1);
+  expect(await step(inQueue)).toBe("polled");
+  w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + 2 * STUDIO_POLL_UNUSABLE_LIMIT_MS - 1);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + 2 * STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  expect(await step(failed)).toBe("held");
+ });
+
+test("an outage alone never holds the job, however long it lasts", async () => {
+  const { w, fake, queued, step, outage } = await unusableFalStep();
+  const first = NOW + 1_000;
+  outage.on = true;
+  for (const at of [first, first + STUDIO_POLL_UNUSABLE_LIMIT_MS, first + 2 * STUDIO_POLL_UNUSABLE_LIMIT_MS, first + 3 * STUDIO_POLL_UNUSABLE_LIMIT_MS]) {
+   w.setNow(at);
+   expect(await step("")).toBe("polled");
+  }
+  outage.on = false;
+  const failed = JSON.stringify({ status: "FAILED", request_id: fake.jobs[0]!.requestId });
+  w.setNow(first + 3 * STUDIO_POLL_UNUSABLE_LIMIT_MS + 1);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + 4 * STUDIO_POLL_UNUSABLE_LIMIT_MS + 1);
+  expect(await step(failed)).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "submission_unknown" });
+  expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+});
+
+test("unusable, outage, unusable restarts the window instead of carrying it across the outage", async () => {
+  const { w, fake, step, outage } = await unusableFalStep();
+  const failed = JSON.stringify({ status: "FAILED", request_id: fake.jobs[0]!.requestId });
+  const first = NOW + 1_000;
+  w.setNow(first);
+  expect(await step(failed)).toBe("polled");
+  outage.on = true;
+  w.setNow(first + 60 * 60 * 1000);
+  expect(await step("")).toBe("polled");
+  outage.on = false;
+  w.setNow(first + 5 * 60 * 60 * 1000);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  expect(await step(failed)).toBe("polled");
+  w.setNow(first + 5 * 60 * 60 * 1000 + STUDIO_POLL_UNUSABLE_LIMIT_MS);
+  expect(await step(failed)).toBe("held");
+});
 
  test("only the ruled techniques may use still and shot edit classes", async () => {
   for (const [operationClass, provider, technique] of [

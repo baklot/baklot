@@ -267,7 +267,7 @@ export class BudgetRepository {
   return updated;
  }
  /** Prepare all budget updates before writing any of them, including shared budgets. */
- async prepareOwnerWriteOffManyInTransaction(tx: StateTransaction, items: readonly { readonly operation: ProviderOperation; readonly evidenceDigest: string }[]): Promise<{ readonly reservations: readonly Reservation[]; commit(): void }> {
+ async prepareOwnerWriteOffManyInTransaction(tx: StateTransaction, items: readonly { readonly operation: ProviderOperation; readonly evidenceDigest: string; readonly basis?: "owner_write_off" | "owner_unverified" | undefined }[]): Promise<{ readonly reservations: readonly Reservation[]; commit(): void }> {
   if (items.length === 0 || new Set(items.map((item) => item.operation.id)).size !== items.length) throw new StateConflict("invalid write-off operations");
   const budgets = new Map<string, Budget>();
   const updates: { path: string; reservation: Reservation }[] = [];
@@ -278,7 +278,7 @@ export class BudgetRepository {
    budgets.set(path, value);
    return value;
   };
-  for (const { operation, evidenceDigest } of items) {
+  for (const { operation, evidenceDigest, basis = "owner_write_off" } of items) {
    const path = reservationPath(this.accountId, operation.id);
    const reservation = await tx.get<Reservation>(path);
    if (!reservation) throw new StateConflict("accounting_legacy_unclassified");
@@ -287,7 +287,7 @@ export class BudgetRepository {
    if (reservation.actionId !== operation.id || reservation.productionId !== operation.productionId || reservation.maximumMicros !== operation.maximumMicros ||
     (reservation.feeApproval !== undefined && reservation.feeApproval.actionId !== operation.parentActionId)) throw new StateConflict("reservation does not match operation identity");
    validateAccountedOperation(operation, reservation);
-   const observation: VerifiedAccountingObservation = { basis: "owner_write_off", micros: operation.maximumMicros, evidenceDigest };
+   const observation: VerifiedAccountingObservation = { basis, micros: operation.maximumMicros, evidenceDigest };
    const transition = computeAccountingTransition(reservation.accounting, reservation.status, reservation.actualMicros, reservation.settlementEvidence, observation, reservation.maximumMicros);
    if (!transition.releaseReservation || reservation.status !== "reserved") throw new StateConflict("invalid reservation");
    const paths: string[] = [];

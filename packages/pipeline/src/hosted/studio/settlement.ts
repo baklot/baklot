@@ -130,6 +130,32 @@ export const STUDIO_SETTLEMENT_HOLD_LINES: Readonly<Record<StudioSettlementHold[
  unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
 };
 
+/** The routes an owner may write off without provider proof. Each names one hold site in media-jobs.ts. */
+export type UnverifiedHoldRoute = "A" | "B" | "C" | "D" | "E";
+/** A: unattested terminal failure (library). B: fetch refused while polling. C: poll answers unusable past the limit. D: fetch refused after the provider acknowledged the submit. E: a send that reported failure after the provider returned a job id. */
+export const UNVERIFIED_HOLD_REASON: Readonly<Record<UnverifiedHoldRoute, "submission_unknown" | "route_unavailable">> = {
+ A: "submission_unknown", B: "route_unavailable", C: "submission_unknown", D: "route_unavailable", E: "submission_unknown",
+};
+
+export interface UnverifiedHold { readonly route: UnverifiedHoldRoute; readonly reason: "submission_unknown" | "route_unavailable"; readonly detail: string }
+
+/** The hold a finished media action recorded, when it is a route an owner may write off. Any other result is null. */
+export function unverifiedHoldOf(result: unknown): UnverifiedHold | null {
+ if (typeof result !== "object" || result === null || Array.isArray(result)) return null;
+ const value = result as Record<string, unknown>;
+ const route = value["route"];
+ if (typeof route !== "string" || !Object.prototype.hasOwnProperty.call(UNVERIFIED_HOLD_REASON, route)) return null;
+ const reason = UNVERIFIED_HOLD_REASON[route as UnverifiedHoldRoute];
+ const detail = value["detail"];
+ if (value["outcome"] !== "held" || value["reason"] !== reason || typeof detail !== "string") return null;
+ return { route: route as UnverifiedHoldRoute, reason, detail };
+}
+
+/** The evidence an owner write-off records: the hold it settles, the operation and action it binds, the admission ordinal, and the signed challenge. */
+export function unverifiedWriteOffEvidence(input: { readonly challengeId: string; readonly operationId: string; readonly actionId: string; readonly admissionOrdinal: number; readonly hold: UnverifiedHold }): string {
+ return studioDigest({ schema: "owner-unverified-write-off-v1", challengeId: input.challengeId, operationId: input.operationId, actionId: input.actionId, admissionOrdinal: input.admissionOrdinal, route: input.hold.route, reason: input.hold.reason, detail: input.hold.detail });
+}
+
 export interface StudioModelUsageEvidence {
  readonly format: "studio-model-usage-evidence-v1";
  readonly accountId: string;
@@ -437,16 +463,19 @@ function providerPollStatus(endpointId: StudioFailureEndpoint, providerJobId: st
   if ("request_id" in value && value["request_id"] !== providerJobId) return "unparseable";
   const status = value["status"];
   if (status === "IN_QUEUE" || status === "IN_PROGRESS") return "pending";
-  if (status !== "FAILED" && !(status === "COMPLETED" && typeof value["error"] === "string" && value["error"].trim().length > 0)) return "unparseable";
-  if (describesTimeout(value)) return "unparseable";
+  // fal documents a failure only as COMPLETED with a non-empty error (fal-queue.md:182-196). Its FAILED status is undocumented, so it is held.
+  const error = value["error"];
+  if (status !== "COMPLETED" || typeof error !== "string" || error.trim().length === 0 || describesTimeout(value)) return "unparseable";
   return "failed";
  }
  if ("code" in value && value["code"] !== 200 && value["code"] !== "200") return "unparseable";
- const data = isObject(value["data"]) ? value["data"] : value;
+ const nested = value["data"];
+ const data: Record<string, unknown> = isObject(nested) ? nested : value;
  if ("id" in data && data["id"] !== providerJobId) return "unparseable";
- const status = typeof data["status"] === "string" ? data["status"].toLowerCase() : "";
+ const rawStatus = data["status"];
+ const status = typeof rawStatus === "string" ? rawStatus.toLowerCase() : "";
  if (status === "created" || status === "pending" || status === "processing") return "pending";
- return status === "failed" && !describesTimeout(data) ? "failed" : "unparseable";
+ return status === "failed" && !describesTimeout(value) && !describesTimeout(data) ? "failed" : "unparseable";
 }
 
 /** Read and hash a bounded, production-granted response without creating a cache file. */

@@ -9,12 +9,12 @@ import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-asse
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { hostedActionId } from "../controller.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
-import { hostedActionOperationIndexPath, verifyPreparedActionOperationMembershipInTransaction, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
+import { hostedActionOperationIndexPath, prepareActionOperationMembership, verifyPreparedActionOperationMembershipInTransaction, type ActionOperationIndex, type PreparedActionOperationMembership } from "../operation-index.ts";
 import { hostedOperationPath } from "../operation-paths.ts";
 import type { ProviderOperation } from "../operation-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateTransaction } from "../production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, verifyPublishedJsonValueByDigest } from "../state-values.ts";
-import { verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFee } from "./asset-fee-record.ts";
+import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFee } from "./asset-fee-record.ts";
 import { studioDigest, type StudioArtifactIndex } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -294,4 +294,21 @@ export async function prepareDeclinedStudioAssetGenerationCloseInTransaction(tx:
  if (!same(fee.identity, identity)) throw new StateConflict("asset fee request moved");
  if (request.status === "declined") return { request, commit() {} };
  return prepareTerminalClose(tx, accountId, request, { ...input, reason: "declined" }, fee);
+}
+
+/**
+ * Closes the declined request of a finished action, reading the decline from its fee record. A finish with no fee, or
+ * with an undeclined fee, changes nothing, and a request that is already closed is a no-op, so the after-work sweep and
+ * a worker may both call it.
+ */
+export async function recoverDeclinedStudioAssetGeneration(db: StateDatabase, accountId: string, actionId: string, nowMs: number): Promise<void> {
+ const fee = await readStudioAssetFee(db, accountId, actionId);
+ if (fee === null || fee.declined === null) return;
+ const index = await db.get<ActionOperationIndex>(hostedActionOperationIndexPath(accountId, actionId));
+ const membership = index === null ? undefined : await prepareActionOperationMembership(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, actionId);
+ await db.transaction(async (tx) => {
+  const close = await prepareDeclinedStudioAssetGenerationCloseInTransaction(tx, accountId, { requestId: fee.identity.requestId, nowMs, ...(membership === undefined ? {} : { membership }) });
+  if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
+  close.commit();
+ });
 }

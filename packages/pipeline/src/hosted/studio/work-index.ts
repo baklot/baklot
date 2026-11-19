@@ -212,7 +212,7 @@ function writeAfterWork(tx: StateTransaction, address: StudioAddress, before: Af
 }
 
 /** Reusing the same action's token lets a losing overlapping step erase nothing. */
-async function armAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, untilMs: number): Promise<string | null> {
+async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard?: (tx: StateTransaction) => Promise<void>): Promise<string | null> {
  if (!actionId || Buffer.byteLength(actionId, "utf8") > 500) throw new StateConflict("invalid after-work action");
  return rt.db.transaction(async (tx) => {
   const before = await readAfterWork(tx, address);
@@ -220,6 +220,7 @@ async function armAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actio
   if (now >= untilMs) return null;
   const existing = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
   if (!existing && before && Object.keys(before.obligations).length >= AFTER_WORK_LIMIT) throw new StateConflict("after-work obligations full");
+  if (guard) await guard(tx);
   let obligation = existing;
   if (!obligation) {
    const dueAtMs = now + rt.leaseMs + rt.maxClockSkewMs;
@@ -230,6 +231,12 @@ async function armAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actio
   if (!existing) writeAfterWork(tx, address, before, { format: "studio-after-work-v3", obligations: { ...before?.obligations, [actionId]: obligation } });
   return obligation.tokenId;
  });
+}
+
+/** Arm the same durable completion obligation used by the sweep, under the caller's live action fence. */
+export async function armStudioActionAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard: (tx: StateTransaction) => Promise<void>): Promise<void> {
+ if (typeof guard !== "function") throw new StateConflict("after-work guard missing");
+ if (await armAfterWork(rt, address, actionId, untilMs, guard) === null) throw new StateConflict("after-work deadline reached");
 }
 
 async function removeAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, when: "terminal" | "missing"): Promise<boolean> {

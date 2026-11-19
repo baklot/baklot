@@ -105,7 +105,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    handle: async (ctx) => {
     const person = await owner(ctx);
     const address = await addressOf(ctx, person.accountId);
-    ctx.json(200, await studioSpendPage(deps.db, address, providerFailure === undefined ? {} : { providerFailure }));
+    ctx.json(200, await studioSpendPage(deps.db, address, { ...(providerFailure === undefined ? {} : { providerFailure }), now: deps.clock.now() }));
    },
   },
   {

@@ -8,16 +8,20 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedAccountKey, hostedActionPath, type Action, type Json } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { assertStudioAssetGenerationRequestCurrent, studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput } from "../../src/hosted/studio/asset-generation-request.ts";
-import { readStudioAssetFee } from "../../src/hosted/studio/asset-fee-record.ts";
+import { readStudioAssetFee, studioAssetFeePath } from "../../src/hosted/studio/asset-fee-record.ts";
 import { studioDigest, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource } from "../../src/hosted/studio/contract.ts";
 import { asJson } from "../../src/hosted/studio/controller-core.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioAssetGeneration, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { ownerActChallengePath, ownerActConsumedPath } from "../../src/hosted/studio/owner-act-paths.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { prepareStudioProviderFailure, studioProviderFailurePath } from "../../src/hosted/studio/settlement.ts";
+import type { StudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { nudgeStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 
@@ -157,6 +161,41 @@ describe("freeform asset enqueue", () => {
 });
 
 describe("freeform asset fee worker", () => {
+ test("a missing cap holds the unsubmitted action until configuration is restored", async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  const settingsPath = operationClassSettingsPath(ACCOUNT), settings = await w.db.get(settingsPath);
+  if (settings === null) throw new Error("settings missing");
+  await w.db.transaction(async (tx) => { tx.delete(settingsPath); });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime)).kind).toBe("nothing");
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "held", outcome: { outcome: "held", reason: "spend_refused" } });
+  expect(await w.db.get<Action>(hostedActionPath(ACCOUNT, job.actionId))).toMatchObject({ status: "pending", owner: null, claimId: null });
+  expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "active" });
+  expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toHaveLength(0);
+  await w.db.transaction(async (tx) => { tx.create(settingsPath, settings); });
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "waiting_approval", outcome: null, fee: { revision: 1 } });
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+ });
+
+ test("a hold after approval resumes without erasing the signed fee", async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+  await signDecision(w, approval.challengeId);
+  const path = operationClassSettingsPath(ACCOUNT), settings = await w.db.get(path);
+  if (settings === null) throw new Error("settings missing");
+  await w.db.transaction(async (tx) => { tx.delete(path); });
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "held", fee: { status: "approved" } });
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  await w.db.transaction(async (tx) => { tx.create(path, settings); });
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(w.sent).toHaveLength(1);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ outcome: null, fee: { status: "approved", revision: 1 } });
+ });
+
  test("quotes without a reservation, waits for the exact passkey decision, then sends once at a lower price", async () => {
   const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
@@ -266,7 +305,22 @@ describe("freeform asset fee worker", () => {
   await expect(advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime)).rejects.toThrow();
   expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "active" });
   expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+  expect(await w.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/studioWork/afterWork`)).toBeNull();
   expect(w.sent).toHaveLength(0);
+ });
+
+ test("a declined fee cannot arm completion for a changed action binding", async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const decline = await prepareDecision(w, job.actionId, "decline_asset_fee", 1, 100);
+  await signDecision(w, decline.challengeId);
+  const path = hostedActionPath(ACCOUNT, job.actionId), action = await w.db.get<Action>(path);
+  if (action === null) throw new Error("action missing");
+  await w.db.transaction(async (tx) => { tx.set(path, { ...action, payload: { ...job.payload, inputDigest: "sha256:wrong" } }); });
+  await expect(advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime)).rejects.toThrow();
+  expect(await w.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/studioWork/afterWork`)).toBeNull();
+  expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+  expect(await w.db.get<Action>(path)).toMatchObject({ status: "pending" });
  });
 
  test("a signed decline closes an unsent request and releases only its own slot", async () => {
@@ -331,4 +385,200 @@ describe("freeform asset fee worker", () => {
   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
   expect(w.sent).toHaveLength(1);
  });
+
+ for (const boundary of ["before_finish", "before_cleanup"] as const) {
+ test(`direct worker recovers a signed decline interrupted ${boundary}`, async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const decline = await prepareDecision(w, job.actionId, "decline_asset_fee", 1, 100);
+  await signDecision(w, decline.challengeId);
+  const slotPath = studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast");
+  const afterPath = `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/studioWork/afterWork`;
+  let now = NOW, interrupted = false;
+  const clock = () => now;
+  const db: StateDatabase = {
+   get: <T>(path: string) => w.db.get<T>(path),
+   listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+   transaction: (body) => w.db.transaction(async (tx) => body({
+    ...tx,
+    set<T>(path: string, value: T) {
+     if (!interrupted && boundary === "before_finish" && path === hostedActionPath(ACCOUNT, job.actionId) &&
+      typeof value === "object" && value !== null && "status" in value && value.status === "succeeded") {
+      interrupted = true;
+      throw new Error("worker interrupted before finish");
+     }
+     tx.set(path, value);
+    },
+    delete(path) {
+     if (!interrupted && boundary === "before_cleanup" && path === slotPath) { interrupted = true; throw new Error("worker interrupted during cleanup"); }
+     tx.delete(path);
+    },
+   })),
+  };
+  const afterRuntime = { db, clock, leaseMs: 1_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null };
+  const runtime: StudioWorkRuntime = {
+   db, clock, leaseMs: 1_000, maxClockSkewMs: 0, workerId: "fee-sweep", releaseKey: `sha256:${"a".repeat(64)}`,
+   async stepMedia(address, actionId) { return (await advanceStudioMediaJob(db, address, actionId, { ...w.runtime, clock })).kind; },
+   async stepGeneration() { throw new Error("unexpected generation"); },
+   async afterWork(address, actionId) { await afterStudioAct(afterRuntime, address, { kind: "action_finished", actionId }); },
+   async reconcileUnknown() { return "held"; }, async settle() { return 0; }, async productions() { return []; }, log() {},
+  };
+  await expect(advanceStudioMediaJob(db, ADDRESS, job.actionId, { ...w.runtime, clock })).rejects.toThrow("worker interrupted");
+  expect(await db.get<Action>(hostedActionPath(ACCOUNT, job.actionId))).toMatchObject(boundary === "before_finish" ? { status: "pending" } : { status: "succeeded", result: { outcome: "not_submitted" } });
+  expect(await db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "active" });
+  expect(await db.get(slotPath)).not.toBeNull();
+  expect(await db.get(afterPath)).not.toBeNull();
+  const receiptPath = ownerActConsumedPath(ACCOUNT, decline.challengeId), receipt = await db.get(receiptPath);
+  if (receipt === null) throw new Error("decline receipt missing");
+  await db.transaction(async (tx) => { tx.delete(receiptPath); });
+  now += 1_001;
+  await nudgeStudioWork(runtime, ADDRESS, { budgetMs: 10_000 });
+  expect(await db.get(afterPath)).not.toBeNull();
+  expect(await db.get(slotPath)).not.toBeNull();
+  await db.transaction(async (tx) => { tx.create(receiptPath, receipt); });
+  now += 60_001;
+  await nudgeStudioWork(runtime, ADDRESS, { budgetMs: 10_000 });
+  expect(await db.get(afterPath)).toBeNull();
+  expect(await db.get(slotPath)).toBeNull();
+  expect(await db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "declined" });
+  expect(await readOperationLedger(db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toHaveLength(0);
+ });
+ }
+
+for (const sample of [
+  { label: "terminal Fal failure (COMPLETED with error)", body: JSON.stringify({ status: "COMPLETED", request_id: "fake-job", error: "request rejected by safety policy" }), accepted: true },
+  { label: "ambiguous Fal timeout (COMPLETED with timeout error)", body: JSON.stringify({ status: "COMPLETED", request_id: "fake-job", error: "request timed out" }), accepted: false },
+  // fal-queue-transport.ts:147-148 maps a FAILED status to state "failed"; the parser refuses it because fal documents no FAILED status.
+  { label: "Fal FAILED status (real transport maps to failed, parser refuses)", body: JSON.stringify({ status: "FAILED", request_id: "fake-job", error: "request rejected by safety policy" }), accepted: false },
+  // Hook-level stub only. The real Fal client throws on a non-JSON body, and poll() then releases the job to pending, not held.
+  { label: "hook-level stub: non-JSON body reported as failed", body: "<html>bad gateway</html>", accepted: false },
+] as const) {
+ test(`${sample.label}: attested only when it proves a terminal failure`, async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+  await signDecision(w, approval.challengeId);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const rows = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId), id = rows[0]!.operationId;
+  const bytes = new TextEncoder().encode(sample.body);
+  const runtime: StudioMediaRuntime = { ...w.runtime, transport: { ...w.runtime.transport, async poll() {
+   return { state: "failed", reason: sample.label, evidence: { httpStatus: 200, responseBytes: bytes } };
+  } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, runtime);
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, id))).toMatchObject({ state: "acknowledged", dispatchConsumed: true });
+  expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, id))).toMatchObject({ status: "reserved", actualMicros: null });
+  expect((await w.db.get(studioProviderFailurePath(ACCOUNT, id))) !== null).toBe(sample.accepted);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(sample.accepted
+   ? { state: "failed" }
+   : { state: "held", outcome: { outcome: "held", reason: "submission_unknown" } });
+  const media: Pick<StudioMediaStore, "stat" | "readRange"> = {
+   async stat(address, digest) {
+    if (address.accountId !== ACCOUNT || address.productionId !== ADDRESS.productionId) return null;
+    try { const blob = w.store.bytesOf(digest); return { digest, bytes: blob.bytes.byteLength, mediaType: blob.mediaType, durationSeconds: null }; }
+    catch { return null; }
+   },
+   async readRange(address, digest, range) {
+    if (address.accountId !== ACCOUNT || address.productionId !== ADDRESS.productionId) return null;
+    try { return w.store.bytesOf(digest).bytes.slice(range.start, range.end + 1); } catch { return null; }
+   },
+  };
+  const providerFailure = (address: typeof ADDRESS, operationId: string) => prepareStudioProviderFailure(w.db, media, address, operationId);
+  const options = { ...ownerOptions, providerFailure };
+  const act = { actor: OWNER, act: { kind: "write_off" as const, operationId: id } };
+  if (sample.accepted) {
+   const prepared = await prepareOwnerAct(w.db, ACCOUNT, act, options);
+   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...options, verifier });
+   expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, id))).toMatchObject({ status: "settled", actualMicros: 100, accounting: { basis: "owner_write_off" } });
+  } else {
+   const prepared = await prepareOwnerAct(w.db, ACCOUNT, act, options);
+   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...options, verifier });
+   expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, id))).toMatchObject({ status: "settled", actualMicros: 100, accounting: { basis: "owner_unverified" } });
+  }
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, runtime);
+  expect(w.sent).toHaveLength(1);
+ });
+}
+
+ test("decline is rejected before challenge and again at commit if dispatch wins the race", async () => {
+  const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+  await signDecision(w, approval.challengeId);
+  const staleDecline = await prepareDecision(w, job.actionId, "decline_asset_fee", 1, 100);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(w.sent).toHaveLength(1);
+  await expect(prepareDecision(w, job.actionId, "decline_asset_fee", 1, 100)).rejects.toThrow();
+  await expect(signDecision(w, staleDecline.challengeId)).rejects.toThrow();
+  expect(await w.db.get(ownerActConsumedPath(ACCOUNT, staleDecline.challengeId))).toBeNull();
+  expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toMatchObject({ declined: null });
+  expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+ });
+
+ for (const winner of ["decline", "finish"] as const) {
+  test(`${winner} wins the decline versus unsubmitted finish without losing a charge or slot`, async () => {
+   const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+   const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+   await signDecision(w, approval.challengeId);
+   const decline = await prepareDecision(w, job.actionId, "decline_asset_fee", 1, 100);
+   const feePath = studioAssetFeePath(ACCOUNT, job.actionId);
+   let inject = false, signed = false;
+   const db: StateDatabase = {
+    async get<T>(path: string): Promise<T | null> {
+     const before = await w.db.get<T>(path);
+     if (winner === "decline" && inject && !signed && path === feePath) {
+      signed = true;
+      await signDecision(w, decline.challengeId);
+     }
+     return before;
+    },
+    listActions: (key, productionId) => w.db.listActions(key, productionId),
+    transaction: (body) => w.db.transaction(body),
+   };
+   const runtime: StudioMediaRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, async forOperation() { inject = true; return null; } } };
+   if (winner === "decline") {
+    await expect(advanceStudioMediaJob(db, ADDRESS, job.actionId, runtime)).rejects.toThrow("asset fee decision moved");
+    expect(await db.get<Action>(hostedActionPath(ACCOUNT, job.actionId))).toMatchObject({ status: "pending" });
+    expect(await db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+    await advanceStudioMediaJob(db, ADDRESS, job.actionId, runtime);
+    expect(await db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "declined" });
+    expect(await db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).toBeNull();
+   } else {
+    await advanceStudioMediaJob(db, ADDRESS, job.actionId, runtime);
+    await expect(signDecision(w, decline.challengeId)).rejects.toThrow();
+    expect(await db.get(studioAssetGenerationRequestPath(ACCOUNT, job.requestId))).toMatchObject({ status: "active" });
+    expect(await db.get(studioAssetGenerationSlotPath(ACCOUNT, LAYER, "cast"))).not.toBeNull();
+   }
+   const rows = await readOperationLedger(db, ACCOUNT, ADDRESS.productionId);
+   expect(rows).toHaveLength(1);
+   expect(await db.get<Reservation>(reservationPath(ACCOUNT, rows[0]!.operationId))).toMatchObject({ status: "settled", actualMicros: 0 });
+   expect(w.sent).toHaveLength(0);
+  });
+ }
+
+ for (const kind of ["single", "batch"] as const) {
+  test(`${kind} write-off refuses a mismatched operation document ID before and after signing`, async () => {
+   const w = await world(), job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+   const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+   await signDecision(w, approval.challengeId);
+   w.setSendMode("lost");
+   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+   const rows = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId), id = rows[0]!.operationId;
+   const act = kind === "single" ? { kind: "write_off" as const, operationId: id } : { kind: "write_off_many" as const, operationIds: [id] };
+   const challenge = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act }, ownerOptions);
+   const path = hostedOperationPath(ACCOUNT, id), original = await w.db.get<ProviderOperation>(path);
+   if (original === null) throw new Error("operation missing");
+   const reservation = await w.db.get<Reservation>(reservationPath(ACCOUNT, id));
+   await w.db.transaction(async (tx) => { tx.set(path, { ...original, id: `operation-${"f".repeat(64)}` }); });
+   await expect(prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act }, ownerOptions)).rejects.toThrow();
+   await expect(signDecision(w, challenge.challengeId)).rejects.toThrow();
+   expect(await w.db.get(ownerActConsumedPath(ACCOUNT, challenge.challengeId))).toBeNull();
+   expect(await w.db.get(reservationPath(ACCOUNT, id))).toEqual(reservation);
+   await w.db.transaction(async (tx) => { tx.set(path, original); });
+   await signDecision(w, challenge.challengeId);
+   expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, id))).toMatchObject({ status: "settled", actualMicros: 100 });
+  });
+ }
 });

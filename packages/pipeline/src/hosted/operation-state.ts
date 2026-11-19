@@ -582,7 +582,7 @@ export class OperationRepository {
  /** Owner write-off of an operation whose cost is unknowable: it settles at its reserved maximum, so the
   * applicable budgets never underpay. `states` is the caller's list of states it may write off
   * from. The guard runs first, inside the same transaction. The finish hook, when given, runs last, after every read and write of the write-off, so whatever it writes commits or rolls back with the settlement. The budget breach flag is never changed. */
- async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>; finish?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
+ async writeOffOperation(request: { operationId: string; evidenceDigest: string; states: readonly ProviderOperation["state"][]; basis?: "owner_write_off" | "owner_unverified"; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>; finish?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
   required(request.evidenceDigest, "owner write-off evidence digest");
   const path = hostedOperationPath(this.accountId, request.operationId);
   await this.db.transaction(async (tx) => {
@@ -592,7 +592,7 @@ export class OperationRepository {
    if (request.guard) await request.guard(tx, operation);
    if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
-   const observation: VerifiedAccountingObservation = { basis: "owner_write_off", micros: operation.maximumMicros, evidenceDigest: request.evidenceDigest };
+   const observation: VerifiedAccountingObservation = { basis: request.basis ?? "owner_write_off", micros: operation.maximumMicros, evidenceDigest: request.evidenceDigest };
    const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
    tx.set(path, {
     ...operation,
@@ -606,17 +606,21 @@ export class OperationRepository {
   });
  }
  /** Write off several operations with one read phase and one atomic write phase. */
- async writeOffManyOperations(request: { readonly items: readonly { readonly operationId: string; readonly evidenceDigest: string }[]; readonly states: readonly ProviderOperation["state"][]; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly finish?: (tx: StateTransaction, operations: readonly ProviderOperation[]) => Promise<void> }): Promise<void> {
+ async writeOffManyOperations(request: { readonly items: readonly { readonly operationId: string; readonly evidenceDigest: string; readonly basis?: "owner_write_off" | "owner_unverified" | undefined }[]; readonly states: readonly ProviderOperation["state"][]; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly finish?: (tx: StateTransaction, operations: readonly ProviderOperation[]) => Promise<void> }): Promise<void> {
   if (request.items.length < 1 || request.items.length > 50 || new Set(request.items.map((item) => item.operationId)).size !== request.items.length) throw new StateConflict("invalid write-off operations");
   for (const item of request.items) { required(item.operationId, "operation id"); required(item.evidenceDigest, "owner write-off evidence digest"); }
   await this.db.transaction(async (tx) => {
-   if (request.guard) await request.guard(tx);
-   const operations: ProviderOperation[] = [];
-   const indexes = new Map<string, ActionOperationIndex>();
+   const loaded: ProviderOperation[] = [];
    for (const item of request.items) {
     const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, item.operationId));
     if (!operation) throw new StateConflict("operation not found");
     if (operation.id !== item.operationId) throw new StateConflict("operation identity mismatch");
+    loaded.push(operation);
+   }
+   if (request.guard) await request.guard(tx);
+   const operations: ProviderOperation[] = [];
+   const indexes = new Map<string, ActionOperationIndex>();
+   for (const operation of loaded) {
     if (!request.states.includes(operation.state)) throw new StateConflict("operation cannot be written off from its state");
     await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
     const path = hostedActionOperationIndexPath(this.accountId, operation.parentActionId);
@@ -627,7 +631,7 @@ export class OperationRepository {
     indexes.set(path, { ...head, revision: head.revision + 1, stateCounts: counts });
     operations.push(operation);
    }
-   const accounting = await this.budget.prepareOwnerWriteOffManyInTransaction(tx, operations.map((operation, index) => ({ operation, evidenceDigest: request.items[index]!.evidenceDigest })));
+   const accounting = await this.budget.prepareOwnerWriteOffManyInTransaction(tx, operations.map((operation, index) => ({ operation, evidenceDigest: request.items[index]!.evidenceDigest, basis: request.items[index]!.basis })));
    accounting.commit();
    for (const [index, operation] of operations.entries()) {
     const reservation = accounting.reservations[index]!;

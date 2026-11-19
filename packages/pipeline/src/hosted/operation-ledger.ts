@@ -124,6 +124,6 @@ export function ledgerAmounts(reservation: Reservation): { spentMicros: number; 
  if (amount === null || !Number.isSafeInteger(amount) || amount < 0 || reservation.accounting?.basis === "pending") throw new StateConflict("invalid settled accounting");
  if (reservation.accounting?.basis === "metered_list_price" && reservation.actualMicros !== null) throw new StateConflict("invalid provisional accounting");
  if (reservation.accounting?.basis === "proven_not_submitted" && amount !== 0) throw new StateConflict("invalid non-submission accounting");
- if (reservation.accounting?.basis === "owner_write_off" && amount !== reservation.maximumMicros) throw new StateConflict("invalid write-off accounting");
+ if ((reservation.accounting?.basis === "owner_write_off" || reservation.accounting?.basis === "owner_unverified") && amount !== reservation.maximumMicros) throw new StateConflict("invalid write-off accounting");
  return { spentMicros: amount, reservedMicros: 0 };
 }

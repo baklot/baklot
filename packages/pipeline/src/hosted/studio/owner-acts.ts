@@ -36,7 +36,8 @@ import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath }
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
 import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
-import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold } from "./settlement.ts";
+import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
+import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
 export const OWNER_ACT_CHALLENGE_FORMAT = "owner-act-challenge-v1" as const;
@@ -56,6 +57,12 @@ export class StudioOwnerActRefused extends Error {
 
 function refuse(code: StudioOwnerActRefusalCode, message: string): never {
  throw new StudioOwnerActRefused(code, message);
+}
+
+/** An asset-fee decision that is unavailable is a refusal, not an internal state conflict. */
+async function refusingAssetFee<T>(code: "invalid_payload" | "moved", prepare: () => Promise<T>): Promise<T> {
+ try { return await prepare(); }
+ catch (error) { if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision"); throw error; }
 }
 
 /** The breach a clear_breach names: settled operations whose amount exceeded their maximum, or the budget's own figures. */
@@ -147,14 +154,20 @@ export interface OwnerOperationState {
  readonly parentActionStatus: ActionStatus | null;
 }
 
+/** A held route an owner may write off without provider proof, bound to the action and admission ordinal it settles. */
+export interface OwnerUnverifiedHold extends UnverifiedHold {
+ readonly actionId: string;
+ readonly admissionOrdinal: number;
+}
+
 /** The state of one entry of a set_limit list: a budget's figures and its production, or a class cap and its settings revision. */
 export type OwnerLimitBound =
  | { readonly kind: "budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean; readonly productionFence?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly adoption?: { readonly spentMicros: number; readonly reservedMicros: number; readonly open: readonly { readonly operationId: string; readonly reservation: Reservation }[] } }
  | { readonly kind: "cap"; readonly revision: number; readonly cap: OperationCap };
 
 export type OwnerBound =
- | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly hold?: StudioSettlementHold | null; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean }
- | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean } }[] }
+ | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly hold?: StudioSettlementHold | null; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly unknownHeldBack?: boolean }
+ | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly unknownHeldBack?: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null } }[] }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
  | { readonly kind: "asset_fee"; readonly identity: StudioAssetFee["identity"]; readonly revision: number; readonly quote: StudioAssetFee["quote"]; readonly approval: Pick<NonNullable<StudioAssetFee["approval"]>, "revision" | "maximumMicros" | "actId" | "atMs"> | null; readonly declined: StudioAssetFee["declined"] }
@@ -214,6 +227,7 @@ function settledMicrosOf(operation: ProviderOperation, reservation: Reservation 
 async function readOperation(tx: StateTransaction, accountId: string, operationId: string): Promise<OwnerOperationState | null> {
  const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
  if (operation === null) return null;
+ if (operation.id !== operationId) throw new StateConflict("operation identity does not match the requested id");
  const reservation = await tx.get<Reservation>(reservationPath(accountId, operationId));
  const action = await tx.get<Action>(hostedActionPath(accountId, operation.parentActionId));
  return {
@@ -244,20 +258,39 @@ async function failureDigestInTransaction(tx: StateTransaction, accountId: strin
  return { digest: studioProviderFailureSnapshotDigest(snapshot), productionTerminal: snapshot.parentTerminal === "production_terminal" };
 }
 
-async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map()): Promise<OwnerBound> {
+/** The held route the operation's action recorded, bound to that action and its admission ordinal. Reads only. */
+async function unverifiedHoldInTransaction(tx: StateTransaction, accountId: string, operationId: string, nowMs: number | null): Promise<OwnerUnverifiedHold | null> {
+ const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+ if (record === null || record.id !== operationId) return null;
+ const action = await tx.get<Action>(hostedActionPath(accountId, record.parentActionId));
+ const hold = unverifiedWriteOffHold(record, action, nowMs);
+ return hold === null || record.admissionOrdinal === undefined ? null : { ...hold, actionId: record.parentActionId, admissionOrdinal: record.admissionOrdinal };
+}
+
+/** Whether an unknown operation is held back by the Oxen reconcile window. A missing parent holds it back. Reads only. */
+async function unknownHeldBackInTransaction(tx: StateTransaction, accountId: string, operationId: string, nowMs: number | null): Promise<boolean> {
+ const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
+ if (record === null || record.id !== operationId) return true;
+ const parent = await tx.get<Action>(hostedActionPath(accountId, record.parentActionId));
+ return parent === null || oxenWriteOffHeldBack(record, parent.updatedAtMs, nowMs);
+}
+
+async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map(), nowMs: number | null = null): Promise<OwnerBound> {
  if (act.kind === "write_off") {
   const operation = await readOperation(tx, accountId, act.operationId);
   if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
    const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, act.operationId));
    const membership = record === null ? undefined : feeMemberships.get(record.parentActionId);
-   if (record === null || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
-   await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operation: record, membership });
+   if (record === null || record.id !== act.operationId || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
+   await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operationId: act.operationId, operation: record, membership });
   }
   const studio = operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId);
   const hold = operation?.state === "result_ready" ? { hold: await readStudioSettlementHold(tx, accountId, act.operationId) } : {};
   const failure = operation?.state === "acknowledged" ? await failureDigestInTransaction(tx, accountId, act.operationId, snapshots) : null;
   const providerFailure = operation?.state === "acknowledged" ? { providerFailure: failure?.digest ?? null, failureProductionTerminal: failure?.productionTerminal ?? false } : {};
-  return { kind: "write_off", operation, studio, ...hold, ...providerFailure };
+  const unverifiedHold = operation?.state === "acknowledged" && failure === null ? await unverifiedHoldInTransaction(tx, accountId, act.operationId, nowMs) : null;
+  const unknownHeldBack = operation?.state === "unknown" ? await unknownHeldBackInTransaction(tx, accountId, act.operationId, nowMs) : false;
+  return { kind: "write_off", operation, studio, ...hold, ...providerFailure, unverifiedHold, unknownHeldBack };
  }
  if (act.kind === "write_off_many") {
   const operations: Extract<OwnerBound, { kind: "write_off_many" }>["operations"][number][] = [];
@@ -273,12 +306,13 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
    if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
     const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, id));
     const membership = record === null ? undefined : feeMemberships.get(record.parentActionId);
-    if (record === null || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
-    await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operation: record, membership });
+    if (record === null || record.id !== id || membership === undefined) refuse("invalid_payload", "the fee operation history is unavailable");
+    await verifyStudioFeeWriteOffInTransaction(tx, accountId, { operationId: id, operation: record, membership });
    }
    const studio = operation === null ? false : await isStudioProduction(tx, accountId, operation.productionId);
+   const unknownHeldBack = operation?.state === "unknown" ? await unknownHeldBackInTransaction(tx, accountId, id, nowMs) : false;
    if (act.productionId === undefined && operation?.state !== "acknowledged" && operation?.state !== "result_ready") {
-    operations.push({ operation, studio });
+    operations.push({ operation, studio, unknownHeldBack });
     continue;
    }
    const record = await tx.get<ProviderOperation>(hostedOperationPath(accountId, id));
@@ -287,14 +321,15 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
    const hold = record?.state === "result_ready" ? await readStudioSettlementHold(tx, accountId, id) : null;
    const failure = record?.state === "acknowledged" ? await failureDigestInTransaction(tx, accountId, id, snapshots) : null;
    const providerFailure = record?.state === "acknowledged" ? { providerFailure: failure?.digest ?? null, failureProductionTerminal: failure?.productionTerminal ?? false } : {};
+   const unverifiedHold = record?.state === "acknowledged" && failure === null ? await unverifiedHoldInTransaction(tx, accountId, id, nowMs) : null;
    let accounted = false;
    if (record !== null && reservation !== null && record.accounting !== undefined && reservation.accounting !== undefined) {
     try { validateAccountedOperation(record, reservation); accounted = true; } catch { /* An invalid reservation cannot be settled. */ }
    }
    operations.push({
-    operation, studio, scope: {
+    operation, studio, unknownHeldBack, scope: {
      id: record?.id ?? null, actionId: action?.id ?? null,
-     parentActionId: record?.parentActionId ?? null, actionProductionId: action?.productionId ?? null, reservation, hold, accounted, ...providerFailure
+     parentActionId: record?.parentActionId ?? null, actionProductionId: action?.productionId ?? null, reservation, hold, accounted, ...providerFailure, unverifiedHold
     }
    });
   }
@@ -382,10 +417,12 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
  if (act.kind === "write_off" && bound.kind === "write_off") {
   if (bound.operation === null) refuse("not_found", "no operation has that id");
   if (!bound.studio) refuse("invalid_payload", "an outbox-v2 operation cannot be written off");
+  if (bound.operation.state === "unknown" && bound.unknownHeldBack === true) refuse("invalid_payload", "the operation is not eligible for settlement");
   if (bound.operation.parentActionStatus !== "succeeded" && bound.operation.parentActionStatus !== "failed" &&
    !(bound.operation.state === "acknowledged" && bound.providerFailure != null && bound.failureProductionTerminal === true)) refuse("invalid_payload", "the generation action that admitted this operation has not finished");
+  const unverified = bound.operation.state === "acknowledged" && bound.providerFailure == null && bound.unverifiedHold != null;
   if (bound.operation.state !== "unknown" && !(bound.operation.state === "result_ready" && bound.hold != null) &&
-   !(bound.operation.state === "acknowledged" && bound.providerFailure != null)) refuse("invalid_payload", "the operation is not eligible for settlement");
+   !(bound.operation.state === "acknowledged" && bound.providerFailure != null) && !unverified) refuse("invalid_payload", "the operation is not eligible for settlement");
   return;
  }
  if (act.kind === "write_off_many" && bound.kind === "write_off_many") {
@@ -401,13 +438,13 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
     scope.actionId === null || scope.actionId !== scope.parentActionId || scope.actionProductionId !== productionId)) {
     refuse("not_found", "the operation is not in this production");
    }
-   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation, studio: item.studio, hold: scope?.hold ?? null, providerFailure: scope?.providerFailure ?? null, failureProductionTerminal: scope?.failureProductionTerminal ?? false });
+   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation, studio: item.studio, hold: scope?.hold ?? null, providerFailure: scope?.providerFailure ?? null, failureProductionTerminal: scope?.failureProductionTerminal ?? false, unverifiedHold: scope?.unverifiedHold ?? null, unknownHeldBack: item.unknownHeldBack ?? false });
    if (scope === undefined) continue;
    const reservation = scope.reservation;
    if (((operation.parentActionStatus !== "succeeded" && operation.parentActionStatus !== "failed") && !(operation.state === "acknowledged" && scope.providerFailure != null && scope.failureProductionTerminal === true)) || !scope.accounted ||
     reservation === null || reservation.actionId !== act.operationIds[index] || reservation.productionId !== productionId ||
     reservation.status !== "reserved" || reservation.maximumMicros !== operation.maximumMicros || reservation.maximumMicros <= 0 ||
-    (operation.state !== "unknown" && !(operation.state === "result_ready" && scope.hold !== null) && !(operation.state === "acknowledged" && scope.providerFailure != null))) {
+    (operation.state !== "unknown" && !(operation.state === "result_ready" && scope.hold !== null) && !(operation.state === "acknowledged" && scope.providerFailure != null) && !(operation.state === "acknowledged" && scope.providerFailure == null && scope.unverifiedHold != null))) {
     refuse("invalid_payload", "the operation is not eligible for settlement");
    }
   }
@@ -480,7 +517,7 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
  if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
   if (bound.kind !== "asset_fee" || actor.kind !== "person") mismatch();
   const input = { actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros, actId: ownerActId(challengeId), atMs: at, ...(feeMemberships.has(act.actionId) ? { membership: feeMemberships.get(act.actionId)! } : {}) };
-  const prepared = act.kind === "approve_asset_fee" ? await prepareStudioAssetFeeApprovalInTransaction(tx, accountId, input) : await prepareStudioAssetFeeDeclineInTransaction(tx, accountId, input);
+  const prepared = await refusingAssetFee("moved", () => act.kind === "approve_asset_fee" ? prepareStudioAssetFeeApprovalInTransaction(tx, accountId, input) : prepareStudioAssetFeeDeclineInTransaction(tx, accountId, input));
   await markStudioOpenWork(tx, { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID }, at);
   prepared.commit();
   return { subject: jsonOf({ actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros }), after: jsonOf({ approval: prepared.fee.approval, declined: prepared.fee.declined }), evidence: jsonOf({}) };
@@ -603,6 +640,7 @@ async function prepareFeeMemberships(db: StateDatabase, accountId: string, act: 
  const operationIds = act.kind === "write_off" ? [act.operationId] : act.kind === "write_off_many" ? act.operationIds : [];
  for (const id of operationIds) {
   const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, id));
+  if (operation !== null && operation.id !== id) throw new StateConflict("operation identity does not match the requested id");
   if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) actionIds.add(operation.parentActionId);
  }
  const result = new Map<string, PreparedActionOperationMembership>();
@@ -619,6 +657,7 @@ async function prepareFailureSnapshots(db: StateDatabase, accountId: string, act
  const snapshots = new Map<string, StudioProviderFailureSnapshot>();
  for (const id of ids) {
   const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, id));
+  if (operation !== null && operation.id !== id) throw new StateConflict("operation identity does not match the requested id");
   if (operation?.state !== "acknowledged") continue;
   if (act.kind === "write_off_many" && act.productionId !== undefined && operation.productionId !== act.productionId) continue;
   let snapshot: StudioProviderFailureSnapshot | null = null;
@@ -628,6 +667,7 @@ async function prepareFailureSnapshots(db: StateDatabase, accountId: string, act
    if (expected !== undefined && error instanceof StateConflict) refuse("moved", "the provider failure evidence moved");
    throw error;
   }
+  if (snapshot === null && unverifiedWriteOffHold(operation, await db.get<Action>(hostedActionPath(accountId, operation.parentActionId)), nowOf(options)) !== null) continue;
   if (snapshot === null || snapshot.accountId !== accountId || snapshot.productionId !== operation.productionId || snapshot.operationId !== id) {
    refuse(expected === undefined ? "invalid_payload" : "moved", "the operation is not eligible for settlement");
   }
@@ -654,7 +694,7 @@ export async function prepareOwnerAct(db: StateDatabase, accountId: string, inpu
  return db.transaction(async (tx) => {
   const now = nowOf(options);
   await requireOwner(tx, options, accountId, input.actor);
-  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships);
+  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships, now);
   await validateAct(act, bound);
   const challenge: OwnerActChallengeRecord = {
    format: OWNER_ACT_CHALLENGE_FORMAT,
@@ -666,6 +706,10 @@ export async function prepareOwnerAct(db: StateDatabase, accountId: string, inpu
    expiresAt: now + STUDIO_CHALLENGE_LIFETIME_MS,
   };
   const challengeId = `owner-challenge-${studioDigest({ accountId, challenge: jsonOf(challenge) })}`;
+  if (act.kind === "decline_asset_fee") {
+   const membership = feeMemberships.get(act.actionId);
+   await refusingAssetFee("invalid_payload", () => prepareStudioAssetFeeDeclineInTransaction(tx, accountId, { actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros, actId: ownerActId(challengeId), atMs: now, ...(membership === undefined ? {} : { membership }) }));
+  }
   const path = ownerActChallengePath(accountId, challengeId);
   const existing = await tx.get<OwnerActChallengeRecord>(path);
   if (existing === null) tx.create(path, jsonOf(challenge));
@@ -720,7 +764,7 @@ async function checkInTransaction(tx: StateTransaction, input: CommitInput): Pro
  const failureDigests = Object.fromEntries([...input.failures].map(([id, snapshot]) => [id, studioProviderFailureSnapshotDigest(snapshot)]));
  if (canonicalStateJson(jsonOf(failureDigests)) !== canonicalStateJson(jsonOf(challenge.providerFailureDigests ?? {}))) refuse("moved", "the provider failure evidence moved");
  let bound: OwnerBound;
- try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures, input.feeMemberships); }
+ try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures, input.feeMemberships, at); }
  catch (error) {
   if (error instanceof StateConflict && input.failures.size > 0) refuse("moved", "the provider failure evidence moved");
   throw error;
@@ -785,13 +829,15 @@ async function recordWriteOff(db: StateDatabase, input: CommitInput, challenge: 
  if (act.kind !== "write_off" || prepared.kind !== "write_off" || prepared.operation === null) mismatch();
  const operationId = act.operationId;
  const providerFailureDigest = challenge.providerFailureDigests?.[operationId];
- const evidenceDigest = writeOffEvidence(challengeId, operationId, prepared.operation, providerFailureDigest);
+ const unverifiedHold = prepared.operation.state === "acknowledged" && prepared.providerFailure == null ? prepared.unverifiedHold ?? null : null;
+ const evidenceDigest = unverifiedHold === null ? writeOffEvidence(challengeId, operationId, prepared.operation, providerFailureDigest) : unverifiedWriteOffEvidence({ challengeId, operationId, actionId: unverifiedHold.actionId, admissionOrdinal: unverifiedHold.admissionOrdinal, hold: unverifiedHold });
  const done: { checked?: Checked; record?: OwnerActRecord } = {};
  const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: writeOffOnlyAuthority });
  await operations.writeOffOperation({
   operationId,
   evidenceDigest,
   states: WRITE_OFF_STATES,
+  ...(unverifiedHold === null ? {} : { basis: "owner_unverified" as const }),
   guard: async (tx) => {
    done.checked = await checkInTransaction(tx, input);
   },
@@ -801,7 +847,7 @@ async function recordWriteOff(db: StateDatabase, input: CommitInput, challenge: 
    const effect: Effect = {
     subject: jsonOf({ kind: "operation", operationId }),
     after: jsonOf({ state: "settled", actualMicros: operation.maximumMicros }),
-    evidence: jsonOf({ evidenceDigest, ...(providerFailureDigest === undefined ? {} : { providerFailureDigest }) }),
+    evidence: jsonOf({ evidenceDigest, ...(providerFailureDigest === undefined ? {} : { providerFailureDigest }), ...(unverifiedHold === null ? {} : { heldRoute: unverifiedHold.route }) }),
    };
    done.record = actRecord(input, checked, effect);
    writeActRecord(tx, accountId, done.record);
@@ -820,7 +866,10 @@ async function recordWriteOffMany(db: StateDatabase, input: CommitInput, challen
   const state = prepared.operations[index]?.operation;
   if (state == null) mismatch();
   const providerFailureDigest = challenge.providerFailureDigests?.[operationId];
-  return { operationId, evidenceDigest: writeOffEvidence(challengeId, operationId, state, providerFailureDigest), ...(providerFailureDigest === undefined ? {} : { providerFailureDigest }) };
+  const scope = prepared.operations[index]?.scope;
+  const unverifiedHold = state.state === "acknowledged" && scope?.providerFailure == null && scope?.unverifiedHold != null ? scope.unverifiedHold : null;
+  const evidenceDigest = unverifiedHold === null ? writeOffEvidence(challengeId, operationId, state, providerFailureDigest) : unverifiedWriteOffEvidence({ challengeId, operationId, actionId: unverifiedHold.actionId, admissionOrdinal: unverifiedHold.admissionOrdinal, hold: unverifiedHold });
+  return { operationId, evidenceDigest, ...(unverifiedHold === null ? {} : { basis: "owner_unverified" as const }), ...(providerFailureDigest === undefined ? {} : { providerFailureDigest }) };
  });
  const done: { checked?: Checked; record?: OwnerActRecord } = {};
  const operations = new OperationRepository(db, accountId, { maxClockSkewMs: 0, authority: writeOffOnlyAuthority });

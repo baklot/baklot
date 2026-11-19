@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { BudgetRepository, productionBudgetPath, stationBudgetPath, type BudgetTarget } from "../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath, type BudgetTarget } from "../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { computeAccountingTransition, validateAccountedOperation, type OperationAccounting } from "../src/hosted/operation-accounting.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, type TrustedQuote } from "../src/hosted/operation-state.ts";
@@ -142,32 +142,34 @@ describe("hosted studio seams: owner write-off", () => {
     expect(settled?.accounting).toEqual({ schema: 1, basis: "owner_write_off" });
   });
 
-  test("single and batch write-offs reject a document whose ID differs from the requested key", async () => {
+  test("single and batch write-offs reject a document that names a sibling operation of the same action", async () => {
     for (const batch of [false, true]) {
       const s = await fixture({});
       const first = (await s.operations.beginOperation({ ...s.binding, ...beginRequest })).operation;
-      const other = batch ? (await s.operations.beginOperation({ ...s.binding, ...beginRequest, logicalStepId: "shot-2" })).operation : null;
-      for (const operation of [first, ...(other ? [other] : [])]) {
+      const second = (await s.operations.beginOperation({ ...s.binding, ...beginRequest, logicalStepId: "shot-2" })).operation;
+      for (const operation of [first, second]) {
         const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
         await s.operations.markUnknown(permit);
       }
-      const target = other ?? first;
-      const original = await s.operations.getOperation(target.id);
-      if (!original) throw new Error("missing operation");
-      const path = hostedOperationPath("account", target.id);
-      await s.db.transaction(async (tx) => { tx.set(path, { ...original, id: "different-operation" }); });
+      const original = await s.operations.getOperation(second.id);
+      const firstBefore = await s.operations.getOperation(first.id);
+      if (!original || !firstBefore) throw new Error("missing operation");
+      const path = hostedOperationPath("account", second.id);
+      await s.db.transaction(async (tx) => { tx.set(path, { ...original, id: first.id, indexOrdinal: firstBefore.indexOrdinal }); });
       const before = await s.budget.getProductionBudget("film");
       const indexBefore = await s.db.get(hostedActionOperationIndexPath("account", "action"));
+      const reservationBefore = await s.db.get(reservationPath("account", first.id));
       let guardRan = false;
       const request = batch
-        ? s.operations.writeOffManyOperations({ items: [first, target].map((operation) => ({ operationId: operation.id, evidenceDigest: "owner" })), states: ["unknown"] })
-        : s.operations.writeOffOperation({ operationId: target.id, evidenceDigest: "owner", states: ["unknown"], guard: async () => { guardRan = true; } });
+        ? s.operations.writeOffManyOperations({ items: [first, second].map((operation) => ({ operationId: operation.id, evidenceDigest: "owner" })), states: ["unknown"], guard: async () => { guardRan = true; } })
+        : s.operations.writeOffOperation({ operationId: second.id, evidenceDigest: "owner", states: ["unknown"], guard: async () => { guardRan = true; } });
       await expect(request).rejects.toThrow("operation identity mismatch");
       expect(guardRan).toBe(false);
       expect(await s.budget.getProductionBudget("film")).toEqual(before);
       expect(await s.db.get(hostedActionOperationIndexPath("account", "action"))).toEqual(indexBefore);
-      expect(await s.db.get(path)).toMatchObject({ id: "different-operation", state: "unknown", actualMicros: null });
-      if (other) expect(await s.operations.getOperation(first.id)).toMatchObject({ state: "unknown", actualMicros: null });
+      expect(await s.operations.getOperation(first.id)).toEqual(firstBefore);
+      expect(await s.db.get(reservationPath("account", first.id))).toEqual(reservationBefore);
+      expect(await s.db.get(path)).toMatchObject({ id: first.id, state: "unknown", actualMicros: null });
     }
   });
 
@@ -264,6 +266,18 @@ describe("hosted studio seams: owner write-off", () => {
     expect(repeat.isNoop).toBe(true);
     expect(() => computeAccountingTransition(written, "settled", 60, "owner:x", { basis: "owner_write_off", micros: 60, evidenceDigest: "owner:y" }, 60)).toThrow("owner write-off accounting conflict");
     expect(() => computeAccountingTransition(written, "settled", 60, "owner:x", { basis: "provider_billed", micros: 60, evidenceDigest: "owner:x" }, 60)).toThrow();
+  });
+
+  test("an owner_unverified observation settles at the reserved maximum under its own basis, and repeats only as the same observation", () => {
+    const pending: OperationAccounting = { schema: 1, basis: "pending" };
+    expect(() => computeAccountingTransition(pending, "reserved", null, null, { basis: "owner_unverified", micros: 59, evidenceDigest: "owner:x" }, 60)).toThrow("owner unverified write-off must settle at the reserved maximum");
+    const settled = computeAccountingTransition(pending, "reserved", null, null, { basis: "owner_unverified", micros: 60, evidenceDigest: "owner:x" }, 60);
+    expect(settled.nextAccounting).toEqual({ schema: 1, basis: "owner_unverified" });
+    expect(settled.nextState).toBe("settled");
+    const written: OperationAccounting = { schema: 1, basis: "owner_unverified" };
+    expect(computeAccountingTransition(written, "settled", 60, "owner:x", { basis: "owner_unverified", micros: 60, evidenceDigest: "owner:x" }, 60).isNoop).toBe(true);
+    expect(() => computeAccountingTransition(written, "settled", 60, "owner:x", { basis: "owner_unverified", micros: 60, evidenceDigest: "owner:y" }, 60)).toThrow("owner unverified write-off accounting conflict");
+    expect(() => computeAccountingTransition(written, "settled", 60, "owner:x", { basis: "owner_write_off", micros: 60, evidenceDigest: "owner:x" }, 60)).toThrow("owner unverified write-off accounting conflict");
   });
 
   test("every other transition into owner_write_off is a conflict", () => {

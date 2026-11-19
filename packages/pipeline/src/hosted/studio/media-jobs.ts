@@ -24,7 +24,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
-import { assertStudioAssetGenerationRequestCurrent, prepareDeclinedStudioAssetGenerationCloseInTransaction, prepareStudioAssetGenerationRequestInTransaction, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
+import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
 import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
 import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInTransaction } from "./asset-fees.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
@@ -36,8 +36,8 @@ import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
-import { captureStudioSynchronousReceipt } from "./settlement.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
+import { armStudioActionAfterWork, markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioMediaJobInput {
  readonly operationClass: OperationClass;
@@ -473,15 +473,62 @@ function guardClaim(address: StudioAddress, lease: Lease, revision: number, runt
   assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
  };
 }
-async function finish(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, outcome: StudioMediaOutcome): Promise<StudioMediaStep> {
+async function assertAssetFeeDisposition(tx: StateTransaction, address: StudioAddress, action: Action, declined: boolean): Promise<void> {
+ const payload = payloadOf(action, address);
+ if (payload.assetGenerationRequestId === undefined) {
+  if (declined) throw new StateConflict("asset request unavailable");
+  return;
+ }
+ const request = await assertStudioAssetGenerationRequestCurrent(tx, address.accountId, payload.assetGenerationRequestId);
+ const fee = declined
+  ? await verifyStudioAssetFeeDeclineInTransaction(tx, address.accountId, { actionId: action.id, requestId: request.requestId })
+  : await readStudioAssetFee(tx, address.accountId, action.id);
+ const identity = { requestId: request.requestId, actionId: request.actionId, logicalStepId: request.logicalStepId, inputDigest: request.inputDigest, scope: { kind: "project", id: request.assetRef.projectId }, resultArtifactId: request.resultArtifactId, attempt: request.attempt, assetRef: request.assetRef };
+ if (fee === null || request.actionId !== action.id || studioDigest(fee.identity) !== studioDigest(identity) || (!declined && fee.declined !== null)) throw new StateConflict("asset fee decision moved");
+}
+async function armDeclinedAssetCompletion(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime): Promise<void> {
+ const clock = runtime.clock ?? Date.now;
+ await armStudioActionAfterWork({ db, clock, leaseMs: runtime.leaseMs, maxClockSkewMs: runtime.maxClockSkewMs }, address, lease.actionId, lease.expiresAtMs, async (tx) => {
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+  if (production === null || !isStudioLibrary(production) || production.revision !== revision || production.status !== "active") throw new StateConflict("media claim moved");
+  assertStudioLease(action, lease, address.productionId, clock(), runtime.maxClockSkewMs);
+  await assertAssetFeeDisposition(tx, address, action, true);
+ });
+}
+/** A held outcome names the route that produced it. Only that route's owner write-off may settle the operation. */
+type RoutedHeld = Extract<StudioMediaOutcome, { outcome: "held" }> & { readonly route: UnverifiedHoldRoute };
+async function finish(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, outcome: StudioMediaOutcome | RoutedHeld, declined = false): Promise<StudioMediaStep> {
  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
- await new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs }).finish({ productionId: address.productionId, expectedRevision: revision, lease, outcome: outcome.outcome === "failed" ? "failed" : "succeeded", result: asJson(outcome), nextStatus: "active", nextState: production.state });
+ await new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs }).finish({
+  productionId: address.productionId, expectedRevision: revision, lease, outcome: outcome.outcome === "failed" ? "failed" : "succeeded",
+  result: asJson(outcome), nextStatus: "active", nextState: production.state,
+  ...(address.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? { guard: (tx: StateTransaction, action: Action) => assertAssetFeeDisposition(tx, address, action, declined) } : {}),
+ });
  return { kind: outcome.outcome === "held" ? "held" : "finished", nextAtMs: null };
 }
 async function release(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, kind: "sent" | "polled" | "nothing"): Promise<StudioMediaStep> {
  await new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs }).release(address.productionId, revision, lease);
  return { kind, nextAtMs: null };
+}
+
+/** Keep a pre-submission asset hold visible and claimable after its configuration changes. */
+async function holdAsset(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, outcome: Extract<StudioMediaOutcome, { outcome: "held" }>): Promise<StudioMediaStep> {
+ await db.transaction(async (tx) => {
+  const now = (runtime.clock ?? Date.now)();
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const path = hostedActionPath(address.accountId, lease.actionId);
+  const action = await tx.get<Action>(path);
+  if (production === null || !isStudioLibrary(production) || production.status !== "active" || production.revision !== revision) throw new StateConflict("media claim moved");
+  assertStudioLease(action, lease, address.productionId, now, runtime.maxClockSkewMs);
+  if (action.paid) throw new StateConflict("paid action cannot return to pending");
+  const payload = payloadOf(action, address);
+  if (payload.assetGenerationRequestId === undefined) throw new StateConflict("asset request unavailable");
+  await assertStudioAssetGenerationRequestCurrent(tx, address.accountId, payload.assetGenerationRequestId);
+  tx.set(path, { ...action, status: "pending", owner: null, claimId: null, expiresAtMs: null, updatedAtMs: now, result: asJson(outcome) });
+ });
+ return { kind: "nothing", nextAtMs: null };
 }
 function sendContext(address: StudioAddress, operation: ProviderOperation, payload: StudioMediaActionPayload, apiKey: string, runtime: StudioMediaRuntime, lease: Lease, fetchState: StudioMediaFetchState): StudioSendContext {
  if (operation.operationClass !== undefined && operation.operationClass !== payload.operationClass) throw new StateConflict("media operation class does not match its action");
@@ -530,12 +577,24 @@ async function resumeResult(db: StateDatabase, address: StudioAddress, lease: Le
  return finish(db, address, lease, revision, runtime, { outcome: "result", artifactId: payload.result.artifactId, revision: artifact.pointer.revision, digest: artifact.pointer.digest, mediaType: owned.mediaType, operationId: operation.id, provider: operation.provider, model: operation.model });
 }
 
+/**
+ * PROVISIONAL and tunable: six hours is a placeholder, not a measured bound.
+ * Consecutive provider answers the transport cannot use (non-JSON or refused bodies, non-2xx responses, unknown statuses including a raw FAILED, mismatched request ids) hold the job once they span this long.
+ * A network, DNS or timeout failure is not an answer. Neither is a body that cannot be read, or a redirect that fetch refuses: the transport cannot tell those from a network failure.
+ * Such a failure retries as before and clears the run, so the window restarts after it. Nothing is resent; the reservation stays.
+ * Atlas answers are not marked yet, so Atlas unusable answers retry without a hold.
+ * An answer that parses but has no usable output (no media URL, an unapproved host, a failed download) is not marked either, so it retries without a hold.
+ */
+export const STUDIO_POLL_UNUSABLE_LIMIT_MS = 6 * 60 * 60 * 1000;
+
 interface StudioMediaPollState {
  readonly format: "studio-media-poll-v1";
  readonly operationId: string;
  readonly actionId: string;
  readonly providerJobId: string;
  readonly phase: Json;
+ /** When the current run of unusable poll answers began. Absent once a usable answer arrives. */
+ readonly unusableSinceMs?: number;
 }
 
 function pollStatePath(address: StudioAddress, operation: ProviderOperation): string {
@@ -563,12 +622,48 @@ async function persistPollPhase(db: StateDatabase, address: StudioAddress, lease
  });
 }
 
+/** Records one unusable poll answer and returns when the current run of them began. The write is fenced by the claim. */
+async function recordUnusablePoll(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, operation: ProviderOperation): Promise<number> {
+ const now = (runtime.clock ?? Date.now)();
+ const path = pollStatePath(address, operation);
+ return db.transaction(async (tx) => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  const state = await tx.get<StudioMediaPollState>(path);
+  if (current === null || current.state !== "acknowledged" || current.providerJobId === null || current.providerJobId !== operation.providerJobId) throw new StateConflict("media poll operation moved");
+  await guardClaim(address, lease, revision, runtime)(tx, current);
+  const since = state?.unusableSinceMs ?? now;
+  const updated: StudioMediaPollState = { format: "studio-media-poll-v1", operationId: current.id, actionId: current.parentActionId, providerJobId: current.providerJobId, phase: pollPhase(state, current), unusableSinceMs: since };
+  assertStateMutationBudget([updated]);
+  if (state === null) tx.create(path, updated); else tx.set(path, updated);
+  return since;
+ });
+}
+
+/** A usable poll answer ends the current run of unusable ones. */
+async function clearUnusablePoll(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, operation: ProviderOperation): Promise<void> {
+ const path = pollStatePath(address, operation);
+ await db.transaction(async (tx) => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  const state = await tx.get<StudioMediaPollState>(path);
+  if (current === null || current.state !== "acknowledged" || current.providerJobId === null || current.providerJobId !== operation.providerJobId) throw new StateConflict("media poll operation moved");
+  await guardClaim(address, lease, revision, runtime)(tx, current);
+  if (state === null || state.unusableSinceMs === undefined) return;
+  tx.set(path, { format: "studio-media-poll-v1", operationId: current.id, actionId: current.parentActionId, providerJobId: current.providerJobId, phase: pollPhase(state, current) } satisfies StudioMediaPollState);
+ });
+}
+
+/** True for a provider answer the transport could not use, as marked by fal-queue-transport.ts. Network, DNS and timeout failures are never marked. */
+function isUnusableAnswer(error: unknown): boolean {
+ return typeof error === "object" && error !== null && (error as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")] === true;
+}
+
 async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation): Promise<StudioMediaStep> {
  const existing = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
  if (existing?.revision.operationId === operation.id) return resumeResult(db, address, lease, revision, runtime, payload, operation);
  const key = await runtime.credentials.forOperation(operation);
  if (key === null || runtime.transport.poll === undefined || operation.providerJobId === null) return release(db, address, lease, revision, runtime, "nothing");
- const phase = pollPhase(await db.get<StudioMediaPollState>(pollStatePath(address, operation)), operation);
+ const pollState = await db.get<StudioMediaPollState>(pollStatePath(address, operation));
+ const phase = pollPhase(pollState, operation);
  const operations = operationsOf(db, address, runtime);
  const fetchState = { refusal: null } as StudioMediaFetchState;
  let refused: unknown = null;
@@ -580,20 +675,36 @@ async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, rev
   }, () => runtime.transport.poll!({ ...sendContext(address, operation, payload, key, runtime, lease, fetchState), providerJobId: operation.providerJobId!, phase })));
  } catch (error) {
   if (refused !== null) throw refused;
-  if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+  if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, route: "B" });
+  if (!isUnusableAnswer(error)) {
+   if (pollState?.unusableSinceMs !== undefined) await clearUnusablePoll(db, address, lease, revision, runtime, operation);
+   return release(db, address, lease, revision, runtime, "polled");
+  }
+  const since = await recordUnusablePoll(db, address, lease, revision, runtime, operation);
+  if ((runtime.clock ?? Date.now)() - since >= STUDIO_POLL_UNUSABLE_LIMIT_MS) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider's poll answer stayed unusable past the limit. The reservation remains until it is resolved.", route: "C" });
   return release(db, address, lease, revision, runtime, "polled");
  }
- if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+ if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, route: "B" });
  if (response.state === "pending") {
+  if (pollState?.unusableSinceMs !== undefined) await clearUnusablePoll(db, address, lease, revision, runtime, operation);
   if (response.nextPhase !== undefined) await persistPollPhase(db, address, lease, revision, runtime, operation, phase, response.nextPhase);
   return release(db, address, lease, revision, runtime, "polled");
  }
- if (response.evidence !== null) await captureProviderPollEvidence({
+ const evidenceDigest = response.evidence === null ? null : await captureProviderPollEvidence({
   db, store: runtime.artifacts, accountId: address.accountId, operation, providerJobId: operation.providerJobId, httpStatus: response.evidence.httpStatus, responseBytes: response.evidence.responseBytes, guard: guardClaim(address, lease, revision, runtime), assertLeaseActive: () => {
    if (lease.expiresAtMs <= (runtime.clock ?? Date.now)() + runtime.maxClockSkewMs) throw new StateConflict("stale or expired lease");
   }
  });
- if (response.state === "failed") return finish(db, address, lease, revision, runtime, { outcome: "failed", reason: response.reason, operationId: operation.id });
+ if (response.state === "failed") {
+  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+   // A terminal failure settles nothing until its captured response is attested; an untrusted or ambiguous response stays held.
+   const attested = response.evidence !== null && evidenceDigest !== null &&
+    await recordStudioCapturedProviderFailure(db, address, operation, evidenceDigest, response.evidence.responseBytes, async (tx) => guardClaim(address, lease, revision, runtime)(tx, operation));
+   if (!attested) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider's failure response could not be attested. The reservation remains until it is resolved.", route: "A" });
+  }
+  if (address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure that this production cannot attest. The reservation remains until the owner resolves it.", route: "A" });
+  return finish(db, address, lease, revision, runtime, { outcome: "failed", reason: response.reason, operationId: operation.id });
+ }
  return finishResult(db, address, lease, revision, runtime, payload, operation, response.bytes, response.mediaType);
 }
 
@@ -605,7 +716,8 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
  if (key === null) {
   await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true });
   const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
-  const finished = await finish(db, address, lease, revision, runtime, declined ? { outcome: "not_submitted", operationId: operation.id } : { outcome: "held", reason: "credential_unavailable", detail: `no saved key for ${operation.provider}` });
+  if (declined) await armDeclinedAssetCompletion(db, address, lease, revision, runtime);
+  const finished = await finish(db, address, lease, revision, runtime, declined ? { outcome: "not_submitted", operationId: operation.id } : { outcome: "held", reason: "credential_unavailable", detail: `no saved key for ${operation.provider}` }, declined);
   if (declined) await closeDeclinedAsset(db, address, payload, lease.actionId, runtime);
   return finished;
  }
@@ -618,8 +730,10 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
   if (current === null || !(current.state === "reserved" || (current.state === "dispatching" && current.dispatchConsumed === false))) throw error;
   await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
   if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
-  const finished = await finish(db, address, lease, revision, runtime, { outcome: "not_submitted", operationId: operation.id });
-  if (payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null) await closeDeclinedAsset(db, address, payload, lease.actionId, runtime);
+  const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
+  if (declined) await armDeclinedAssetCompletion(db, address, lease, revision, runtime);
+  const finished = await finish(db, address, lease, revision, runtime, { outcome: "not_submitted", operationId: operation.id }, declined);
+  if (declined) await closeDeclinedAsset(db, address, payload, lease.actionId, runtime);
   return finished;
  }
  const fetchState = { refusal: null } as StudioMediaFetchState;
@@ -646,14 +760,14 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
     tx.set(path, { ...current, state: "unknown" } satisfies ProviderOperation);
     transition();
    });
-   return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+   return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, ...(sent.providerJobId === null ? {} : { route: "D" as const }) });
   }
   if ("failed" in sent) {
    if (sent.providerJobId === null) {
     await operations.markUnknown(sendPermit);
     return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider may have received this request. Its reservation remains until it is resolved." });
    }
-   return await finish(db, address, lease, revision, runtime, { outcome: "failed", reason: sent.failed, operationId: operation.id });
+   return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider returned a job id, then the send reported a failure. Its outcome is unknown. The reservation remains until it is resolved.", route: "E" });
   }
   if ("pending" in sent) return await release(db, address, lease, revision, runtime, "sent");
   const source = "file" in sent.result ? await checkedStudioSpooledFile(sent.result.file) : sent.result.bytes;
@@ -668,14 +782,9 @@ async function assetFeeMembership(db: StateDatabase, address: StudioAddress, act
  return head !== null ? prepareActionOperationMembership(db, address.accountId, address.productionId, actionId) : undefined;
 }
 
-async function closeDeclinedAsset(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, actionId: string, runtime: StudioMediaRuntime): Promise<void> {
+async function closeDeclinedAsset(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, actionId: string, runtime: Pick<StudioMediaRuntime, "clock">): Promise<void> {
  if (payload.assetGenerationRequestId === undefined || address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) throw new StateConflict("asset request unavailable");
- const membership = await assetFeeMembership(db, address, actionId);
- await db.transaction(async (tx) => {
-  const close = await prepareDeclinedStudioAssetGenerationCloseInTransaction(tx, address.accountId, { requestId: payload.assetGenerationRequestId!, nowMs: (runtime.clock ?? Date.now)(), ...(membership === undefined ? {} : { membership }) });
-  if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
-  close.commit();
- });
+ await recoverDeclinedStudioAssetGeneration(db, address.accountId, actionId, (runtime.clock ?? Date.now)());
 }
 
 /** A safe re-admission updates the action's ordinal before another operation can reserve. */
@@ -724,8 +833,8 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  let prepared: PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>;
  try { prepared = await prepareMedia(db, address, payload, lease.actionId, lease, revision, runtime, pin); }
  catch (error) {
-  if (error instanceof StudioAdmissionHeld) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
-  if (error instanceof StudioControllerRefused) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: error.message });
+  if (error instanceof StudioAdmissionHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+  if (error instanceof StudioControllerRefused) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: error.message });
   throw error;
  }
  const cap = await capIn(db, address.accountId, payload.operationClass);
@@ -749,6 +858,7 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
    if (currentCap.kind !== "set" || currentCap.maxOperationMicroUsd !== quote.capMicros) throw new StateConflict("operation cap changed during quote");
    const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
    next.commit();
+   if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
   });
   return release(db, address, lease, revision, runtime, "nothing");
  }
@@ -757,7 +867,13 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  }
  await db.transaction(async (tx) => {
   const path = hostedActionOperationIndexPath(address.accountId, lease.actionId);
-  if ((await tx.get(path)) === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
+  const index = await tx.get(path);
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+  if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
+  assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+  if (index === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
+  if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
  });
  const result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
  if (result.disposition !== "send") throw new StateConflict("media operation is already in flight");
@@ -890,8 +1006,10 @@ export async function cancelStudioMediaJob(db: StateDatabase, address: StudioAdd
     unconsumedDispatch: true,
    });
   }
-  await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation?.id ?? null });
-  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) await closeDeclinedAsset(db, address, payload, actionId, runtime);
+  const declined = address.productionId === STUDIO_LIBRARY_PRODUCTION_ID;
+  if (declined) await armDeclinedAssetCompletion(db, address, lease, production.revision, runtime);
+  await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation?.id ?? null }, declined);
+  if (declined) await closeDeclinedAsset(db, address, payload, actionId, runtime);
   return await readStudioMediaJob(db, address, actionId);
  } catch (error) {
   try { await repository.release(address.productionId, production.revision, lease); } catch { /* A completed or superseded claim cannot be released. */ }
@@ -909,7 +1027,7 @@ export async function readStudioMediaJob(db: StateDatabase, address: StudioAddre
  if (fee !== null && fee.identity.requestId !== payload.assetGenerationRequestId) throw new StateConflict("asset fee request changed");
  const feeStatus = fee === null ? null : fee.declined !== null ? "declined" : fee.approval === null ? "waiting_approval" : "approved";
  const state = (action!.status === "pending" || action!.status === "running") && feeStatus === "waiting_approval" ? "waiting_approval"
-  : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : outcome?.outcome === "held" ? "held" : action!.status === "failed" ? "failed" : "done";
+  : outcome?.outcome === "held" ? "held" : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
  return {
   actionId, state, outcome, operationId: operation?.id ?? null, quotedMicros: fee?.quote.maximumMicros ?? operation?.maximumMicros ?? null,
   ...(payload.assetGenerationRequestId === undefined ? {} : { fee: fee === null || feeStatus === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, status: feeStatus } }),

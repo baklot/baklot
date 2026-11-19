@@ -163,6 +163,137 @@ describe("fal queue transport", () => {
     expect(fake.requests.map((item) => item.method)).toEqual(["POST", "GET"]);
   });
 
+  test("a raw FAILED status is refused as an unknown queue status, never a failure or a download", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let status: string | null = null;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => (status !== null && String(input).endsWith("/status") ? new Response(status, { status: 200, headers: { "content-type": "application/json" } }) : fake.fetch(input, init));
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    status = JSON.stringify({ status: "FAILED", request_id: sent.providerJobId });
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("unknown queue status");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBe(true);
+  });
+
+  test("a non-JSON status body is refused as an invalid response, never pending or failed", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let status: string | null = null;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => (status !== null && String(input).endsWith("/status") ? new Response(status, { status: 200, headers: { "content-type": "text/html" } }) : fake.fetch(input, init));
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    status = "<html>bad gateway</html>";
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("invalid JSON");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBe(true);
+  });
+
+  test("a status answered for another request is an unusable answer", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let status: string | null = null;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => (status !== null && String(input).endsWith("/status") ? new Response(status, { status: 200, headers: { "content-type": "application/json" } }) : fake.fetch(input, init));
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    status = JSON.stringify({ status: "IN_QUEUE", request_id: "00000000-0000-4000-8000-00000000dead" });
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("another request");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBe(true);
+  });
+
+  test("a network failure is an ordinary failure, not an unusable answer", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let outage = false;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      if (outage && String(input).endsWith("/status")) throw new TypeError("fetch failed");
+      return fake.fetch(input, init);
+    };
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    outage = true;
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("did not complete");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBeUndefined();
+  });
+
+  test("a non-2xx status answer is an unusable answer", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let status: string | null = null;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => (status !== null && String(input).endsWith("/status") ? new Response(status, { status: 503, headers: { "content-type": "application/json" } }) : fake.fetch(input, init));
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    status = JSON.stringify({ detail: "unavailable" });
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("HTTP 503");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBe(true);
+  });
+
+  test("a status body that cannot be read is no answer, not an unusable one", async () => {
+    const fake = createFalWireFake({ apiKey: KEY });
+    let broken = false;
+    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
+      if (broken && String(input).endsWith("/status")) return new Response(new ReadableStream({ start(controller) { controller.error(new TypeError("connection reset")); } }), { status: 200, headers: { "content-type": "application/json" } });
+      return fake.fetch(input, init);
+    };
+    const model = CASES[0]!.model;
+    const transport = createStudioFalQueueTransport({ fetch });
+    const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+    const sendContext = context(model, "image_edit", null, async () => { throw new Error("must not download"); });
+    const sent = await granted(() => transport.send(prepared, sendContext));
+    if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+    broken = true;
+    const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: null })).catch((error: unknown) => error);
+    expect(String((failure as Error).message)).toContain("could not be read");
+    expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBeUndefined();
+  });
+
+  test("output-side failures are unusable answers: an invalid or unapproved output URL, a failed download, and credential-bearing media", async () => {
+    const model = CASES[0]!.model;
+    const cases: { readonly body: unknown; readonly download: "fail" | "credential" | "none" }[] = [
+      { body: { images: [{ url: "not a url" }] }, download: "none" },
+      { body: { images: [{ url: "https://evil.test/x.png" }] }, download: "none" },
+      { body: { images: [{ url: "https://fal.media/x.png" }] }, download: "fail" },
+      { body: { images: [{ url: "https://fal.media/x.png" }] }, download: "credential" },
+    ];
+    for (const { body, download } of cases) {
+      const fake = createFalWireFake({ apiKey: KEY });
+      let result: string | null = null;
+      const fetch = async (input: string | URL | Request, init?: RequestInit) => (result !== null && String(input).includes("/requests/") && !String(input).endsWith("/status") ? new Response(result, { status: 200, headers: { "content-type": "application/json" } }) : fake.fetch(input, init));
+      const transport = createStudioFalQueueTransport({ fetch });
+      const prepared = await transport.prepare(request(model, "image_edit"), publisher);
+      const downloadMedia = async () => {
+        if (download === "fail") throw new Error("media host answered HTTP 503");
+        if (download === "credential") return { bytes: new TextEncoder().encode(KEY), mediaType: "image/png" };
+        throw new Error("must not download");
+      };
+      const sendContext = context(model, "image_edit", null, downloadMedia);
+      const sent = await granted(() => transport.send(prepared, sendContext));
+      if (!("pending" in sent)) throw new Error("fal did not acknowledge the submit");
+      result = JSON.stringify(body);
+      const failure = await granted(() => transport.poll!({ ...sendContext, operation: { ...sendContext.operation, providerJobId: sent.providerJobId }, providerJobId: sent.providerJobId, phase: "fal-result" })).catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Record<symbol, unknown>)[Symbol.for("backlot.studio.unusable-answer")]).toBe(true);
+    }
+  });
+
   test("the Hunyuan wire fake accepts an untextured request", async () => {
     const fake = createFalWireFake({ apiKey: KEY });
     const client = new FalQueueClient({ apiKey: KEY, fetch: fake.fetch });
