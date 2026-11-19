@@ -136,17 +136,21 @@ export function revokeRefusal(error: unknown): string {
 }
 
 /** Why an archive is refused while work runs (production-archive.ts STUDIO_ARCHIVE_BUSY), said when the answer has no words. */
-export const ARCHIVE_BUSY = "Work is running on this production. Archive it once that work has finished.";
+export const ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+/** Why an archive is refused (409 `not_ready`) until the production's existing work is checked, said when the answer has no words. */
+export const ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
 
 /**
- * What a refused archive or restore says. Busy prints the sentence the server sent with it; a production the person's
- * studio no longer holds, a refused token or origin, and a failure with no answer each have one line.
+ * What a refused archive or restore says. Busy and not ready (its existing work not yet checked) each print the
+ * sentence the server sent with them; a production the person's studio no longer holds, a refused token or origin, and a
+ * failure with no answer each have one line.
  */
 export function archiveRefusal(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 409 && error.code === "busy") {
+    if (error.status === 409 && (error.code === "busy" || error.code === "not_ready")) {
       const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
-      return message === "" ? ARCHIVE_BUSY : message;
+      if (message !== "") return message;
+      return error.code === "busy" ? ARCHIVE_BUSY : ARCHIVE_NOT_READY;
     }
     if (error.status === 404) return "This production is not in your studio.";
     if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";

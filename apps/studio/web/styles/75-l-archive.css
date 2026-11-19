@@ -4,6 +4,8 @@
 
 /* ---- The productions home: what has been archived, counted in the head, and Archive production under a row ------------ */
 .studio-head .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+/* The head's own spacing (10-frame.css, `.studio-head > div > * + *`) is for its words; the tools beside them share a line. */
+.studio-head .toolbar > * + * { margin-top: 0; }
 /* Archive production is housekeeping: it sits at the row's right end, under where the production stands. */
 .row-limits { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 18px; }
 .row-limits > button { margin-left: auto; white-space: nowrap; }

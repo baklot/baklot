@@ -23,14 +23,16 @@ import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
 const TIMEOUT_MS = 600_000;
 const CSRF = "csrf-archive";
-const BUSY = "Work is running on this production. Archive it once that work has finished.";
+const BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+const NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
 const NOT_YOURS = "This production is not in your studio.";
 const REFUSED = "The studio refused this change. Reload the page and try again.";
 const UNREACHABLE = "The studio could not be reached. Try again.";
-/** When the stub archives a production it is sent: the day and time the page prints it at, in UTC. */
+/** When the stub archives a production it is sent: the page prints it as this day and time, in UTC. */
 const ARCHIVED_NOW = "2026-11-18T10:30:00.000Z";
 const NO_LIMIT: StudioSpendView = { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "No spending limit set. Nothing can be spent until you set one." };
 const LIMITED: StudioSpendView = { spentMicros: 400_000, reservedMicros: 100_000, budgetMicros: 5_000_000, leftMicros: 4_500_000, line: "$0.40 spent and $0.10 reserved of a $5.00 limit." };
+const BRIEF = { id: "brief", label: "Brief", purpose: "What was asked for.", stamp: "waiting_human", word: "Waiting for you" } as const;
 
 interface Production {
   readonly productionId: string;
@@ -60,8 +62,8 @@ const state = {
   refusals: [] as { readonly status: number; readonly body: unknown }[],
   /** Holds the next archive or restore until the test releases it, so it is still being sent while the page is driven. */
   gate: null as Promise<void> | null,
-  /** Holds every frame answer this long, so a page's own read answers first. */
-  frameDelayMs: 0,
+  /** While set, a frame waits for the page's notes to be answered, so the page's own read answers first. */
+  notesAnswered: null as { readonly promise: Promise<void>; readonly resolve: () => void } | null,
   posts: [] as { readonly path: string; readonly body: unknown; readonly csrf: unknown }[],
   reads: { home: 0, archived: 0 },
 };
@@ -72,19 +74,16 @@ function production(productionId: string): Production {
   return found;
 }
 
-const BRIEF = { id: "brief", label: "Brief", purpose: "What was asked for.", stamp: "waiting_human", word: "Waiting for you" } as const;
-
 /** The home as the server sends it: the owner's listed productions with their spend and the archived count; a member's without either. */
 function homeView(): StudioHomeView {
-  const listed = [...state.productions.values()].filter((entry) => entry.archivedAt === null);
-  const row = (entry: Production) => ({
-    productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope,
-    waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word },
-  });
-  const shared = listed.filter((entry) => !entry.own).map(row);
+  const listed = [...state.productions.values()].filter((entry) => entry.archivedAt === null).map((entry) => ({
+    entry,
+    item: { productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope, waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word } },
+  }));
+  const shared = listed.filter(({ entry }) => !entry.own).map(({ item }) => item);
   if (state.standing === "member") return { canCreate: false, items: shared };
   const archived = [...state.productions.values()].filter((entry) => entry.own && entry.archivedAt !== null).length;
-  return { canCreate: true, archived, items: [...listed.filter((entry) => entry.own).map((entry) => ({ ...row(entry), spend: entry.spend })), ...shared] };
+  return { canCreate: true, archived, items: [...listed.filter(({ entry }) => entry.own).map(({ entry, item }) => ({ ...item, spend: entry.spend })), ...shared] };
 }
 
 /** Archived productions as the server sends them: newest archived first. */
@@ -162,7 +161,7 @@ function stub(): StudioRouteModule {
       method: "GET",
       path: "/api/studio/productions/:id",
       handle: async (ctx: StudioContext) => {
-        if (state.frameDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, state.frameDelayMs));
+        if (state.notesAnswered !== null) await state.notesAnswered.promise;
         const entry = state.productions.get(ctx.params["id"] ?? "");
         if (entry === undefined || (state.standing === "member" && (entry.own || entry.archivedAt !== null))) return ctx.json(404, { error: "not_found" });
         if (entry.archivedAt !== null) return ctx.json(409, { error: "archived", productionId: entry.productionId, title: entry.title, archivedAt: entry.archivedAt, spend: entry.spend });
@@ -178,8 +177,15 @@ function stub(): StudioRouteModule {
         ctx.json(200, briefView(entry));
       },
     },
-    // Every other read of an archived production answers 404, and quickly, ahead of the held frame.
-    { method: "GET", path: "/api/studio/productions/:id/notes-calls", handle: (ctx: StudioContext) => ctx.json(404, { error: "not_found" }) },
+    // Every other read of an archived production answers 404. Its answer releases a held frame.
+    {
+      method: "GET",
+      path: "/api/studio/productions/:id/notes-calls",
+      handle: (ctx: StudioContext) => {
+        ctx.json(404, { error: "not_found" });
+        state.notesAnswered?.resolve();
+      },
+    },
   ];
 }
 
@@ -210,7 +216,7 @@ beforeEach(() => {
   state.productions = freshProductions();
   state.refusals = [];
   state.gate = null;
-  state.frameDelayMs = 0;
+  state.notesAnswered = null;
   state.posts = [];
 });
 
@@ -220,7 +226,6 @@ async function open(page: Page, address: string, screen: string): Promise<void> 
 }
 
 const rowTitles = (page: Page): Promise<(string | null)[]> => page.$$eval("main .project-row h2", (titles) => titles.map((title) => title.textContent));
-const focusedId = (page: Page): Promise<string> => page.evaluate(() => document.activeElement?.id ?? "");
 const dialogOpen = (page: Page): Promise<boolean> => page.evaluate(() => document.querySelector("dialog")?.open === true);
 const archivedRows = (page: Page) => page.$$eval("main .archived-rows > li", (rows) => rows.map((row) => ({
   title: row.querySelector("h2")?.textContent ?? null,
@@ -230,61 +235,46 @@ const archivedRows = (page: Page) => page.$$eval("main .archived-rows > li", (ro
   restore: row.querySelector("button")?.textContent ?? null,
 })));
 
-/** Every control under a production's row that meets the row's content, another control, or the edge of the window. */
-function rowOverlaps(page: Page): Promise<string[]> {
+/**
+ * What overlaps on the page as it is now: a control under a production's row that meets the row's words, another
+ * control or the window's edge, or wraps its words; a part of the open dialog that leaves it or meets another part; a
+ * Restore that meets its row's words or leaves the window.
+ */
+function overlaps(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+    const outside = (box: DOMRect): boolean => box.left < -0.5 || box.right > innerWidth + 0.5;
+    const name = (element: Element): string => (element.textContent ?? "").trim() || element.getAttribute("class") || element.tagName;
     const found: string[] = [];
     for (const limits of Array.from(document.querySelectorAll("main .row-limits"))) {
-      const row = limits.previousElementSibling;
-      const content = row === null ? [] : Array.from(row.querySelectorAll(".project-thumb, h2, .project-form, .spend-line, .spend-meter, .project-stage > *"));
+      const content = Array.from(limits.previousElementSibling?.querySelectorAll(".project-thumb, h2, .project-form, .spend-line, .spend-meter, .project-stage > *") ?? []);
       const controls = Array.from(limits.children);
       for (const control of controls) {
         const box = control.getBoundingClientRect();
-        const name = control.textContent ?? "";
-        if (box.left < -0.5 || box.right > innerWidth + 0.5) found.push(`${name}: outside the window`);
+        if (outside(box)) found.push(`${name(control)}: outside the window`);
         // Archive production keeps its words on one line.
-        if (box.height > 60) found.push(`${name}: ${Math.round(box.height)}px tall`);
-        for (const part of content) if (meets(box, part.getBoundingClientRect())) found.push(`${name}: over ${part.className || part.tagName}`);
-        for (const other of controls) if (other !== control && meets(box, other.getBoundingClientRect())) found.push(`${name}: over ${other.textContent ?? ""}`);
+        if (box.height > 60) found.push(`${name(control)}: ${Math.round(box.height)}px tall`);
+        for (const part of [...content, ...controls]) if (part !== control && meets(box, part.getBoundingClientRect())) found.push(`${name(control)}: over ${name(part)}`);
       }
     }
-    return found;
-  });
-}
-
-/** Every part of the open dialog that leaves it, or meets another part. */
-function dialogOverlaps(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
     const dialog = document.querySelector("dialog[open]");
-    if (dialog === null) return ["no open dialog"];
-    const frame = dialog.getBoundingClientRect();
-    const found: string[] = [];
-    if (frame.left < -0.5 || frame.right > innerWidth + 0.5 || frame.top < -0.5 || frame.bottom > innerHeight + 0.5) found.push("the dialog leaves the window");
-    const parts = Array.from(dialog.querySelectorAll("h2, .dialog-body > p, button"));
-    for (const part of parts) {
-      const box = part.getBoundingClientRect();
-      if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5) found.push(`${part.textContent ?? ""}: outside the dialog`);
-      for (const other of parts) if (other !== part && meets(box, other.getBoundingClientRect())) found.push(`${part.textContent ?? ""}: over ${other.textContent ?? ""}`);
+    if (dialog !== null) {
+      const frame = dialog.getBoundingClientRect();
+      if (outside(frame) || frame.top < -0.5 || frame.bottom > innerHeight + 0.5) found.push("the dialog leaves the window");
+      const parts = Array.from(dialog.querySelectorAll("h2, .dialog-body > p, button"));
+      for (const part of parts) {
+        const box = part.getBoundingClientRect();
+        if (box.left < frame.left - 0.5 || box.right > frame.right + 0.5) found.push(`${name(part)}: outside the dialog`);
+        for (const other of parts) if (other !== part && meets(box, other.getBoundingClientRect())) found.push(`${name(part)}: over ${name(other)}`);
+      }
     }
-    return found;
-  });
-}
-
-/** Every Restore that meets its row's words or leaves the window. */
-function archivedOverlaps(page: Page): Promise<string[]> {
-  return page.evaluate(() => {
-    const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
-    const found: string[] = [];
     for (const row of Array.from(document.querySelectorAll("main .archived-rows > li"))) {
       const button = row.querySelector(":scope > button");
       if (button === null) continue;
+      const title = name(row.querySelector("h2") ?? row);
       const box = button.getBoundingClientRect();
-      if (box.left < -0.5 || box.right > innerWidth + 0.5) found.push(`${row.querySelector("h2")?.textContent ?? ""}: Restore outside the window`);
-      for (const part of Array.from(row.querySelectorAll(":scope > div > *"))) {
-        if (meets(box, part.getBoundingClientRect())) found.push(`${row.querySelector("h2")?.textContent ?? ""}: Restore over ${part.className || part.tagName}`);
-      }
+      if (outside(box)) found.push(`${title}: Restore outside the window`);
+      for (const part of Array.from(row.querySelectorAll(":scope > div > *"))) if (meets(box, part.getBoundingClientRect())) found.push(`${title}: Restore over ${name(part)}`);
     }
     return found;
   });
@@ -312,12 +302,13 @@ describe("Archive in the browser", () => {
     await page.click("#production-0-archive");
     expect(await page.evaluate(() => {
       const dialog = document.querySelector("dialog");
+      if (dialog === null) throw new Error("the page has no dialog");
       return {
-        open: dialog?.open === true,
-        title: dialog?.querySelector(".dialog-head h2")?.textContent ?? null,
-        body: dialog?.querySelector(".dialog-body > p")?.textContent ?? null,
-        buttons: Array.from(dialog?.querySelectorAll("button") ?? [], (button) => button.textContent ?? ""),
-        lit: Array.from(dialog?.querySelectorAll("button.lit") ?? [], (button) => button.textContent ?? ""),
+        open: dialog.open,
+        title: dialog.querySelector(".dialog-head h2")?.textContent ?? null,
+        body: dialog.querySelector(".dialog-body > p")?.textContent ?? null,
+        buttons: Array.from(dialog.querySelectorAll("button"), (button) => button.textContent ?? ""),
+        lit: Array.from(dialog.querySelectorAll("button.lit"), (button) => button.textContent ?? ""),
       };
     })).toEqual({
       open: true,
@@ -392,19 +383,21 @@ describe("Archive in the browser", () => {
     expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/archive", body: {}, csrf: CSRF }]);
   }, TIMEOUT_MS);
 
-  test("busy and every other refusal are said in the dialog, one at a time, and nothing is shown as done", async () => {
+  test("busy, not ready and every other refusal are said in the dialog, one at a time, and nothing is shown as done", async () => {
     const page = session.page;
     await open(page, "/studio", "studio");
     const reads = state.reads.home;
     state.refusals = [
       { status: 409, body: { error: "busy", message: BUSY } },
       { status: 409, body: { error: "busy" } },
+      { status: 409, body: { error: "not_ready", message: NOT_READY } },
+      { status: 409, body: { error: "not_ready" } },
       { status: 404, body: { error: "not_found" } },
       { status: 403, body: { error: "csrf_refused" } },
       { status: 500, body: { error: "internal" } },
     ];
     await page.click("#production-1-archive");
-    for (const words of [BUSY, BUSY, NOT_YOURS, REFUSED, UNREACHABLE]) {
+    for (const words of [BUSY, BUSY, NOT_READY, NOT_READY, NOT_YOURS, REFUSED, UNREACHABLE]) {
       const answered = state.posts.length + 1;
       await page.click('dialog[open] button[data-action="archive-confirm"]');
       await page.waitForFunction((text) => document.querySelector("dialog .call-alert")?.textContent === text, words);
@@ -461,7 +454,7 @@ describe("Archive in the browser", () => {
     const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/studio/productions/prod_night/restore"));
     await page.dblclick("#archived-0-restore");
     await sent;
-    expect([await page.getAttribute("#archived-0-restore", "aria-disabled"), await focusedId(page)]).toEqual(["true", "archived-0-restore"]);
+    expect([await page.getAttribute("#archived-0-restore", "aria-disabled"), await page.evaluate(() => document.activeElement?.id ?? "")]).toEqual(["true", "archived-0-restore"]);
     release();
     await page.waitForSelector("main .page-notice");
     expect(await page.evaluate(() => ({
@@ -544,9 +537,9 @@ describe("Archive in the browser", () => {
 
     // A page read beside the frame answers 404 first; the frame's answer is still the one shown.
     production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
-    state.frameDelayMs = 300;
+    state.notesAnswered = Promise.withResolvers<void>();
     await open(page, "/studio/prod_night/notes", "archived-production");
-    state.frameDelayMs = 0;
+    state.notesAnswered = null;
 
     // A refused restore is said under the head, and Restore can be pressed again.
     state.refusals = [{ status: 404, body: { error: "not_found" } }];
@@ -590,14 +583,14 @@ describe("Archive in the browser", () => {
       for (const viewport of STUDIO_VIEWPORTS) {
         await page.setViewportSize(viewport);
         await open(page, "/studio", "studio");
-        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures, overlaps: await rowOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
         await page.click("#production-1-archive");
-        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await dialogOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
         await page.click('dialog[open] button[data-action="keep"]');
         await open(page, "/studio/archived", "archived");
-        expect({ viewport, failures: (await measureStudioPage(page, { keyboard: true })).failures, overlaps: await archivedOverlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        expect({ viewport, failures: (await measureStudioPage(page, { keyboard: true })).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
         await open(page, "/studio/prod_card", "archived-production");
-        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures }).toEqual({ viewport, failures: [] });
+        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
       }
     } finally {
       await page.setViewportSize({ width: 1440, height: 900 });

@@ -17,6 +17,7 @@ import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 
 /**
  * Phase D slice AG1: the plan assessment by a connected agent (L87), on the starter in MemoryStateDatabase. The loop
@@ -192,6 +193,30 @@ describe("readStudioPlanBound: the pending assessment and its challenge (L87)", 
 });
 
 describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
+  test("an archived production refuses both pending and expired assessment claims without changing them", async () => {
+    for (const expired of [false, true]) {
+      const db = await starterWithPendingAssessment();
+      const { action } = await pendingAssessment(db);
+      const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+      if (expired) await db.transaction(async (tx) => {
+        tx.set(hostedActionPath(ACCOUNT, action.id), {
+          ...action, status: "running", paid: false, owner: "old-agent", claimId: "old-claim",
+          expiresAtMs: START_MS - SKEW_MS - 1,
+        });
+      });
+      await db.transaction(async (tx) => {
+        tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+          productionId: PRODUCTION, archivedAt: new Date(START_MS).toISOString(), archivedBy: PERSON,
+        }] });
+      });
+      const before = await actionOf(db, action.id);
+      const writes: string[] = [];
+      expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS))).toBe("not_found");
+      expect(await actionOf(db, action.id)).toEqual(before);
+      expect(writes).toEqual([]);
+    }
+  });
+
   test("a connected pass is recorded as advice while the plan gate passes on its instruments", async () => {
     const db = await starterWithPendingAssessment();
     const { action } = await pendingAssessment(db);

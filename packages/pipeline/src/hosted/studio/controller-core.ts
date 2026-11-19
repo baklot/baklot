@@ -17,6 +17,7 @@ import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studi
 import { studioArtifactFence } from "./artifact-store.ts";
 import { isStudioState } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 
 export interface StudioAddress {
  readonly accountId: string;
@@ -190,6 +191,7 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
   const production = await tx.get<Production>(productionPath);
   if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
   assertActive(production);
+  if (lease === undefined && await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   const head = await readStudioHead(tx, address);
   if (head === null) throw new StateConflict("controller head is missing");
   fenceCommit(production, head, commit);

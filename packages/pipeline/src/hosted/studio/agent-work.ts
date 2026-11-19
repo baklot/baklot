@@ -18,6 +18,7 @@ import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, 
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 export { closeProductionAgentWork } from "./agent-records.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, studioReviewChallengePath, studioSubjectKey, type StudioGateActionPayload, type StudioPerson, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
@@ -82,6 +83,7 @@ async function activeProduction(tx: StateTransaction, address: StudioAddress): P
 export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress): Promise<AgentRunnerLease | null> {
   const nonce = randomBytes(16).toString("hex");
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) return null;
     const now = nowOf(rt);
     const [index] = await Promise.all([readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
     if (index.runner !== null && index.runner.expiresAtMs + rt.maxClockSkewMs > now) return null;
@@ -95,6 +97,7 @@ export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress
 }
 export async function renewAgentRunner(rt: StudioRuntime, address: StudioAddress, lease: AgentRunnerLease): Promise<AgentRunnerLease> {
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
     const now = nowOf(rt); const index = await readAgentWorkIndex(tx, address);
     await activeProduction(tx, address);
     assertRunner(index, lease, now, rt.maxClockSkewMs);
@@ -569,6 +572,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         }
       }
     }
+    if (act.kind === "restored") continue;
+
 
     if (humanAct && task.revise?.enabled) {
       const destination = task.revise.at ?? stage.id;
@@ -649,6 +654,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
 
   const now = nowOf(rt); const at = new Date(now).toISOString();
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) return { workIds: [], dispatch: false };
     const [index, open, choice] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), activeProduction(tx, address), assertEnvironment(tx, address, env)]);
     const storedCommission = await tx.get(`${hostedProductionPath(address.accountId, address.productionId)}/commission/current`);
     if ((storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
@@ -727,12 +733,13 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
 
 async function hasClaimableStudioWork(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup): Promise<boolean> {
   return rt.db.transaction(async (tx) => {
-    const [production, index, choice] = await Promise.all([
+    const [production, index, choice, archived] = await Promise.all([
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
       readAgentWorkIndex(tx, address),
       readAgentExecutor(tx, address.accountId),
+      isStudioProductionArchived(tx, address),
     ]);
-    if (!production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed" || choice.choice !== "studio") return false;
+    if (archived || !production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed" || choice.choice !== "studio") return false;
     const now = nowOf(rt);
     const entries = index.open.filter((entry) => entry.state === "queued" || entry.state === "running");
     const records = await Promise.all(entries.map((entry) => readAgentWork(tx, address, entry.workId)));
@@ -790,6 +797,7 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
     const snapshots = await Promise.all(refs.map((ref) => studioReviewMediaFor(rt.db, address, ref.stageId, ref.version)));
     if (snapshots.some((snapshot, i) => !matchesReviewRendition(refs[i]!, snapshot))) continue;
     const result = await rt.db.transaction(async (tx) => {
+      if (await isStudioProductionArchived(tx, address)) return false;
       const [index, open, choice, current, storedCommission, media] = await Promise.all([
         readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
         readAgentWork(tx, address, work.workId), tx.get(studioCommissionPath(address)),
@@ -823,7 +831,8 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
 }
 
 export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (!act || !["commission", "restored", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (await isStudioProductionArchived(rt.db, address)) return { workIds: [], dispatch: false };
   const resumed = act.kind === "media_ready" ? await resumeMediaReads(rt, address, act, taskFor, ports) : { workIds: [], dispatch: false };
   let result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
@@ -986,6 +995,7 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
     noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ actionId: gate.action.id, binding: gate.payload.binding }), attempt: 1,
   }));
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) return { workIds: [], dispatch: false };
     const [index, open, choice] = await Promise.all([
       readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
       activeProduction(tx, address), assertEnvironment(tx, address, env),
@@ -1067,7 +1077,8 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
 
 /** Gate work is admitted after the controllers have enqueued their unpaid actions. */
 export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (!act || !["commission", "restored", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (await isStudioProductionArchived(rt.db, address)) return { workIds: [], dispatch: false };
   let result = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) {
     const next = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
@@ -1079,6 +1090,7 @@ export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAdd
 export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup }): Promise<StudioAgentWorkRecord | null> {
   const before = await readAgentWork(rt.db, address, input.workId);
   if (before === null) return null;
+  if (await isStudioProductionArchived(rt.db, address)) return null;
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") {
     await closeProductionAgentWork(rt, address);
@@ -1096,6 +1108,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     }
   }
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) return null;
     const now = nowOf(rt);
     const [work, index, open, choice, currentProduction] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), tx.get<Production>(hostedProductionPath(address.accountId, address.productionId))]);
     if (!work) return null;
@@ -1264,6 +1277,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
   const now = nowOf(rt); const at = new Date(now).toISOString();
   const againId = `again_${randomBytes(16).toString("hex")}`;
   return rt.db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("not_found");
     const [index, open, choice, source] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), readStageSourceFence(tx, address, view.fence.source.series?.id ?? null), activeProduction(tx, address)]);
     const [calls, notes] = await Promise.all([readStageCallsHead(tx, address, input.stageId), tx.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/stageNotes/${input.stageId}`)]);
     if (studioDigest(source) !== studioDigest(view.fence.source) || studioDigest(calls) !== view.fence.callsHead || studioDigest(notes) !== view.fence.notesHead) throw new StateConflict("view_changed");

@@ -6,11 +6,13 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, withInheritedRefusal } from "./change.ts";
+import { readStudioChangeSendIndex, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
 import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { readStudioStageView, STAGE_REASON_LINES, studioMoney, type StudioLineLink, type StudioStageView } from "./stage-view.ts";
 
 export type StudioQuotedChange = Extract<StudioInterpretationQuote, { readonly kind: "quoted" }>;
@@ -146,9 +148,20 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   const marker = await tx.get<StudioChangeSendMarker>(path);
   if (marker !== null && marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
   if (marker !== null && "result" in marker) return marker.result;
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+  const activeSends = await readStudioChangeSendIndex(tx, address);
+  const indexed = activeSends.includes(requestId);
+  if (indexed && (marker === null || marker.state !== "sending")) throw new StateValueIntegrityError("change send index disagrees with marker");
   if (marker !== null && marker.state === "sending") {
    if (!Number.isSafeInteger(marker.expiresAtMs) || typeof marker.claimId !== "string") throw new StateValueIntegrityError("invalid change send claim");
-   if (marker.expiresAtMs > now - rt.maxClockSkewMs) return IN_PROGRESS;
+   if (marker.expiresAtMs > now - rt.maxClockSkewMs) {
+    if (!indexed) {
+     assertStateMutationBudget([marker, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [...activeSends, requestId] }]);
+     tx.set(path, marker);
+     writeStudioChangeSendIndex(tx, address, [...activeSends, requestId]);
+    }
+    return IN_PROGRESS;
+   }
   } else if (marker !== null && marker.state !== "idle") {
    throw new StateValueIntegrityError("invalid change send marker");
   }
@@ -177,10 +190,12 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   const held = await previousOperation(tx, address, requestId);
   if (held !== null) return held;
   const next: StudioChangeSendMarker = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId, expiresAtMs };
-  assertStateMutationBudget([...retired, next]);
+  const nextSends = indexed ? activeSends : [...activeSends, requestId];
+  assertStateMutationBudget([...retired, next, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
   for (const action of retired) tx.set(hostedActionPath(address.accountId, action.id), action as unknown as Json);
   if (marker === null) tx.create(path, next as unknown as Json);
   else tx.set(path, next as unknown as Json);
+  writeStudioChangeSendIndex(tx, address, nextSends);
   return { kind: "claimed", claimId };
  });
 }
@@ -188,9 +203,30 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
 async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId: string, claimId: string): Promise<void> {
  const path = sentPath(address, requestId);
  await db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) return;
   const marker = await tx.get<StudioChangeSendMarker>(path);
   if (marker !== null && !("result" in marker) && marker.state === "sending" && marker.claimId === claimId) {
-   tx.set(path, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } satisfies StudioChangeSendMarker);
+   const activeSends = await readStudioChangeSendIndex(tx, address);
+   let uncertain = false;
+   try {
+    uncertain = await previousOperation(tx, address, requestId) !== null;
+   } catch (error) {
+    if (!(error instanceof StudioChangeRefused) || error.code !== "submission_unknown") throw error;
+    uncertain = true;
+   }
+   if (uncertain) {
+    if (!activeSends.includes(requestId)) {
+     assertStateMutationBudget([marker, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [...activeSends, requestId] }]);
+     tx.set(path, marker);
+     writeStudioChangeSendIndex(tx, address, [...activeSends, requestId]);
+    }
+    return;
+   }
+   const next = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } satisfies StudioChangeSendMarker;
+   const nextSends = activeSends.filter((id) => id !== requestId);
+   assertStateMutationBudget([next, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
+   tx.set(path, next);
+   writeStudioChangeSendIndex(tx, address, nextSends);
   }
  });
 }
@@ -229,6 +265,7 @@ export async function quoteStudioChange(rt: StudioRuntime, address: StudioAddres
  }
  const record: StudioChangeRequestRecord = { format: STUDIO_CHANGE_REQUEST_FORMAT, request: checked.value, stageId: input.stageId, quote, supersedes: input.supersedes ?? null };
  await rt.db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
   const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, target.artifactId));
   if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) {
    throw new StudioChangeRefused("expired", "the target moved during the quote");
@@ -335,8 +372,13 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
     return rt.db.transaction(async (tx) => {
      const existing = await tx.get<StudioChangeSendMarker>(markerPath);
      if (existing !== null && "result" in existing) return existing.result;
+     if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
      if (existing === null || existing.state !== "sending" || existing.claimId !== claimId) return IN_PROGRESS;
+     const activeSends = await readStudioChangeSendIndex(tx, address);
+     const nextSends = activeSends.filter((id) => id !== input.requestId);
+     assertStateMutationBudget([{ format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, result }, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
      tx.set(markerPath, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, result } satisfies StudioChangeSendMarker);
+     writeStudioChangeSendIndex(tx, address, nextSends);
      return result;
     });
    }
@@ -370,10 +412,15 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   const proposalPath = studioProposalPath(address.accountId, address.productionId, finalProposal.proposalId);
   const existingProposal = await tx.get<StudioProposalRecord>(proposalPath);
   if (existing !== null && "result" in existing) return existing.result;
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
   if (existing === null || existing.state !== "sending" || existing.claimId !== claimId) return IN_PROGRESS;
+  const activeSends = await readStudioChangeSendIndex(tx, address);
+  const nextSends = activeSends.filter((id) => id !== input.requestId);
   const proposalRecord: StudioProposalRecord = { format: STUDIO_PROPOSAL_FORMAT, request: record.request, proposal: finalProposal, context, validation: finalValidation, createdAt, operationIds };
+  assertStateMutationBudget([proposalRecord, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, result }, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
   if (existingProposal === null) tx.create(proposalPath, proposalRecord as unknown as Json);
   tx.set(markerPath, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, result } satisfies StudioChangeSendMarker);
+  writeStudioChangeSendIndex(tx, address, nextSends);
   return result;
  });
 }

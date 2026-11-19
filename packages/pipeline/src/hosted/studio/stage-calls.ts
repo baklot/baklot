@@ -21,6 +21,7 @@ import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from 
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioPlacement } from "./projects.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
@@ -519,6 +520,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
  const callId = nextId("call"); const createdAt = iso(nowOf(rt));
  return rt.db.transaction(async function recordStageCallMutation(tx) {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);
@@ -555,6 +557,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  const checked = validateStageNote(candidate);
  if (!checked.valid) refuse("invalid_body", "a note needs 1 to 2000 characters and a valid anchor");
  return rt.db.transaction(async function pinStageNoteMutation(tx) {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   if (input.access !== undefined) await assertStudioAccessCurrent(tx, input.access);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
@@ -579,6 +582,7 @@ export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddres
  validStage(input.stageId); validRecord(input.noteId, "note");
  const at = iso(nowOf(rt));
  return rt.db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");
@@ -600,6 +604,7 @@ export async function answerStageNote(rt: StudioRuntime, address: StudioAddress,
  if (!answer.valid) refuse("invalid_body", "an answer needs 1 to 2000 characters");
  if ((input.author.kind === "person" ? input.author.accountId : input.author.onBehalfOf) !== address.accountId) refuse("not_found", "note not found");
  return rt.db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");

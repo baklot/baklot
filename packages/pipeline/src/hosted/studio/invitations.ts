@@ -4,11 +4,14 @@ import { invitationSchema, type StudioInvitation, type StudioInvitedRole } from 
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
-  studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry } from "./access.ts";
+import {
+  StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
+  studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry
+} from "./access.ts";
 import { studioPolicyPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { amendStudioMemberships } from "./production.ts";
 
 export type { StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
@@ -238,6 +241,7 @@ function invitationSnapshot(values: InvitationValues, address: StudioAddress, em
 /** Collect all dynamic paths before the membership primitive enters its write transaction. */
 async function readInvitationSnapshot(reader: InvitationReader, address: StudioAddress, email: string,
   resolvedAccountId?: string): Promise<InvitationSnapshot> {
+  if (await isStudioProductionArchived(reader, address)) throw new StudioInvitationRefused("not_found");
   const values = new Map<string, Json | null>();
   const get = async (path: string): Promise<Json | null> => {
     const value = await reader.get<Json>(path);
@@ -283,8 +287,10 @@ function assertSnapshotUnchanged(before: InvitationValues, current: InvitationVa
 
 function checkSnapshot(snapshot: InvitationSnapshot, address: StudioAddress, owner: StudioPerson,
   email: string, role: StudioInvitedRole): void {
-  checkInvitation({ address, owner, ownerEmail: snapshot.ownerEmail, email, role, policy: snapshot.policy,
-    invitations: snapshot.invitations, accountId: snapshot.accountId });
+  checkInvitation({
+    address, owner, ownerEmail: snapshot.ownerEmail, email, role, policy: snapshot.policy,
+    invitations: snapshot.invitations, accountId: snapshot.accountId
+  });
   if (snapshot.invitees.length >= 100 || snapshot.members.length >= 200) throw new StudioInvitationRefused("too_many_invitations");
 }
 
@@ -301,8 +307,10 @@ function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: numb
 
 /** The grant, invitation and all discovery indexes commit together; minting occurs only after preflight. */
 export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "clock">, address: StudioAddress,
-  input: { readonly owner: StudioPerson; readonly email: string; readonly role: StudioInvitedRole;
-    readonly mintAccount: (email: string) => Promise<string> }): Promise<StudioInvitation> {
+  input: {
+    readonly owner: StudioPerson; readonly email: string; readonly role: StudioInvitedRole;
+    readonly mintAccount: (email: string) => Promise<string>
+  }): Promise<StudioInvitation> {
   const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   if (!normalizedEmailSchema.safeParse(email).success) throw new StudioInvitationRefused("invalid_email");
   const before = await rt.db.transaction((tx) => readInvitationSnapshot(tx, address, email));
@@ -313,9 +321,11 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
   checkSnapshot(snapshot, address, input.owner, email, input.role);
   if (subjectHistory(before, email) !== subjectHistory(snapshot, email)) throw new StudioInvitationRefused("policy_busy");
   const clock = invitationClock(rt);
-  const plan = planStudioInvitation({ address, owner: input.owner, ownerEmail: snapshot.ownerEmail, email, role: input.role,
+  const plan = planStudioInvitation({
+    address, owner: input.owner, ownerEmail: snapshot.ownerEmail, email, role: input.role,
     accountId, invitationId: `inv_${randomBytes(18).toString("base64url")}`, policy: snapshot.policy,
-    invitations: snapshot.invitations, createdAt: clock.at });
+    invitations: snapshot.invitations, createdAt: clock.at
+  });
   const invitationPath = studioInvitationPath(address, plan.invitation.id);
   const productionIndexPath = studioInvitationIndexPath(address);
   const inviteePath = studioInviteeIndexPath(email);
@@ -333,12 +343,16 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
         }
         tx.create(invitationPath, plan.invitation);
         tx.set(productionIndexPath, { ids: [...again.invitations.map((invitation) => invitation.id), plan.invitation.id] });
-        tx.set(inviteePath, { format: "studio-invitee-v1", entries: [...again.invitees, {
-          ownerAccountId: address.accountId, productionId: address.productionId, invitationId: plan.invitation.id,
-        }] });
-        tx.set(memberPath, { format: "studio-member-v1", productions: [...again.members, {
-          ownerAccountId: address.accountId, productionId: address.productionId, invitationId: plan.invitation.id, role: input.role,
-        }] });
+        tx.set(inviteePath, {
+          format: "studio-invitee-v1", entries: [...again.invitees, {
+            ownerAccountId: address.accountId, productionId: address.productionId, invitationId: plan.invitation.id,
+          }]
+        });
+        tx.set(memberPath, {
+          format: "studio-member-v1", productions: [...again.members, {
+            ownerAccountId: address.accountId, productionId: address.productionId, invitationId: plan.invitation.id, role: input.role,
+          }]
+        });
       },
     }, { clock: () => clock.now });
     if (result.replayed) throw new StudioInvitationRefused("already_member");
@@ -365,8 +379,10 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
   const invitation = snapshot.invitations.find((item) => item.id === input.invitationId);
   if (invitation === undefined) throw new StudioInvitationRefused("not_found");
   const clock = invitationClock(rt);
-  const plan = planStudioInvitationWithdrawal({ address, by: input.by, ownerEmail: snapshot.ownerEmail,
-    policy: snapshot.policy, invitation, at: clock.at });
+  const plan = planStudioInvitationWithdrawal({
+    address, by: input.by, ownerEmail: snapshot.ownerEmail,
+    policy: snapshot.policy, invitation, at: clock.at
+  });
   const withdrawalPath = studioInvitationWithdrawalPath(address, invitation.id);
   try {
     const result = await amendStudioMemberships(rt.db, {
@@ -377,8 +393,10 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
         const again = invitationSnapshot(current, address, parsed.data.email, parsed.data.accountId);
         const currentInvitation = again.invitations.find((item) => item.id === invitation.id);
         if (currentInvitation === undefined) throw new StudioInvitationRefused("not_found");
-        planStudioInvitationWithdrawal({ address, by: input.by, ownerEmail: again.ownerEmail,
-          policy: again.policy, invitation: currentInvitation, at: clock.at });
+        planStudioInvitationWithdrawal({
+          address, by: input.by, ownerEmail: again.ownerEmail,
+          policy: again.policy, invitation: currentInvitation, at: clock.at
+        });
         tx.create(withdrawalPath, plan.withdrawal);
       },
     }, { clock: () => clock.now });

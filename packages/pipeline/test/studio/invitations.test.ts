@@ -8,6 +8,7 @@ import { inviteToStudioProduction, withdrawStudioInvitation, planStudioInvitatio
   studioInvitationIndexPath, studioInviteeIndexPath, type PlanStudioInvitationInput, type StudioInvitationRefusalCode } from "../../src/hosted/studio/invitations.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath } from "../../src/hosted/studio/access.ts";
 import { studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 
 const OWNER = { kind: "person", accountId: "acct_owner" } as const;
@@ -128,6 +129,26 @@ async function mint(db: StateDatabase, email: string, accountId = "acct_member")
 const writer = (db: StateDatabase, at = TIME) => ({ db, clock: () => Date.parse(at) });
 
 describe("transactional studio invitations", () => {
+  test("an archive between invitation preflight and commit prevents the grant", async () => {
+    const db = await writerWorld();
+    const before = await db.get(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+    await expect(inviteToStudioProduction(writer(db), ADDRESS, {
+      owner: OWNER, email: "member@example.com", role: "approver",
+      mintAccount: async (email) => {
+        const accountId = await mint(db, email);
+        await db.transaction(async (tx) => {
+          tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+            productionId: ADDRESS.productionId, archivedAt: TIME, archivedBy: OWNER,
+          }] });
+        });
+        return accountId;
+      },
+    })).rejects.toMatchObject({ code: "not_found" });
+    expect(await db.get(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId))).toEqual(before);
+    expect(await db.get(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, 2))).toBeNull();
+    expect(await db.get(studioInvitationIndexPath(ADDRESS))).toBeNull();
+    expect(await db.get(studioMemberIndexPath("acct_member"))).toBeNull();
+  });
   test("the grant, invitation and three indexes commit together and withdrawal revokes access immediately", async () => {
     const db = await writerWorld();
     const invitation = await inviteToStudioProduction(writer(db), ADDRESS, {

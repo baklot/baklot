@@ -10,6 +10,7 @@ import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } 
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
 import { readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -476,6 +477,12 @@ describe("lasting spend and activity views", () => {
   });
   expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
   const actual = await studioAccountSpend(db, ACCOUNT, NOW);
+  await db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+    productionId: "film-a", archivedAt: new Date(NOW).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
+   }] });
+  });
+  expect(await studioAccountSpend(db, ACCOUNT, NOW)).toEqual(actual);
   expect(actual).toMatchObject({
    spentMicros: 315, reservedMicros: 327,
    note: "Earlier work is counted in the total and is not listed here yet.",

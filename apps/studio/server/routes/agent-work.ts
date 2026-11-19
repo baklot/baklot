@@ -11,6 +11,7 @@ import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/stu
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { studioProductionOf, StudioViewRefused, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -158,6 +159,7 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
   await studioProductionOf(rt.db, address);
+  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
   return address;
 }
 

@@ -7,6 +7,7 @@ import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studio
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -88,6 +89,24 @@ function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; reado
  return { db: recorded, writes };
 }
 describe("ordinary stage calls and immutable notes", () => {
+ test("an archive committed after the page was read fences calls, notes, withdrawal and answers", async () => {
+  const db = await startedProduction();
+  const first = await briefView(db);
+  const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
+  const view = await briefView(db);
+  await db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+    productionId: ADDRESS.productionId, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: OWNER,
+   }] });
+  });
+  const observed = recordingWrites(db);
+  const rt = runtimeOver(observed.db, null);
+  await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "not_found" });
+  await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Another note." })).rejects.toMatchObject({ code: "not_found" });
+  await expect(withdrawStageNote(rt, ADDRESS, { person: OWNER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_found" });
+  await expect(answerStageNote(rt, ADDRESS, { stageId: "brief", noteId, author: OWNER, body: "An answer.", version: null })).rejects.toMatchObject({ code: "not_found" });
+  expect(observed.writes).toEqual([]);
+ });
  test("another account cannot accept or send back or create a call record", async () => {
   for (const call of ["accept", "send_back"] as const) {
    const db = await startedProduction();

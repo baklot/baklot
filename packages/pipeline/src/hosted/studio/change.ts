@@ -36,6 +36,7 @@ import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -755,6 +756,7 @@ export async function writeProposal(
  const record: StudioProposalRecord = { format: STUDIO_PROPOSAL_FORMAT, ...body };
  await db.transaction(async (tx: StateTransaction) => {
   if ((await tx.get<StudioProposalRecord>(path)) !== null) return;
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
   tx.create(path, record as unknown as Json);
  });
  return proposalId;
@@ -1080,6 +1082,7 @@ async function finishAccept(db: StateDatabase, address: StudioAddress, proposalI
    if (existing.outcome !== "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
    return;
   }
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
   tx.create(path, decision as unknown as Json);
  });
  return revision.revision;
@@ -1146,6 +1149,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    },
    clock,
    async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
     const [currentFence, currentCommission] = await Promise.all([
      studioArtifactFence(tx, address),
      tx.get<Json>(studioCommissionPath(address)),
@@ -1182,6 +1186,7 @@ export async function rejectStudioProposal(rt: StudioRuntime, address: StudioAdd
    if (existing.outcome === "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was accepted");
    return;
   }
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
   tx.create(path, decision as unknown as Json);
  });
 }

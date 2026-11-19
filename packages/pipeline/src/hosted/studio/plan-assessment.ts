@@ -29,6 +29,7 @@ import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } fro
 import { afterStudioAct } from "./after-act.ts";
 import type { StudioAdvanceRuntime } from "./loop.ts";
 import { readStudioProduction } from "./production.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { studioAgentReadWords } from "./agent-context.ts";
 import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -306,6 +307,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  const lease = await db.transaction(async (tx) => {
   const current = await tx.get<Production>(productionPathOf(address));
   const again = await tx.get<Action>(hostedActionPath(address.accountId, action.id));
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "no studio production");
   const now = clock();
   if (current === null || current.revision !== production.revision) refuse("binding_moved", "the production moved while the assessment was checked");
   if (again === null || !assessable(again, now, options.maxClockSkewMs)) refuse("already_completed", "the assessment was completed while it was checked");

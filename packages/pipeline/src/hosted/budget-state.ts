@@ -1,6 +1,8 @@
 import { hostedAccountKey, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import type { ProviderOperation } from "./operation-state.ts";
+import { isStudioState } from "./studio/kind.ts";
+import { isStudioProductionArchived } from "./studio/production-listing.ts";
 import {
  applyAccountingBudgetChange,
  computeAccountingTransition,
@@ -114,6 +116,10 @@ export class BudgetRepository {
   const stationPath = scope === undefined ? null : stationBudgetPath(this.accountId, productionId, scope.stationId);
   const productionPath = productionBudgetPath(this.accountId, productionId);
   const path = reservationPath(this.accountId, reservationId);
+  const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
+  if (production !== null && isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId })) {
+   throw new StateConflict("production archived");
+  }
   const film = checkedBudget(await tx.get<Budget>(productionPath));
   const existing = await tx.get<Reservation>(path);
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);

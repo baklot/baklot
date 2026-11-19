@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { acceptStudioProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange } from "../../src/hosted/studio/change-quote.ts";
-import { studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
+import { readStudioChangeSendIndex } from "../../src/hosted/studio/change-send-index.ts";
+import { hostedOperationId, hostedOperationPath } from "../../src/hosted/operation-state.ts";
+import { studioChangeSendPath, studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -224,8 +226,46 @@ describe("interpretation quote and ceiling", () => {
   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
   if (quoted.kind !== "quoted") throw new Error("expected a quote");
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("held");
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
   expect(calls).toBe(2);
+ });
+
+ test("an unresolved submission keeps its sending reference until it is proven not submitted", async () => {
+  const db = new MemoryStateDatabase();
+  const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "send-unknown-reference");
+  const address = { accountId: OWNER.accountId, productionId };
+  const text = 'Replace "Energy storage" with "Battery storage"';
+  let now = Date.UTC(2026, 10, 12, 9);
+  let calls = 0;
+  const interpreter = {
+   ...scriptedInterpreter(async ({ request }) => {
+    calls += 1;
+    if (calls === 1) {
+     const id = hostedOperationId(productionId, `interpret/${request.requestId}`, 0);
+     await db.transaction(async (tx) => { tx.set(hostedOperationPath(address.accountId, id), { state: "unknown" }); });
+     throw new Error("test-only unknown submission");
+    }
+    return literalReplace(text, STARTER_SCRIPT);
+   }),
+   quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+  };
+  const rt = runtimeOver(db, interpreter, () => now);
+  const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+  if (quoted.kind !== "quoted") throw new Error("expected a quote");
+  await expect(sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).rejects.toThrow("test-only unknown submission");
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
+  const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
+  expect(await db.get(markerPath)).toMatchObject({ state: "sending" });
+  now += rt.leaseMs + rt.maxClockSkewMs + 1;
+  await expect(sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
+  const id = hostedOperationId(productionId, `interpret/${quoted.requestId}`, 0);
+  await db.transaction(async (tx) => { tx.set(hostedOperationPath(address.accountId, id), { state: "not_submitted" }); });
+  expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+  expect(await db.get(markerPath)).toHaveProperty("result");
  });
 
  test("a quoted change cannot shadow an inherited canon entry", async () => {

@@ -10,7 +10,7 @@ import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider
 import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, studioStageFigures, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
-import { readStudioListedProductions } from "./production-listing.ts";
+import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { capIn } from "./admission.ts";
@@ -305,7 +305,8 @@ export function studioAccountSpend(db: StateDatabase, accountId: string, now: nu
  }
  const month = formatter.format(new Date(now));
  return withStudioSpendRead(db, async (snapshot) => {
-  const index = await readStudioListedProductions(snapshot, accountId);
+  const storedIndex = await snapshot.get<unknown>(studioIndexPath(accountId));
+  const index = storedIndex === null ? [] : parseStudioIndex(storedIndex);
   const productionIds = index.map((entry) => entry.productionId)
    .filter((id) => id !== STUDIO_LIBRARY_PRODUCTION_ID && id !== STUDIO_CHECKS_PRODUCTION_ID);
   const { rows, total } = await spendTotalsFrom(snapshot, accountId, { productionIds, allLibrary: true, includeChecks: true });

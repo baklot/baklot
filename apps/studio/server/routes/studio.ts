@@ -7,7 +7,7 @@ import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/stu
 import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
-import { readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
+import { isStudioProductionArchived, readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { StudioCommissionMismatch } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
@@ -217,6 +217,7 @@ async function studioAddressOf(rt: StudioRuntime, ctx: StudioContext, accountId:
  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
  const address: StudioAddress = { accountId, productionId };
  await refusals(() => studioProductionOf(rt.db, address));
+ if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
  return address;
 }
 

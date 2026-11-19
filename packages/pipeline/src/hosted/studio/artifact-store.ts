@@ -41,6 +41,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
 import { readStudioRightsRecord } from "./rights-ledger.ts";
@@ -309,6 +310,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
   const scope = studioProductionScope(accountId, productionId);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   assertWritable(production, content === null && prepared.removed !== true);
+  if (isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId, productionId })) throw new StateConflict("production archived");
   const pointerPath = studioArtifactPointerPath(accountId, productionId, artifactId);
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   const pointer = await tx.get<StudioPointer>(pointerPath);

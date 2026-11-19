@@ -1,28 +1,33 @@
 import { randomBytes } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
+import { validateReviewMediaState } from "../../../../core/src/studio/review-media.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { afterStudioAct } from "./after-act.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
+import { readStudioChangeSendIndex, readStudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import type { StudioPerson, StudioRuntime } from "./contract.ts";
+import { studioChangeSendPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
+import { readStudioReviewWorkIndex, studioReviewWorkStatePath } from "./review-media-index.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, type StudioSpendView } from "./stage-view.ts";
 import { readStudioTitle } from "./views.ts";
 
-export const STUDIO_ARCHIVE_BUSY = "Work is running on this production. Archive it once that work has finished.";
+export const STUDIO_ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+export const STUDIO_ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
 
 export class StudioArchiveRefused extends Error {
-  constructor(readonly code: "not_found" | "busy") {
-    super(code === "busy" ? STUDIO_ARCHIVE_BUSY : "studio production not found");
+  constructor(readonly code: "not_found" | "busy" | "not_ready") {
+    super(code === "busy" ? STUDIO_ARCHIVE_BUSY : code === "not_ready" ? STUDIO_ARCHIVE_NOT_READY : "studio production not found");
     this.name = "StudioArchiveRefused";
   }
 }
@@ -80,16 +85,81 @@ async function actPath(tx: StateTransaction, address: StudioAddress, now: number
   throw new StudioArchiveRefused("busy");
 }
 
-/** Index and running records are read in the same transaction as the archive entry. */
-async function hasLiveAgentWork(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<boolean> {
+/** A live claim blocks; a missing, malformed or contradictory indexed record is unverifiable. */
+async function agentWorkObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<Obligation> {
+  let open: StudioAgentWorkIndex["open"];
   try {
-    const index = await readAgentWorkIndex(tx, address);
-    const running = index.open.filter((entry) => entry.state === "running");
-    const records = await Promise.all(running.map((entry) => readAgentWork(tx, address, entry.workId)));
-    return records.some((record, i) => record === null || record.state !== "running"
-      || record.executor !== running[i]!.executor || record.lease === null || record.lease.expiresAtMs > now - skew);
+    open = (await readAgentWorkIndex(tx, address)).open;
   } catch (error) {
-    if (error instanceof StateValueIntegrityError) return true;
+    if (error instanceof StateValueIntegrityError) return "not_ready";
+    throw error;
+  }
+  const outcomes = await Promise.all(open.map((entry) => agentWorkEntryObligation(tx, address, entry, now, skew)));
+  if (outcomes.includes("not_ready")) return "not_ready";
+  return outcomes.includes("busy") ? "busy" : "clear";
+}
+
+/** A lapsed claim cannot finish, hold or renew while archived (assertLease; claimAgentWork refuses), so it does not block. */
+async function agentWorkEntryObligation(tx: StateTransaction, address: StudioAddress, entry: StudioAgentWorkIndex["open"][number], now: number, skew: number): Promise<Obligation> {
+  let record: StudioAgentWorkRecord | null;
+  try {
+    record = await readAgentWork(tx, address, entry.workId);
+  } catch (error) {
+    if (error instanceof StateValueIntegrityError) return "not_ready";
+    throw error;
+  }
+  if (record === null || record.state !== entry.state || record.executor !== entry.executor) return "not_ready";
+  if (record.state !== "running") return "clear";
+  if (record.lease === null) return "not_ready";
+  return record.lease.expiresAtMs > now - skew ? "busy" : "clear";
+}
+
+/** Active work or an unverifiable reference: busy only for a validated outstanding obligation. */
+type Obligation = "clear" | "busy" | "not_ready";
+
+function sendingMarker(value: unknown): boolean {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && "format" in value && value.format === STUDIO_CHANGE_REQUEST_SENT_FORMAT
+    && "state" in value && value.state === "sending"
+    && "claimId" in value && typeof value.claimId === "string" && value.claimId.length > 0
+    && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
+}
+
+/** A sending claim stays busy after its lease lapses; a missing, idle or malformed reference is unverifiable. */
+async function changeSendObligation(tx: StateTransaction, address: StudioAddress): Promise<Obligation> {
+  let requestIds: readonly string[];
+  try {
+    requestIds = await readStudioChangeSendIndex(tx, address);
+  } catch (error) {
+    if (error instanceof StateValueIntegrityError) return "not_ready";
+    throw error;
+  }
+  const markers = await Promise.all(requestIds.map((requestId) =>
+    tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
+  if (markers.some((marker) => !sendingMarker(marker))) return "not_ready";
+  return requestIds.length > 0 ? "busy" : "clear";
+}
+
+/** A queued or running derivation is busy whatever its lease; a finished, failed, missing or malformed state is unverifiable. */
+async function reviewMediaObligation(tx: StateTransaction, address: StudioAddress): Promise<Obligation> {
+  let ids: readonly string[];
+  try {
+    ids = await readStudioReviewWorkIndex(tx, address);
+  } catch (error) {
+    if (error instanceof StateValueIntegrityError) return "not_ready";
+    throw error;
+  }
+  const states = await Promise.all(ids.map((id) => tx.get<unknown>(studioReviewWorkStatePath(address, id))));
+  const checked = states.map((state) => validateReviewMediaState(state));
+  if (checked.some((result) => !result.valid || result.value.state === "finished" || result.value.state === "failed")) return "not_ready";
+  return ids.length > 0 ? "busy" : "clear";
+}
+
+async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
+  try {
+    return await readStudioChangeSendReadiness(tx, address);
+  } catch (error) {
+    if (error instanceof StateValueIntegrityError) return false;
     throw error;
   }
 }
@@ -101,26 +171,33 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
   for (let attempt = 0; attempt < 2; attempt++) {
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
-    if (!Number.isSafeInteger(before.revision) || before.revision < 0) throw new StudioArchiveRefused("busy");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
     const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved"> => {
-      const [index, archived, production] = await Promise.all([
+      const [index, archived, production, verifiedArchiveCoverage] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
+        hasVerifiedArchiveCoverage(tx, address),
       ]);
       if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
       if (archived.has(address.productionId)) return "unchanged";
+      if (!verifiedArchiveCoverage) throw new StudioArchiveRefused("not_ready");
+      if (!Number.isSafeInteger(before.revision) || before.revision < 0 || !Number.isSafeInteger(production.revision) || production.revision < 0) {
+        throw new StudioArchiveRefused("busy");
+      }
       if (production.revision !== before.revision) return "moved";
       if (actions.some((action) => typeof action.id !== "string" || action.id.length === 0 || Buffer.byteLength(action.id, "utf8") > 500)) {
         throw new StudioArchiveRefused("busy");
       }
       const now = nowOf(rt);
-      const [freshActions, budget, liveAgentWork, eventPath] = await Promise.all([
+      const [freshActions, budget, agentWork, changeSends, reviewMedia, eventPath] = await Promise.all([
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
-        hasLiveAgentWork(tx, address, now, rt.maxClockSkewMs),
+        agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
+        changeSendObligation(tx, address),
+        reviewMediaObligation(tx, address),
         actPath(tx, address, now, "archive"),
       ]);
-      if (!validBudget(budget) || budget.reservedMicros !== 0 || liveAgentWork
+      if (agentWork === "not_ready" || changeSends === "not_ready" || reviewMedia === "not_ready") throw new StudioArchiveRefused("not_ready");
+      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends === "busy" || reviewMedia === "busy"
         || freshActions.some((action, i) => busyAction(action, address, actions[i]!.id, now, rt.maxClockSkewMs))) throw new StudioArchiveRefused("busy");
       const at = new Date(now).toISOString();
       const next = new Map(archived);

@@ -9,6 +9,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import { canonicalStateJson } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { parseStudioReviewStagingName, studioMediaRef, studioReviewStagingObjectName } from "./media-store.ts";
 import type { StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioStagedReviewFile, StudioStagedReviewSource } from "./media-ports.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
@@ -259,6 +260,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index), tx.get<unknown>(claimDoc),
     ]);
     requireWritableProduction(production, address);
+    if (await isStudioProductionArchived(tx, address)) throw new StudioReviewMediaRefused("not_found", "Production not found");
     if (authorize !== undefined) await authorize(tx);
     let state: StudioReviewMediaState;
     let start = false;
@@ -297,6 +299,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       const state = await rt.db.transaction(async (tx) => {
         const [rawState, rawClaim] = await Promise.all([tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc)]);
         const current = checkedState(rawState), now = clock(rt);
+        if (await isStudioProductionArchived(tx, address)) return current;
         if (checkedClaim(rawClaim)?.committed !== undefined) return current;
         const unclaimed = current.state === "queued" ||
           (current.state === "running" && (current.leaseUntil === null || !(Date.parse(current.leaseUntil) > now)));
@@ -516,6 +519,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
       tx.set(statePath(address, id), running);
       return { record, state: running, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
     }
+    if (await isStudioProductionArchived(tx, address)) return { record, state, claim: null, disposition: "busy" as const };
     if (state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
     if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) return { record, state, claim: null, disposition: "busy" as const };
     if (state.attempt >= 3) {

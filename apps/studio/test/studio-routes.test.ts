@@ -176,7 +176,7 @@ describe("the account comes from the session only", () => {
     });
     expect(named.status).toBe(404);
 
-    expect(jsonOf(await home(h, stranger))).toEqual({ items: [], canCreate: true });
+    expect(jsonOf(await home(h, stranger))).toEqual({ items: [], canCreate: true, archived: 0 });
     const own = await call(h, { method: "GET", path: `/api/studio/productions/${productionId}`, session: owner });
     expect(own.status).toBe(200);
   });
@@ -215,7 +215,7 @@ describe("state-changing requests are checked before anything is written", () =>
 
     expect(h.store.transactions()).toBe(transactions);
     expect(h.store.writes()).toHaveLength(writes);
-    expect(jsonOf(await home(h, owner))).toEqual({ items: [], canCreate: true });
+    expect(jsonOf(await home(h, owner))).toEqual({ items: [], canCreate: true, archived: 0 });
   });
 
   test("a create whose body is not an object of two strings, or whose title is blank, is refused before any write", async () => {

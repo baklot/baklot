@@ -35,6 +35,7 @@ import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -442,6 +443,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
   const production = await tx.get<Production>(productionPath);
   if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
   assertActive(production);
+  if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   if (engineOf(production) !== null) throw new StateConflict("intent is already started");
   const pointer = await readPlanPointer(tx, address);
   if (pointer === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
@@ -500,6 +502,7 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
  return db.transaction(async (tx) => {
   const current = await tx.get<Production>(productionPath);
   if (!current || current.revision !== production.revision) throw new StateConflict("production moved; re-plan again");
+  if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   const persisted = await readHead(tx, address);
   if (persisted === null) throw new StateConflict("controller head is missing");
   const pointer = await readPlanPointer(tx, address);

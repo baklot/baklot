@@ -10,17 +10,26 @@ import { productionBudgetPath, reservationPath, type Budget, type Reservation } 
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, operationLedgerHeadPath, operationLedgerPagePath, readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
-import { agentWorkIndexPath, agentWorkPath, emptyAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
+import { agentWorkIndexPath, agentWorkPath, emptyAgentWorkIndex, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
+import { claimAgentRunner, claimAgentWork, finishAgentWork, renewAgentRunner } from "../../src/hosted/studio/agent-work.ts";
+import { quoteStudioChange, sendStudioChange, type StudioChangeSendResult } from "../../src/hosted/studio/change-quote.ts";
+import { readStudioChangeSendIndex, studioChangeSendIndexPath, studioChangeSendReadinessPath, STUDIO_CHANGE_SEND_READINESS_FORMAT } from "../../src/hosted/studio/change-send-index.ts";
+import { studioReviewWorkIndexPath, studioReviewWorkStatePath } from "../../src/hosted/studio/review-media-index.ts";
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
+import { STUDIO_ADMISSION, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioAccountSpend, studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { studioChangeSendPath } from "../../src/hosted/studio/contract.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { OWNER as CHANGE_OWNER, STARTER_SCRIPT, runtimeOver } from "./fixtures/change-harness.ts";
+import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
+import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
 const ACCOUNT = "archive-owner";
 const ADDRESS = { accountId: ACCOUNT, productionId: "film-a" };
@@ -32,6 +41,17 @@ const productionPath = hostedProductionPath(ACCOUNT, ADDRESS.productionId);
 const filePath = `${productionPath}/files/kept`;
 const spentAction = "settled-action";
 const operationId = "settled-operation";
+const TEST_READINESS = {
+  format: "studio-change-send-readiness-v2",
+  sourceRevision: "a".repeat(40),
+  verifiedAt: "2026-11-18T00:00:00.000Z",
+  coverage: { changeSends: true, reviewMedia: true },
+  evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+};
+
+async function seedReadiness(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }): Promise<void> {
+  await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });
+}
 
 function runtime(db: StateDatabase): StudioRuntime {
   return { db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null };
@@ -71,6 +91,7 @@ async function fixture(): Promise<MemoryStateDatabase> {
     tx.create(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(NOW - 10_000).toISOString() }] });
     tx.create(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "A real title" });
     tx.create(productionBudgetPath(ACCOUNT, ADDRESS.productionId), BUDGET);
+    tx.create(studioChangeSendReadinessPath(ADDRESS), TEST_READINESS);
     tx.create(filePath, { bytes: "kept-file-content", revision: 2 });
     tx.create(hostedActionPath(ACCOUNT, spentAction), action(spentAction, { kind: "studio.generate", status: "succeeded" }));
     tx.create(hostedOperationPath(ACCOUNT, operationId), operation);
@@ -80,7 +101,7 @@ async function fixture(): Promise<MemoryStateDatabase> {
   return db;
 }
 async function records(db: StateDatabase): Promise<unknown[]> {
-  return Promise.all([productionPath, studioIndexPath(ACCOUNT), studioTitlePath(ACCOUNT, ADDRESS.productionId), filePath,
+  return Promise.all([productionPath, studioIndexPath(ACCOUNT), studioTitlePath(ACCOUNT, ADDRESS.productionId), studioChangeSendReadinessPath(ADDRESS), filePath,
     productionBudgetPath(ACCOUNT, ADDRESS.productionId), hostedActionPath(ACCOUNT, spentAction), hostedOperationPath(ACCOUNT, operationId),
     reservationPath(ACCOUNT, operationId), operationLedgerHeadPath(ACCOUNT, ADDRESS.productionId), operationLedgerPagePath(ACCOUNT, ADDRESS.productionId, 0)]
     .map((path) => db.get(path)));
@@ -300,6 +321,7 @@ describe("production archive", () => {
       tx.create(hostedProductionPath(ACCOUNT, second.productionId), { id: second.productionId, revision: 0, status: "active", state: { format: "fixture" }, updatedAtMs: NOW });
       tx.create(studioTitlePath(ACCOUNT, second.productionId), { format: STUDIO_TITLE_FORMAT, title: "The second film" });
       tx.create(productionBudgetPath(ACCOUNT, second.productionId), { ...BUDGET, spentMicros: 0 });
+      tx.create(studioChangeSendReadinessPath(second), TEST_READINESS);
     });
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     await archiveStudioProduction({ ...runtime(db), clock: () => NOW + 1_000 }, second, OWNER);
@@ -324,21 +346,257 @@ describe("production archive", () => {
     }
   });
 
-  test("live or corrupt indexed agent work refuses; an expired claim remains untouched", async () => {
-    for (const expiresAtMs of [NOW + 1_000, NOW - 500, NOW - 2_000, null]) {
+  test("a live agent claim blocks archive; a lapsed claim does not", async () => {
+    for (const expiresAtMs of [NOW + 1_000, NOW - 500]) {
       const db = await fixture();
       const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
-        lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: expiresAtMs ?? NOW + 1_000 } });
+        lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs } });
       const entry = { workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state };
       await db.transaction(async (tx) => {
         tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
-        if (expiresAtMs !== null) tx.create(agentWorkPath(ADDRESS, work.workId), work);
+        tx.create(agentWorkPath(ADDRESS, work.workId), work);
       });
-      if (expiresAtMs === NOW - 2_000) {
-        expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
-        expect(await db.get(agentWorkPath(ADDRESS, work.workId))).toEqual(work);
-      } else await expectBusyWithoutWrites(db);
+      await expectBusyWithoutWrites(db);
     }
+    const db = await fixture();
+    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
+    await db.transaction(async (tx) => {
+      tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
+      tx.create(agentWorkPath(ADDRESS, lapsed.workId), lapsed);
+    });
+    expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await db.get(agentWorkPath(ADDRESS, lapsed.workId))).toEqual(lapsed);
+  });
+
+  test("a lapsed agent claim cannot finish, renew or be reclaimed while its production is archived", async () => {
+    const db = await fixture();
+    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
+    await db.transaction(async (tx) => {
+      tx.set(productionPath, { id: ADDRESS.productionId, revision: 4, status: "active", state: { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null }, updatedAtMs: NOW });
+      tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
+      tx.create(agentWorkPath(ADDRESS, lapsed.workId), lapsed);
+    });
+    expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    const lease = lapsed.lease!;
+    const watched = observed(db);
+    const rt = runtime(watched.db);
+    await expect(finishAgentWork(rt, ADDRESS, { workId: lapsed.workId, lease, resultId: "late-result" })).rejects.toThrow("stale or expired work lease");
+    expect(await claimAgentWork(rt, ADDRESS, { workId: lapsed.workId, owner: lease.owner, taskFor: () => null })).toBeNull();
+    expect(await claimAgentRunner(rt, ADDRESS)).toBeNull();
+    await expect(renewAgentRunner(rt, ADDRESS, { executionNonce: "n".repeat(32), expiresAtMs: NOW + 60_000 })).rejects.toThrow("production archived");
+    expect(watched.writes).toEqual([]);
+    expect(await db.get(agentWorkPath(ADDRESS, lapsed.workId))).toEqual(lapsed);
+  });
+
+  test("an open reservation blocks archive even when its agent claim has lapsed", async () => {
+    const db = await fixture();
+    const lapsed = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW - 2_000 } });
+    const entry = { workId: lapsed.workId, stageId: lapsed.stageId, kind: lapsed.kind, executor: lapsed.executor, state: lapsed.state };
+    await db.transaction(async (tx) => {
+      tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
+      tx.create(agentWorkPath(ADDRESS, lapsed.workId), lapsed);
+      tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...BUDGET, reservedMicros: 50_000 });
+    });
+    await expectBusyWithoutWrites(db);
+    expect(await db.get(agentWorkPath(ADDRESS, lapsed.workId))).toEqual(lapsed);
+  });
+
+  test("queued and held agent work does not block archive", async () => {
+    const queued = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId });
+    const held = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, workId: `work_${"2".repeat(64)}`,
+      state: "held", hold: { reason: "binding_unavailable", detail: "waiting for the binding" } });
+    const db = await fixture();
+    const entries = [queued, held].map((work) => ({ workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state }));
+    await db.transaction(async (tx) => {
+      tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: entries });
+      tx.create(agentWorkPath(ADDRESS, queued.workId), queued);
+      tx.create(agentWorkPath(ADDRESS, held.workId), held);
+    });
+    expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await db.get(agentWorkPath(ADDRESS, held.workId))).toEqual(held);
+  });
+
+  test("a missing, malformed or contradictory agent record is not_ready", async () => {
+    const live = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, state: "running", executor: "assistant",
+      lease: { owner: "assistant:client", claimId: "claim", epoch: 1, expiresAtMs: NOW + 1_000 } });
+    const indexed = (state: string, executor: string | null) => ({ workId: live.workId, stageId: live.stageId, kind: live.kind, executor, state });
+    const cases: { readonly entry: unknown; readonly record: unknown }[] = [
+      { entry: indexed("running", "assistant"), record: null },
+      { entry: indexed("running", "studio"), record: live },
+      { entry: indexed("queued", null), record: live },
+      { entry: indexed("running", "assistant"), record: { ...live, format: "broken" } },
+    ];
+    for (const { entry, record } of cases) {
+      const db = await fixture();
+      await db.transaction(async (tx) => {
+        tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [entry] });
+        if (record !== null) tx.create(agentWorkPath(ADDRESS, live.workId), record);
+      });
+      const before = await records(db);
+      const watched = observed(db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+      expect(watched.writes).toEqual([]);
+      expect(await records(db)).toEqual(before);
+      expect(await db.get(agentWorkPath(ADDRESS, live.workId))).toEqual(record);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    }
+  });
+
+  test("unverified legacy Change coverage reports not_ready without changing work or money", async () => {
+    const invalid = [
+      null,
+      { ...TEST_READINESS, sourceRevision: "not-a-revision" },
+      { ...TEST_READINESS, verifiedAt: "not-a-date" },
+      { ...TEST_READINESS, evidence: { kind: "legacy_inventory", writerDrain: "fixture://drain" } },
+      { ...TEST_READINESS, format: "studio-change-send-readiness-v1" },
+      { ...TEST_READINESS, coverage: { changeSends: true, reviewMedia: false } },
+    ];
+    for (const value of invalid) {
+      const db = await fixture();
+      const legacyMarkerPath = studioChangeSendPath(ACCOUNT, ADDRESS.productionId, "req_legacy");
+      const legacyMarker = { format: "studio-change-request-sent-v1", state: "sending", claimId: "old-writer", expiresAtMs: NOW - 60_000 };
+      await db.transaction(async (tx) => {
+        if (value === null) tx.delete(studioChangeSendReadinessPath(ADDRESS));
+        else tx.set(studioChangeSendReadinessPath(ADDRESS), value);
+        tx.create(legacyMarkerPath, legacyMarker);
+      });
+      const before = await records(db);
+      const watched = observed(db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({
+        code: "not_ready",
+        message: "Archive is unavailable until this production's existing work has been checked.",
+      });
+      expect(watched.writes).toEqual([]);
+      expect(await db.get(legacyMarkerPath)).toEqual(legacyMarker);
+      expect(await records(db)).toEqual(before);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    }
+  });
+
+  test("lost readiness never blocks restoration of an already archived production", async () => {
+    const db = await fixture();
+    await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
+    await db.transaction(async (tx) => { tx.delete(studioChangeSendReadinessPath(ADDRESS)); });
+    const budgetBefore = await db.get(productionBudgetPath(ACCOUNT, ADDRESS.productionId));
+    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
+    expect(await db.get(productionBudgetPath(ACCOUNT, ADDRESS.productionId))).toEqual(budgetBefore);
+  });
+
+  test("a validated Change claim stays busy after its lease lapses", async () => {
+    const requestId = "req_archive_fence";
+    const markerPath = studioChangeSendPath(ACCOUNT, ADDRESS.productionId, requestId);
+    const marker = { format: "studio-change-request-sent-v1", state: "sending", claimId: "lapsed", expiresAtMs: NOW - 60_000 };
+    const db = await fixture();
+    await db.transaction(async (tx) => {
+      tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: [requestId] });
+      tx.set(markerPath, marker);
+    });
+    const before = await records(db);
+    const watched = observed(db);
+    await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(watched.writes).toEqual([]);
+    expect(watched.reads).toContain(markerPath);
+    expect(await records(db)).toEqual(before);
+    expect(await db.get(markerPath)).toEqual(marker);
+    expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+  });
+
+  test("an indexed Change whose marker is missing, idle or malformed is not_ready", async () => {
+    const requestId = "req_archive_fence";
+    const markerPath = studioChangeSendPath(ACCOUNT, ADDRESS.productionId, requestId);
+    const index = { format: "studio-change-send-index-v1", requestIds: [requestId] };
+    const cases: { readonly index: unknown; readonly marker: unknown }[] = [
+      { index, marker: null },
+      { index, marker: { format: "studio-change-request-sent-v1", state: "idle" } },
+      { index, marker: { format: "broken", state: "sending", claimId: "x", expiresAtMs: NOW + 60_000 } },
+      { index: { format: "broken", requestIds: [] }, marker: null },
+    ];
+    for (const { index: indexed, marker } of cases) {
+      const db = await fixture();
+      await db.transaction(async (tx) => {
+        tx.set(studioChangeSendIndexPath(ADDRESS), indexed);
+        if (marker !== null) tx.set(markerPath, marker);
+      });
+      const before = await records(db);
+      const watched = observed(db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+      expect(watched.writes).toEqual([]);
+      expect(await records(db)).toEqual(before);
+      expect(await db.get(markerPath)).toEqual(marker);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    }
+  });
+
+  test("queued and running review derivations are busy even after a running lease lapses", async () => {
+    const id = `rm_${"b".repeat(40)}`;
+    const statePath = studioReviewWorkStatePath(ADDRESS, id);
+    const queued = { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null };
+    const lapsed = { schemaVersion: 1, state: "running", attempt: 1, runner: "job", leaseUntil: new Date(NOW - 60_000).toISOString(), updatedAt: new Date(NOW - 60_000).toISOString(), outputs: null, failure: null };
+    for (const state of [queued, lapsed]) {
+      const db = await fixture();
+      await db.transaction(async (tx) => {
+        tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+        tx.set(statePath, state);
+      });
+      const before = await records(db);
+      const watched = observed(db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+      expect(watched.writes).toEqual([]);
+      expect(watched.reads).toContain(statePath);
+      expect(await records(db)).toEqual(before);
+      expect(await db.get(statePath)).toEqual(state);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    }
+  });
+
+  test("a failed, missing or malformed indexed review derivation is not_ready", async () => {
+    const id = `rm_${"c".repeat(40)}`;
+    const statePath = studioReviewWorkStatePath(ADDRESS, id);
+    const index = { format: "studio-review-work-index-v1", ids: [id] };
+    const failed = { schemaVersion: 1, state: "failed", attempt: 1, runner: "job", leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: { code: "worker_unavailable", detail: "fixture" } };
+    const cases: { readonly index: unknown; readonly state: unknown }[] = [
+      { index, state: failed },
+      { index, state: null },
+      { index, state: { schemaVersion: 1, state: "bogus" } },
+      { index: { format: "broken", ids: [] }, state: null },
+    ];
+    for (const { index: indexed, state } of cases) {
+      const db = await fixture();
+      await db.transaction(async (tx) => {
+        tx.set(studioReviewWorkIndexPath(ADDRESS), indexed);
+        if (state !== null) tx.set(statePath, state);
+      });
+      const before = await records(db);
+      const watched = observed(db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+      expect(watched.writes).toEqual([]);
+      expect(await records(db)).toEqual(before);
+      expect(await db.get(statePath)).toEqual(state);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    }
+  });
+
+  test("a derivation queued after archive lists its work is busy and writes nothing", async () => {
+    const id = `rm_${"d".repeat(40)}`;
+    const db = await fixture();
+    const race = raceAfterListing(db, async () => {
+      await db.transaction(async (tx) => {
+        tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+        tx.set(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null });
+      });
+    });
+    const watched = observed(race.db);
+    await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(race.calls()).toBe(1);
+    expect(watched.writes).toEqual([]);
+    expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+    expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({ state: "queued" });
   });
 
   test("reads the actual action again when a pending or expired gate is claimed after listing", async () => {
@@ -397,12 +655,125 @@ describe("production archive", () => {
     expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
   });
 
+  test("a claimed Change blocks archive until its real send finishes, without changing financial records", async () => {
+    const db = new MemoryStateDatabase();
+    const entered = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const text = 'Replace "Energy storage" with "Battery storage"';
+    const interpreter = {
+      ...scriptedInterpreter(async () => {
+        entered.resolve();
+        await resume.promise;
+        return literalReplace(text, STARTER_SCRIPT);
+      }),
+      quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+    };
+    const rt = runtimeOver(db, interpreter);
+    const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-sending-first");
+    const address = { accountId: CHANGE_OWNER.accountId, productionId };
+    await seedReadiness(db, address);
+    const quoted = await quoteStudioChange(rt, address, { person: CHANGE_OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+    if (quoted.kind !== "quoted") throw new Error("expected a quote");
+    const budgetBefore = await db.get(productionBudgetPath(address.accountId, productionId));
+    expect(budgetBefore).toMatchObject({ reservedMicros: 0 });
+    const ledgerBefore = await readOperationLedger(db, address.accountId, productionId);
+    const sending = Promise.withResolvers<StudioChangeSendResult>();
+    const race = raceAfterListing(db, async (call) => {
+      if (call !== 1) throw new Error("unexpected second action scan");
+      void sendStudioChange(rt, address, { person: CHANGE_OWNER, requestId: quoted.requestId }).then(sending.resolve, sending.reject);
+      await Promise.race([entered.promise, sending.promise.then(() => { throw new Error("send finished before its claim could be inspected"); })]);
+    });
+    const watched = observed(race.db);
+    const archive = archiveStudioProduction(runtimeOver(watched.db, interpreter), address, CHANGE_OWNER);
+    await Promise.race([entered.promise, archive.then(() => { throw new Error("archive finished before the send claim"); })]);
+    try {
+      const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
+      const indexPath = studioChangeSendIndexPath(address);
+      const budgetPath = productionBudgetPath(address.accountId, productionId);
+      const paths = [markerPath, indexPath, budgetPath, hostedProductionPath(address.accountId, productionId)];
+      const before = await Promise.all(paths.map((path) => db.get(path)));
+      expect(before[0]).toMatchObject({ state: "sending" });
+      expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
+      const actions = await db.listActions(hostedAccountKey(address.accountId), productionId);
+      expect(actions.some((action) => action.kind === STUDIO_INTERPRET_ACTION_KIND)).toBe(false);
+      const now = (rt.clock ?? Date.now)();
+      expect(actions.every((action) => action.kind === STUDIO_GATE_ACTION_KIND &&
+        (action.status === "pending" || (action.status === "running" && !action.paid && action.expiresAtMs !== null &&
+          action.expiresAtMs <= now - rt.maxClockSkewMs)))).toBe(true);
+      expect((await readAgentWorkIndex(db, address)).open.some((work) => work.state === "running")).toBe(false);
+      await expect(archive).rejects.toMatchObject({ code: "busy" });
+      expect(race.calls()).toBe(1);
+      expect(watched.writes).toEqual([]);
+      expect(watched.reads).toContain(indexPath);
+      expect(watched.reads).toContain(markerPath);
+      expect(await Promise.all(paths.map((path) => db.get(path)))).toEqual(before);
+      expect(await isStudioProductionArchived(db, address)).toBe(false);
+    } finally {
+      resume.resolve();
+    }
+    expect((await sending.promise).kind).toBe("proposal");
+    expect(await db.get(studioChangeSendPath(address.accountId, productionId, quoted.requestId))).toMatchObject({ result: { kind: "proposal" } });
+    expect(await db.get(productionBudgetPath(address.accountId, productionId))).toEqual(budgetBefore);
+    expect(await readOperationLedger(db, address.accountId, productionId)).toEqual(ledgerBefore);
+    expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+    expect(await archiveStudioProduction(rt, address, CHANGE_OWNER)).toEqual({ changed: true });
+  });
+
+  test("unverified archive coverage does not block an existing Change", async () => {
+    const db = new MemoryStateDatabase();
+    const text = 'Replace "Energy storage" with "Battery storage"';
+    const interpreter = {
+      ...scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT)),
+      quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+    };
+    const rt = runtimeOver(db, interpreter);
+    const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Existing Change", "archive-unverified-change");
+    const address = { accountId: CHANGE_OWNER.accountId, productionId };
+    expect(await db.get(studioChangeSendReadinessPath(address))).toBeNull();
+    const quoted = await quoteStudioChange(rt, address, { person: CHANGE_OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+    if (quoted.kind !== "quoted") throw new Error("expected a quote");
+    expect((await sendStudioChange(rt, address, { person: CHANGE_OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
+    expect(await db.get(studioChangeSendReadinessPath(address))).toBeNull();
+    expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+  });
+
+  test("archive winning before Change prevents the real send from claiming or spending", async () => {
+    const db = new MemoryStateDatabase();
+    const text = 'Replace "Energy storage" with "Battery storage"';
+    const interpreter = {
+      ...scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT)),
+      quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+    };
+    const rt = runtimeOver(db, interpreter);
+    const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-archive-first");
+    const address = { accountId: CHANGE_OWNER.accountId, productionId };
+    await seedReadiness(db, address);
+    const quoted = await quoteStudioChange(rt, address, { person: CHANGE_OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+    if (quoted.kind !== "quoted") throw new Error("expected a quote");
+    const ledgerBefore = await readOperationLedger(db, address.accountId, productionId);
+    expect(await archiveStudioProduction(rt, address, CHANGE_OWNER)).toEqual({ changed: true });
+    const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
+    const budgetPath = productionBudgetPath(address.accountId, productionId);
+    const indexPath = studioChangeSendIndexPath(address);
+    const paths = [markerPath, indexPath, budgetPath, hostedProductionPath(address.accountId, productionId), studioArchivedPath(address.accountId)];
+    const before = await Promise.all(paths.map((path) => db.get(path)));
+    const watched = observed(db);
+    await expect(sendStudioChange(runtimeOver(watched.db, interpreter), address, { person: CHANGE_OWNER, requestId: quoted.requestId }))
+      .rejects.toMatchObject({ code: "not_permitted" });
+    expect(watched.writes).toEqual([]);
+    expect(await readOperationLedger(db, address.accountId, productionId)).toEqual(ledgerBefore);
+    expect(await Promise.all(paths.map((path) => db.get(path)))).toEqual(before);
+    expect(interpreter.calls).toEqual([]);
+    expect(await isStudioProductionArchived(db, address)).toBe(true);
+  });
+
   test("a real commissioned production exposes its actual form and restore runs the real after-act", async () => {
     const db = new MemoryStateDatabase(); const rt = runtime(db);
     const result = await createStudioProduction(rt, { accountId: ACCOUNT, person: OWNER, title: "The actual commission", createToken: "archive-commission",
       from: "brief", form: "commercial", medium: "picture", story: "factual essay", ask: "Make the commercial.",
       choice: { client: { projectId: "own" }, part: null } });
     const address = { accountId: ACCOUNT, productionId: result.productionId };
+    await seedReadiness(db, address);
     expect(await archiveStudioProduction(rt, address, OWNER)).toEqual({ changed: true });
     const archive = await readStudioArchivedView(rt, ACCOUNT, OWNER);
     expect(archive.items).toHaveLength(1);

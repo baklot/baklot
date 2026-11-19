@@ -18,6 +18,7 @@ import { prepareStudioSharedWriteAuthorization } from "./shared-proposal-write.t
 import { STUDIO_STARTER } from "./starter.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
@@ -584,6 +585,7 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
     }
   }
   await db.transaction(async (tx) => {
+    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
     for (const [path, expected] of observed) if (canonicalStateJson(await tx.get(path)) !== expected) throw new StateConflict("migration inputs moved");
     await assertStudioLayerRefusalsCurrent(tx, fences);
     const revisions: StudioPreparedArtifactRevision[] = [];

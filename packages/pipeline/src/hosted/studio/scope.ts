@@ -630,6 +630,7 @@ export async function readScopedStudioFrame(rt: StudioRuntime, access: StudioAcc
 
 export interface StudioScopedHomeView {
   readonly canCreate: boolean;
+  readonly archived?: number;
   readonly items: readonly (StudioHomeView["items"][number] | StudioMemberHomeItem)[];
 }
 
@@ -637,7 +638,7 @@ export async function readScopedStudioHome(rt: StudioRuntime,
   session: { readonly accountId: string; readonly email: string; readonly standing: "owner" | "member" },
   options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioScopedHomeView> {
   const own = session.standing === "owner"
-    ? (await readStudioHomeView(rt, session.accountId, { kind: "person", accountId: session.accountId }, options)).items : [];
+    ? await readStudioHomeView(rt, session.accountId, { kind: "person", accountId: session.accountId }, options) : null;
   const shared: { readonly access: StudioAccess; readonly item: StudioMemberHomeItem }[] = [];
   for (const entry of await studioMemberProductions(rt.db, session.accountId)) {
     try {
@@ -675,7 +676,7 @@ export async function readScopedStudioHome(rt: StudioRuntime,
     }
     return items;
   });
-  return scopeStudioHome(session.standing === "owner", own, authorized);
+  return { ...scopeStudioHome(session.standing === "owner", own?.items ?? [], authorized), ...(own === null ? {} : { archived: own.archived }) };
 }
 
 async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> },
