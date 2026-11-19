@@ -59,10 +59,15 @@ async function world(token: string): Promise<World> {
   const callWrites: string[] = [];
   let beforeCall: (() => Promise<void>) | null = null;
   let barrierFired = false;
-  const db: StateDatabase = {
-    get: <T>(path: string) => actual.get<T>(path),
-    listActions: actual.listActions.bind(actual),
-    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+  // The starter guard takes only a MemoryStateDatabase, so the hooks sit on one that forwards every call to `actual`.
+  class HookedDatabase extends MemoryStateDatabase {
+    override get<T>(path: string): Promise<T | null> {
+      return actual.get<T>(path);
+    }
+    override listActions(accountKey: string, productionId?: string) {
+      return actual.listActions(accountKey, productionId);
+    }
+    override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
       // Bun drops the caller frame after async validation; name the committing callback instead of counting transactions.
       if (beforeCall !== null && body.name === "recordStageCallMutation") {
         const run = beforeCall;
@@ -90,8 +95,9 @@ async function world(token: string): Promise<World> {
         if (state?.state === "finished" || state?.state === "failed") signal.resolve();
       }
       return result;
-    },
-  };
+    }
+  }
+  const db: StateDatabase = new HookedDatabase();
   const stack = await startChangeStack({ accounts: [LISTED], db });
   try {
     const owner = await signIn(stack, LISTED);

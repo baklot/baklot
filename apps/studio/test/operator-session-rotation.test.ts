@@ -1,12 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
-import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
 import type { OperatorPasskey } from "../server/operator-proof.ts";
 import { loadSession } from "../server/session.ts";
 import { fieldOf, parse, withServer } from "./agent-support.ts";
 import { manualClock } from "./browser-acts.ts";
-import { strictStateDatabase } from "./strict-state.ts";
+import { StrictMemoryStateDatabase } from "./strict-state.ts";
 import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 /** SR1-SERVER-003: a new proof session replaces every operator session the account holds, not only the passkey. */
@@ -29,7 +28,7 @@ async function issue(port: number, key: OperatorPasskey, now: number): Promise<L
 describe("operator sessions rotate with the proof passkey (SR1-SERVER-003)", () => {
   test("issuing a second proof session revokes the first session as well as its passkey", async () => {
     const clock = manualClock(START);
-    const deps = testDeps({ db: strictStateDatabase(new MemoryStateDatabase()), clock, proof: PROOF });
+    const deps = testDeps({ db: new StrictMemoryStateDatabase(), clock, proof: PROOF });
     await withServer(deps, [], async (port) => {
       const firstKey = passkey();
       const secondKey = passkey();

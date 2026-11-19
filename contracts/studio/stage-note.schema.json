@@ -33,7 +33,7 @@
     "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
   },
   "allOf": [{
-    "if": { "required": ["target"] },
+    "if": { "properties": { "target": {} }, "required": ["target"] },
     "then": {
       "type": "object", "additionalProperties": true,
       "description": "The root schema governs all other note fields.",

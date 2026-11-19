@@ -131,6 +131,8 @@
         "type": "object",
         "additionalProperties": false,
         "not": {
+          "additionalProperties": true,
+          "description": "Negates only the gate and subjects pair; the enclosing item schema closes every other field.",
           "required": [
             "gate",
             "subjects"

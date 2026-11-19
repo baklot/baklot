@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
-import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
 import { type OperatorPasskey } from "../server/operator-proof.ts";
 import { loadSession } from "../server/session.ts";
@@ -8,7 +7,7 @@ import type { StudioLocalStack } from "../server/local-stack.ts";
 import { ACCOUNT, connectAgent, fieldOf, form, json, member, parse, registeredClient, signIn as signInDeps, verifierOf, withServer } from "./agent-support.ts";
 import { enrollPasskey, LISTED, LITERAL_TEXT, readyProduction, requestChange, send, setLimits, signIn as signInStack, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
 import type { SoftwareAuthenticator } from "./software-authenticator.ts";
-import { strictStateDatabase } from "./strict-state.ts";
+import { StrictMemoryStateDatabase } from "./strict-state.ts";
 import { loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 /**
@@ -72,7 +71,7 @@ function mcpCall(port: number, token: string, method: string, params: unknown): 
 describe("studio document paths on a store that validates them (SR1-SERVER-005)", () => {
   test("the deployed operator route issues a proof session", async () => {
     const now = Date.now();
-    const deps = testDeps({ db: strictStateDatabase(new MemoryStateDatabase()), clock: { now: () => now }, proof: PROOF });
+    const deps = testDeps({ db: new StrictMemoryStateDatabase(), clock: { now: () => now }, proof: PROOF });
     await withServer(deps, [], async (port) => {
       const issued = await issueProofSession(port, operatorPasskey(), now);
       expect(issued.status).toBe(200);
@@ -82,7 +81,7 @@ describe("studio document paths on a store that validates them (SR1-SERVER-005)"
   });
 
   test("sign-in, passkey enrollment, provider keys, limits, a change request and a key removal", async () => {
-    const stack = await startChangeStack({ db: strictStateDatabase(new MemoryStateDatabase()), accounts: [LISTED] });
+    const stack = await startChangeStack({ db: new StrictMemoryStateDatabase(), accounts: [LISTED] });
     try {
       const session = await signInStack(stack, LISTED);
       const auth = await enrollPasskey(stack, session);
@@ -99,7 +98,7 @@ describe("studio document paths on a store that validates them (SR1-SERVER-005)"
   });
 
   test("OAuth registration, consent, token exchange, refresh, an MCP tool call and an agent revoke", async () => {
-    const deps = testDeps({ db: strictStateDatabase(new MemoryStateDatabase()) });
+    const deps = testDeps({ db: new StrictMemoryStateDatabase() });
     await withServer(deps, [], async (port) => {
       const session = await signInDeps(deps, ACCOUNT);
       const clientId = await registeredClient(port);
