@@ -65,6 +65,9 @@ function entryFor(model: ModelRef, facts: Facts = {}): CatalogEntry {
     schemaVersion: 1,
     provider: model.provider,
     model: model.model,
+    name: model.model,
+    identity: UNKNOWN,
+    quoteRate: UNKNOWN,
     operationClasses: [],
     capabilities,
     limits: { durationSeconds: facts.durationSeconds ?? UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
@@ -204,13 +207,13 @@ describe("selection controls (09 section 12)", () => {
   });
 
   it("budget would be exceeded: excluded naming the budget", () => {
-    const result = selectProvider(input({ budgets: { kind: "consulted", account: { availableMicroUsd: 50, breached: false }, production: { availableMicroUsd: 1000, breached: false } } }));
+    const result = selectProvider(input({ budgets: { kind: "consulted", production: { availableMicroUsd: 50, breached: false } } }));
     expect(resultFor(result, "alpha")?.excluded).toMatchObject({ step: 9, code: "budget_exceeded" });
-    expect(resultFor(result, "alpha")?.excluded?.detail).toContain("account");
+    expect(resultFor(result, "alpha")?.excluded?.detail).toContain("production");
     expect(chosenProvider(result)).toBe("beta");
-    const station = selectProvider(input({ budgets: { kind: "consulted", account: { availableMicroUsd: 1000, breached: false }, production: { availableMicroUsd: 1000, breached: false }, station: { availableMicroUsd: 10, breached: false } } }));
+    const station = selectProvider(input({ budgets: { kind: "consulted", production: { availableMicroUsd: 1000, breached: false }, station: { availableMicroUsd: 10, breached: false } } }));
     expect(resultFor(station, "beta")?.excluded?.detail).toContain("station");
-    const breached = selectProvider(input({ budgets: { kind: "consulted", account: { availableMicroUsd: 1000, breached: true }, production: { availableMicroUsd: 1000, breached: false } } }));
+    const breached = selectProvider(input({ budgets: { kind: "consulted", production: { availableMicroUsd: 1000, breached: true } } }));
     expect(breached).toMatchObject({ status: "held", reason: "budget_breached" });
   });
 

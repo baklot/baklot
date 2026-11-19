@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
-import { BudgetRepository, accountBudgetPath, productionBudgetPath, stationBudgetPath } from "../../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, stationBudgetPath } from "../../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../../src/hosted/operation-class-settings.ts";
@@ -65,7 +65,7 @@ export interface SeedOptions {
   /** The class cap in micro-USD. Null sets no cap. */
   readonly cap?: number | null;
   readonly keys?: readonly ("openai" | "gemini")[];
-  readonly budgets?: { readonly account?: number | null; readonly production?: number | null; readonly station?: number | null; readonly stationBreached?: boolean; readonly accountBreached?: boolean };
+  readonly budgets?: { readonly production?: number | null; readonly station?: number | null; readonly stationBreached?: boolean };
 }
 
 /** The commissioned studio production with the settings a Change needs, each optional so a test can leave one out. */
@@ -79,13 +79,11 @@ export async function seed(options: SeedOptions = {}): Promise<MemoryStateDataba
   );
   const cap = options.cap === undefined ? CAP_MICROS : options.cap;
   const budgets = options.budgets ?? {};
-  const accountLimit = budgets.account === undefined ? 1_000_000 : budgets.account;
   const productionLimit = budgets.production === undefined ? 1_000_000 : budgets.production;
   const stationLimit = budgets.station === undefined ? 1_000_000 : budgets.station;
   const writes: { path: string; value: Json; create: boolean }[] = [];
   if (cap !== null) writes.push({ path: operationClassSettingsPath(ADDRESS.accountId), value: { schemaVersion: 1, revision: 1, classes: { [INTERPRETATION_CLASS]: { maxOperationMicroUsd: cap } } }, create: true });
   for (const provider of options.keys ?? []) writes.push({ path: `providerCredentials/${hostedCredentialDocumentId(ADDRESS.accountId, provider)}`, value: { schema: 1, revision: 1, state: "active" }, create: true });
-  if (accountLimit !== null) writes.push({ path: accountBudgetPath(ADDRESS.accountId), value: BUDGET(accountLimit, { breached: budgets.accountBreached ?? false }), create: true });
   if (productionLimit !== null) writes.push({ path: productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), value: BUDGET(productionLimit), create: false });
   if (stationLimit !== null) writes.push({ path: stationBudgetPath(ADDRESS.accountId, ADDRESS.productionId, PAGES_STATION), value: BUDGET(stationLimit, { breached: budgets.stationBreached ?? false }), create: true });
   await db.transaction(async (tx) => {
@@ -97,11 +95,10 @@ export async function seed(options: SeedOptions = {}): Promise<MemoryStateDataba
   return db;
 }
 
-/** The budgets of the account, the production and the pages station, as storage holds them. */
+/** The production and pages station budgets, as storage holds them. */
 export async function budgetsOf(db: StateDatabase) {
   const repo = new BudgetRepository(db, ADDRESS.accountId);
   return {
-    account: await repo.getAccountBudget(),
     production: await repo.getProductionBudget(ADDRESS.productionId),
     station: await repo.getStationBudget(ADDRESS.productionId, PAGES_STATION),
   };

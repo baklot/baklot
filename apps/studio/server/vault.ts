@@ -4,9 +4,9 @@
  * StateDatabase, so the records admission reads are the vault's own, and gives the vault the master the server holds.
  */
 import { createHash } from "node:crypto";
-import { CredentialVault, type CredentialMasterProvider, type CredentialRepository } from "../../../packages/cli/src/hosted-vault/credential-vault.ts";
+import { CredentialVault, type CredentialMasterProvider, type CredentialProvider, type CredentialRecord, type CredentialRepository } from "../../../packages/cli/src/hosted-vault/credential-vault.ts";
 import { hostedCredentialDocumentId } from "../../../packages/pipeline/src/hosted/credential-identity.ts";
-import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedAccountKey, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioServerDeps } from "./deps.ts";
 
 /** The context the vault authorizes: the account of the verified session, never a value from the request (L68). */
@@ -17,6 +17,11 @@ export interface VaultContext {
 /** The record of one provider credential: `providerCredentials/<hostedCredentialDocumentId(account, provider)>`. */
 export function providerCredentialPath(documentId: string): string {
  return `providerCredentials/${documentId}`;
+}
+
+/** The date and revision of an account's saved key, separate from its sealed credential. */
+export function providerKeySavedPath(accountId: string, provider: string): string {
+ return `hostedAccounts/${hostedAccountKey(accountId)}/providerKeys/${Buffer.from(provider, "utf8").toString("base64url")}`;
 }
 
 function revisionOf(stored: unknown): number {
@@ -35,6 +40,7 @@ export async function revokeStudioCredentialAt(tx: StateTransaction, accountId: 
  const current = await tx.get<unknown>(path);
  if (typeof current !== "object" || current === null || revisionOf(current) !== expectedRevision || Reflect.get(current, "state") !== "active") return false;
  tx.set(path, { schema: 1, revision: expectedRevision + 1, state: "revoked" });
+ tx.delete(providerKeySavedPath(accountId, provider));
  return true;
 }
 
@@ -43,20 +49,32 @@ export async function revokeStudioCredentialAt(tx: StateTransaction, accountId: 
  * in the same transaction that writes it, so two saves at the same revision cannot both land.
  */
 export class StudioCredentialRepository implements CredentialRepository {
- constructor(private readonly db: StateDatabase) { }
+ private readonly bindings = new Map<string, { readonly accountId: string; readonly provider: CredentialProvider }>();
+
+ constructor(private readonly db: StateDatabase, private readonly now: () => number = Date.now) { }
+
+ bind(accountId: string, provider: CredentialProvider): void {
+  this.bindings.set(hostedCredentialDocumentId(accountId, provider), { accountId, provider });
+ }
 
  async read(id: string): Promise<unknown | undefined> {
   const stored = await this.db.get<unknown>(providerCredentialPath(id));
   return stored ?? undefined;
  }
 
- async compareAndSet(id: string, expectedRevision: number, record: unknown): Promise<boolean> {
+ async compareAndSet(id: string, expectedRevision: number, record: CredentialRecord): Promise<boolean> {
+  const binding = this.bindings.get(id);
+  if (binding === undefined) throw new Error("credential repository has no authorized account");
+  const savedAt = record.state === "active" ? new Date(this.now()).toISOString() : null;
   return this.db.transaction(async (tx) => {
    const path = providerCredentialPath(id);
    const current = await tx.get<unknown>(path);
    if (revisionOf(current) !== expectedRevision) return false;
    if (current === null) tx.create(path, record);
    else tx.set(path, record);
+   const savedPath = providerKeySavedPath(binding.accountId, binding.provider);
+   if (record.state === "active") tx.set(savedPath, { format: "studio-key-saved-v1", provider: binding.provider, revision: record.revision, savedAt });
+   else tx.delete(savedPath);
    return true;
   });
  }
@@ -79,6 +97,10 @@ export function studioVaultMaster(master: Uint8Array): CredentialMasterProvider 
 }
 
 /** The studio's vault. Every call authorizes the account it is given; the caller passes the session's account. */
-export function studioVault(deps: Pick<StudioServerDeps, "db" | "vaultMaster">): CredentialVault<VaultContext> {
- return new CredentialVault<VaultContext>(new StudioCredentialRepository(deps.db), studioVaultMaster(deps.vaultMaster), async (context) => context.accountId);
+export function studioVault(deps: Pick<StudioServerDeps, "db" | "vaultMaster"> & Partial<Pick<StudioServerDeps, "clock">>): CredentialVault<VaultContext> {
+ const repository = new StudioCredentialRepository(deps.db, deps.clock === undefined ? Date.now : () => deps.clock!.now());
+ return new CredentialVault<VaultContext>(repository, studioVaultMaster(deps.vaultMaster), async (context, _action, provider) => {
+  repository.bind(context.accountId, provider);
+  return context.accountId;
+ });
 }

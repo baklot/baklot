@@ -51,7 +51,7 @@ export function walkFiles(dir: string, out: string[] = []): string[] {
 export const CATALOG_DATA_MODULE = "packages/pipeline/src/hosted/provider-catalog-data.ts";
 export const TEXT_MODEL_SOURCE_MODULE = "packages/providers/src/text-model-source.ts";
 const WIRE_FAKE_DIR = "packages/providers/test/wire-fakes/";
-const WIRE_FAKE_CALLEES: Record<string, true> = { fetch: true, fetchFn: true, fetchImpl: true, paidFetch: true, openAIResponsesInputCount: true };
+const WIRE_FAKE_CALLEES: Record<string, true> = { fetch: true, fetchFn: true, fetchImpl: true, paidFetch: true, openAIResponsesInputCount: true, geminiFilesRequest: true };
 const WIRE_FAKE_GLOBALS: Record<string, true> = { XMLHttpRequest: true, WebSocket: true, paidFetch: true };
 const NETWORK_MODULES: Record<string, true> = { http: true, https: true, net: true, "node:http": true, "node:https": true, "node:net": true };
 
@@ -112,6 +112,20 @@ export function isTextModelSourceWithoutCalls(rel: string, source: ts.SourceFile
 export function ruleAViolationsIn(rel: string, content: string, paidHosts: readonly string[]): Array<{ file: string; host: string }> {
   if (content.includes("paidFetch") || content.includes("openAIResponsesInputCount")) return [];
   const source = ts.createSourceFile(rel, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const filesHelper = rel === "packages/providers/src/gemini-files.ts" && source.statements.some((statement) =>
+    ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith("/core/src/spend-authority.ts") &&
+    statement.importClause?.namedBindings !== undefined && ts.isNamedImports(statement.importClause.namedBindings) &&
+    statement.importClause.namedBindings.elements.some((element) => element.name.text === "geminiFilesRequest" && element.propertyName === undefined));
+  if (filesHelper) {
+    let directNetwork = false;
+    const visit = (node: ts.Node): void => {
+      if (ts.isIdentifier(node) && ["fetch", "fetchFn", "fetchImpl", "XMLHttpRequest", "WebSocket"].includes(node.text)) directNetwork = true;
+      if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier) && NETWORK_MODULES[node.moduleSpecifier.text] === true) directNetwork = true;
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+    if (!directNetwork) return [];
+  }
   if (isWireFakeWithoutNetwork(rel, source) || isCatalogDataWithoutCalls(rel, source) || isTextModelSourceWithoutCalls(rel, source)) return [];
   const violations: Array<{ file: string; host: string }> = [];
   for (const host of paidHosts) {
@@ -613,6 +627,14 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
       } finally {
         fs.rmSync(dir, { recursive: true, force: true });
       }
+    });
+
+    it("Rule (a) permits the Gemini Files helper but still catches a direct fetch in the same provider", () => {
+      const rel = "packages/providers/src/gemini-files.ts";
+      const safe = `import { geminiFilesRequest } from \"../../core/src/spend-authority.ts\";\nconst host = \"https://generativelanguage.googleapis.com\";\ngeminiFilesRequest(operation, key, authorize);\n`;
+      expect(ruleAViolationsIn(rel, safe, ["generativelanguage.googleapis.com"])).toEqual([]);
+      expect(ruleAViolationsIn(rel, `${safe}fetch(\"https://generativelanguage.googleapis.com/v1beta/models/x:generateContent\");\n`, ["generativelanguage.googleapis.com"])).toHaveLength(1);
+      expect(ruleAViolationsIn("packages/providers/src/planted-gemini.ts", safe, ["generativelanguage.googleapis.com"])).toHaveLength(1);
     });
 
     it("Rule (a) exempts a wire fake under wire-fakes only while it makes no network call", () => {

@@ -8,6 +8,8 @@ import type {
 } from "../../core/src/ports.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
 import type { ProviderDescriptor } from "./registry.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
+import { KIE_REQUEST_SHAPES, KIE_SHOT_VIDEO_MODEL } from "../../core/src/kie-request-shape.ts";
 
 /** The executor authorizes before dispatch and durably records acknowledgement
  * or output before returning. Throws after dispatch have unknown cost. Quotes
@@ -72,6 +74,14 @@ export class KieError extends Error {
  }
 }
 
+function safeKieError(error: unknown, credential: string): unknown {
+ const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+ if (responseContainsCredential(message, credential) || (error instanceof KieError && responseContainsCredential(error.responseBody, credential))) {
+  return new KieError(502, "UNSAFE_RESPONSE", "KIE response cannot be retained safely", "");
+ }
+ return error;
+}
+
 /** Hosted implementations must enforce HTTPS egress policy, redirect checks and size limits. */
 export type HostedMediaDownloader = (url: string) => Promise<{ bytes: Uint8Array; mediaType: string }>;
 
@@ -85,9 +95,15 @@ export interface KiePollEvidence {
 async function readPollResponse(
  response: Response,
  providerJobId: string,
+ credential: string,
  record: ((evidence: KiePollEvidence) => Promise<void>) | undefined,
 ): Promise<string> {
- if (!record) return response.text();
+ if (responseContainsCredential(providerJobId, credential) || responseContainsCredential(response.statusText, credential)) throw new KieError(502, "UNSAFE_POLL_RESPONSE", "KIE poll response cannot be retained safely", "");
+ if (!record) {
+  const text = await response.text();
+  if (responseContainsCredential(text, credential)) throw new KieError(502, "UNSAFE_POLL_RESPONSE", "KIE poll response cannot be retained safely", "");
+  return text;
+ }
  const maxBytes = 1024 * 1024;
  const reader = response.body?.getReader();
  const chunks: Uint8Array[] = [];
@@ -115,6 +131,7 @@ async function readPollResponse(
   offset += chunk.byteLength;
  }
  const text = new TextDecoder().decode(bytes);
+ if (responseContainsCredential(text, credential)) throw new KieError(502, "UNSAFE_POLL_RESPONSE", "KIE poll response cannot be retained safely", "");
  await record({ providerJobId, httpStatus: response.status, responseBytes: bytes });
  return text;
 }
@@ -171,7 +188,7 @@ export const KIE_VIDEO_DESCRIPTOR: ProviderDescriptor = {
   "veo3_lite",
   "kling/v1-5-text-to-video",
   "kling/v2-text-to-video",
-  "kling-3.0/video",
+  KIE_SHOT_VIDEO_MODEL,
   "bytedance/seedance-2",
  ],
  credential: {
@@ -198,7 +215,7 @@ export const KIE_VIDEO_DESCRIPTOR: ProviderDescriptor = {
   },
  },
  modelCapabilities: {
-  "kling-3.0/video": {
+  [KIE_SHOT_VIDEO_MODEL]: {
    textToVideo: true,
    imageToVideo: true,
    startFrameConditioning: true,
@@ -206,7 +223,7 @@ export const KIE_VIDEO_DESCRIPTOR: ProviderDescriptor = {
    elementBinding: true,
    stockRetrieval: false,
    lipSync: false,
-   durationLimits: { minSeconds: 3, maxSeconds: 15 },
+   durationLimits: { minSeconds: KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].minSeconds, maxSeconds: KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].maxSeconds },
    resolutionLimits: { maxWidth: 1920, maxHeight: 1080 },
   },
   "wan/2-5-text-to-video": {
@@ -321,7 +338,7 @@ export class KieVideoGenerator implements VideoGenerator {
   "veo3_lite",
   "kling/v1-5-text-to-video",
   "kling/v2-text-to-video",
-  "kling-3.0/video",
+  KIE_SHOT_VIDEO_MODEL,
   "bytedance/seedance-2",
  ] as const;
 
@@ -352,8 +369,8 @@ export class KieVideoGenerator implements VideoGenerator {
   */
  maxShotSeconds(model: string): number {
   switch (model) {
-   case "kling-3.0/video":
-    return 15;
+   case KIE_SHOT_VIDEO_MODEL:
+    return KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].maxSeconds;
    case "wan/2-7-image-to-video":
     return 15;
    case "wan/2-5-text-to-video":
@@ -386,8 +403,8 @@ export class KieVideoGenerator implements VideoGenerator {
 
   const maxSeconds = this.maxShotSeconds(model);
   const requestedSeconds = req.frames / Math.max(1, req.fps);
-  const documentedModel = model === "kling-3.0/video" || model === "wan/2-7-image-to-video";
-  const minimumSeconds = model === "kling-3.0/video" ? 3 : 2;
+  const documentedModel = model === KIE_SHOT_VIDEO_MODEL || model === "wan/2-7-image-to-video";
+  const minimumSeconds = model === KIE_SHOT_VIDEO_MODEL ? KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].minSeconds : 2;
   if (documentedModel && (!Number.isInteger(requestedSeconds) || requestedSeconds < minimumSeconds || requestedSeconds > maxSeconds)) {
    throw new KieError(400, "UNSUPPORTED_DURATION", `${model} requires an integer duration from ${minimumSeconds} to ${maxSeconds} seconds`, "");
   }
@@ -411,18 +428,18 @@ export class KieVideoGenerator implements VideoGenerator {
 
   const refs = req.referenceImages;
   const elements = req.elements ?? [];
-  if (refs.length > 0 && model !== "kling-3.0/video" && model !== "wan/2-7-image-to-video") {
+  if (refs.length > 0 && model !== KIE_SHOT_VIDEO_MODEL && model !== "wan/2-7-image-to-video") {
    throw new KieError(400, "UNSUPPORTED_REFERENCE_IMAGES", `${model} has no supported reference image mapping in this client`, "");
   }
-  if (elements.length > 0 && model !== "kling-3.0/video") {
+  if (elements.length > 0 && model !== KIE_SHOT_VIDEO_MODEL) {
    throw new KieError(400, "UNSUPPORTED_ELEMENTS", `${model} does not support this client's element mapping`, "");
   }
   if (refs.length > 2) throw new KieError(400, "TOO_MANY_REFERENCE_IMAGES", `${model} supports at most first and last frame`, "");
   if (elements.length > 3) throw new KieError(400, "TOO_MANY_ELEMENTS", "Kling 3 supports at most three elements", "");
-  if (model === "kling-3.0/video" && req.seed !== null) {
+  if (model === KIE_SHOT_VIDEO_MODEL && req.seed !== null) {
    throw new KieError(400, "UNSUPPORTED_SEED", "Kling 3 does not document a seed parameter", "");
   }
-  if (model !== "kling-3.0/video" && req.settings["sound"] === true) {
+  if (model !== KIE_SHOT_VIDEO_MODEL && req.settings["sound"] === true) {
    throw new KieError(400, "UNSUPPORTED_NATIVE_AUDIO", `${model} has no supported native sound mapping in this client`, "");
   }
   if ((refs.length > 0 || elements.length > 0) && !this.resolveAssetUrl) {
@@ -438,13 +455,13 @@ export class KieVideoGenerator implements VideoGenerator {
    return url;
   };
   let payloadInput: Record<string, unknown>;
-  if (model === "kling-3.0/video") {
+  if (model === KIE_SHOT_VIDEO_MODEL) {
    for (const k of Object.keys(req.settings)) {
     if (!["aspect_ratio", "mode", "sound"].includes(k)) throw new KieError(400, "UNSUPPORTED_SETTING", `Kling 3 setting '${k}' is not supported`, "");
    }
    const sound = req.settings["sound"] ?? false;
    const mode = req.settings["mode"] ?? (resolution === "1080p" ? "pro" : "std");
-   if (typeof sound !== "boolean" || (mode !== "std" && mode !== "pro" && mode !== "4K") || !["16:9", "9:16", "1:1"].includes(aspectRatio)) {
+   if (typeof sound !== "boolean" || (mode !== "std" && mode !== "pro" && mode !== "4K") || !(KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].aspectRatios as readonly string[]).includes(aspectRatio)) {
     throw new KieError(400, "INVALID_KLING_SETTINGS", "Invalid Kling 3 sound, mode, or aspect ratio", "");
    }
    const prompt = req.negativePrompt ? `${req.prompt}\nAvoid: ${req.negativePrompt}` : req.prompt;
@@ -460,7 +477,7 @@ export class KieVideoGenerator implements VideoGenerator {
      throw new KieError(400, "INVALID_ELEMENT_IMAGES", "Kling 3 image elements require two to four images", "");
     }
    }
-   if (prompt.length > 2500) throw new KieError(400, "PROMPT_TOO_LONG", "Kling 3 permits at most 2500 prompt characters", "");
+   if (prompt.length > KIE_REQUEST_SHAPES[KIE_SHOT_VIDEO_MODEL].maxPromptChars) throw new KieError(400, "PROMPT_TOO_LONG", "Kling 3 permits at most 2500 prompt characters", "");
    const imageUrls = await Promise.all(refs.map(resolve));
    const klingElements = await Promise.all(elements.map(async (element) => ({
     name: element.name.replace(/^@/, ""),
@@ -533,6 +550,7 @@ export class KieVideoGenerator implements VideoGenerator {
    });
 
    const responseText = await res.text();
+   if (responseContainsCredential(responseText, key) || responseContainsCredential(res.statusText, key)) throw new KieError(502, "UNSAFE_RESPONSE", "KIE response cannot be retained safely", "");
    if (!res.ok) {
     throw new KieError(res.status, res.status, res.statusText, responseText);
    }
@@ -552,10 +570,10 @@ export class KieVideoGenerator implements VideoGenerator {
    const value: Submission = { providerJobId: parsed.data.taskId, maxCents: prepared.submissionMaxCents };
    return { value, acknowledgement: { providerJobId: value.providerJobId } };
   };
-  if (this.operation) {
-   return hostedRequest(this.operation, { provider: "kie.video", model: prepared.model, maxCostCents: prepared.maxCostCents, phase: "submit" }, dispatch);
-  }
-  return (await dispatch()).value;
+  try {
+   if (this.operation) return await hostedRequest(this.operation, { provider: "kie.video", model: prepared.model, maxCostCents: prepared.maxCostCents, phase: "submit" }, dispatch);
+   return (await dispatch()).value;
+  } catch (error) { throw safeKieError(error, key); }
  }
 
  async poll(providerJobId: string): Promise<GenerationOutcome> {
@@ -567,6 +585,7 @@ export class KieVideoGenerator implements VideoGenerator {
     retryable: false,
    };
   }
+  if (responseContainsCredential(providerJobId, key)) throw new KieError(502, "UNSAFE_POLL_RESPONSE", "KIE poll response cannot be retained safely", "");
 
   const endpoint = `${this.baseUrl}/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(providerJobId)}`;
   let res: Response;
@@ -579,11 +598,11 @@ export class KieVideoGenerator implements VideoGenerator {
   } catch (err) {
    return {
     kind: "failed",
-    reason: `Network error polling KIE task: ${err instanceof Error ? err.message : String(err)}`,
+    reason: responseContainsCredential(err instanceof Error ? err.message : String(err), key) ? "Network error polling KIE task" : `Network error polling KIE task: ${err instanceof Error ? err.message : String(err)}`,
     retryable: true,
    };
   }
-  const responseText = await readPollResponse(res, providerJobId, this.recordPollEvidence);
+  const responseText = await readPollResponse(res, providerJobId, key, this.recordPollEvidence);
 
   if (res.status === 429) {
    return { kind: "pending" };
@@ -688,6 +707,9 @@ export class KieVideoGenerator implements VideoGenerator {
      bytes = new Uint8Array(await fileRes.arrayBuffer());
      mediaType = fileRes.headers.get("content-type") || "video/mp4";
     }
+    if (responseContainsCredential(bytes, key) || responseContainsCredential(mediaType, key)) {
+     return { kind: "failed", reason: "KIE media cannot be retained safely", retryable: true };
+    }
 
     const credits = typeof data.creditsConsumed === "number" ? data.creditsConsumed : 50;
     const costCents = Math.max(1, Math.round(credits * this.centsPerCredit));
@@ -701,7 +723,7 @@ export class KieVideoGenerator implements VideoGenerator {
    } catch (err) {
     return {
      kind: "failed",
-     reason: `Network error downloading video bytes from KIE: ${err instanceof Error ? err.message : String(err)}`,
+     reason: responseContainsCredential(err instanceof Error ? err.message : String(err), key) ? "Network error downloading video bytes from KIE" : `Network error downloading video bytes from KIE: ${err instanceof Error ? err.message : String(err)}`,
      retryable: true,
     };
    }
@@ -857,6 +879,7 @@ export class KieMusicGenerator implements MusicGenerator {
    });
 
    const responseText = await res.text();
+   if (responseContainsCredential(responseText, key) || responseContainsCredential(res.statusText, key)) throw new KieError(502, "UNSAFE_RESPONSE", "KIE response cannot be retained safely", "");
    if (!res.ok) {
     throw new KieError(res.status, res.status, res.statusText, responseText);
    }
@@ -875,15 +898,17 @@ export class KieMusicGenerator implements MusicGenerator {
    const value = { providerJobId: parsed.data.taskId, maxCents: prepared.maxCostCents };
    return { value, acknowledgement: { providerJobId: value.providerJobId } };
   };
-  if (this.operation) {
-   return hostedRequest(this.operation, { provider: "kie.music", model: prepared.model, maxCostCents: prepared.maxCostCents, phase: "submit" }, dispatch);
-  }
-  return (await dispatch()).value;
+  try {
+   if (this.operation) return await hostedRequest(this.operation, { provider: "kie.music", model: prepared.model, maxCostCents: prepared.maxCostCents, phase: "submit" }, dispatch);
+   return (await dispatch()).value;
+  } catch (error) { throw safeKieError(error, key); }
  }
 
  async poll(taskId: string, model?: string): Promise<{ kind: "pending" } | { kind: "ready"; bytes: Uint8Array; mediaType: string; costCents: number | null }> {
   const key = this.apiKey;
   if (!key) throw new KieError(401, "UNAUTHORIZED", "KIE_API_KEY is not configured", "");
+  try {
+  if (responseContainsCredential(taskId, key)) throw new KieError(502, "UNSAFE_POLL_RESPONSE", "KIE poll response cannot be retained safely", "");
   const modern = this.hosted || (model !== undefined && model !== "suno/v4");
   if (model !== undefined && model !== "suno/v4" && !this.models.includes(model as typeof this.models[number])) {
    throw new KieError(400, "UNSUPPORTED_MODEL", `Unsupported KIE music model '${model}'`, "");
@@ -892,7 +917,7 @@ export class KieMusicGenerator implements MusicGenerator {
   const pollRes = await paidFetch("kie.music", `${this.baseUrl}${path}?taskId=${encodeURIComponent(taskId)}`, {
    headers: { Authorization: `Bearer ${key}` },
   });
-  const pollText = await readPollResponse(pollRes, taskId, this.recordPollEvidence);
+  const pollText = await readPollResponse(pollRes, taskId, key, this.recordPollEvidence);
   if (!pollRes.ok) {
    if (pollRes.status === 429 || pollRes.status >= 500) return { kind: "pending" };
    throw new KieError(pollRes.status, pollRes.status, "Suno polling request failed", pollText);
@@ -926,12 +951,14 @@ export class KieMusicGenerator implements MusicGenerator {
    if (this.hosted) {
     if (!this.downloadMedia) throw new KieError(500, "MEDIA_BROKER_REQUIRED", "Hosted music requires a safe media broker", "");
     const media = await this.downloadMedia(audioUrl);
+    if (responseContainsCredential(media.bytes, key) || responseContainsCredential(media.mediaType, key)) throw new KieError(502, "UNSAFE_MEDIA", "KIE media cannot be retained safely", "");
     return { kind: "ready", bytes: media.bytes, mediaType: media.mediaType, costCents: null };
    }
    const fileRes = await fetch(audioUrl);
    if (!fileRes.ok) throw new KieError(fileRes.status, "DOWNLOAD_FAILED", "Failed to download Suno audio", "");
    const bytes = new Uint8Array(await fileRes.arrayBuffer());
    const contentType = fileRes.headers.get("content-type");
+   if (responseContainsCredential(bytes, key) || (contentType !== null && responseContainsCredential(contentType, key))) throw new KieError(502, "UNSAFE_MEDIA", "KIE media cannot be retained safely", "");
    return { kind: "ready", bytes, mediaType: contentType?.startsWith("audio/") ? contentType : "audio/mpeg", costCents: null };
   }
 
@@ -976,6 +1003,7 @@ export class KieMusicGenerator implements MusicGenerator {
    const bytes = new Uint8Array(await fileRes.arrayBuffer());
    const contentType = fileRes.headers.get("content-type");
    const mediaType = contentType && contentType.startsWith("audio/") ? contentType : "audio/mpeg";
+   if (responseContainsCredential(bytes, key) || responseContainsCredential(mediaType, key)) throw new KieError(502, "UNSAFE_MEDIA", "KIE media cannot be retained safely", "");
    // Suno generations on KIE cost approximately 15 credits (~8 cents at 0.5 cents/credit)
    const costCents = Math.round(15 * this.centsPerCredit);
 
@@ -999,6 +1027,7 @@ export class KieMusicGenerator implements MusicGenerator {
    throw new KieError(500, status, msg, pollText);
   }
   return { kind: "pending" };
+  } catch (error) { throw safeKieError(error, key); }
  }
 
  async compose(req: MusicRequest): Promise<{ bytes: Uint8Array; mediaType: string; costCents: number }> {

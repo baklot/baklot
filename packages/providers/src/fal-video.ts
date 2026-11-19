@@ -7,6 +7,7 @@ import {
 } from "../../core/src/ports.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
 import { FalError } from "./fal.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
 import type { HostedMediaDownloader, HostedProviderOperation, PreparedProviderRequest } from "./kie.ts";
 import {
   ModelUnavailableError,
@@ -30,6 +31,22 @@ export interface FalVideoConfig {
 export type FalVideoStatus = { kind: "pending" } | { kind: "result_ready" } | { kind: "failed"; reason: string; retryable: boolean };
 export type FalVideoResult = { kind: "ready"; bytes: Uint8Array; mediaType: string; costCents: number | null } |
 { kind: "failed"; reason: string; retryable: boolean };
+
+function assertFalVideoResponseSafe(body: string | Uint8Array, key: string, status: number): void {
+  if (responseContainsCredential(body, key)) throw new FalError(status, "SECRET_IN_RESPONSE", "fal response contained a credential", "");
+}
+
+async function falVideoCall<T>(key: string, run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (responseContainsCredential(message, key) || (error instanceof FalError && responseContainsCredential(error.responseBody, key))) {
+      throw new FalError(0, "SECRET_IN_RESPONSE", "fal request contained a credential", "");
+    }
+    throw error;
+  }
+}
 
 export const FAL_VIDEO_MODELS = [
   "fal-ai/fast-svd/text-to-video",
@@ -435,14 +452,15 @@ export class FalVideoGenerator implements VideoGenerator {
       throw new FalError(400, "INVALID_TRANSPORT", "Invalid fal video transport", "");
     }
     const dispatch = async (): Promise<{ value: Submission; acknowledgement: { providerJobId: string } }> => {
-      const res = await paidFetch(
+      const res = await falVideoCall(key, () => paidFetch(
         prepared.endpointId, prepared.url,
         { method: prepared.method, headers: { Authorization: `Key ${key}`, "Content-Type": "application/json" }, body: prepared.body },
         this.fetchFn
-      );
-
+      ));
+      const text = await falVideoCall(key, () => res.text());
+      assertFalVideoResponseSafe(text, key, res.status);
+      assertFalVideoResponseSafe(res.statusText, key, res.status);
       if (!res.ok) {
-        const text = await res.text();
         let code: string | number = res.status;
         let message = res.statusText;
         try {
@@ -454,7 +472,7 @@ export class FalVideoGenerator implements VideoGenerator {
         throw new FalError(res.status, code, message, text);
       }
 
-      const data = (await res.json()) as {
+      const data = JSON.parse(text) as {
         request_id?: string;
         status_url?: string;
         response_url?: string;
@@ -505,14 +523,15 @@ export class FalVideoGenerator implements VideoGenerator {
     if (!key) throw new FalError(401, "UNAUTHORIZED", "FAL_KEY is not configured", "");
     const job = this.jobRoute(providerJobId, selectedModel);
     if (!job) return { kind: "failed", reason: "Invalid fal job identity", retryable: false };
-    const response = await paidFetch("fal.video", `${job.root}/status`, {
+    const response = await falVideoCall(key, () => paidFetch("fal.video", `${job.root}/status`, {
       headers: { Authorization: `Key ${key}` },
-    }, this.fetchFn);
+    }, this.fetchFn));
+    const text = await falVideoCall(key, () => response.text());
+    assertFalVideoResponseSafe(text, key, response.status);
     if (!response.ok) {
-      const text = await response.text();
       return { kind: "failed", reason: `Status check failed with HTTP ${response.status}: ${text}`, retryable: response.status >= 500 || response.status === 429 };
     }
-    const data = (await response.json()) as { status?: string; error?: string };
+    const data = JSON.parse(text) as { status?: string; error?: string };
     if (data.status === "IN_QUEUE" || data.status === "IN_PROGRESS") return { kind: "pending" };
     if (data.status === "FAILED" || data.error) return { kind: "failed", reason: data.error || "fal.ai task execution failed", retryable: false };
     if (data.status === "COMPLETED") return { kind: "result_ready" };
@@ -525,24 +544,29 @@ export class FalVideoGenerator implements VideoGenerator {
     if (!key) throw new FalError(401, "UNAUTHORIZED", "FAL_KEY is not configured", "");
     const job = this.jobRoute(providerJobId, selectedModel);
     if (!job) return { kind: "failed", reason: "Invalid fal job identity", retryable: false };
-    const response = await paidFetch("fal.video", job.root, {
+    const response = await falVideoCall(key, () => paidFetch("fal.video", job.root, {
       headers: { Authorization: `Key ${key}` },
-    }, this.fetchFn);
+    }, this.fetchFn));
+    const text = await falVideoCall(key, () => response.text());
+    assertFalVideoResponseSafe(text, key, response.status);
     if (!response.ok) {
-      const text = await response.text();
       return { kind: "failed", reason: `Failed to fetch completed result: HTTP ${response.status}: ${text}`, retryable: response.status >= 500 || response.status === 429 };
     }
-    const data = (await response.json()) as { video?: { url?: string; content_type?: string } };
+    const data = JSON.parse(text) as { video?: { url?: string; content_type?: string } };
     const videoUrl = data.video?.url;
     if (!videoUrl) return { kind: "failed", reason: "fal.ai response did not contain video.url", retryable: false };
     if (this.hosted) {
       if (!this.downloadMedia) throw new FalError(500, "MEDIA_BROKER_REQUIRED", "Hosted video requires a safe media broker", "");
-      const media = await this.downloadMedia(videoUrl);
+      const download = this.downloadMedia;
+      const media = await falVideoCall(key, () => download(videoUrl));
+      assertFalVideoResponseSafe(media.bytes, key, response.status);
+      assertFalVideoResponseSafe(media.mediaType, key, response.status);
       return { kind: "ready", bytes: media.bytes, mediaType: media.mediaType, costCents: null };
     }
-    const media = await this.fetchFn(videoUrl);
+    const media = await falVideoCall(key, () => this.fetchFn(videoUrl));
     if (!media.ok) return { kind: "failed", reason: `Failed to download video bytes: HTTP ${media.status}`, retryable: true };
-    const bytes = new Uint8Array(await media.arrayBuffer());
+    const bytes = new Uint8Array(await falVideoCall(key, () => media.arrayBuffer()));
+    assertFalVideoResponseSafe(bytes, key, media.status);
     return { kind: "ready", bytes, mediaType: data.video?.content_type || "video/mp4", costCents: falVideoMaxCostCents(job.model) };
   }
 

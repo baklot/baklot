@@ -34,7 +34,6 @@ async function reserved() {
   const productions = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock });
   await productions.create("film", null);
   const budgets = new BudgetRepository(db, ACCOUNT);
-  await budgets.createAccountBudget(BIG);
   await budgets.createProductionBudget("film", BIG);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action-1", kind: "guard.test", paid: false, payload: {} } });
   await db.transaction(async (tx) => {

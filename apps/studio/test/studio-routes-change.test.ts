@@ -105,6 +105,7 @@ describe("a change request is validated before it reaches the interpreter", () =
   const auth = await enrollPasskey(stack, session);
   const productionId = await readyProduction(stack, session, auth, "route-body");
   const path = `/api/studio/productions/${productionId}/changes`;
+  const priorVendorRequests = stack.vendor.text();
   const bodies: readonly unknown[] = [
    { stageId: "pages", artifactId: "script", baseRevision: "1", text: LITERAL_TEXT },
    { stageId: "pages", artifactId: "script", baseRevision: -1, text: LITERAL_TEXT },
@@ -120,7 +121,7 @@ describe("a change request is validated before it reaches the interpreter", () =
    expect(reply.status).toBe(400);
    expect(jsonOf(reply)).toEqual({ error: "invalid_body" });
   }
-  expect(stack.vendor.text()).toBe(0);
+  expect(stack.vendor.text()).toBe(priorVendorRequests);
  });
 
  test("a production id that is not an id, or one that is missing, answers 404", async () => {

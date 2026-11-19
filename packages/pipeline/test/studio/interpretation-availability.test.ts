@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountBudgetPath, productionBudgetPath, stationBudgetPath } from "../../src/hosted/budget-state.ts";
+import { legacyAccountBudgetPath, productionBudgetPath, stationBudgetPath } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -102,12 +102,12 @@ describe("change interpretation availability (L80)", () => {
   expect(result.status === "held" ? result.hold.why : "").toBe("The saved OpenAI or Gemini key failed its last probe.");
  });
 
- test("with a key and routing but no budgets, the request is held spend_refused on the account budget, linking to Limits", async () => {
+ test("a zero production budget is not set and links to Limits", async () => {
   const db = await commissioned(true);
   await setStore(db, [{ path: operationClassSettingsPath(F3_ACCOUNT_ID), value: CAP, create: true }, KEY_RECORD("openai")]);
   const result = await studioInterpretationAvailability(db, ADDRESS, PAGES_STATION);
   expect(result.status === "held" ? result.hold : undefined).toMatchObject({ reason: "spend_refused", link: "limits" });
-  expect(result.status === "held" ? result.hold.why : "").toContain("account budget");
+  expect(result.status === "held" ? result.hold.why : "").toBe("No production budget is set.");
  });
 
  test("a breached budget is held budget_breached, and a budget with no room is held spend_refused", async () => {
@@ -115,7 +115,6 @@ describe("change interpretation availability (L80)", () => {
   await setStore(db, [
    { path: operationClassSettingsPath(F3_ACCOUNT_ID), value: CAP, create: true },
    KEY_RECORD("openai"),
-   { path: accountBudgetPath(F3_ACCOUNT_ID), value: BUDGET(1000), create: true },
    { path: productionBudgetPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID), value: BUDGET(1000), create: false },
    { path: stationBudgetPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID, PAGES_STATION), value: BUDGET(1000, { breached: true }), create: true },
   ]);
@@ -130,12 +129,13 @@ describe("change interpretation availability (L80)", () => {
   await setStore(db, [
    { path: operationClassSettingsPath(F3_ACCOUNT_ID), value: CAP, create: true },
    KEY_RECORD("openai"),
-   { path: accountBudgetPath(F3_ACCOUNT_ID), value: BUDGET(1000), create: true },
    { path: productionBudgetPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID), value: BUDGET(1000), create: false },
    { path: stationBudgetPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID, PAGES_STATION), value: BUDGET(1000), create: true },
   ]);
   const before = storeSnapshot(db);
   expect(await studioInterpretationAvailability(db, ADDRESS, PAGES_STATION)).toEqual({ status: "available" });
   expect(storeSnapshot(db)).toEqual(before);
+  await setStore(db, [{ path: legacyAccountBudgetPath(F3_ACCOUNT_ID), value: BUDGET(0, { breached: true }), create: true }]);
+  expect(await studioInterpretationAvailability(db, ADDRESS, PAGES_STATION)).toEqual({ status: "available" });
  });
 });

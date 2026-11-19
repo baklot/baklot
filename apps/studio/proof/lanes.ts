@@ -2,6 +2,7 @@ import { readdir } from "node:fs/promises";
 import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
+import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
 
 const PERSON = "reader@example.com";
 
@@ -11,6 +12,7 @@ export interface LaneStack {
   readonly session: BrowserSession;
   readonly accountId: string;
   readonly productionId: string;
+  readonly providers: ProviderLaneFakes;
 }
 
 interface Lane {
@@ -18,8 +20,23 @@ interface Lane {
   run(stack: LaneStack): Promise<readonly string[]>;
 }
 
+/** Select by discovered lane filename; no selector runs every lane in filename order. */
+export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
+  const files = filenames.filter((file) => file.endsWith(".ts")).sort();
+  if (files.length === 0) throw new Error("no lane proofs found");
+  const args = argv[0] === "--" ? argv.slice(1) : argv;
+  if (args.length === 0) return files;
+  if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name>]");
+  const wanted = `${args[1]}.ts`;
+  if (!files.includes(wanted)) throw new Error(`unknown lane: ${args[1]}`);
+  return [wanted];
+}
+
 async function main(): Promise<void> {
-  const local = await startStudioLocalStack({ accounts: [PERSON] });
+  const directory = new URL("./lanes/", import.meta.url);
+  const files = selectLaneFiles(await readdir(directory), process.argv.slice(2));
+  const providers = await createProviderLaneFakes();
+  const local = await startStudioLocalStack({ accounts: [PERSON], wireFakes: providers.wireFakes, providerIo: providers.io, pricing: providers.pricing, providerAffiliates: providers.affiliates });
   let session: BrowserSession | undefined;
   try {
     session = await openBrowserSession();
@@ -48,14 +65,13 @@ async function main(): Promise<void> {
     await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 30_000 });
     const productionId = decodeURIComponent(new URL(page.url()).pathname.split("/")[2] ?? "");
     if (productionId === "") throw new Error("create returned no production id");
-    const stack: LaneStack = { local, session, accountId, productionId };
-    const directory = new URL("./lanes/", import.meta.url);
-    const files = (await readdir(directory)).filter((file) => file.endsWith(".ts")).sort();
-    if (files.length === 0) throw new Error("no lane proofs found");
+    providers.setAddress({ accountId, productionId });
+    const stack: LaneStack = { local, session, accountId, productionId, providers };
+    // Lane modules are discovered at runtime so future lanes need no central registry.
     for (const file of files) {
-      // Lane modules are discovered at runtime so future lanes need no central registry.
+      // The selected filename came from the discovered lane directory.
       const lane: Lane = await import(new URL(file, directory).href);
-      if (typeof lane.name !== "string" || lane.name === "" || typeof lane.run !== "function") throw new Error(`${file} does not export a lane name and run`);
+      if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
       const lines = await lane.run(stack);
       const external = session.nonLoopbackRequests();
       if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);

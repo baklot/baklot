@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
+import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
@@ -30,6 +32,26 @@ const address = { accountId: "acct_completion", productionId: "studio-example" }
 const now = Date.UTC(2026, 10, 15, 12);
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+
+// Holds the copy of one program at its decoder call, which sits inside the claim and its lease renewal. A local job derives with
+// its own tool, so a gate on the stack's tool never reaches it. The hold is filtered by source digest and restores the saved method.
+function holdDecoder(sourceDigest: string) {
+  const decoder = IsolatedMediaClient.prototype;
+  const original = decoder.reviewMedia;
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (args[0].sourceDigest === sourceDigest) {
+      entered.resolve();
+      await release.promise;
+    }
+    return original.apply(this, args);
+  };
+  return {
+    entered: entered.promise,
+    release: () => release.resolve(),
+    restore: () => { decoder.reviewMedia = original; },
+  };
+}
 
 async function world() {
   const dir = await mkdtemp(join(tmpdir(), "studio-media-wiring-")); dirs.push(dir);
@@ -142,7 +164,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
   const db = new MemoryStateDatabase();
   const stack = await startChangeStack({ accounts: [LISTED], db });
   const browser = await openBrowserSession();
-  const release = Promise.withResolvers<void>();
+  const hold = holdDecoder(fixture.versions[0].digest);
   try {
     const session = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, session, "media-wiring");
@@ -150,20 +172,14 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const media = stack.deps.media;
     if (!media || !media.tool) throw new Error("local media runtime missing");
     const store = media.store;
-    const entered = Promise.withResolvers<void>();
-    const derive = media.tool.derive.bind(media.tool);
-    Object.defineProperty(media.tool, "derive", { value: async (input: Parameters<typeof derive>[0]) => {
-      entered.resolve();
-      await release.promise;
-      return derive(input);
-    } });
     const start = media.jobs.start.bind(media.jobs);
     let starts = 0;
     Object.defineProperty(media.jobs, "start", { value: async (target: Parameters<typeof start>[0]) => {
       starts++;
       return start(target);
     } });
-    const file = await store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4");
+    // The bounded local cache refuses a write outside a scope; a request provides one, so this fixture publication does too.
+    const file = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
     await writeStudioArtifact(db, { ...target, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: file.digest, author: { kind: "person", accountId: session.accountId }, origin: "human_edit", summary: "Made." });
     const base = `/api/studio/productions/${productionId}/stages/animatic`;
     const initial = await send(stack, "GET", base, session);
@@ -189,7 +205,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const requested = await firstRequest.catch(async (error: unknown) => { throw new Error(`No review request at ${browser.page.url()}: ${await browser.page.locator("body").innerText()}; browser errors: ${browserErrors.join("; ")}`, { cause: error }); });
     expect(requested.status()).toBe(200);
     const payload: { ids: string[] } = await requested.json();
-    await entered.promise;
+    await hold.entered;
     const preparing: StudioStageView = JSON.parse((await send(stack, "GET", base, session)).body);
     if (preparing.made.kind !== "player") throw new Error("preparing player missing");
     expect(preparing.made.player.state).toBe("preparing");
@@ -198,7 +214,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     await browser.page.reload({ waitUntil: "domcontentloaded" });
     expect((await secondRequest).status()).toBe(200);
     expect(starts).toBe(1);
-    release.resolve();
+    hold.release();
     const record = payload.ids[0]!;
     root = `${hostedProductionPath(target.accountId, target.productionId)}/reviewMedia/${record}`;
     if (!["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) await settled.promise;
@@ -230,7 +246,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const range = await response.promise;
     expect(range.status).toBe(206);
     expect(range.bytes).toEqual(Buffer.from(bytes!));
-  } finally { release.resolve(); await browser.close(); await stack.close(); }
+  } finally { hold.release(); hold.restore(); await browser.close(); await stack.close(); }
 }, 120_000);
 
 test("the local launcher signals after the durable fence is recorded", async () => {

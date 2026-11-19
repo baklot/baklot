@@ -3,21 +3,26 @@ import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
+import { providersApi } from "./providers-api.ts";
 import { NOT_AN_OWNER } from "./refusals.ts";
 import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen } from "./review/notes-calls.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
+import { activityScreen } from "./screens/activity.ts";
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
-import { keysScreen } from "./screens/keys.ts";
 import { limitsScreen } from "./screens/limits.ts";
+import { modelScreen } from "./screens/model.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
+import { providerScreen, type KeyNotice } from "./screens/provider.ts";
+import { providersScreen } from "./screens/providers.ts";
 import { proposalScreen } from "./screens/proposal.ts";
 import { quoteScreen } from "./screens/quote.ts";
 import { signInScreen } from "./screens/sign-in.ts";
+import { spendScreen } from "./screens/spend.ts";
 import { stageScreen } from "./screens/stage.ts";
 import { studioScreen } from "./screens/studio.ts";
 import { stagePath } from "./stage/head.ts";
@@ -37,8 +42,12 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/": () => router.navigate("/studio", { replace: true }),
   "/signin": renderSignIn,
   "/account/passkey": (context) => guarded(context, renderPasskey),
-  "/account/keys": (context) => guarded(context, (_context, signedIn) => renderKeys(signedIn)),
-  "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(signedIn)),
+  // The keys screen became the providers' pages: an old address opens Providers in its place.
+  "/account/keys": () => router.navigate("/account/providers", { replace: true }),
+  "/account/providers": (context) => guarded(context, renderProviders),
+  "/account/providers/:provider": (context) => guarded(context, (_context, signedIn) => renderProvider(context, signedIn)),
+  "/account/providers/:provider/models/:model": (context) => guarded(context, renderModel),
+  "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(context, signedIn)),
   "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
   "/connect-agent": (context) => guarded(context, renderConsent),
   "/studio": (context) => guarded(context, renderStudio),
@@ -47,12 +56,14 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/notes": (context) => guarded(context, renderNotesCalls),
   "/studio/:productionId/history": (context) => guarded(context, renderHistory),
   "/studio/:productionId/invite": (context) => guarded(context, renderInvite),
+  "/studio/:productionId/models-spend": (context) => guarded(context, (_context, signedIn) => renderSpend(context, signedIn)),
+  "/studio/:productionId/operations": (context) => guarded(context, renderActivity),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
   "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
 };
 
-// In the order of `paths.ts`: `/studio/new` comes before `/studio/:productionId`.
+// In the order of `paths.ts`: `/studio/new` comes before `/studio/:productionId`, and the workspace pages before a stage.
 const router: Router = new Router(STUDIO_CLIENT_PATHS.map((pattern) => ({ pattern, handle: HANDLERS[pattern] })), renderNotFound);
 
 router.start();
@@ -107,7 +118,8 @@ async function failed(error: unknown): Promise<void> {
     router.navigate("/signin", { replace: true });
     return;
   }
-  // An invited member who opens an owner's page (keys, limits, an agent connection, a proposal) is told it is the owner's.
+  // An invited member who opens an owner's page (an agent connection, a proposal) is told it is the owner's. The account's
+  // provider and limits pages answer a member 404 instead, and accountView says the same words for them.
   if (error instanceof ApiError && error.status === 403 && error.code === "not_an_owner") return showMessage(NOT_AN_OWNER);
   if (error instanceof ApiError && error.status === 403) return showMessage("You do not have access to this production.");
   if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
@@ -194,16 +206,59 @@ async function renderPasskey(context: RouteContext, signedIn: SessionView): Prom
   show("passkey", "Passkey", [passkeyScreen(signedIn, nextPath(context))]);
 }
 
-async function renderKeys(signedIn: SessionView, notice = ""): Promise<void> {
-  const view = await api.keys();
-  drawChrome({ place: "keys" });
-  show("keys", "Keys", [keysScreen(view, signedIn, (message) => void renderKeys(signedIn, message).catch(failed), notice)]);
+/**
+ * An account page's view. The server answers an invited member's read with 404, as for a page that does not exist: the
+ * member reads that the page is the owner's, and the owner reads that it is not found. Null when the page said so.
+ */
+async function accountView<T>(signedIn: SessionView, read: () => Promise<T>): Promise<T | null> {
+  try {
+    return await read();
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 404) throw error;
+    if (signedIn.standing === "member") showMessage(NOT_AN_OWNER);
+    else await renderNotFound();
+    return null;
+  }
 }
 
-async function renderLimits(signedIn: SessionView, notice = ""): Promise<void> {
-  const view = await api.limits();
+/** Providers, opened on the category its `category` query names, or on the server's first category. */
+async function renderProviders(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const view = await accountView(signedIn, () => providersApi.providers(context.query.get("category")));
+  if (view === null || context.signal.aborted) return;
+  drawChrome({ place: "providers" });
+  show("providers", "Providers", [providersScreen(view)]);
+}
+
+/**
+ * A provider's page. After a key is saved, tested or removed the page is read again where it was scrolled, with the
+ * server's notice. A `category` query scrolls to that category's models, as a category link from another page asks.
+ */
+async function renderProvider(context: RouteContext, signedIn: SessionView, notice: KeyNotice = null, reloaded = false): Promise<void> {
+  const view = await accountView(signedIn, () => providersApi.provider(context.params.provider ?? ""));
+  if (view === null || context.signal.aborted) return;
+  drawChrome({ place: "providers" });
+  const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch(failed);
+  show("provider", view.name, [providerScreen(view, signedIn, reload, notice)], { keepScroll: reloaded });
+  const category = context.query.get("category");
+  if (!reloaded && category !== null) requestAnimationFrame(() => document.getElementById(`models-${category}-title`)?.scrollIntoView());
+}
+
+async function renderModel(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const view = await accountView(signedIn, () => providersApi.model(context.params.provider ?? "", context.params.model ?? ""));
+  if (view === null || context.signal.aborted) return;
+  drawChrome({ place: "providers" });
+  show("model", view.name, [modelScreen(view)]);
+}
+
+/** Spending limits for the production its `productionId` query names, or the newest one. Saving reads it again in place. */
+async function renderLimits(context: RouteContext, signedIn: SessionView, notice = "", reloaded = false): Promise<void> {
+  const view = await accountView(signedIn, () => providersApi.limits(context.query.get("productionId")));
+  if (view === null || context.signal.aborted) return;
   drawChrome({ place: "limits" });
-  show("limits", "Spending limits", [limitsScreen(view, signedIn, (message) => void renderLimits(signedIn, message).catch(failed), notice)]);
+  show("limits", "Spending limits", [limitsScreen(view, signedIn, {
+    reload: (next) => renderLimits(context, signedIn, next, true).catch(failed),
+    choose: (productionId) => router.navigate(`/account/limits?${new URLSearchParams({ productionId })}`),
+  }, notice)], { keepScroll: reloaded });
 }
 
 async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
@@ -361,13 +416,42 @@ async function renderNotesCalls(context: RouteContext): Promise<void> {
 async function renderHistory(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const frame = await api.productionFrame(productionId);
-  const view = await api.history(productionId).catch((error: unknown) => {
-    if (error instanceof ApiError && error.status === 404) return null;
-    throw error;
-  });
+  const view = await api.history(productionId).catch(unlessNotFound);
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
   show("history", `History · ${frame.title}`, [frameShell(frame, null, historyScreen(frame, view))]);
+}
+
+/** A production page's view, or null when the server answers 404: the owner's pages are not found for anyone else. */
+function unlessNotFound(error: unknown): null {
+  if (error instanceof ApiError && error.status === 404) return null;
+  throw error;
+}
+
+/**
+ * Keys & spend: the owner's page. Anyone else gets the frame's not-found page, as for History. After a settle the page is
+ * read again where it was, with the settle answer's line.
+ */
+async function renderSpend(context: RouteContext, signedIn: SessionView, notice = "", reloaded = false): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const frame = await api.productionFrame(productionId);
+  const view = await providersApi.spend(productionId).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  const reload = (next: string) => renderSpend(context, signedIn, next, true).catch(failed);
+  drawChrome({ place: null, frame });
+  show("models-spend", `Keys & spend · ${frame.title}`, [frameShell(frame, null, spendScreen(frame, view, signedIn, reload, notice))], { keepScroll: reloaded });
+}
+
+/** Activity: the owner's page, each recorded run newest first. Anyone else gets the frame's not-found page. */
+async function renderActivity(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const frame = await api.productionFrame(productionId);
+  const view = await providersApi.activity(productionId).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("operations", `Activity · ${frame.title}`, [frameShell(frame, null, activityScreen(frame, view))]);
 }
 
 /** Invite someone: the owner's page, `?role=` preselecting what they do. A member reads that it is the owner's. */

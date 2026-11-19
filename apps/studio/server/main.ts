@@ -1,17 +1,25 @@
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { Firestore } from "@google-cloud/firestore";
+import { FieldPath, Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
+import { Storage } from "@google-cloud/storage";
+import { GoogleAuth } from "google-auth-library";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHostedMediaDownloader } from "../../../packages/cli/src/hosted-media-fetch-client.ts";
+import { signHostedProviderArtifact } from "../../../packages/cli/src/hosted-provider-assets.ts";
+import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
+import { STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { createStudioServer } from "./app.ts";
 import { readDeployedConfig } from "./config.ts";
-import type { StudioClock, StudioMail, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
+import type { StudioClock, StudioMail, StudioProviderIo, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
-import { deployedStudioMediaRuntime } from "./media-runtime.ts";
+import { deployedStudioMediaRuntime, STUDIO_ARTIFACT_CACHE } from "./media-runtime.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -26,6 +34,11 @@ export interface DeployedInjection {
   readonly vendorFetch?: VendorFetch;
   readonly mediaDriver?: GcsStorageDriver;
   readonly mediaToken?: () => Promise<string>;
+  readonly providerIo?: StudioProviderIo;
+  readonly providerStorage?: Storage;
+  readonly providerToken?: (audience: string) => Promise<string>;
+  /** One deployed account-document page, or a local fake for a test. */
+  readonly studioAccountsPage?: (projectId: string, databaseId: string, after: string | null, limit: number) => Promise<readonly string[]>;
 }
 
 export interface DeployedStudio {
@@ -63,10 +76,46 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     vaultMaster,
     ...(mail === undefined ? {} : { mail }),
     ...(environment.proof === undefined ? {} : { proof: environment.proof }),
+    ...(environment.sweeperEmail === undefined ? {} : { sweeperEmail: environment.sweeperEmail }),
+    ...(injected.studioAccountsPage === undefined ? {} : { studioAccountsPage: (after, limit) => injected.studioAccountsPage!(environment.gcpProject, environment.firestoreDatabase, after, limit) }),
+    pricing: environment.pricing,
   };
-  const deps: StudioServerDeps = environment.media === undefined ? baseDeps : {
+  const mediaSettings = environment.media;
+  const mediaFetchUrl = environment.mediaFetchUrl;
+  let providerIo: StudioProviderIo | undefined;
+  if (mediaSettings !== undefined && mediaFetchUrl !== undefined) {
+    providerIo = injected.providerIo;
+    if (providerIo === undefined) {
+      const storage = injected.providerStorage ?? new Storage({ projectId: environment.gcpProject });
+      let auth: GoogleAuth | undefined;
+      const getIdToken = injected.providerToken ?? (async (audience: string) => {
+        if (injected.vendorFetch !== undefined) throw new Error("Injected vendor fetch requires a broker token provider");
+        auth ??= new GoogleAuth();
+        const client = await auth.getIdTokenClient(audience);
+        return client.idTokenProvider.fetchIdToken(audience);
+      });
+      providerIo = {
+        content: new GcsArtifactStore({
+          bucket: mediaSettings.bucket,
+          ...(injected.mediaDriver === undefined ? {} : { storageDriver: injected.mediaDriver }),
+          localCacheDir: join(tmpdir(), "baklot-studio-media"),
+          prefix: STUDIO_MEDIA_PREFIX,
+          immutableWrites: true,
+          cache: STUDIO_ARTIFACT_CACHE,
+        }),
+        sign: (artifact, ttlMs, assertLeaseActive) => signHostedProviderArtifact({
+          artifact, ttlMs, assertLeaseActive, bucket: mediaSettings.bucket, storage, clock: () => baseDeps.clock.now(),
+        }),
+        fetch: (policy, url, allowedMediaTypes, assertLeaseActive) => createHostedMediaDownloader({
+          serviceUrl: mediaFetchUrl, maxBytes: 536_870_912, timeoutMs: 180_000, assertLeaseActive,
+        }, { getIdToken, fetch: baseDeps.vendorFetch })(policy, url, allowedMediaTypes),
+      };
+    }
+  }
+  const deps: StudioServerDeps = mediaSettings === undefined ? baseDeps : {
     ...baseDeps,
-    media: deployedStudioMediaRuntime(baseDeps, environment.media, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
+    media: deployedStudioMediaRuntime(baseDeps, mediaSettings, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
+    ...(providerIo === undefined ? {} : { providerIo }),
   };
   const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
   const bound = await listen(server, environment.config.port, environment.bindHost);
@@ -81,6 +130,25 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
 
 function openFirestoreDatabase(projectId: string, databaseId: string): StateDatabase {
   return new FirestoreStateDatabase(new Firestore({ projectId, databaseId }));
+}
+
+/** Reads one bounded page without scanning later account documents. */
+export async function readStudioAccountsPage(firestore: Pick<Firestore, "collection">, after: string | null, limit: number): Promise<readonly string[]> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
+    (after !== null && (after.length === 0 || after.includes("/") || Buffer.byteLength(after, "utf8") > 1500))) throw new Error("Invalid account page");
+  let query = firestore.collection("studioAccounts").orderBy(FieldPath.documentId()).select().limit(limit);
+  if (after !== null) query = query.startAfter(after);
+  const snapshot = await query.get();
+  return snapshot.docs.map((document) => document.id);
+}
+
+/** Account documents are created with identities and survive removal from the sign-in allowlist. */
+function studioAccountsReader(): NonNullable<DeployedInjection["studioAccountsPage"]> {
+  let firestore: Firestore | undefined;
+  return async (projectId, databaseId, after, limit) => {
+    firestore ??= new Firestore({ projectId, databaseId });
+    return readStudioAccountsPage(firestore, after, limit);
+  };
 }
 
 /** Reads a Secret Manager version's payload as bytes. The name is a resource name, never a value. */
@@ -98,7 +166,7 @@ function secretManagerReader(): StudioSecretReader {
 
 /** The deployed entry: the GCP clients, then the listener on 0.0.0.0 (L101). */
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
-  const studio = await startDeployedStudio(env, { openDatabase: openFirestoreDatabase, secrets: secretManagerReader() });
+  const studio = await startDeployedStudio(env, { openDatabase: openFirestoreDatabase, secrets: secretManagerReader(), studioAccountsPage: studioAccountsReader() });
   if (studio.deps.mail === undefined) console.log("studio mail off: STUDIO_MAIL_FROM is not set");
   console.log(`studio listening on ${studio.address}:${studio.port} at revision ${studio.deps.config.sourceRevision}`);
 }

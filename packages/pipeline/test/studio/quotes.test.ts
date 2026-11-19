@@ -99,6 +99,18 @@ describe("provider quote evidence is read back inside the transaction (L44)", ()
     await verifyIn(db, providerBinding(id), "quote");
   });
 
+  test("old quote digests stay unchanged; altered layer and settlement rate fail the binding", async () => {
+    const db = new MemoryStateDatabase();
+    const id = await recordStudioQuoteEvidence(db, evidenceOf());
+    const old = providerBinding(id);
+    expect(old.quoteDigest).toBe(operationInputDigest({ provider: old.provider, model: old.model, endpointId: old.endpointId, quoteSource: old.quoteSource, quoteRef: old.quoteRef, maximumMicros: old.maximumMicros, catalogRevision: old.catalogRevision, requestDigest: old.requestDigest, transportDigest: old.transportDigest }));
+    await verifyIn(db, old, "quote");
+    const bound = providerBinding(id, { scope: { kind: "client", id: "acme" }, settlementRate: { kind: "kie-credit", amountMicros: 50 } });
+    await verifyIn(db, bound, "quote");
+    await expect(verifyIn(db, { ...bound, scope: { kind: "series", id: "acme" } }, "quote")).rejects.toThrow("studio quote digest");
+    await expect(verifyIn(db, { ...bound, settlementRate: { kind: "kie-credit", amountMicros: 51 } }, "quote")).rejects.toThrow("studio quote digest");
+  });
+
   test("evidence that binds another transport digest is refused", async () => {
     const db = new MemoryStateDatabase();
     const id = await recordStudioQuoteEvidence(db, evidenceOf());

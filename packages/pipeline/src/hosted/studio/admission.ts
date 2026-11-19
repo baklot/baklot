@@ -6,27 +6,31 @@
  * the credential revision, the cap and the admitted step inside their transactions, so a moved state stops the spend (L18).
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
+import { knownValue, type CatalogEntry, type ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { resolveRoutingRule, validateRoutingRecord, type RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationCap, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
-import { owningStation, type OperationClass } from "../../../../core/src/operation-classes.ts";
+import { OPERATION_CLASSES, owningStation, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { selectProvider, type BudgetView, type CandidateResult, type CredentialState, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
 import { BOUNDED_QUOTE_SOURCES, type ModelRef, type SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
-import { BudgetRepository, type Budget } from "../budget-state.ts";
+import { BudgetRepository, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "../budget-state.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
-import { nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote, type VerifiedAccountingObservation } from "../operation-state.ts";
-import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
-import { hostedActionPath, StateConflict, type Action, type Json, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { currentHostedOperationId, hostedOperationId, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, prepareActionOperationMembership, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote, type VerifiedAccountingObservation } from "../operation-state.ts";
+import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provider-catalog.ts";
+import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
-import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind } from "./quotes.ts";
+import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind, type StudioQuotedSettlementRate } from "./quotes.ts";
 import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
 import type { StudioReviewHead, StudioReviewState } from "./review.ts";
+import { studioClassHold } from "./class-holds.ts";
+import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
+import { isStudioChecks, isStudioLibrary } from "./library.ts";
 
 /** The studio state an admission reads: the binding state with its qualified table, the run and the reviews. */
 export interface StudioAdmissionContext {
@@ -46,10 +50,39 @@ export class StudioAdmissionHeld extends Error {
  }
 }
 
+/** A quote must be rebuilt when the catalog that priced it is no longer current. */
+export class StudioCatalogChanged extends StateConflict {
+ constructor() { super("provider catalog changed after the admission"); this.name = "StudioCatalogChanged"; }
+}
+
 /** The state a preparation read (L18): the artifact fence and the review head's sequence, null while no review head exists. */
 export interface StudioStateFence {
  readonly artifacts: string;
  readonly reviewSequence: number | null;
+}
+
+/** A re-admission keeps the original request ceiling and its previously admitted operations. */
+export interface StudioReadmissionBound {
+ readonly ceilingMicros: number;
+ readonly operationIds: readonly string[];
+}
+
+/** Reads every prior liability using the same accounting amounts as the budgets. */
+export async function studioReadmissionRemaining(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, bound: StudioReadmissionBound): Promise<number> {
+ if (!Number.isSafeInteger(bound.ceilingMicros) || bound.ceilingMicros < 0 || new Set(bound.operationIds).size !== bound.operationIds.length) throw new StateConflict("invalid request ceiling");
+ let spent = 0;
+ for (const id of bound.operationIds) {
+  const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+  const reservation = await reader.get<Reservation>(reservationPath(address.accountId, id));
+  if (!operation || !reservation || operation.id !== id || operation.productionId !== address.productionId || operation.parentActionId !== actionId || reservation.actionId !== id || reservation.productionId !== address.productionId || reservation.maximumMicros !== operation.maximumMicros) throw new StateConflict("request accounting unavailable");
+  validateReservationBudgetKind(reservation);
+  if (operation.state !== "settled" && operation.state !== "not_submitted") throw new StateConflict("an earlier request may have been submitted");
+  const amounts = ledgerAmounts(reservation);
+  if (amounts.reservedMicros !== 0 || (operation.state === "not_submitted" && amounts.spentMicros !== 0)) throw new StateConflict("request accounting unavailable");
+  spent += amounts.spentMicros;
+  if (!Number.isSafeInteger(spent)) throw new StateConflict("request accounting overflow");
+ }
+ return Math.max(0, bound.ceilingMicros - spent);
 }
 
 /** The studio fields a quote carries beyond the outbox's (L42, L44): its endpoint, its source and the record that bounds it, the catalog it ran under, and its transport. */
@@ -63,6 +96,10 @@ export interface StudioOperationExtras {
  readonly catalogRevision: string;
  readonly transportDigest: string;
  readonly studioFence: StudioStateFence;
+ /** Absent on operations admitted before layer attribution. */
+ readonly scope?: OperationLedgerLayer | null;
+ readonly settlementRate?: StudioQuotedSettlementRate;
+ readonly readmissionBound?: StudioReadmissionBound;
 }
 
 /** A bounded quote and the state fence it was prepared against. beginOperation spreads its fields onto the operation, so the reservation keeps them. */
@@ -73,13 +110,13 @@ export interface StudioAdmissionFacts {
  readonly productionId: string;
  readonly operationClass: OperationClass;
  /** The class's owning station, whose budget the reservation also draws on. */
- readonly stationId: string;
+ readonly stationId: string | null;
  readonly catalog: ProviderCatalog;
  readonly nowDate: string;
  readonly cap: OperationCap;
  /** Credential metadata for each provider of the class that holds a valid record. A provider without one is absent. */
  readonly credentials: ReadonlyMap<string, { readonly revision: number; readonly state: string }>;
- readonly budgets: { readonly account: BudgetView; readonly production: BudgetView; readonly station: BudgetView };
+ readonly budgets: { readonly production: BudgetView; readonly station?: BudgetView };
 }
 
 function budgetView(budget: Budget | null): BudgetView {
@@ -103,11 +140,21 @@ export async function capIn(reader: Pick<StateTransaction, "get">, accountId: st
 
 /**
  * The facts an admission reads from storage: the production (which must be studio-v1), the class's cap, the credential
- * metadata of its providers with the state the latest probe implies (L53), and the account, production and owning-station
+ * metadata of its providers with the state the latest probe implies (L53), and the production and owning-station
  * budgets. The catalog is the one given, or the process catalog, and the date is the clock's.
  */
-export async function loadStudioAdmissionFacts(db: StateDatabase, address: StudioAddress, operationClass: OperationClass, clock: () => number = Date.now, catalog: ProviderCatalog = loadProviderCatalog(), requestingStation?: string): Promise<StudioAdmissionFacts> {
- await studioProduction(db, address);
+export async function loadStudioAdmissionFacts(db: StateDatabase, address: StudioAddress, operationClass: OperationClass, clock: () => number = Date.now, catalog: ProviderCatalog = loadProviderCatalog(), requestingStation?: string | null): Promise<StudioAdmissionFacts> {
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ const library = isStudioLibrary(production);
+ const checks = isStudioChecks(production);
+ if (library || checks) {
+  if (requestingStation !== null) throw new StateConflict("a shared address requires no station");
+  if (library && !OPERATION_CLASSES[operationClass].sharedLibrary) throw new StateConflict("operation is not permitted at the shared library");
+  if (checks && operationClass !== "gate-instrument") throw new StateConflict("operation is not permitted at the checks address");
+ } else {
+  await studioProduction(db, address);
+  if (requestingStation === null) throw new StateConflict("a production operation requires a station");
+ }
  const providers = [...new Set(catalog.forClass(operationClass).map((entry) => entry.provider))].sort();
  const credentials = new Map<string, { readonly revision: number; readonly state: string }>();
  for (const provider of providers) {
@@ -119,7 +166,9 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   }
  }
  const budgets = new BudgetRepository(db, address.accountId);
- const stationId = owningStation(operationClass, requestingStation);
+ const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
+ const productionBudget = await budgets.getProductionBudget(address.productionId);
+ const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {
   accountId: address.accountId,
   productionId: address.productionId,
@@ -130,9 +179,8 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   cap: await capIn(db, address.accountId, operationClass),
   credentials,
   budgets: {
-   account: budgetView(await budgets.getAccountBudget()),
-   production: budgetView(await budgets.getProductionBudget(address.productionId)),
-   station: budgetView(await budgets.getStationBudget(address.productionId, stationId)),
+   production: budgetView(productionBudget),
+   ...(stationBudget === null ? {} : { station: budgetView(stationBudget) }),
   },
  };
 }
@@ -289,11 +337,11 @@ export function selectionDraftOver(input: {
   accountId: input.accountId,
   candidates,
   rule: selectionRule,
-  requirements: input.requirements,
+  requirements: { ...input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...input.requirements.capabilities])] },
   catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate },
   credentials: [...facts.credentials].map(([provider, record]) => ({ provider, state: credentialStateOf(record.state) })),
   maxOperationMicroUsd: cap.maxOperationMicroUsd,
-  budgets: { kind: "consulted", account: facts.budgets.account, production: facts.budgets.production, station: facts.budgets.station },
+  budgets: { kind: "consulted", production: facts.budgets.production, ...(facts.budgets.station === undefined ? {} : { station: facts.budgets.station }) },
  };
  // Only permitted models are priced; a model the rule does not permit is excluded at its step without a quote.
  const quoteCandidates = candidates.filter((model) => rule.permitted.some((item) => item.provider === model.provider && item.model === model.model));
@@ -346,8 +394,8 @@ export interface StudioAdmissionInput {
 }
 
 /** A candidate that was prepared and priced: the request it sends, and the transport and handle its preparation made. */
-interface PricedCandidate {
- readonly request: StudioGenerationRequest;
+interface PricedCandidate<Request> {
+ readonly request: Request;
  readonly requestDigest: string;
  readonly transport: OperationTransport;
  readonly transportDigest: string;
@@ -356,11 +404,11 @@ interface PricedCandidate {
 }
 
 /** What preparation fixes before the transaction. The quote and the dispatch check it against the live credential and cap. */
-export interface PreparedStudioAdmission {
+export interface PreparedStudioAdmission<Request = StudioGenerationRequest, Payload = StudioGenerateActionPayload> {
  readonly actionId: string;
  readonly operationClass: OperationClass;
- readonly payload: StudioGenerateActionPayload;
- readonly request: StudioGenerationRequest;
+ readonly payload: Payload;
+ readonly request: Request;
  readonly requestDigest: string;
  readonly transport: OperationTransport;
  readonly transportDigest: string;
@@ -372,14 +420,154 @@ export interface PreparedStudioAdmission {
  readonly fence: StudioStateFence;
 }
 
-/**
- * Prepares one generation: reads the action, refuses a take whose input does not resolve, a stale input, a spent budget
- * or an admission ordinal that moved, and runs the selection in the order of L45. The selection first runs with no quotes
- * to find the eligible set. Each eligible candidate is prepared (credential-free) and then priced by the quote source with
- * its prepared request, under an authorization bound to the action's claim. The selection runs over the quotes. The chosen
- * candidate's own preparation is the one bound and dispatched. A held selection throws StudioAdmissionHeld with the
- * station and the candidates that held it.
- */
+/** Inputs common to admission of any request. The caller supplies request-specific preparation and pricing. */
+export interface StudioAdmitInput<Request, Payload> {
+ readonly db: StateDatabase;
+ readonly address: StudioAddress;
+ readonly actionId: string;
+ readonly operationClass: OperationClass;
+ readonly scope?: OperationLedgerLayer | null;
+ readonly payload: Payload;
+ readonly facts: StudioAdmissionFacts;
+ readonly plan: StudioSelectionPlan;
+ readonly fence: StudioStateFence;
+ readonly logicalStepId: string;
+ readonly expectedOrdinal: number;
+ readonly readmissionBound?: StudioReadmissionBound | undefined;
+ /** Null keeps language-model reader and judge eligibility with their existing gates. */
+ readonly requestShape: ((entry: CatalogEntry, request: Request) => StudioRequestShapeResult) | null;
+ readonly requestFor: (model: ModelRef) => Request;
+ readonly prepare: (request: Request, operationId: string) => Promise<StudioPreparedTransport>;
+ readonly quote: (input: { readonly candidate: ModelRef; readonly request: Request; readonly prepared: StudioPreparedTransport; readonly authorize: (transport: OperationTransport) => Promise<void> }) => Promise<SelectionQuote | null>;
+ readonly clock: () => number;
+ readonly lease?: Lease | undefined;
+ readonly maxClockSkewMs?: number | undefined;
+}
+
+/** Prepares and prices the eligible models, then binds the selected request and its exact quote. */
+export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInput<Request, Payload>): Promise<PreparedStudioAdmission<Request, Payload>> {
+ const { db, actionId, operationClass, facts, plan, fence, clock } = input;
+ const { accountId, productionId } = input.address;
+ if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
+ const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
+ if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
+ const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(remaining === null ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, remaining) }) };
+ const keyOf = (model: ModelRef) => JSON.stringify([model.provider, model.model]);
+ const permitted = new Set(baseSelection.rule.permitted.map(keyOf));
+ const entries = new Map(baseSelection.catalog.kind === "consulted" ? baseSelection.catalog.entries.map((entry) => [keyOf(entry), entry] as const) : []);
+ const pin = baseSelection.rule.mode === "pinned" ? baseSelection.rule.pin : undefined;
+ if (pin !== undefined && !("identity" in pin) && !permitted.has(keyOf(pin))) {
+  throw new StudioAdmissionHeld("route_unavailable", `the pinned model ${pin.provider}/${pin.model} is not permitted`);
+ }
+ const requests = new Map<string, Request>();
+ const excluded = new Map<string, string>();
+ const classHold = studioClassHold(operationClass);
+ for (const candidate of baseSelection.candidates) {
+  const key = keyOf(candidate);
+  if (!permitted.has(key) || requests.has(key) || excluded.has(key)) continue;
+  if (pin !== undefined && !("identity" in pin) && key !== keyOf(pin)) continue;
+  const entry = entries.get(key);
+  if (classHold !== null) { excluded.set(key, classHold.reason); continue; }
+  if (studioRouteFor(candidate.provider, operationClass) === null) { excluded.set(key, "no provider route"); continue; }
+  if (input.requestShape !== null && entry === undefined) { excluded.set(key, "no catalog entry"); continue; }
+  const request = input.requestFor(candidate);
+  if (input.requestShape !== null) {
+   const shape = input.requestShape(entry!, request);
+   if (!shape.usable) { excluded.set(key, shape.reason); continue; }
+  }
+  requests.set(key, request);
+ }
+ if (pin !== undefined && !("identity" in pin)) {
+  const reason = excluded.get(keyOf(pin));
+  if (reason !== undefined) throw new StudioAdmissionHeld("route_unavailable", `${pin.provider}/${pin.model} cannot take this request (${reason})`);
+ }
+ const selectionInput = {
+  ...baseSelection,
+  candidates: pin !== undefined && !("identity" in pin) ? baseSelection.candidates.filter((model) => keyOf(model) === keyOf(pin)) : baseSelection.candidates,
+  rule: { ...baseSelection.rule, permitted: baseSelection.rule.permitted.filter((model) => !excluded.has(keyOf(model))) },
+ };
+ const unpriced = selectProvider({ ...selectionInput, quotes: [] });
+ if (unpriced.status === "refused") throw new StudioControllerRefused(unpriced.detail, [unpriced.reason]);
+ const eligible = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote");
+ const priced = new Map<string, PricedCandidate<Request>>();
+ const quotes: SelectionQuote[] = [];
+ for (const row of eligible) {
+  const candidate: ModelRef = { provider: row.provider, model: row.model };
+  const route = studioRouteFor(candidate.provider, operationClass);
+  const request = requests.get(keyOf(candidate));
+  if (route === null || request === undefined) throw new StateConflict("eligible candidate has no gated request or route");
+  let ready: StudioPreparedTransport;
+  try {
+   ready = await input.prepare(request, hostedOperationId(productionId, input.logicalStepId, input.expectedOrdinal));
+  } catch (error) {
+   // Only a route-specific preparation refusal can remove one offer without holding the request.
+   if (!(error instanceof StudioAdmissionHeld) || error.reason !== "route_unavailable") throw error;
+   const reason = `${error.reason}: ${error.detail}`;
+   if (pin !== undefined && !("identity" in pin)) throw new StudioAdmissionHeld(error.reason, `${candidate.provider}/${candidate.model} cannot take this request (${reason})`);
+   excluded.set(keyOf(candidate), reason);
+   continue;
+  }
+  if (ready.operationClass !== operationClass) throw new StateConflict(`the prepared class ${ready.operationClass} does not match ${operationClass}`);
+  const requestDigest = operationInputDigest(request as unknown as Json);
+  const transportDigest = operationTransportDigest(ready.transport);
+  const quote = await input.quote({
+   candidate, request, prepared: ready,
+   authorize: async (transport) => {
+    if (input.lease === undefined) throw new StateConflict("a quote read needs the action's claim");
+    await authorizeStudioQuoteRead(db, input.address, input.lease, operationClass, candidate.provider, transport, { clock, maxClockSkewMs: input.maxClockSkewMs ?? 0 });
+   },
+  });
+  if (quote === null) continue;
+  quotes.push(quote);
+  priced.set(`${candidate.provider}\u0000${candidate.model}`, { request, requestDigest, transport: ready.transport, transportDigest, handle: ready.handle, endpointId: route.endpointId });
+ }
+ // Filter only this selection; the stored routing rule remains unchanged.
+ const selection = selectProvider({ ...selectionInput, rule: { ...selectionInput.rule, permitted: selectionInput.rule.permitted.filter((model) => !excluded.has(keyOf(model))) }, quotes });
+ if (selection.status === "held") {
+  const considered = selection.considered.filter((item) => item.excluded?.code !== "not_permitted" || !excluded.has(keyOf(item)));
+  const holds = [...excluded].map(([key, reason]) => {
+   const [provider, model] = JSON.parse(key) as [string, string];
+   return `${provider}/${model}: ${reason}`;
+  });
+  throw new StudioAdmissionHeld(selection.reason, [heldDetail(considered, facts), ...holds].join("; "));
+ }
+ if (selection.status === "refused") throw new StudioControllerRefused(selection.detail, [selection.reason]);
+ if (selection.status !== "selected") throw new StudioControllerRefused("a studio request selects one model, not a comparison", []);
+ const chosen = selection.chosen;
+ if (!BOUNDED_QUOTE_SOURCES.includes(chosen.quote.source)) throw new StudioAdmissionHeld("quote_unavailable", `the quote of ${chosen.provider}/${chosen.model} is ${chosen.quote.source}, which bounds no spend`);
+ const bound = priced.get(`${chosen.provider}\u0000${chosen.model}`);
+ if (bound === undefined) throw new StudioControllerRefused(`no priced preparation of ${chosen.provider}/${chosen.model}`, []);
+ const credential = facts.credentials.get(chosen.provider);
+ if (credential === undefined) throw new StudioControllerRefused(`no valid credential for ${chosen.provider}`, []);
+ const ordinal = await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId: input.logicalStepId, inputBindingDigest: bound.requestDigest });
+ if (ordinal !== input.expectedOrdinal) throw new StudioControllerRefused("the admission ordinal moved after the action was queued", [`expected ${input.expectedOrdinal}, now ${ordinal}`]);
+ let settlementRate: StudioQuotedSettlementRate | undefined;
+ if (bound.endpointId === "kie.video" || bound.endpointId === "kie.music") {
+  const rate = unitPrice("kie", "credit");
+  if (rate === undefined || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd < 0) throw new StudioAdmissionHeld("quote_unavailable", "the KIE credit rate is not sourced");
+  settlementRate = { kind: "kie-credit", amountMicros: rate.amountMicroUsd };
+ } else if (bound.endpointId === "elevenlabs.tts") {
+  const entry = facts.catalog.entry(chosen.provider, chosen.model);
+  const rate = entry === undefined ? undefined : knownValue(entry.quoteRate);
+  if (rate === undefined || rate.unit !== "per_1k_characters" || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd <= 0) throw new StudioAdmissionHeld("quote_unavailable", "the speech character rate is not sourced");
+  settlementRate = { kind: "elevenlabs-characters", amountMicros: rate.amountMicroUsd };
+ }
+ const fields = {
+  operationClass, provider: chosen.provider, model: chosen.model, endpointId: bound.endpointId, quoteSource: chosen.quote.source,
+  quoteRef: chosen.quote.ref, maximumMicros: chosen.quote.maximumMicroUsd, catalogRevision: facts.catalog.revision,
+  requestDigest: bound.requestDigest, transportDigest: bound.transportDigest,
+  ...(input.scope === undefined ? {} : { scope: input.scope }),
+  ...(settlementRate === undefined ? {} : { settlementRate }),
+ };
+ const quote: StudioTrustedQuote = {
+  ...fields, quoteDigest: studioQuoteDigest(fields), credentialRevision: credential.revision, quoteKind: "bounded",
+  ...(input.readmissionBound === undefined ? {} : { readmissionBound: input.readmissionBound }),
+  ...(facts.stationId === null ? {} : { stationId: facts.stationId }), studioFence: fence,
+ };
+ return { actionId, operationClass, payload: input.payload, request: bound.request, requestDigest: bound.requestDigest, transport: bound.transport, transportDigest: bound.transportDigest, handle: bound.handle, chosen, quote, fence };
+}
+
+/** Checks the shot's state and delegates its request to the common admission core. */
 export async function prepareStudioAdmission(input: StudioAdmissionInput): Promise<PreparedStudioAdmission> {
  const { db, accountId, productionId, actionId, clock } = input;
  const action = await db.get<Action>(hostedActionPath(accountId, actionId));
@@ -406,86 +594,27 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
 
  const facts = await loadStudioAdmissionFacts(db, { accountId, productionId }, operationClass, clock, input.catalog?.());
  const plan = studioSelectionInput({ state: context.state, shotId: payload.shotId, operationClass, accountId, facts });
- if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
-
- // L45: the eligible set is what the selection leaves when it is asked for quotes. Only those are prepared or priced.
- const unpriced = selectProvider({ ...plan.draft.input, quotes: [] });
- if (unpriced.status === "refused") throw new StudioControllerRefused(unpriced.detail, [unpriced.reason]);
- const eligible = unpriced.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote");
-
- const priced = new Map<string, PricedCandidate>();
- const quotes: SelectionQuote[] = [];
- const holds: string[] = [];
- for (const row of eligible) {
-  const candidate: ModelRef = { provider: row.provider, model: row.model };
-  const route = studioRouteFor(candidate.provider, operationClass);
-  if (route === null) continue;
-  const request = studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass, model: candidate, startFrame, steering });
-  let ready: StudioPreparedTransport;
-  try {
-   ready = await input.transport.prepare(request);
-   if (ready.operationClass !== operationClass) throw new StateConflict(`the prepared class ${ready.operationClass} does not match ${operationClass}`);
-  } catch (error) {
-   holds.push(`${candidate.provider}/${candidate.model}: ${error instanceof Error ? error.message : String(error)}`);
-   continue;
-  }
-  const requestDigest = operationInputDigest(request as unknown as Json);
-  const transportDigest = operationTransportDigest(ready.transport);
-  const quoteRequest: Parameters<StudioQuoteSource["quote"]>[0] = {
-   accountId,
-   productionId,
-   actionId,
-   candidate,
-   operationClass,
-   request,
-   prepared: ready,
-   authorize: async (transport) => {
-    if (input.lease === undefined) throw new StateConflict("a quote read needs the action's claim");
-    await authorizeStudioQuoteRead(db, { accountId, productionId }, input.lease, operationClass, candidate.provider, transport, { clock, maxClockSkewMs: input.maxClockSkewMs ?? 0 });
-   },
-  };
-  const quote = await input.quotes.quote(quoteRequest);
-  if (quote === null) continue;
-  quotes.push(quote);
-  priced.set(`${candidate.provider}\u0000${candidate.model}`, { request, requestDigest, transport: ready.transport, transportDigest, handle: ready.handle, endpointId: route.endpointId });
+ const currentId = await currentHostedOperationId(db, accountId, productionId, payload.logicalStepId);
+ const current = await db.get<ProviderOperation>(hostedOperationPath(accountId, currentId));
+ let expectedOrdinal = payload.expectedOrdinal;
+ let readmissionBound: StudioReadmissionBound | undefined;
+ if (current?.parentActionId === actionId && current.state === "not_submitted" && current.notSubmittedReason === "catalog_changed") {
+  const membership = await prepareActionOperationMembership(db, accountId, productionId, actionId);
+  const firstId = membership.operationIds[0];
+  const first = firstId === undefined ? null : await db.get<ProviderOperation>(hostedOperationPath(accountId, firstId));
+  if (!first || !membership.operationIds.includes(current.id)) throw new StateConflict("original request ceiling unavailable");
+  readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: membership.operationIds };
+  expectedOrdinal = (current.admissionOrdinal ?? 0) + 1;
  }
-
- const selection = selectProvider({ ...plan.draft.input, quotes });
- if (selection.status === "held") throw new StudioAdmissionHeld(selection.reason, [heldDetail(selection.considered, facts), ...holds].join("; "));
- if (selection.status === "refused") throw new StudioControllerRefused(selection.detail, [selection.reason]);
- if (selection.status !== "selected") throw new StudioControllerRefused("a studio generation selects one model, not a comparison", []);
-
- const chosen = selection.chosen;
- if (!BOUNDED_QUOTE_SOURCES.includes(chosen.quote.source)) throw new StudioAdmissionHeld("quote_unavailable", `the quote of ${chosen.provider}/${chosen.model} is ${chosen.quote.source}, which bounds no spend`);
- const bound = priced.get(`${chosen.provider}\u0000${chosen.model}`);
- if (bound === undefined) throw new StudioControllerRefused(`no priced preparation of ${chosen.provider}/${chosen.model}`, []);
- const credential = facts.credentials.get(chosen.provider);
- if (credential === undefined) throw new StudioControllerRefused(`no valid credential for ${chosen.provider}`, []);
- const ordinal = await nextStudioAdmissionOrdinal(db, accountId, { productionId, logicalStepId: payload.logicalStepId, inputBindingDigest: bound.requestDigest });
- if (ordinal !== payload.expectedOrdinal) throw new StudioControllerRefused("the admission ordinal moved after the action was queued", [`expected ${payload.expectedOrdinal}, now ${ordinal}`]);
-
- const fields = {
-  operationClass,
-  provider: chosen.provider,
-  model: chosen.model,
-  endpointId: bound.endpointId,
-  quoteSource: chosen.quote.source,
-  quoteRef: chosen.quote.ref,
-  maximumMicros: chosen.quote.maximumMicroUsd,
-  catalogRevision: facts.catalog.revision,
-  requestDigest: bound.requestDigest,
-  transportDigest: bound.transportDigest,
- };
- // Estimates never reach here: BOUNDED_QUOTE_SOURCES was checked above, so the quote is bounded by construction.
- const quote: StudioTrustedQuote = {
-  ...fields,
-  quoteDigest: studioQuoteDigest(fields),
-  credentialRevision: credential.revision,
-  quoteKind: "bounded",
-  stationId: facts.stationId,
-  studioFence: fence,
- };
- return { actionId, operationClass, payload, request: bound.request, requestDigest: bound.requestDigest, transport: bound.transport, transportDigest: bound.transportDigest, handle: bound.handle, chosen, quote, fence };
+ return admitStudioRequest({
+  db, address: { accountId, productionId }, actionId, operationClass, payload, facts, plan, fence,
+  logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, clock,
+  lease: input.lease, maxClockSkewMs: input.maxClockSkewMs,
+  requestShape: studioRequestShape,
+  requestFor: (candidate) => studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass, model: candidate, startFrame, steering }),
+  prepare: (request, operationId) => input.transport.prepare(request, { operationId, async publishInput() { throw new StateConflict("shot preparation cannot publish a media input"); } }),
+  quote: ({ candidate, request, prepared, authorize }) => input.quotes.quote({ accountId, productionId, actionId, candidate, operationClass, request, prepared, authorize }),
+ });
 }
 
 export interface StudioOperationAuthorityOptions {
@@ -520,6 +649,8 @@ function bindingOf(quote: StudioTrustedQuote & { readonly createdAtMs?: number |
   requestDigest: quote.requestDigest,
   transportDigest: quote.transportDigest,
   maximumMicros: quote.maximumMicros,
+  ...(quote.scope === undefined ? {} : { scope: quote.scope }),
+  ...(quote.settlementRate === undefined ? {} : { settlementRate: quote.settlementRate }),
   createdAtMs: quote.createdAtMs,
  };
 }
@@ -553,7 +684,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
   }
  }
  function verifyCatalog(revision: string): void {
-  if (catalog().revision !== revision) throw new StateConflict("provider catalog changed after the admission");
+  if (catalog().revision !== revision) throw new StudioCatalogChanged();
  }
  return {
   prepare: async (input) => {
@@ -582,6 +713,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    await verifyCurrent(tx, prepared.operationClass, prepared.quote.provider, prepared.quote.credentialRevision, prepared.quote.maximumMicros);
    await verifyFence(tx, context.action.productionId, prepared.fence, "it was prepared");
    verifyCatalog(prepared.quote.catalogRevision);
+   if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: context.action.productionId }, context.action.id, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    await verifyStudioQuoteInTransaction(tx, accountId, bindingOf(prepared.quote, context.action.productionId, prepared.actionId), pricing, "quote", clock);
    return prepared.quote;
   },
@@ -597,10 +729,11 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
     return;
    }
    await verifyCurrent(tx, operationClass, operation.provider, operation.credentialRevision, operation.maximumMicros);
-   if (operation.state !== "reserved") return; // consume: the issued permit already passed these checks (L18)
+   verifyCatalog(operation.catalogRevision);
+   if (operation.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: operation.productionId }, operation.parentActionId, operation.readmissionBound) < operation.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
+   if (operation.state !== "reserved") return; // consume keeps the earlier artifact fence, but still checks catalog and spend
    if (operation.studioFence === undefined) throw new StateConflict("studio operation carries no state fence");
    await verifyFence(tx, operation.productionId, operation.studioFence, "it was reserved");
-   verifyCatalog(operation.catalogRevision);
    await verifyStudioQuoteInTransaction(tx, accountId, bindingOf(operation, operation.productionId, operation.parentActionId), pricing, "dispatch", clock);
   },
   cost: async (tx, operation, evidenceDigest, kind) => {

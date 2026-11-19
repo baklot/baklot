@@ -379,6 +379,7 @@
       "properties": {
         "capabilities": {
           "type": "array",
+          "description": "Shot requirements use the shared capability vocabulary; startFrame is specified separately.",
           "uniqueItems": true,
           "items": {
             "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/requirementCapability"

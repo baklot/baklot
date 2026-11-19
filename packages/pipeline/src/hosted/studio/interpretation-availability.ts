@@ -1,7 +1,7 @@
 /**
  * Whether a Change request can be admitted now (studio-application phase D, L80). It reads the facts admission reads, in
- * admission's order: the class cap, the class routing record, a saved OpenAI or Gemini key, and the account, production and
- * station budgets. It counts no request, calls no vendor and writes nothing, so the pages view can show the hold before a
+ * admission's order: the class cap, the class routing record, a saved OpenAI or Gemini key, and the production and station
+ * budgets. It counts no request, calls no vendor and writes nothing, so the pages view can show the hold before a
  * person asks for a change.
  *
  * It does not hold on the quote. Admission prices the request from its model facts and holds it as quote_unavailable when
@@ -81,13 +81,13 @@ export async function studioInterpretationAvailability(db: StateDatabase, addres
  }
 
  const budgets = new BudgetRepository(db, accountId);
- const checks: readonly (readonly [string, Budget | null])[] = [
-  ["account", await budgets.getAccountBudget()],
-  ["production", await budgets.getProductionBudget(productionId)],
-  [stationId, await budgets.getStationBudget(productionId, stationId)],
+ const checks: readonly (readonly [string, Budget | null, boolean])[] = [
+  ["production", await budgets.getProductionBudget(productionId), true],
+  [stationId, await budgets.getStationBudget(productionId, stationId), false],
  ];
- for (const [name, budget] of checks) {
-  if (budget === null) {
+ for (const [name, budget, required] of checks) {
+  if (budget === null && !required) continue;
+  if (budget === null || (required && budget.limitMicros === 0)) {
    return held({ reason: "spend_refused", why: `No ${name} budget is set.`, clears: `Set the ${name} budget on Limits.`, who: OWNER, link: "limits" });
   }
   if (budget.breached) {

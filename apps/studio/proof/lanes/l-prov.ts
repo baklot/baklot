@@ -1,0 +1,590 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import type { Page } from "playwright";
+import type { ArtifactDigest } from "../../../../packages/core/src/domain.ts";
+import type { ArtifactStore } from "../../../../packages/core/src/ports.ts";
+import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
+import { defaultClassRoutingRecords } from "../../../../packages/core/src/default-class-routing.ts";
+import { OPERATION_CLASSES } from "../../../../packages/core/src/operation-classes.ts";
+import type { AffiliateLink } from "../../../../packages/core/src/affiliate-links.ts";
+import { PROVIDER_CATEGORIES } from "../../../../packages/core/src/provider-records.ts";
+import { selectProvider, type SelectionInput, type SelectionQuote } from "../../../../packages/core/src/provider-selection.ts";
+import { studioRouteFor } from "../../../../packages/core/src/provider-endpoints.ts";
+import type { ModelRef } from "../../../../packages/core/src/provider-vocabulary.ts";
+import { quoteFromRate } from "../../../../packages/cli/src/studio/quote-source.ts";
+import { hasArtifactProductionGrant, hostedArtifactPath } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
+import { BudgetRepository, legacyAccountBudgetPath } from "../../../../packages/pipeline/src/hosted/budget-state.ts";
+import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath } from "../../../../packages/pipeline/src/hosted/operation-state.ts";
+import { readOperationLedger } from "../../../../packages/pipeline/src/hosted/operation-ledger.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../../../packages/pipeline/src/hosted/provider-catalog.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { admitStudioRequest, capIn, type StudioAdmissionFacts, type StudioSelectionPlan } from "../../../../packages/pipeline/src/hosted/studio/admission.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import type { StudioActivityView } from "../../../../packages/pipeline/src/hosted/studio/activity.ts";
+import { studioDigest, type StudioGenerationRequest, type StudioInputRef, type StudioMediaRequest, type StudioPricing } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { outstandingStudioActions, type StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { ensureStudioLibrary, studioLibraryAddress } from "../../../../packages/pipeline/src/hosted/studio/library.ts";
+import type { StudioLimitsView } from "../../../../packages/pipeline/src/hosted/studio/limits-view.ts";
+import { enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaJobInput } from "../../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { callStudioModel } from "../../../../packages/pipeline/src/hosted/studio/model-call.ts";
+import type { StudioModelPageView, StudioProviderPageView, StudioProvidersView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
+import { readStudioLedger } from "../../../../packages/pipeline/src/hosted/studio/provider-views.ts";
+import { studioRequestShape } from "../../../../packages/pipeline/src/hosted/studio/request-shape.ts";
+import { commissionStudioProduction } from "../../../../packages/pipeline/src/hosted/studio/production.ts";
+import { studioStarterPolicy } from "../../../../packages/pipeline/src/hosted/studio/starter.ts";
+import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, STUDIO_TITLE_FORMAT, studioIndexPath, studioTitlePath } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import type { StudioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
+import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioOpenWork, sweepStudioWork } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { createAtlasWireFake, type AtlasWireFake } from "../../../../packages/providers/test/wire-fakes/atlas.ts";
+import { createElevenLabsWireFake, ELEVENLABS_FAKE_API_KEY, type ElevenLabsWireFake } from "../../../../packages/providers/test/wire-fakes/elevenlabs.ts";
+import { createFalWireFake, type FalWireFake } from "../../../../packages/providers/test/wire-fakes/fal.ts";
+import { createGeminiWireFake, GEMINI_FAKE_API_KEY, type GeminiWireFake } from "../../../../packages/providers/test/wire-fakes/gemini.ts";
+import { createKieWireFake, type KieWireFake } from "../../../../packages/providers/test/wire-fakes/kie.ts";
+import { createOxenWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "../../../../packages/providers/test/wire-fakes/oxen.ts";
+import { syntheticPng } from "../../../../packages/providers/test/wire-fakes/png.ts";
+import { STUDIO_FAKE_HOSTS } from "../../../../packages/providers/test/wire-fakes/studio-hosts.ts";
+import { studioRuntimeOf } from "../../server/app.ts";
+import type { StudioProviderIo, StudioServerDeps, VendorFetchMount } from "../../server/deps.ts";
+import { studioModelPortOf } from "../../server/model-port.ts";
+import { studioFetchPolicy, studioWorkRuntime } from "../../server/runtime.ts";
+import { studioVault } from "../../server/vault.ts";
+import type { LaneStack } from "../lanes.ts";
+import { addVirtualPasskey } from "../review-helpers.ts";
+
+export const name = "l-prov";
+const exec = promisify(execFile);
+const FAL_KEY = "fal-lane-fixture-key";
+const KIE_KEY = "kie-lane-fixture-key";
+const ATLAS_KEY = "atlas-lane-fixture-key";
+const REFERRAL = "https://example.invalid/kie-affiliate";
+const BILL_MICROS = 35_000;
+
+function requireThat(value: unknown, message: string): asserts value {
+  if (!value) throw new Error(message);
+}
+
+export interface ProviderLaneFakes {
+  readonly wireFakes: readonly VendorFetchMount[];
+  readonly fal: FalWireFake;
+  readonly atlasCloud: AtlasWireFake;
+  readonly kie: KieWireFake;
+  readonly oxen: OxenWireFake;
+  readonly elevenLabs: ElevenLabsWireFake;
+  readonly gemini: GeminiWireFake;
+  readonly video: Uint8Array;
+  readonly pricing: StudioPricing;
+  readonly affiliates: Readonly<Record<string, AffiliateLink | null>>;
+  io(deps: StudioServerDeps): StudioProviderIo;
+  setAddress(value: StudioAddress): void;
+  billingReads(): number;
+}
+
+/** The same in-process wires as the provider tests, plus their documented billing-event fixture. */
+export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
+  const audio = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "0.2", "-f", "mp3", "pipe:1"], { encoding: "buffer", maxBuffer: 1024 * 1024 })).stdout));
+  const video = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:r=24", "-t", "5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"], { encoding: "buffer", maxBuffer: 2 * 1024 * 1024 })).stdout));
+  const fal = createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"], imageBytes: (_path, width, height) => syntheticPng(width, height) });
+  const atlasCloud = createAtlasWireFake();
+  const kie = createKieWireFake({ apiKey: KIE_KEY });
+  const oxen = createOxenWireFake({ apiKey: OXEN_FAKE_KEY });
+  const elevenLabs = createElevenLabsWireFake();
+  const gemini = createGeminiWireFake({ answer: () => ({ status: "proposed", operations: [], expectedEffects: [], confidence: "high" }) });
+  let billingReads = 0;
+  const wireFakes: VendorFetchMount[] = [
+    ...STUDIO_FAKE_HOSTS.fal.map((host) => ({ host, fetch: fal.fetch })),
+    ...STUDIO_FAKE_HOSTS.atlasCloud.map((host) => ({ host, fetch: atlasCloud.fetch })),
+    ...STUDIO_FAKE_HOSTS.kie.map((host) => ({ host, fetch: kie.fetch })),
+    ...STUDIO_FAKE_HOSTS.oxen.map((host) => ({ host, fetch: oxen.fetch })),
+    ...STUDIO_FAKE_HOSTS.gemini.map((host) => ({ host, fetch: gemini.fetch })),
+    ...STUDIO_FAKE_HOSTS.elevenLabs.map((host) => ({
+      host, fetch: async (input: string | URL | Request, init?: RequestInit) => {
+        const response = await elevenLabs.fetch(input, init);
+        const target = new URL(input instanceof Request ? input.url : String(input));
+        if (!response.ok || init?.method !== "POST" || !target.pathname.startsWith("/v1/text-to-speech/")) return response;
+        const headers = new Headers(response.headers);
+        headers.set("content-length", String(audio.byteLength));
+        return new Response(audio, { status: response.status, headers });
+      }
+    })),
+    {
+      host: "api.fal.ai", fetch: async (input, init) => {
+        const target = new URL(input instanceof Request ? input.url : String(input));
+        const headers = new Headers(init?.headers);
+        if ((init?.method ?? "GET") !== "GET" || target.pathname !== "/v1/models/billing-events" || headers.get("authorization") !== `Key ${FAL_KEY}`) throw new Error("unexpected fal billing request");
+        billingReads++;
+        const id = target.searchParams.get("request_id");
+        const found = fal.jobs.some((job) => job.requestId === id);
+        return Response.json({ billing_events: found ? [{ request_id: id, cost_total: BILL_MICROS / 1_000_000 }] : [], has_more: false });
+      }
+    },
+  ];
+  let address: StudioAddress | null = null;
+  function io(deps: StudioServerDeps): StudioProviderIo {
+    const media = deps.media;
+    if (!media) throw new Error("local media store unavailable");
+    const own = (): ArtifactStore => {
+      if (!address) throw new Error("provider proof address unavailable");
+      return media.store.artifactStore({ ...address, unitId: "provider-proof", operation: "evidence" });
+    };
+    return {
+      content: {
+        put: (source, type) => own().put(source, type),
+        get: (digest: ArtifactDigest) => own().get(digest),
+        verify: (digest: ArtifactDigest) => own().verify(digest),
+      },
+      async sign(artifact, ttlMs, assertLeaseActive) {
+        assertLeaseActive();
+        return { url: `https://storage.googleapis.com/local-provider-proof/${artifact.digest.slice(7)}`, expiresAtMs: deps.clock.now() + ttlMs };
+      },
+      async fetch(_policy, url, types, assertLeaseActive) {
+        assertLeaseActive();
+        const target = new URL(url);
+        if (target.protocol !== "https:" || ![...STUDIO_FAKE_HOSTS.fal, ...STUDIO_FAKE_HOSTS.atlasCloud, ...STUDIO_FAKE_HOSTS.kie].includes(target.hostname as never)) throw new Error("provider output is not a mounted fake");
+        const response = await deps.vendorFetch(url);
+        const mediaType = (response.headers.get("content-type") ?? "").split(";")[0]!.trim();
+        if (!response.ok || !types.includes(mediaType)) throw new Error("fake output was refused");
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length === 0 || bytes.length > 4 * 1024 * 1024) throw new Error("fake output is outside its bound");
+        assertLeaseActive();
+        return { bytes, mediaType };
+      },
+    };
+  }
+  return {
+    wireFakes, io, fal, atlasCloud, kie, oxen, elevenLabs, gemini, video,
+    pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: 600_000 },
+    affiliates: { kie: { link: REFERRAL, program: "local proof", enrolledOn: "2026-11-18" } },
+    setAddress(value: StudioAddress) { address = value; },
+    billingReads: () => billingReads,
+  };
+}
+
+async function visit(page: Page, url: string, screen: string): Promise<void> {
+  const response = await page.goto(url, { waitUntil: "load" });
+  try {
+    await page.waitForSelector(`main[data-screen="${screen}"][data-ready="true"]`);
+  } catch (error) {
+    const main = await page.locator("main").first().evaluate((node) => ({ screen: node.getAttribute("data-screen"), ready: node.getAttribute("data-ready"), text: node.textContent?.slice(0, 600) })).catch(() => null);
+    throw new Error(`page ${url} did not reach ${screen}: status ${response?.status() ?? "unknown"}, current ${page.url()}, main ${JSON.stringify(main)}`, { cause: error });
+  }
+}
+async function view<T>(page: Page, path: string): Promise<T> {
+  return page.evaluate(async (target) => {
+    const response = await fetch(target, { headers: { accept: "application/json" } });
+    if (!response.ok) throw new Error(`${target}: http ${response.status}`);
+    return response.json();
+  }, path) as Promise<T>;
+}
+async function saveKey(page: Page, origin: string, provider: string, key: string): Promise<StudioProviderPageView> {
+  await visit(page, `${origin}/account/providers/${provider}`, "provider");
+  const form = `form[data-action="save-key"][data-provider="${provider}"]`;
+  const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/keys/save");
+  await page.fill(`${form} input[name="key"]`, key);
+  await page.click(`${form} button[type="submit"]`);
+  requireThat((await answered).status() === 200, `${provider} key save was refused`);
+  const result = await view<StudioProviderPageView>(page, `/api/studio/account/providers/${provider}`);
+  await page.waitForFunction(({ id, notice }) => document.querySelector(`#key-${id}-status`)?.textContent === notice, { id: provider, notice: result.key.savedNotice });
+  requireThat(await page.locator(`.key-row[data-provider="${provider}"] .stamp`).textContent() === result.key.stamp, `${provider} key stamp differs from its view`);
+  return result;
+}
+
+/** Exercise the actual admission selector on two fitting offers; these quotes are test inputs, not listed prices. */
+export async function compareKlingQuotes(kiePrice: number, atlasPrice: number): Promise<{ provider: string; model: string; maximum: number; prepared: readonly string[]; quoted: readonly string[]; excluded: readonly { provider: string; code: string }[] }> {
+  const catalog = loadProviderCatalog();
+  const offers = [["kie", "kling-3.0/video"], ["atlasCloud", "kwaivgi/kling-v3.0-pro/image-to-video"]].map(([provider, model]) => {
+    const entry = catalog.entry(provider!, model!);
+    if (!entry) throw new Error(`missing ${provider}/${model}`);
+    return entry;
+  });
+  const models = offers.map(({ provider, model }) => ({ provider, model }));
+  const scoped: ProviderCatalog = { revision: catalog.revision, entries: offers, entry: (provider, model) => offers.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => offers.filter((item) => item.operationClasses.includes(operationClass)) };
+  const funds = { availableMicroUsd: 1_000_000, breached: false };
+  const facts: StudioAdmissionFacts = { accountId: "quote-proof", productionId: "quote-proof", operationClass: "shot-video", stationId: "takes", catalog: scoped, nowDate: "2026-11-16", cap: { kind: "set", maxOperationMicroUsd: 1_000_000 }, credentials: new Map(models.map(({ provider }) => [provider, { revision: 1, state: "active" }])), budgets: { production: funds } };
+  const rule: SelectionInput["rule"] = { mode: "pinned", pin: { identity: "kling-3.0" }, permitted: models, fallback: false, estimates: false };
+  const plan: StudioSelectionPlan = { status: "ready", draft: { quoteCandidates: models, input: { accountId: facts.accountId, candidates: models, rule, requirements: { generatorProhibited: false, capabilities: [], limits: {}, commercialUse: false }, catalog: { kind: "consulted", revision: scoped.revision, entries: offers, nowDate: facts.nowDate }, credentials: models.map(({ provider }) => ({ provider, state: "active" })), maxOperationMicroUsd: 1_000_000, budgets: { kind: "not_consulted" } } } };
+  const request: StudioGenerationRequest = { schemaVersion: 1, operationClass: "shot-video", shotId: "shot", provider: "kie", model: "kling-3.0/video", prompt: "A moving light", steering: [], width: 1280, height: 720, aspect: "16:9", fps: 24, frames: 120, durationSeconds: 5, audioMode: "none", startFrame: { artifactId: "still", digest: `sha256:${"a".repeat(64)}` }, seed: null };
+  const prepared: string[] = [], quoted: string[] = [], quotes: SelectionQuote[] = [];
+  const result = await admitStudioRequest({
+    db: new MemoryStateDatabase(), address: { accountId: facts.accountId, productionId: facts.productionId }, actionId: "quote-proof", operationClass: "shot-video", payload: {}, facts, plan,
+    fence: { artifacts: "fence", reviewSequence: null }, logicalStepId: "comparison", expectedOrdinal: 0, clock: () => 100,
+    requestShape: studioRequestShape,
+    requestFor: (model: ModelRef): StudioGenerationRequest => ({ ...request, ...model }),
+    async prepare(draft: StudioGenerationRequest | StudioMediaRequest) {
+      prepared.push(draft.provider);
+      const route = studioRouteFor(draft.provider, draft.operationClass);
+      if (!route) throw new Error("comparison route missing");
+      return { operationClass: draft.operationClass, transport: { endpointId: route.endpointId, method: "POST" as const, url: "https://example.invalid", bodyDigest: "body" }, handle: draft };
+    },
+    async quote({ candidate }: { readonly candidate: ModelRef }): Promise<SelectionQuote> {
+      quoted.push(candidate.provider);
+      const quote: SelectionQuote = { ...candidate, accountId: facts.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: candidate.provider === "kie" ? kiePrice : atlasPrice, source: "provider_facts", current: true };
+      quotes.push(quote);
+      return quote;
+    },
+  });
+  const selection = selectProvider({ ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: OPERATION_CLASSES["shot-video"].requiredCapabilities }, quotes });
+  requireThat(selection.status === "selected" && selection.chosen.provider === result.chosen.provider && selection.chosen.model === result.chosen.model, "comparison diagnostics differ from admission");
+  const excluded = selection.considered.flatMap((item) => item.excluded === undefined ? [] : [{ provider: item.provider, code: item.excluded.code }]);
+  return { provider: result.chosen.provider, model: result.chosen.model, maximum: result.quote.maximumMicros, prepared, quoted, excluded };
+}
+
+/** Commission a separate, unstarted local production so the starter's agent work remains untouched. */
+export async function commissionProviderProof(db: StateDatabase, accountId: string, productionId: string, now: number): Promise<StudioAddress> {
+  const address = { accountId, productionId };
+  const classes = ["shot-still", "still-edit", "model-3d", "scratch-narration", "temp-score", "model-review"] as const;
+  const routes = defaultClassRoutingRecords({ productionId, catalog: loadProviderCatalog().entries, operationClasses: classes }).records;
+  requireThat(routes.length === classes.length, "the local catalog lacks a provider class route");
+  const createdAt = new Date(now).toISOString();
+  const person = { kind: "person" as const, accountId };
+  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 0, policy: studioStarterPolicy(productionId, person, createdAt), classRouting: routes }, { clock: () => now });
+  await db.transaction(async (tx) => {
+    const indexPath = studioIndexPath(accountId);
+    const stored = await tx.get<Json>(indexPath);
+    const entries = stored === null ? [] : [...parseStudioIndex(stored)];
+    if (entries.some((entry) => entry.productionId === productionId)) throw new Error("provider proof production is already indexed");
+    tx.create(studioTitlePath(accountId, productionId), { format: STUDIO_TITLE_FORMAT, title: "Provider proof" });
+    tx.set(indexPath, { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [...entries, { productionId, createdAt }] });
+  });
+  return address;
+}
+
+async function outstandingDetails(db: StateDatabase, address: StudioAddress): Promise<readonly { id: string; kind: string; status: string; gate: Json | undefined; authority: Json | undefined }[]> {
+  return (await outstandingStudioActions(db, address)).map((action) => {
+    const payload = action.payload !== null && typeof action.payload === "object" && !Array.isArray(action.payload) ? action.payload : null;
+    return { id: action.id, kind: action.kind, status: action.status, gate: payload?.gate, authority: payload?.authority };
+  });
+}
+
+async function requireIdle(db: StateDatabase, address: StudioAddress, step: string): Promise<void> {
+  const actions = await outstandingDetails(db, address);
+  if (actions.length > 0) throw new Error(`${step} at ${address.productionId} cannot start; outstanding actions: ${JSON.stringify(actions)}`);
+}
+
+async function inputImage(stack: LaneStack): Promise<StudioInputRef> {
+  const { db, media } = stack.local.deps;
+  if (!media) throw new Error("local media store unavailable");
+  const address = { accountId: stack.accountId, productionId: stack.productionId };
+  const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "provider-proof-input", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
+  const artifactId = "shot-still/provider-proof-input/1";
+  await writeStudioArtifact(db, { ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
+}
+
+async function libraryInputImage(stack: LaneStack, address: StudioAddress, expectedDigest: string): Promise<StudioInputRef> {
+  const { db, media } = stack.local.deps;
+  if (!media) throw new Error("local media store unavailable");
+  const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "provider-proof-library-input", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
+  requireThat(stored.digest === expectedDigest, "library input differs from the production's granted image");
+  const artifactId = "client/provider-proof/source/base";
+  await writeStudioArtifact(db, { ...address, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local shared still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
+}
+
+function stillEditInput(base: StudioInputRef, id: string): StudioMediaJobInput {
+  return {
+    operationClass: "still-edit", unit: { kind: "test", id }, stationId: "sources", scope: null,
+    draft: { kind: "image_edit", base, instruction: "Change the light", area: null },
+    technique: "edit-by-note", pin: { provider: "fal", model: "fal-ai/flux-pro/kontext" }, attempt: 1,
+    result: { artifactId: `shot-still/provider-proof-${id}/1`, type: "shot-still", summary: "Local still edit", inputs: [] },
+  };
+}
+
+async function reviewFixture(stack: LaneStack): Promise<number> {
+  const { db, media, vendorFetch } = stack.local.deps;
+  if (!media) throw new Error("local media store unavailable");
+  const address = { accountId: stack.accountId, productionId: stack.productionId };
+  await requireIdle(db, address, "Gemini review");
+  const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put(
+    { ...address, unitId: "provider-review-input", operation: "fixture" }, stack.providers.video, "video/mp4",
+  ));
+  requireThat(stored.durationSeconds !== null && Math.abs(stored.durationSeconds - 5) < 0.1, "local review input is not five seconds");
+  const artifactId = "take/provider-review-input/1";
+  await writeStudioArtifact(db, { ...address, artifactId, type: "take", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local video review input", inputs: [], inputDigest: studioDigest({ input: artifactId }) });
+  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production) throw new Error("local production is unavailable");
+  const repository = new ProductionRepository(db, address.accountId, { maxClockSkewMs: 0 });
+  const actionId = "provider-proof-model-review";
+  const queued = await repository.enqueue({
+    productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state,
+    action: { id: actionId, kind: "studio.agent-work", paid: false, payload: { operationClass: "model-review" } },
+    guard: async (tx) => { tx.create(hostedActionOperationIndexPath(address.accountId, actionId), emptyActionOperationIndex(address.productionId, actionId)); },
+  });
+  const lease = await repository.claim(address.productionId, actionId, queued.production.revision, "provider-proof-review", "provider-proof-claim", 300_000);
+  if (!lease) throw new Error("local review action could not be claimed");
+  const result = await callStudioModel(db, address, { lease, expectedRevision: queued.production.revision }, {
+    operationClass: "model-review", stationId: "takes", pin: { provider: "gemini", model: "gemini-3.5-flash-lite" },
+    instructions: "Read this local video fixture.", parts: [{ kind: "video", input: { artifactId, revision: 1, digest: stored.digest, mediaType: "video/mp4", durationSeconds: stored.durationSeconds } }],
+    schema: { type: "object", properties: { status: { const: "proposed" }, operations: { type: "array" }, expectedEffects: { type: "array" }, confidence: { type: "string" } }, required: ["status", "operations", "expectedEffects", "confidence"], additionalProperties: false }, maxOutputTokens: 256,
+  }, studioModelPortOf(vendorFetch), {
+    logicalStepId: "provider-proof/model-review",
+    keys: async (accountId, provider, revision) => provider === "gemini" ? studioVault(stack.local.deps).retrieveForWorker({ accountId }, "gemini", revision) : null,
+    async readInput(target, _claim, input) {
+      const current = await readStudioArtifact(db, { ...target, artifactId });
+      if (!current || current.pointer.revision !== 1 || current.pointer.digest !== input.digest) throw new Error("review input moved");
+      const bytes = await media.store.readRange(target, input.digest, { start: 0, end: stored.bytes - 1 });
+      if (!bytes || bytes.length !== stored.bytes) throw new Error("review input could not be read");
+      return bytes;
+    },
+  });
+  await repository.finish({ productionId: address.productionId, expectedRevision: queued.production.revision, lease, outcome: "succeeded", result: { operationId: result.operationId }, nextStatus: "active", nextState: queued.production.state });
+  const rows = (await readStudioLedger(db, address)).rows;
+  requireThat(result.provider === "gemini" && result.provisional && rows.some((row) => row.operationId === result.operationId && row.basis === "provisional" && row.spentMicros === result.settledMicros), "Gemini review did not settle its recorded usage");
+  requireThat(stack.providers.gemini.generations.length === 1 && stack.providers.gemini.files.length === 0, "Gemini review did not send once and delete its uploaded file");
+  return result.settledMicros;
+}
+
+async function drive(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput) {
+  const db = stack.local.deps.db;
+  const step = `media ${input.operationClass}/${input.unit.id}`;
+  await requireIdle(db, address, step);
+  const queued = await enqueueStudioMediaJob(db, address, input).catch(async (error: unknown) => {
+    const actions = await outstandingDetails(db, address);
+    throw new Error(`${step} at ${address.productionId} enqueue failed: ${error instanceof Error ? error.message : String(error)}; outstanding actions: ${JSON.stringify(actions)}`, { cause: error });
+  });
+  const log: string[] = [];
+  const work = studioWorkRuntime(stack.local.deps, studioRuntimeOf(stack.local.deps), { log: (line) => log.push(line) });
+  for (let step = 0; step < 12; step++) {
+    await sweepStudioWork(work, { budgetMs: 60_000 });
+    const result = await readStudioMediaJob(db, address, queued.actionId);
+    if (result.state === "done" || result.state === "held" || result.state === "failed") return { result, work, log };
+  }
+  throw new Error(`${step} at ${address.productionId} did not finish: ${JSON.stringify(await readStudioMediaJob(db, address, queued.actionId))}; outstanding actions: ${JSON.stringify(await outstandingDetails(db, address))}; ${log.join("; ")}`);
+}
+
+export async function run(initial: LaneStack): Promise<readonly string[]> {
+  const { page } = initial.session;
+  const { origin, deps } = initial.local;
+  const { db } = deps;
+  const starterActions = await outstandingDetails(db, { accountId: initial.accountId, productionId: initial.productionId });
+  const address = await commissionProviderProof(db, initial.accountId, `provider-proof-${randomUUID()}`, deps.clock.now());
+  const stack: LaneStack = { ...initial, productionId: address.productionId };
+  stack.providers.setAddress(address);
+  const root = `${origin}/studio/${encodeURIComponent(stack.productionId)}`;
+  const api = `/api/studio/productions/${encodeURIComponent(stack.productionId)}`;
+  const lines: string[] = [`starter outstanding: ${JSON.stringify(starterActions)}; provider jobs use a separate commissioned production`];
+  await addVirtualPasskey(page);
+  await visit(page, `${origin}/account/keys`, "providers");
+  const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
+  const labels = await page.locator('nav.rail-links[aria-label="Categories"] a').allTextContents();
+  requireThat(JSON.stringify(labels) === JSON.stringify(PROVIDER_CATEGORIES.map((item) => item.label)) && labels.length === 6, "provider categories differ from the displayed registry");
+  const names = await page.locator(".provider-row").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-provider")));
+  requireThat(JSON.stringify(names) === JSON.stringify(providers.providers.map((item) => item.id)) && ["kie", "atlasCloud", "oxen"].every((item) => names.includes(item)), "video provider rows do not match the server");
+  for (const category of PROVIDER_CATEGORIES) {
+    const query = new URLSearchParams({ category: category.id });
+    await visit(page, `${origin}/account/providers?${query}`, "providers");
+    const current = await view<StudioProvidersView>(page, `/api/studio/account/providers?${query}`);
+    const displayed = await page.locator(".provider-row").evaluateAll((items) => items.map((item) => ({
+      id: item.getAttribute("data-provider"), name: item.querySelector("h3 a")?.textContent,
+    })));
+    requireThat(current.category.id === category.id && displayed.length > 0 && JSON.stringify(displayed) === JSON.stringify(current.providers.map((item) => ({ id: item.id, name: item.name }))), `${category.label} provider rows differ from the server`);
+  }
+  lines.push(`providers: ${labels.join(", ")}; video lists KIE, Atlas Cloud and Oxen.ai`);
+
+  await visit(page, `${origin}/account/providers/kie`, "provider");
+  const enrolled = await view<StudioProviderPageView>(page, "/api/studio/account/providers/kie");
+  requireThat(enrolled.signUp?.href === REFERRAL && enrolled.signUp.referral && enrolled.signUp.disclosure !== null && await page.locator(".key-signup .disclosure").textContent() === enrolled.signUp.disclosure, "enrolled referral disclosure is missing");
+  await visit(page, `${origin}/account/providers/fal`, "provider");
+  requireThat(await page.locator(".disclosure").count() === 0, "an unenrolled provider showed a referral disclosure");
+  const fal = await saveKey(page, origin, "fal", FAL_KEY);
+  requireThat(fal.key.stamp === "Saved" && !fal.key.testable && fal.key.testNotice !== null, "fal must say Saved and name its unavailable free check");
+  const renderedModels = await page.locator("table.model-table tbody tr").evaluateAll((items) => items.map((item) => {
+    const cell = item.querySelector('td[data-label="What it can do"]');
+    const facts = Array.from(cell?.querySelectorAll("li") ?? []).map((fact) => fact.textContent);
+    return { model: item.getAttribute("data-model"), name: item.querySelector("th a")?.textContent, facts: facts.length ? facts : [cell?.textContent] };
+  }));
+  const expectedModels = fal.categories.flatMap((category) => category.models.map((item) => {
+    const facts = item.facts.filter((fact) => fact.value === "Yes").map((fact) => fact.phrase);
+    return { model: item.model, name: item.name, facts: facts.length ? facts : ["Not confirmed"] };
+  }));
+  requireThat(expectedModels.some((item) => item.model === "fal-ai/flux-pro/kontext") && JSON.stringify(renderedModels) === JSON.stringify(expectedModels), "fal's displayed model identities or capabilities differ from its view");
+  const oxen = await saveKey(page, origin, "oxen", OXEN_FAKE_KEY);
+  requireThat(oxen.key.stamp === "Saved" && !oxen.key.testable && oxen.key.testNotice !== null, "Oxen must say Saved and name its unavailable free check");
+  const kie = await saveKey(page, origin, "kie", KIE_KEY);
+  const atlas = await saveKey(page, origin, "atlasCloud", ATLAS_KEY);
+  const eleven = await saveKey(page, origin, "elevenLabs", ELEVENLABS_FAKE_API_KEY);
+  const gemini = await saveKey(page, origin, "gemini", GEMINI_FAKE_API_KEY);
+  requireThat([kie, atlas, eleven, gemini].every((item) => item.key.stamp === "Working"), "a testable provider key did not pass its free check");
+  await visit(page, `${origin}/account/providers/kie`, "provider");
+  requireThat(await page.locator(".key-signup, .disclosure").count() === 0, "an enrolled provider still displayed sign-up after its key was saved");
+  await visit(page, `${origin}/account/providers/twelveLabs`, "provider");
+  const twelve = await view<StudioProviderPageView>(page, "/api/studio/account/providers/twelveLabs");
+  requireThat(!twelve.key.routed && await page.locator('form[data-action="save-key"], a[data-action="sign-up"], .disclosure').count() === 0, "TwelveLabs unexpectedly accepts a key or referral");
+  lines.push("keys: KIE, Atlas Cloud, ElevenLabs and Gemini checked; fal and Oxen.ai saved with no free check; TwelveLabs takes no key");
+  lines.push("referrals: disclosure shown for enrolled KIE only, removed once its key was saved");
+
+  await visit(page, `${origin}/account/providers/kie/models/${encodeURIComponent("kling-3.0/video")}`, "model");
+  const model = await view<StudioModelPageView>(page, `/api/studio/account/providers/kie/models/${encodeURIComponent("kling-3.0/video")}`);
+  requireThat(model.offeredBy !== null, "Kling comparison is missing");
+  const rows = await page.locator("table.offer-table tbody tr").evaluateAll((items) => items.map((row) => ({ provider: row.getAttribute("data-provider"), current: row.getAttribute("aria-current") === "page", cells: Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent) })));
+  requireThat(JSON.stringify(rows) === JSON.stringify(model.offeredBy.rows.map((row) => ({ provider: row.provider, current: row.current, cells: [row.providerName, row.listed, row.commercial, row.key, row.studio] }))), "displayed model offers differ from the view");
+  requireThat(JSON.stringify(model.offeredBy.rows.map((row) => row.provider).sort()) === JSON.stringify(["atlasCloud", "kie", "runway"]) && model.offeredBy.rows.filter((row) => row.current).map((row) => row.provider).join() === "kie", "Kling identity members or current offer differ");
+  requireThat(model.offeredBy.rows.every((row) => !/^(Uses this one:|Not used:|Picked first)/.test(row.studio)) && model.offeredBy.rows.find((row) => row.provider === "atlasCloud")?.studio === "Its listed price cannot be compared.", "the page named a winner from an unpriced Atlas offer");
+  requireThat(model.offeredBy.lead.includes("one 5-second shot") && model.offeredBy.rows.find((row) => row.provider === "kie")?.studio === "The studio picks from the prices quoted when the work runs." && model.offeredBy.rows.find((row) => row.provider === "runway")?.studio === "Not picked: the studio cannot use it yet.", "Kling offer explanations do not distinguish request pricing from the unrouted offer");
+  const shownFacts = await page.locator(".model-facts li").evaluateAll((items) => items.map((item) => [item.querySelector("span")?.textContent, item.querySelector(".answer")?.textContent]));
+  requireThat(JSON.stringify(shownFacts) === JSON.stringify(model.row.facts.map((fact) => [fact.phrase, fact.value])) && model.row.facts.length > 0, "displayed model capabilities differ from the catalog view");
+  requireThat(await page.locator("h1").textContent() === model.name && model.model === "kling-3.0/video" && model.row.facts.some((fact) => fact.phrase === "Starts from an approved still" && fact.value === "Yes") && model.row.facts.some((fact) => fact.phrase === "Turns a still into a shot" && fact.value === "Yes") && model.row.facts.some((fact) => fact.value === "Not confirmed"), "Kling's displayed identity or sourced capability states differ");
+  lines.push("Kling 3.0: KIE, Atlas Cloud and Runway shown; no listed-price winner while Atlas is not comparable");
+  const first = await compareKlingQuotes(377_500, 560_000), second = await compareKlingQuotes(600_000, 560_000);
+  requireThat(first.provider === "kie" && second.provider === "atlasCloud" && first.maximum === 377_500 && second.maximum === 560_000 && [first, second].every((item) => item.prepared.slice().sort().join() === "atlasCloud,kie" && item.quoted.slice().sort().join() === "atlasCloud,kie"), "like-for-like request quotes did not flip the selection");
+  lines.push("selection: both fitting Kling offers prepared and quoted; changing the test prices changes the selected provider");
+
+  await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
+  await page.fill("#limits-production-budget", "2");
+  const classes = ["shot-still", "still-edit", "model-3d", "scratch-narration", "temp-score", "model-review"] as const;
+  for (const item of classes) await page.fill(`#limits-cap-${item}`, "1");
+  await page.click('form[data-action="save-limits"] button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  const limits = await view<StudioLimitsView>(page, `/api/studio/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`);
+  requireThat(limits.fields.production === 2_000_000 && classes.every((item) => limits.fields.caps.find((cap) => cap.operationClass === item)?.maxMicros === 1_000_000) && limits.fields.stages.every((phase) => phase.stages.every((stage) => stage.limitMicros === null)), "production budget, request caps or optional stage budgets differ");
+  requireThat(await db.get(legacyAccountBudgetPath(stack.accountId)) === null, "local proof unexpectedly created an account budget");
+  lines.push(`limits: production $2.00 and ${classes.length} request caps saved by passkey; no stage or account budget`);
+  const image = await inputImage(stack);
+
+  await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
+  await page.fill("#limits-production-budget", "0.000001");
+  await page.click('form[data-action="save-limits"] button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  const budgetControl = stillEditInput(image, "budget-control");
+  const budgetSends = stack.providers.fal.jobs.length;
+  const budgetLedger = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
+  const budgetRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
+  const budgetEntry = loadProviderCatalog().entry("fal", "fal-ai/flux-pro/kontext");
+  if (budgetEntry === undefined || budgetControl.draft.kind !== "image_edit") throw new Error("fal edit control catalog or request is missing");
+  const budgetRequest: StudioMediaRequest = { ...budgetControl.draft, schemaVersion: 1, operationClass: "still-edit", provider: "fal", model: "fal-ai/flux-pro/kontext" };
+  const budgetQuoteFromRate = quoteFromRate(budgetEntry, budgetRequest);
+  const budgeted = await drive(stack, address, budgetControl);
+  const budgetAfter = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
+  const budgetDiagnostic = {
+    outcome: budgeted.result.outcome, state: budgeted.result.state,
+    sends: { acceptedBefore: budgetSends, acceptedAfter: stack.providers.fal.jobs.length, requestsBefore: budgetRequests, requestsAfter: stack.providers.fal.requests.filter((item) => item.method === "POST").length },
+    ledger: { before: budgetLedger, after: budgetAfter },
+    admittedQuoteMicros: budgeted.result.quotedMicros,
+    sourcedRateBoundMicros: budgetQuoteFromRate,
+    requestShape: studioRequestShape(budgetEntry, budgetRequest),
+    fetchPolicy: studioFetchPolicy({ provider: "fal", model: "fal-ai/flux-pro/kontext", operationClass: "still-edit" }, "fal.queue"),
+    productionBudget: await new BudgetRepository(db, stack.accountId).getProductionBudget(stack.productionId),
+    requestCap: await capIn(db, stack.accountId, "still-edit"),
+  };
+  requireThat(budgetDiagnostic.requestShape.usable && budgetDiagnostic.fetchPolicy !== null && budgetQuoteFromRate !== null && budgetDiagnostic.productionBudget?.limitMicros === 1 && budgetQuoteFromRate > budgetDiagnostic.productionBudget.limitMicros && budgetDiagnostic.requestCap.kind === "set" && budgetQuoteFromRate <= budgetDiagnostic.requestCap.maxOperationMicroUsd && budgeted.result.outcome?.outcome === "held" && budgeted.result.outcome.reason === "spend_refused" && budgeted.result.outcome.detail.includes("budget_exceeded") && budgeted.result.operationId === null && budgeted.result.quotedMicros === null && stack.providers.fal.jobs.length === budgetSends && budgetDiagnostic.sends.requestsAfter === budgetRequests && budgetAfter === budgetLedger, `eligible priced request above its production budget was not held before reservation and send: ${JSON.stringify(budgetDiagnostic)}`);
+  await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
+  await page.fill("#limits-production-budget", "2");
+  await page.click('form[data-action="save-limits"] button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  lines.push("production budget: a quote above the available budget was refused with zero sends and no reservation");
+
+  await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
+  await page.fill("#limits-cap-still-edit", "0.000001");
+  await page.click('form[data-action="save-limits"] button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  const capControl = stillEditInput(image, "cap-control");
+  const capSends = stack.providers.fal.jobs.length;
+  const capRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
+  const capLedger = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
+  const capped = await drive(stack, address, capControl);
+  const capAfter = await capIn(db, stack.accountId, "still-edit");
+  const capBudget = await new BudgetRepository(db, stack.accountId).getProductionBudget(stack.productionId);
+  const capAction = await db.get<{ payload: { draft?: unknown; technique?: unknown } }>(hostedActionPath(stack.accountId, capped.result.actionId));
+  const capInput = await readStudioArtifact(db, { ...address, artifactId: image.artifactId });
+  const capOwned = await db.get(hostedArtifactPath(stack.accountId, image.digest));
+  const capGrant = await db.transaction((tx) => hasArtifactProductionGrant(tx, stack.accountId, image.digest, stack.productionId));
+  if (capped.result.outcome?.outcome === "held" && capped.result.outcome.reason === "prohibition") {
+    throw new Error(`cap input was prohibited before pricing: ${JSON.stringify({ outcome: capped.result.outcome, expectedInput: image, currentInput: capInput?.pointer, actionDraft: capAction?.payload?.draft, technique: capAction?.payload?.technique, owned: capOwned, granted: capGrant })}`);
+  }
+  requireThat(capAfter.kind === "set" && capAfter.maxOperationMicroUsd === 1 && budgetQuoteFromRate !== null && budgetQuoteFromRate > capAfter.maxOperationMicroUsd && capBudget?.limitMicros === 2_000_000 && budgetQuoteFromRate <= capBudget.limitMicros && capped.result.outcome?.outcome === "held" && capped.result.outcome.reason === "spend_refused" && capped.result.outcome.detail.includes("over_operation_cap") && capped.result.operationId === null && stack.providers.fal.jobs.length === capSends && stack.providers.fal.requests.filter((item) => item.method === "POST").length === capRequests && (await readOperationLedger(db, stack.accountId, stack.productionId)).length === capLedger, `eligible priced request above its cap was not held before reservation and send: ${JSON.stringify({ outcome: capped.result.outcome, quoteFromRate: budgetQuoteFromRate, cap: capAfter, budget: capBudget, sendsBefore: capSends, sendsAfter: stack.providers.fal.jobs.length, requestsBefore: capRequests, requestsAfter: stack.providers.fal.requests.filter((item) => item.method === "POST").length })}`);
+  await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
+  await page.fill("#limits-cap-still-edit", "1");
+  await page.click('form[data-action="save-limits"] button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  lines.push("request cap: a quote above the cap was refused with zero sends and no reservation");
+
+  const music: StudioMediaJobInput = { operationClass: "temp-score", unit: { kind: "test", id: "kie-route-control" }, stationId: "animatic", scope: null, draft: { kind: "music", brief: "Slow strings", title: "Scene", durationSeconds: 10, instrumental: true }, technique: null, pin: { provider: "kie", model: "suno/v6" }, attempt: 1, result: { artifactId: "score/provider-proof-kie-route/1", type: "score-take", summary: "Local KIE route control", inputs: [] } };
+  const kieJobs = stack.providers.kie.jobs().length;
+  const kieRequests = stack.providers.kie.requests.filter((item) => item.method === "POST").length;
+  const kieLedger = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
+  const kieHeld = await drive(stack, address, music);
+  requireThat(studioFetchPolicy({ provider: "kie", model: "suno/v6", operationClass: "temp-score" }, "kie.music") === null && kieHeld.result.outcome?.outcome === "held" && kieHeld.result.outcome.reason === "route_unavailable" && kieHeld.result.outcome.detail.includes("result route is not yet verified") && kieHeld.result.operationId === null && stack.providers.kie.jobs().length === kieJobs && stack.providers.kie.requests.filter((item) => item.method === "POST").length === kieRequests && (await readOperationLedger(db, stack.accountId, stack.productionId)).length === kieLedger, `KIE music did not hold at the configured result-route boundary: ${JSON.stringify(kieHeld.result)}`);
+  lines.push("KIE music: held before send because its result route is not configured; the separate KIE lost-response transport test is not run by this lane");
+
+  await ensureStudioLibrary(db, stack.accountId);
+  const library = studioLibraryAddress(stack.accountId);
+  const libraryImage = await libraryInputImage(stack, library, image.digest);
+  const shared: StudioMediaJobInput = { ...stillEditInput(libraryImage, "library-control"), stationId: null, scope: { kind: "client", id: "provider-proof" } };
+  const sendsBeforeShared = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
+  const jobsBeforeShared = stack.providers.fal.jobs.length;
+  const sharedResult = await drive(stack, library, shared);
+  requireThat(sharedResult.result.outcome?.outcome === "held" && sharedResult.result.outcome.reason === "spend_refused" && sharedResult.result.outcome.detail.includes("budget_exceeded") && sharedResult.result.operationId === null && stack.providers.fal.requests.filter((item) => item.method === "POST").length === sendsBeforeShared && stack.providers.fal.jobs.length === jobsBeforeShared && (await readOperationLedger(db, stack.accountId, library.productionId)).length === 0, `fee-less shared work did not stop before send and reservation: ${JSON.stringify(sharedResult.result)}`);
+  requireThat(await db.get(`${hostedProductionPath(stack.accountId, library.productionId)}/studioWork/afterWork`) === null && !(await readStudioOpenWork(db)).some((entry) => entry.accountId === stack.accountId && entry.productionId === library.productionId), "held library work did not complete its bookkeeping");
+  lines.push("shared work: held with zero sends and no reservation; the fee-approval flow remains a dependency");
+
+  const mesh: StudioMediaJobInput = { operationClass: "model-3d", unit: { kind: "test", id: "mesh" }, stationId: "sources", scope: null, draft: { kind: "mesh", images: [image], textured: true }, technique: null, pin: { provider: "fal", model: "fal-ai/trellis" }, attempt: 1, result: { artifactId: "source/provider-proof-mesh/1", type: "source", summary: "Local mesh request", inputs: [] } };
+  const beforeMesh = stack.providers.fal.jobs.length + stack.providers.atlasCloud.jobs.length;
+  const meshResult = await drive(stack, address, mesh);
+  requireThat(meshResult.result.outcome?.outcome === "held" && meshResult.result.outcome.reason === "route_unavailable" && meshResult.result.outcome.detail.includes("mesh_delivery") && stack.providers.fal.jobs.length + stack.providers.atlasCloud.jobs.length === beforeMesh, "3D did not hold without a safe mesh consumer");
+  lines.push("3D: held before send until a safe mesh consumer is available");
+
+  const edit = stillEditInput(image, "still-edit");
+  const edited = await drive(stack, address, edit);
+  requireThat(edited.result.outcome?.outcome === "result" && edited.result.outcome.provider === "fal" && edited.result.quotedMicros !== null && stack.providers.fal.jobs.some((job) => job.model === "fal-ai/flux-pro/kontext"), `fal edit did not complete: ${JSON.stringify(edited.result)} ${edited.log.join("; ")}`);
+  await sweepStudioWork(edited.work, { budgetMs: 60_000 });
+  let ledger = await readStudioLedger(db, address);
+  const editedRow = ledger.rows.find((row) => row.operationId === edited.result.operationId);
+  requireThat(editedRow?.basis === "actual" && editedRow.settledMicros === BILL_MICROS && editedRow.maximumMicros === edited.result.quotedMicros && stack.providers.billingReads() > 0, "fal edit did not settle from its matching fake billing event");
+  lines.push(`still edit: fal quoted ${editedRow.maximumMicros} micro-USD and settled ${editedRow.settledMicros} from the fake billing event`);
+
+  const speech: StudioMediaJobInput = { operationClass: "scratch-narration", unit: { kind: "test", id: "speech" }, stationId: "animatic", scope: null, draft: { kind: "speech", text: "A spoken line.", voice: { provider: "elevenLabs", id: "voice-1" }, languageCode: null, settings: null }, technique: null, pin: { provider: "elevenLabs", model: "eleven_v4" }, attempt: 1, result: { artifactId: "voice/provider-proof/1", type: "voice-take", summary: "Local spoken line", inputs: [] } };
+  const spoken = await drive(stack, address, speech);
+  requireThat(spoken.result.outcome?.outcome === "result" && spoken.result.outcome.provider === "elevenLabs", `speech did not complete: ${JSON.stringify(spoken.result)} ${spoken.log.join("; ")}`);
+  await sweepStudioWork(spoken.work, { budgetMs: 60_000 });
+  ledger = await readStudioLedger(db, address);
+  const speechRow = ledger.rows.find((row) => row.operationId === spoken.result.operationId);
+  requireThat(speechRow?.basis === "provisional" && speechRow.settledMicros !== null && stack.providers.elevenLabs.generations.some((entry) => entry.route === "elevenlabs.tts"), "speech was not provisionally settled from the fake receipt");
+  lines.push(`speech: ElevenLabs provisionally settled ${speechRow.settledMicros} micro-USD for ${"A spoken line.".length} characters`);
+
+  const reviewMicros = await reviewFixture(stack);
+  lines.push(`Gemini review: a five-second local video fixture settled ${reviewMicros} micro-USD from fake usage; uploaded file deleted`);
+
+  stack.providers.fal.inject("queue.submit", { kind: "network_after_accept" });
+  const beforeUnknown = stack.providers.fal.jobs.length;
+  const beforeUnknownRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
+  const unknown = await drive(stack, address, stillEditInput(image, "unknown"));
+  const unknownRow = (await readStudioLedger(db, address)).rows.find((row) => row.operationId === unknown.result.operationId);
+  requireThat(unknown.result.outcome?.outcome === "held" && unknown.result.outcome.reason === "submission_unknown" && unknown.result.operationId !== null && unknown.result.quotedMicros === budgetQuoteFromRate && unknownRow?.provider === "fal" && unknownRow.state === "unknown" && unknownRow.reservedMicros === unknown.result.quotedMicros && stack.providers.fal.jobs.length === beforeUnknown + 1 && stack.providers.fal.requests.filter((item) => item.method === "POST").length === beforeUnknownRequests + 1, `lost fal response did not create one unknown held operation: ${JSON.stringify({ result: unknown.result, unknownRow })}`);
+  for (let i = 0; i < 2; i++) await sweepStudioWork(unknown.work, { budgetMs: 60_000 });
+  requireThat(stack.providers.fal.jobs.length === beforeUnknown + 1 && stack.providers.fal.requests.filter((item) => item.method === "POST").length === beforeUnknownRequests + 1, "the unknown fal request was sent again");
+  const before = await view<StudioSpendPage>(page, `${api}/spend`);
+  requireThat(before.headline.spentMicros > 0 && before.headline.reservedMicros > 0 && before.toSettle.some((item) => item.operationId === unknown.result.operationId), "spent and unknown held amounts are not distinct on Keys & spend");
+  const sums = (rows: readonly { spentMicros: number; reservedMicros: number }[]) => rows.reduce((sum, row) => ({ spentMicros: sum.spentMicros + row.spentMicros, reservedMicros: sum.reservedMicros + row.reservedMicros }), { spentMicros: 0, reservedMicros: 0 });
+  for (const sum of [sums(before.byStage), sums(before.byCategory)]) requireThat(sum.spentMicros === before.headline.spentMicros && sum.reservedMicros === before.headline.reservedMicros, "stage or category totals differ from the production ledger");
+  await visit(page, `${root}/models-spend`, "models-spend");
+  const displayedStages = await page.locator("table.by-stage tbody tr").evaluateAll((items) => items.map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent)));
+  requireThat(JSON.stringify(displayedStages) === JSON.stringify(before.byStage.map((row) => [row.label, row.spent, row.reserved])), "displayed stage totals differ from the ledger view");
+  const displayedCategories = await page.locator("table.by-category tbody tr").evaluateAll((items) => items.map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent)));
+  requireThat(JSON.stringify(displayedCategories) === JSON.stringify(before.byCategory.map((row) => [row.label, row.spent, row.reserved])), "displayed category totals differ from the ledger view");
+  await page.click('button[data-action="settle"]');
+  await page.waitForFunction(() => document.querySelector("#spend-status")?.textContent === "Settled 1 run.");
+  const after = await view<StudioSpendPage>(page, `${api}/spend`);
+  requireThat(after.headline.reservedMicros === 0 && after.headline.spentMicros === before.headline.spentMicros + before.headline.reservedMicros && !after.toSettle.some((item) => item.operationId === unknown.result.operationId), "owner write-off did not move the held amount to spent");
+  requireThat(await db.get(legacyAccountBudgetPath(stack.accountId)) === null, "operations created a legacy account budget");
+  lines.push("fal: lost response held without a resend; the owner settled its reserved amount by passkey");
+  lines.push(`Keys & spend: ${before.headline.spentMicros} spent and ${before.headline.reservedMicros} held micro-USD; stage and category totals agree`);
+
+  await visit(page, `${root}/operations`, "operations");
+  const activity = await view<StudioActivityView>(page, `${api}/activity`);
+  ledger = await readStudioLedger(db, address);
+  const activityRows = await page.locator("table.activity tbody tr").evaluateAll((items) => items.map((row) => Array.from(row.querySelectorAll("th, td")).map((cell) => cell.textContent)));
+  requireThat(activity.runs.length === ledger.rows.length && activity.runs.length >= 3 && activity.note === null && JSON.stringify(activityRows) === JSON.stringify(activity.runs.map((item) => [item.what, item.who, item.when, item.cost])), "finished ledger operations are missing from Activity");
+  for (const stage of ["sources", "animatic", "takes"]) {
+    const current = await view<StudioStageView>(page, `${api}/stages/${stage}`);
+    const spent = current.cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
+    const held = current.cost.reduce((sum, row) => sum + row.exact.reservedMicros, 0);
+    requireThat(current.costNote === null && current.spend.spentMicros === spent && current.spend.reservedMicros === held, `${stage} does not show all of its finished and held work`);
+  }
+  lines.push("stages: Sources, Animatic and Takes retain their finished costs without an earlier-work note");
+  lines.push(`activity: ${activity.runs.length} runs remain visible after settlement`);
+  lines.push("limits: Atlas shot video requires an approved-still production path; no video was generated in this proof");
+  stack.providers.setAddress({ accountId: initial.accountId, productionId: initial.productionId });
+  return lines;
+}

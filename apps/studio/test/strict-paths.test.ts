@@ -89,7 +89,7 @@ describe("studio document paths on a store that validates them (SR1-SERVER-005)"
       const productionId = await readyProduction(stack, session, auth, "strict-paths-stack");
       expect((await setLimits(stack, session, auth, productionId)).status).toBe(200);
       expect((await send(stack, "GET", "/account/keys", { cookie: session.cookie })).status).toBe(200);
-      expect((await send(stack, "GET", `/account/limits?productionId=${productionId}`, { cookie: session.cookie })).status).toBe(200);
+      expect((await send(stack, "GET", `/api/studio/account/limits?productionId=${productionId}`, { cookie: session.cookie })).status).toBe(200);
       const requested = await requestChange(stack, session, productionId, "script", 1, LITERAL_TEXT);
       expect(requested.status).toBe(200);
       expect((await removeKey(stack, session, auth, "openai")).status).toBe(200);

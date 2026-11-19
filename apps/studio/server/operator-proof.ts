@@ -116,7 +116,8 @@ export function operatorProofRoutes(proof: StudioProofEnvironment | undefined): 
 
 /**
  * The exact bytes the operator signs: the label, method, path, timestamp, nonce and SHA-256 of the raw body, one per line
- * and with no trailing newline. The runner and the route both build it here.
+ * and with no trailing newline. The runner and the route both build it here. A route signs under its own label; the proof
+ * session keeps the default.
  */
 export function operatorSigningMessage(input: {
   readonly method: string;
@@ -124,9 +125,32 @@ export function operatorSigningMessage(input: {
   readonly timestamp: string;
   readonly nonce: string;
   readonly body: Uint8Array;
-}): string {
+}, label = OPERATOR_SIGNING_LABEL): string {
   const bodyDigest = createHash("sha256").update(input.body).digest("hex");
-  return [OPERATOR_SIGNING_LABEL, input.method, input.path, input.timestamp, input.nonce, bodyDigest].join("\n");
+  return [label, input.method, input.path, input.timestamp, input.nonce, bodyDigest].join("\n");
+}
+
+/**
+ * Checks an operator request's headers, its timestamp window and its Ed25519 signature over the message for this path and
+ * label. It reads no store. It throws the HttpError codes the proof route has always answered, and returns the timestamp
+ * and the nonce, which the caller records.
+ */
+export function verifyOperatorRequest(
+  ctx: Pick<StudioContext, "method" | "headers" | "body">,
+  input: { readonly publicKey: KeyObject; readonly path: string; readonly label: string; readonly now: number },
+): { readonly timestamp: string; readonly nonce: string } {
+  const timestamp = headerText(ctx.headers["x-operator-timestamp"]);
+  const nonce = headerText(ctx.headers["x-operator-nonce"]);
+  const signature = headerText(ctx.headers["x-operator-signature"]);
+  if (timestamp === undefined || !TIMESTAMP.test(timestamp)) throw new HttpError(401, "invalid_signature");
+  if (Math.abs(input.now - Number(timestamp)) > OPERATOR_TIMESTAMP_WINDOW_MS) throw new HttpError(401, "stale_timestamp");
+  if (nonce === undefined || !NONCE.test(nonce) || Buffer.from(nonce, "base64url").length !== NONCE_BYTES) throw new HttpError(401, "invalid_signature");
+  if (signature === undefined || !BASE64URL.test(signature)) throw new HttpError(401, "invalid_signature");
+  const signatureBytes = Buffer.from(signature, "base64url");
+  if (signatureBytes.length !== SIGNATURE_BYTES) throw new HttpError(401, "invalid_signature");
+  const message = operatorSigningMessage({ method: ctx.method, path: input.path, timestamp, nonce, body: ctx.body }, input.label);
+  if (!verify(null, Buffer.from(message, "utf8"), input.publicKey, signatureBytes)) throw new HttpError(401, "invalid_signature");
+  return { timestamp, nonce };
 }
 
 function operatorPublicKeyOf(pem: string): KeyObject {
@@ -160,17 +184,7 @@ async function proofSession(ctx: StudioContext, armed: ArmedProof): Promise<void
 }
 
 async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promise<Issued> {
-  const timestamp = headerText(ctx.headers["x-operator-timestamp"]);
-  const nonce = headerText(ctx.headers["x-operator-nonce"]);
-  const signature = headerText(ctx.headers["x-operator-signature"]);
-  if (timestamp === undefined || !TIMESTAMP.test(timestamp)) throw new HttpError(401, "invalid_signature");
-  if (Math.abs(now - Number(timestamp)) > OPERATOR_TIMESTAMP_WINDOW_MS) throw new HttpError(401, "stale_timestamp");
-  if (nonce === undefined || !NONCE.test(nonce) || Buffer.from(nonce, "base64url").length !== NONCE_BYTES) throw new HttpError(401, "invalid_signature");
-  if (signature === undefined || !BASE64URL.test(signature)) throw new HttpError(401, "invalid_signature");
-  const signatureBytes = Buffer.from(signature, "base64url");
-  if (signatureBytes.length !== SIGNATURE_BYTES) throw new HttpError(401, "invalid_signature");
-  const message = operatorSigningMessage({ method: ctx.method, path: OPERATOR_PROOF_PATH, timestamp, nonce, body: ctx.body });
-  if (!verify(null, Buffer.from(message, "utf8"), armed.publicKey, signatureBytes)) throw new HttpError(401, "invalid_signature");
+  const { nonce } = verifyOperatorRequest(ctx, { publicKey: armed.publicKey, path: OPERATOR_PROOF_PATH, label: OPERATOR_SIGNING_LABEL, now });
 
   const passkey = parseBody(ctx.body);
   const sessionToken = randomBytes(32).toString("hex");

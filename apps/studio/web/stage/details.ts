@@ -1,6 +1,6 @@
 import type { StudioStageCost, StudioStageView } from "../api.ts";
 import { type Child, h, replaceChildren } from "../dom.ts";
-import { STUDIO_CLIENT_PATHS } from "../paths.ts";
+import { providerPath, STUDIO_CLIENT_PATHS } from "../paths.ts";
 import { stagePath } from "./head.ts";
 
 export const DETAILS_TABS = ["Evidence", "Versions", "Depends on", "Cost", "Files"] as const;
@@ -35,7 +35,7 @@ function costRecord(cost: StudioStageCost): HTMLElement {
     "article",
     { class: "detail-item" },
     record([
-      ["Provider key", `${cost.provider} · ${cost.model}`],
+      ["Provider key", [cost.link ? h("a", { href: providerPath(cost.provider) }, cost.providerName) : cost.providerName, ` · ${cost.modelName}`]],
       ["Quoted", cost.quoted],
       ["Reserved", cost.hasReservation ? cost.reserved : null],
       ["Spent", cost.spent !== null && cost.provisional ? `${cost.spent} (provisional, from the listed rate)` : cost.spent],

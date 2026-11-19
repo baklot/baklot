@@ -5,12 +5,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_STARTER } from "./starter.ts";
 import type { ChangeProposal } from "../../../../core/src/studio/change-proposal.ts";
-import { operationCapFor, validateOperationClassSettings, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
-import { BudgetRepository, type Budget } from "../budget-state.ts";
-import { hostedCredentialDocumentId } from "../credential-identity.ts";
-import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import type { StudioProposalPreview } from "./change.ts";
-import { INTERPRETATION_CLASS, PAGES_STATION } from "./interpretation-availability.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
@@ -278,66 +273,8 @@ function countOf(value: unknown, what: string): number {
 }
 
 
-/** The copy the keys screen shows above its rows (screen 3), verbatim. */
-export const STUDIO_KEYS_TEXT = "Keys belong to this account: every run uses the account's own provider keys, never a shared platform key. A saved key is sealed and never shown again.";
 /** The copy the disabled Change control shows when no OpenAI or Gemini key is saved (L80), verbatim. */
 export const STUDIO_NO_KEY_TEXT = "No key is saved for OpenAI or Gemini.";
-
-/** One provider row of the keys screen (screen 3). Records only: never a key, a digest of a key, or a probe's detail. */
-export interface StudioKeyRow {
- /** The provider's id. */
- readonly provider: "openai" | "gemini";
- /** The provider's name as the screen shows it. */
- readonly label: "OpenAI" | "Gemini";
- /** `saved` when an active key is stored; `not_saved` otherwise. */
- readonly status: "saved" | "not_saved";
- /** The stored key's revision, or null when not saved. */
- readonly revision: number | null;
- /** When the key was saved, as an ISO timestamp, or null when the stored record carries no date. */
- readonly savedAt: string | null;
-}
-
-/** The keys screen (screen 3): one row per provider, then the copy. Account-level. */
-export interface StudioKeysView {
- /** The rows, OpenAI then Gemini. */
- readonly rows: readonly StudioKeyRow[];
- /** The copy above the rows, verbatim. */
- readonly text: string;
-}
-
-/** One budget as the limits screen shows it (screen 4): its limit, spent and reserved. Null fields when no budget is set. */
-export interface StudioBudgetRow {
- /** The limit in micro-USD, or null when no budget is set. */
- readonly limitMicros: number | null;
- /** Spent in micro-USD, or null when no budget is set. */
- readonly spentMicros: number | null;
- /** Reserved in micro-USD, or null when no budget is set. */
- readonly reservedMicros: number | null;
- /** True when the budget is breached. */
- readonly breached: boolean;
-}
-
-/** One production's budgets on the limits screen: its budget and its pages station budget. */
-export interface StudioLimitsProduction {
- /** The production's id. */
- readonly productionId: string;
- /** The production's title, or null when it has none. */
- readonly title: string | null;
- /** The production budget. */
- readonly budget: StudioBudgetRow;
- /** The pages station budget. */
- readonly pages: StudioBudgetRow;
-}
-
-/** The limits screen (screen 4): the account budget, the change-interpretation cap per request and each production. Account-level. */
-export interface StudioLimitsView {
- /** The account budget. */
- readonly account: StudioBudgetRow;
- /** The change-interpretation cap per request in micro-USD, or null when unset. */
- readonly changeCapMicros: number | null;
- /** The account's productions, newest first. */
- readonly productions: readonly StudioLimitsProduction[];
-}
 
 /** A proposal's status as the proposal screen shows it: the change pipeline's status, or the decision once one is made. */
 export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected";
@@ -411,73 +348,6 @@ export async function studioProposalPageView(db: StateDatabase, address: StudioA
   stageLink: { text: `${label} revision ${view.decision?.revision ?? target.baseRevision}`, path: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(scope.stageId)}` },
  };
 }
-
-const KEY_ROWS = [
- { provider: "openai", label: "OpenAI" },
- { provider: "gemini", label: "Gemini" },
-] as const;
-
-/** The revision of an active credential record, or null when the record is not an active one. Reads no key material. */
-function activeRevisionOf(value: Json): number | null {
- const fields = objectOf(value, "credential record");
- const { revision } = fields;
- if (fields.schema !== 1 || fields.state !== "active" || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 1) return null;
- return revision;
-}
-
-/** The save date a credential record carries, or null when it carries none. */
-function savedAtOf(value: Json): string | null {
- const { savedAt } = objectOf(value, "credential record");
- return typeof savedAt === "string" ? savedAt : null;
-}
-
-/** The keys screen, read from the credential records only. Never reads or returns a key, a digest of a key, or a probe's detail. */
-export async function readStudioKeysView(db: StateDatabase, accountId: string): Promise<StudioKeysView> {
- const rows: StudioKeyRow[] = [];
- for (const { provider, label } of KEY_ROWS) {
-  const record = await db.get<Json>(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`);
-  const revision = record === null ? null : activeRevisionOf(record);
-  rows.push({
-   provider,
-   label,
-   status: revision === null ? "not_saved" : "saved",
-   revision,
-   savedAt: record === null || revision === null ? null : savedAtOf(record),
-  });
- }
- return { rows, text: STUDIO_KEYS_TEXT };
-}
-
-function budgetRowOf(budget: Budget | null): StudioBudgetRow {
- if (budget === null) return { limitMicros: null, spentMicros: null, reservedMicros: null, breached: false };
- return { limitMicros: budget.limitMicros, spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, breached: budget.breached };
-}
-
-/** The change-interpretation cap per request, or null when unset. Throws when the stored settings are invalid. */
-async function readChangeCap(db: StateDatabase, accountId: string): Promise<number | null> {
- const stored = await db.get<OperationClassSettings>(operationClassSettingsPath(accountId));
- const checked = stored === null ? null : validateOperationClassSettings(stored);
- if (checked !== null && !checked.valid) throw new Error("operation class settings are invalid");
- const cap = operationCapFor(checked?.valid ? checked.settings : null, INTERPRETATION_CLASS);
- return cap.kind === "set" ? cap.maxOperationMicroUsd : null;
-}
-
-/** The limits screen, read from the budget and settings records only. Writes nothing. */
-export async function readStudioLimitsView(db: StateDatabase, accountId: string): Promise<StudioLimitsView> {
- const budgets = new BudgetRepository(db, accountId);
- const productions: StudioLimitsProduction[] = [];
- for (const entry of await readStudioIndexNewestFirst(db, accountId)) {
-  const address = { accountId, productionId: entry.productionId };
-  productions.push({
-   productionId: entry.productionId,
-   title: await readStudioTitle(db, address),
-   budget: budgetRowOf(await budgets.getProductionBudget(entry.productionId)),
-   pages: budgetRowOf(await budgets.getStationBudget(entry.productionId, PAGES_STATION)),
-  });
- }
- return { account: budgetRowOf(await budgets.getAccountBudget()), changeCapMicros: await readChangeCap(db, accountId), productions };
-}
-
 
 const usd = studioMoney;
 

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, stationBudgetPath, type BudgetTarget } from "../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, stationBudgetPath, type BudgetTarget } from "../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { computeAccountingTransition, validateAccountedOperation, type OperationAccounting } from "../src/hosted/operation-accounting.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, type TrustedQuote } from "../src/hosted/operation-state.ts";
@@ -37,7 +37,6 @@ async function fixture(quote: Partial<TrustedQuote>, maximumMicros = 60): Promis
       cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
     },
   });
-  await budget.createAccountBudget(1000);
   await productions.create("film", null);
   await budget.createProductionBudget("film", 1000);
   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "generate", paid: false, payload: null } });
@@ -63,13 +62,13 @@ function poll(s: SeamFixture, operationId: string, endpointId: string, url: stri
 }
 
 async function revisionOf(budget: BudgetRepository, target: BudgetTarget): Promise<number> {
-  const current = target.kind === "account" ? await budget.getAccountBudget() : target.kind === "production" ? await budget.getProductionBudget(target.productionId) : await budget.getStationBudget(target.productionId, target.stationId);
+  const current = target.kind === "production" ? await budget.getProductionBudget(target.productionId) : await budget.getStationBudget(target.productionId, target.stationId);
   return current?.revision ?? 0;
 }
 
 /** Marks a budget breached with `spent` micros spent, through the stored document, as the accounting path does on a breach. */
 async function markBreached(s: SeamFixture, target: BudgetTarget, spent: number): Promise<void> {
-  const path = target.kind === "account" ? accountBudgetPath("account") : target.kind === "production" ? productionBudgetPath("account", target.productionId) : stationBudgetPath("account", target.productionId, target.stationId);
+  const path = target.kind === "production" ? productionBudgetPath("account", target.productionId) : stationBudgetPath("account", target.productionId, target.stationId);
   await s.db.transaction(async (tx) => {
     const budget = await tx.get<{ limitMicros: number; reservedMicros: number; spentMicros: number; breached: boolean; revision?: number }>(path);
     if (!budget) throw new Error("missing budget");
@@ -121,17 +120,17 @@ describe("hosted studio seams: poll routing", () => {
 });
 
 describe("hosted studio seams: owner write-off", () => {
-  test("a write-off of an unknown operation settles at its maximum on account, production and station and releases the reservation", async () => {
+  test("a write-off of an unknown operation settles at its maximum on production and station and releases the reservation", async () => {
     const s = await fixture({ stationId: "shot-1" }, 60);
     await s.budget.createStationBudget("film", "shot-1", 500);
     const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
     const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
     await s.operations.markUnknown(permit);
     expect((await s.operations.getOperation(operation.id))?.state).toBe("unknown");
-    expect((await s.budget.getAccountBudget())?.reservedMicros).toBe(60);
+    expect((await s.budget.getProductionBudget("film"))?.reservedMicros).toBe(60);
     expect((await s.budget.getStationBudget("film", "shot-1"))?.reservedMicros).toBe(60);
     await s.operations.writeOffOperation({ operationId: operation.id, evidenceDigest: "owner:writeoff:1", states: ["unknown"] });
-    const budgets = [await s.budget.getAccountBudget(), await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")];
+    const budgets = [await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")];
     for (const budget of budgets) {
       expect(budget?.spentMicros).toBe(60);
       expect(budget?.reservedMicros).toBe(0);
@@ -146,19 +145,19 @@ describe("hosted studio seams: owner write-off", () => {
   test("a write-off of an acknowledged operation not in states writes nothing", async () => {
     const s = await fixture({});
     const id = await acknowledged(s, "prediction_123");
-    const before = await s.budget.getAccountBudget();
+    const before = await s.budget.getProductionBudget("film");
     await expect(s.operations.writeOffOperation({ operationId: id, evidenceDigest: "owner:writeoff:2", states: ["reserved", "not_submitted"] })).rejects.toThrow("cannot be written off");
-    expect(await s.budget.getAccountBudget()).toEqual(before);
+    expect(await s.budget.getProductionBudget("film")).toEqual(before);
     expect((await s.operations.getOperation(id))?.state).toBe("acknowledged");
   });
 
   test("a refusing guard runs first and writes nothing", async () => {
     const s = await fixture({});
     const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
-    const before = await s.budget.getAccountBudget();
+    const before = await s.budget.getProductionBudget("film");
     const refuse = async () => { throw new Error("guard refused"); };
     await expect(s.operations.writeOffOperation({ operationId: operation.id, evidenceDigest: "owner:writeoff:3", states: ["reserved"], guard: refuse })).rejects.toThrow("guard refused");
-    expect(await s.budget.getAccountBudget()).toEqual(before);
+    expect(await s.budget.getProductionBudget("film")).toEqual(before);
     expect((await s.operations.getOperation(operation.id))?.state).toBe("reserved");
   });
 
@@ -169,11 +168,11 @@ describe("hosted studio seams: owner write-off", () => {
     const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
     await s.operations.markUnknown(permit);
     const snapshot = async () => ({
-      budgets: [await s.budget.getAccountBudget(), await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")],
+      budgets: [await s.budget.getProductionBudget("film"), await s.budget.getStationBudget("film", "shot-1")],
       operation: await s.operations.getOperation(operation.id),
     });
     const before = await snapshot();
-    expect(before.budgets[2]?.reservedMicros).toBe(60);
+    expect(before.budgets[1]?.reservedMicros).toBe(60);
     const refuse = async () => { throw new Error("finish refused"); };
     await expect(s.operations.writeOffOperation({ operationId: operation.id, evidenceDigest: "owner:writeoff:4", states: ["unknown"], finish: refuse })).rejects.toThrow("finish refused");
     expect(await snapshot()).toEqual(before);
@@ -186,7 +185,7 @@ describe("hosted studio seams: owner write-off", () => {
     const { operation } = await s.operations.beginOperation({ ...s.binding, ...beginRequest });
     const permit = await s.operations.authorizeDispatch({ ...s.binding, operationId: operation.id });
     await s.operations.markUnknown(permit);
-    const before = await s.budget.getAccountBudget();
+    const before = await s.budget.getProductionBudget("film");
     await expect(s.operations.writeOffOperation({
       operationId: operation.id,
       evidenceDigest: "owner:writeoff:5",
@@ -197,7 +196,7 @@ describe("hosted studio seams: owner write-off", () => {
       },
     })).rejects.toThrow("finish refused after write");
     expect(await s.db.get("studio/finish-marker")).toBeNull();
-    expect(await s.budget.getAccountBudget()).toEqual(before);
+    expect(await s.budget.getProductionBudget("film")).toEqual(before);
     expect((await s.operations.getOperation(operation.id))?.state).toBe("unknown");
   });
 
@@ -221,7 +220,7 @@ describe("hosted studio seams: owner write-off", () => {
     expect(seen).toEqual(["guard", "finish:unknown"]);
     expect(await s.db.get("studio/finish-marker")).toEqual({ settled: true });
     expect((await s.operations.getOperation(operation.id))?.state).toBe("settled");
-    expect((await s.budget.getAccountBudget())?.spentMicros).toBe(60);
+    expect((await s.budget.getProductionBudget("film"))?.spentMicros).toBe(60);
   });
 
   test("an owner_write_off observation below the maximum is refused (negative control)", () => {
@@ -256,7 +255,7 @@ describe("hosted studio seams: budget owner acts", () => {
   test("clearBreach refuses a budget that is not breached, for every target", async () => {
     const s = await fixture({});
     await s.budget.createStationBudget("film", "shot-1", 100);
-    for (const target of [{ kind: "account" } as const, production, station]) {
+    for (const target of [production, station]) {
       const revision = await revisionOf(s.budget, target);
       await s.db.transaction(async (tx) => {
         await expect(s.budget.clearBreachInTransaction(tx, target, { revision, limitMicros: 1000 })).rejects.toThrow("not breached");
@@ -328,7 +327,8 @@ describe("hosted studio seams: owner write-off validity", () => {
 describe("hosted studio seams: studio Atlas routes", () => {
   for (const endpointId of ["atlas.image", "atlas.audio"] as const) {
     test(`a studio operation with provider atlasCloud, endpointId ${endpointId} polls its acknowledged prediction on transport ${endpointId}`, async () => {
-      const s = await fixture({ provider: "atlasCloud", model: "atlas/route-model", endpointId });
+      const model = endpointId === "atlas.image" ? "black-forest-labs/flux-3/text-to-image" : "elevenlabs/v3/text-to-speech";
+      const s = await fixture({ provider: "atlasCloud", model, endpointId });
       const id = await acknowledged(s, "prediction_9");
       const url = "https://api.atlascloud.ai/api/v1/model/prediction/prediction_9";
       await poll(s, id, endpointId, url);
@@ -337,6 +337,11 @@ describe("hosted studio seams: studio Atlas routes", () => {
       await expect(poll(s, id, endpointId, `${url}?q=search`)).rejects.toThrow("binding conflict");
     });
   }
+  test("an Atlas model without a captured poll route is refused", async () => {
+    const s = await fixture({ provider: "atlasCloud", model: "atlas/route-model", endpointId: "atlas.image" });
+    const id = await acknowledged(s, "prediction_9");
+    await expect(poll(s, id, "atlas.image", "https://api.atlascloud.ai/api/v1/model/prediction/prediction_9")).rejects.toThrow("binding conflict");
+  });
 });
 
 describe("hosted studio seams: quote validation is not weakened", () => {

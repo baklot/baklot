@@ -17,7 +17,6 @@ describe("Fal first-party billing reconciliation", () => {
   const productions = new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock });
   await productions.create(productionId, null);
   const budgets = new BudgetRepository(db, accountId);
-  await budgets.createAccountBudget(1_000_000);
   await budgets.createProductionBudget(productionId, 1_000_000);
 
   await productions.enqueue({
@@ -204,7 +203,7 @@ describe("Fal first-party billing reconciliation", () => {
   if (result.status !== "settled") throw new Error("not settled");
   expect(result.actualMicros).toBe(60_000);
 
-  const accountBudget = await budgets.getAccountBudget();
+  const accountBudget = await budgets.getProductionBudget(productionId);
   expect(accountBudget?.breached).toBe(true);
  });
 
@@ -252,7 +251,7 @@ describe("Fal first-party billing reconciliation", () => {
   });
   await ops.recordResultAndAccount({ operationId, nonce: op!.dispatchNonce! }, op!.resultDigest!, "sha256:metered-fal");
 
-  expect((await budgets.getAccountBudget())?.spentMicros).toBe(3000);
+  expect((await budgets.getProductionBudget("film-1"))?.spentMicros).toBe(3000);
   const meteredOp = await db.get<ProviderOperation>(hostedOperationPath(accountId, operationId));
   expect(meteredOp?.state).toBe("settled");
   expect(meteredOp?.actualMicros).toBeNull();
@@ -294,7 +293,7 @@ describe("Fal first-party billing reconciliation", () => {
    priorMetered: { micros: 3000, evidenceDigest: "sha256:metered-fal" },
   });
   // Budget spent updated by delta: 3000 + (3500 - 3000) = 3500
-  expect((await budgets.getAccountBudget())?.spentMicros).toBe(3500);
+  expect((await budgets.getProductionBudget("film-1"))?.spentMicros).toBe(3500);
  });
  test("rejects contradictory cost_total and cost_estimate_nano_usd", async () => {
   const { db, accountId, operationId, baseTime } = await setup();
@@ -588,7 +587,7 @@ describe("Fal first-party billing reconciliation", () => {
   expect(op?.actualMicros).toBeNull();
   expect(op?.costEvidenceDigest).toBeNull();
 
-  const accountBudget = await budgets.getAccountBudget();
+  const accountBudget = await budgets.getProductionBudget("film-1");
   expect(accountBudget?.reservedMicros).toBe(50_000);
   expect(accountBudget?.spentMicros).toBe(0);
  });
@@ -622,7 +621,7 @@ describe("Fal first-party billing reconciliation", () => {
   expect(op?.state).toBe("result_ready");
   expect(op?.actualMicros).toBeNull();
 
-  const accountBudget = await budgets.getAccountBudget();
+  const accountBudget = await budgets.getProductionBudget("film-1");
   expect(accountBudget?.reservedMicros).toBe(50_000);
  });
 
@@ -736,7 +735,6 @@ describe("Fal first-party billing reconciliation", () => {
    }
 
    const budgets = new BudgetRepository(db, accountId);
-   await budgets.createAccountBudget(1_000_000);
    await budgets.createProductionBudget(productionId, 1_000_000);
 
    const transport = {
@@ -1089,7 +1087,7 @@ describe("Fal first-party billing reconciliation", () => {
    });
    await ops.recordResultAndAccount({ operationId, nonce: initialOp!.dispatchNonce! }, initialOp!.resultDigest!, "sha256:metered-fal");
 
-   const acctInitial = await budgets.getAccountBudget();
+   const acctInitial = await budgets.getProductionBudget(productionId);
    const filmInitial = await budgets.getProductionBudget(productionId);
    expect(acctInitial?.spentMicros).toBe(3000);
    expect(filmInitial?.spentMicros).toBe(3000);
@@ -1136,7 +1134,7 @@ describe("Fal first-party billing reconciliation", () => {
    expect(resB.actualMicros).toBe(4200);
 
    // 3. Assert both budget counters and revisions changed EXACTLY ONCE
-   const acctAfter = await budgets.getAccountBudget();
+   const acctAfter = await budgets.getProductionBudget(productionId);
    const filmAfter = await budgets.getProductionBudget(productionId);
    expect(acctAfter?.spentMicros).toBe(4200);
    expect(filmAfter?.spentMicros).toBe(4200);
@@ -1213,7 +1211,7 @@ describe("Fal first-party billing reconciliation", () => {
    ).rejects.toThrow("billed accounting conflict");
 
    // 6. Conflicting bill left both budgets, revisions, and accounting intact from Reconciler C
-   const acctAfterConflict = await diffSetup.budgets.getAccountBudget();
+   const acctAfterConflict = await diffSetup.budgets.getProductionBudget(diffSetup.productionId);
    const filmAfterConflict = await diffSetup.budgets.getProductionBudget(diffSetup.productionId);
    expect(acctAfterConflict?.spentMicros).toBe(4200);
    expect(filmAfterConflict?.spentMicros).toBe(4200);

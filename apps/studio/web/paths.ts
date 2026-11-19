@@ -3,6 +3,9 @@ export const STUDIO_CLIENT_PATHS = [
   "/signin",
   "/account/passkey",
   "/account/keys",
+  "/account/providers",
+  "/account/providers/:provider",
+  "/account/providers/:provider/models/:model",
   "/account/limits",
   "/account/agents",
   "/connect-agent",
@@ -12,6 +15,8 @@ export const STUDIO_CLIENT_PATHS = [
   "/studio/:productionId/notes",
   "/studio/:productionId/history",
   "/studio/:productionId/invite",
+  "/studio/:productionId/models-spend",
+  "/studio/:productionId/operations",
   "/studio/:productionId/:stageId",
   "/studio/:productionId/:stageId/requests/:requestId",
   "/studio/:productionId/:stageId/proposals/:proposalId",
@@ -22,6 +27,8 @@ type StudioClientPath = (typeof STUDIO_CLIENT_PATHS)[number];
 /** The quote screen's and the proposal screen's routes. Typed against the list, so a changed route fails the type check here. */
 const REQUEST_ROUTE: StudioClientPath = "/studio/:productionId/:stageId/requests/:requestId";
 const PROPOSAL_ROUTE: StudioClientPath = "/studio/:productionId/:stageId/proposals/:proposalId";
+/** A provider's page, the one place a provider's name links to. */
+const PROVIDER_ROUTE: StudioClientPath = "/account/providers/:provider";
 
 /** A route under a stage, with its production and stage segments filled. */
 function underStage(route: StudioClientPath, productionId: string, stageId: string): string {
@@ -36,4 +43,9 @@ export function requestPath(productionId: string, stageId: string, requestId: st
 /** The client address of a proposal, under the stage the change was asked on. */
 export function proposalPath(productionId: string, stageId: string, proposalId: string): string {
   return underStage(PROPOSAL_ROUTE, productionId, stageId).replace(":proposalId", encodeURIComponent(proposalId));
+}
+
+/** The client address of a provider's page. */
+export function providerPath(provider: string): string {
+  return PROVIDER_ROUTE.replace(":provider", encodeURIComponent(provider));
 }

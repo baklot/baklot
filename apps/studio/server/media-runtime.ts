@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
 import { localInspectionRunner, localStudioMediaProbe } from "../../../packages/bridge/src/local-inspection.ts";
 import { CloudGcsStorageDriver, MemoryGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
-import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
+import { destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaRuntime, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
@@ -17,6 +17,10 @@ import { reviewReadyMail } from "./invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "./media-jobs.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
+
+/** The long-lived Studio server shares one scoped artifact cache across its stores. */
+export const STUDIO_ARTIFACT_CACHE_MAX_BYTES = 1_073_741_824;
+export const STUDIO_ARTIFACT_CACHE = { maxBytes: STUDIO_ARTIFACT_CACHE_MAX_BYTES, requireScope: true } as const;
 
 export async function notifyStudioReviewOpened(deps: StudioServerDeps, event: StudioReviewOpened): Promise<void> {
   if (deps.mail === undefined) return;
@@ -45,9 +49,9 @@ export async function notifyStudioReviewOpened(deps: StudioServerDeps, event: St
 export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: NonNullable<DeployedEnvironment["media"]>, input: { readonly project: string; readonly token?: () => Promise<string>; readonly driver?: GcsStorageDriver }): StudioMediaRuntime {
   const driver = input.driver ?? new CloudGcsStorageDriver();
   const cacheDir = join(tmpdir(), "baklot-studio-media");
-  const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
+  const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
-  const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client) });
+  const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client) });
   return { store, tool: null, jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event) };
 }
 
@@ -55,12 +59,34 @@ export function localStudioMediaRuntime(deps: StudioServerDeps): StudioMediaRunt
   const driver = new MemoryGcsStorageDriver();
   const bucket = "studio-local-media";
   const cacheDir = join(tmpdir(), `baklot-studio-local-media-${randomUUID()}`);
-  const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
-  const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, probe: localStudioMediaProbe(source) });
+  const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
+  const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source) });
   const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner() }), store);
   const media: StudioMediaRuntime = {
     store, tool,
-    jobs: { start: (target) => localMediaJobs({ ...studioRuntimeOf(deps), media }).start(target) },
+    jobs: {
+      start: async (target) => {
+        const jobCacheDir = join(tmpdir(), `baklot-studio-local-job-${randomUUID()}`);
+        const jobSource = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: jobCacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
+        let jobStore: ReturnType<typeof createStudioMediaStore> | undefined;
+        try {
+          jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource) });
+          const ownedStore = jobStore;
+          const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner() }), ownedStore);
+          const jobMedia = { ...media, store: ownedStore, tool: jobTool };
+          return await localMediaJobs({ ...studioRuntimeOf(deps), media: jobMedia }, undefined, async () => {
+            await ownedStore.dispose!();
+            await jobSource.dispose();
+            await destroyPrivateArtifactCacheRoot(jobCacheDir);
+          }).start(target);
+        } catch (error) {
+          if (jobStore !== undefined) await jobStore.dispose!();
+          await jobSource.dispose();
+          await destroyPrivateArtifactCacheRoot(jobCacheDir);
+          throw error;
+        }
+      }
+    },
     notify: (event) => notifyStudioReviewOpened(deps, event),
   };
   return media;

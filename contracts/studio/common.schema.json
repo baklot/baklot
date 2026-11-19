@@ -962,6 +962,9 @@
           "type": "string",
           "pattern": "^https://"
         },
+        "title": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
         "sha256": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
         },

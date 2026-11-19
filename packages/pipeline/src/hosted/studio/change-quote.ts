@@ -6,7 +6,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal } from "./change.ts";
-import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
+import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
 import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
@@ -21,7 +21,7 @@ export interface StudioChangeRequestRecord {
  readonly quote: StudioQuotedChange;
  readonly supersedes: string | null;
 }
-export type StudioChangeHeld = Extract<StudioInterpretationQuote, { readonly kind: "held" }> & {
+export type StudioChangeHeld = Extract<StudioInterpretation, { readonly kind: "held" }> & {
  readonly line: string;
  readonly links: readonly StudioLineLink[];
 };
@@ -100,9 +100,9 @@ const HOLD_LINKS: Readonly<Partial<Record<StudioChangeHeld["reason"], StudioLine
  budget_breached: { text: "spending limit", path: "/account/limits" },
 };
 
-function presentHold(hold: Extract<StudioInterpretationQuote, { readonly kind: "held" }>): StudioChangeHeld {
+function presentHold(hold: Extract<StudioInterpretation, { readonly kind: "held" }>): StudioChangeHeld {
  const link = HOLD_LINKS[hold.reason];
- return { ...hold, line: STAGE_REASON_LINES[hold.reason], links: link === undefined ? [] : [link] };
+ return { ...hold, line: hold.reason === "catalog_changed" ? hold.detail : STAGE_REASON_LINES[hold.reason], links: link === undefined ? [] : [link] };
 }
 
 const IN_PROGRESS: StudioChangeInProgress = { kind: "in_progress", line: "This request is being interpreted.", links: [] };
@@ -169,8 +169,10 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
     if (operations.stateCounts.reserved > 0) return presentHold({ kind: "held", reason: "spend_refused", detail: "the request already has a reserved operation" });
     if (operations.count !== operations.stateCounts.not_submitted) throw new StudioChangeRefused("submission_unknown", "the request has an earlier submission without a recorded proposal");
    }
-   retired.push({ ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
-    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" } });
+   retired.push({
+    ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
+    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" }
+   });
   }
   const held = await previousOperation(tx, address, requestId);
   if (held !== null) return held;
@@ -206,9 +208,11 @@ export async function quoteStudioChange(rt: StudioRuntime, address: StudioAddres
  if (target.currentRevision !== target.baseRevision) throw new StudioChangeRefused("expired", "the target moved before the quote");
  const createdAt = new Date((rt.clock ?? Date.now)()).toISOString();
  const requestId = `req_${randomBytes(16).toString("hex")}`;
- const checked = validateChangeRequest({ schemaVersion: 1, requestId, productionId: address.productionId,
+ const checked = validateChangeRequest({
+  schemaVersion: 1, requestId, productionId: address.productionId,
   target: { artifactId: target.artifactId, baseRevision: target.baseRevision, baseDigest: target.baseDigest },
-  text: input.text, author: input.person, createdAt });
+  text: input.text, author: input.person, createdAt
+ });
  if (!checked.valid) throw new StudioChangeRefused("unsupported", "the change request does not validate");
  const context = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes);
  const quote = await rt.interpreter.quote({ address, stationId: input.stageId, person: input.person, request: checked.value, context });
@@ -296,8 +300,10 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   validation = { ok: false, refusal: cause };
  } else {
   const assembled = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes);
-  const interpreted = await interpretOnce(rt.interpreter, { address, stationId: record.stageId, person: input.person,
-   request: record.request, context: assembled, ceilingMicros: record.quote.maximumMicros, sendClaimId: claimId });
+  const interpreted = await interpretOnce(rt.interpreter, {
+   address, stationId: record.stageId, person: input.person,
+   request: record.request, context: assembled, ceilingMicros: record.quote.maximumMicros, sendClaimId: claimId
+  });
   const currentAfter = await currentOf(rt.db, address, target.artifactId);
   const moved = currentAfter === null || currentAfter.revision !== target.baseRevision;
   if (interpreted.kind === "held" && !moved) return presentHold(interpreted);
@@ -307,15 +313,17 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
    proposal = unanswered(record.request, "expired", digest, cause);
    context = { items: manifestOf(assembled), digest };
    validation = { ok: false, refusal: cause };
-   operationIds = interpreted.kind === "proposal" ? interpreted.operationIds : [];
+   operationIds = interpreted.kind === "over_quote" ? [] : interpreted.operationIds ?? [];
   } else if (interpreted.kind === "held") {
    return presentHold(interpreted);
   } else if (interpreted.kind === "over_quote") {
-   const quoted = await quoteStudioChange(rt, address, { person: input.person, stageId: record.stageId,
-    artifactId: target.artifactId, baseRevision: target.baseRevision, text: record.request.text, supersedes: input.requestId }).catch((error: unknown) => {
-     if (error instanceof StudioChangeRefused && error.code === "expired") return null;
-     throw error;
-    });
+   const quoted = await quoteStudioChange(rt, address, {
+    person: input.person, stageId: record.stageId,
+    artifactId: target.artifactId, baseRevision: target.baseRevision, text: record.request.text, supersedes: input.requestId
+   }).catch((error: unknown) => {
+    if (error instanceof StudioChangeRefused && error.code === "expired") return null;
+    throw error;
+   });
    if (quoted === null) {
     const cause: ChangeRefusal = { code: "expired", detail: "the target moved after the quote" };
     proposal = unanswered(record.request, "expired", assembled.digest, cause);

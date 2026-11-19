@@ -13,7 +13,7 @@ import { routingArtifactId } from "../../../core/src/routing-record.ts";
 import { knownValue } from "../../../core/src/provider-catalog-entry.ts";
 import { schemaIdOf, validatorFor } from "../../../core/test/contracts/harness.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, legacyAccountBudgetPath } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { Production, StateTransaction } from "../../src/hosted/production-state.ts";
@@ -72,6 +72,10 @@ class RecordingDb extends MemoryStateDatabase {
         set: (path, value) => {
           pending.push(path);
           tx.set(path, value);
+        },
+        delete: (path) => {
+          pending.push(path);
+          tx.delete(path);
         },
       }),
     );
@@ -179,7 +183,7 @@ describe("fixture F3: seedF3 writes exactly the listed records and replays", () 
 
     const budgets = new BudgetRepository(db, ACCOUNT);
     expect((await budgets.getProductionBudget(PRODUCTION))?.limitMicros).toBe(20_000_000);
-    expect((await budgets.getAccountBudget())?.limitMicros).toBe(F3_SEED_CONSTANTS.SAMPLE_BUDGETS.account);
+    expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
     expect((await budgets.getStationBudget(PRODUCTION, "sources"))?.limitMicros).toBe(F3_SEED_CONSTANTS.SAMPLE_BUDGETS.sources);
     expect((await budgets.getStationBudget(PRODUCTION, "takes"))?.limitMicros).toBe(F3_SEED_CONSTANTS.SAMPLE_BUDGETS.takes);
 

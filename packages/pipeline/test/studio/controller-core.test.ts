@@ -89,6 +89,10 @@ function countingDb(db: StateDatabase, counter: { writes: number }): StateDataba
             counter.writes += 1;
             tx.set(path, value);
           },
+          delete: (path: string) => {
+            counter.writes += 1;
+            tx.delete(path);
+          },
         }),
       ),
   };

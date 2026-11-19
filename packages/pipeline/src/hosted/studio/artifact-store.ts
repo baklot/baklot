@@ -8,12 +8,10 @@
  * Document content is published as a content-addressed value before the transaction: publication writes pages in bounded
  * transactions and cannot run inside one. The transaction then verifies the published manifest, checks the base, and writes.
  */
-import { planRequirementCapabilitySchema } from "../../../../core/src/production-plan-v3.ts";
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import { artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
-import type { ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
@@ -35,6 +33,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -111,9 +110,9 @@ function refuse(message: string, failures: readonly StudioFailure[] = [{ field: 
   throw new StudioArtifactRefused(message, failures);
 }
 
-function assertWritable(production: Production | null): asserts production is Production {
+function assertWritable(production: Production | null, media: boolean): asserts production is Production {
   if (production === null) throw new StateConflict("production not found");
-  if (!isStudioState(production.state)) throw new StateConflict("production is not studio-v1");
+  if (!isStudioState(production.state) && !(media && isStudioLibrary(production))) throw new StateConflict("production is not studio-v1");
   if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
 }
 
@@ -142,6 +141,7 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   }
   const { accountId, productionId, artifactId, type, content } = write;
   if (!artifactTypeSchema.safeParse(type).success) refuse(`unknown artifact type ${String(type)}`);
+  if (content !== null && productionId === STUDIO_LIBRARY_PRODUCTION_ID && isStudioLibrary(await db.get<Production>(hostedProductionPath(accountId, productionId)))) throw new StateConflict("documents cannot be written to the shared library");
   const scope = studioProductionScope(accountId, productionId);
   const validator = studioDocumentValidator(type);
 
@@ -151,18 +151,6 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
     if (validator === undefined) refuse(`no runtime schema for ${type}`);
     const checked = validator(content);
     if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);
-    if (type === "shot-contract") {
-      // L-PROV P4 removes this guard after widening the production plan schema and mirror.
-      const shot = checked.value as unknown as ShotContract;
-      const failures = shot.requirements.capabilities.flatMap((capability, index) => {
-        const result = planRequirementCapabilitySchema.safeParse(capability);
-        return result.success ? [] : result.error.issues.map((issue) => ({
-          field: `requirements.capabilities[${index}]`,
-          reason: issue.message,
-        }));
-      });
-      if (failures.length > 0) refuse(`${type} does not match its schema`, failures);
-    }
     digest = studioDigest(content);
     if (write.digest !== undefined && write.digest !== digest) refuse("digest does not match the content");
     schemaVersion = documentSchemaVersion(content);
@@ -185,7 +173,7 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   return db.transaction(async (tx: StateTransaction) => {
     const production = await tx.get<Production>(productionPath);
-    assertWritable(production);
+    assertWritable(production, content === null);
     const guardRefusal = await guard?.(tx);
     if (guardRefusal !== undefined && guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
     const pointer = await tx.get<StudioPointer>(pointerPath);

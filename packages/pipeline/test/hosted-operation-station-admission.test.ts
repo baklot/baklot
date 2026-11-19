@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath } from "../src/hosted/budget-state.ts";
+import { legacyAccountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath } from "../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import {
   OperationRepository,
@@ -23,7 +23,7 @@ const STEP = "shot/1/attempt/1";
 const STATION = "station-a";
 const STUDIO: Json = { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null };
 
-/** The no-station documents, captured from the unmodified operation-state.ts before E4b edited it. */
+/** The no-station operation and ledger documents, with the current reservation classification. */
 const BINDING = "8dfe5d6c4c05c2de1bde85a64db1c8b6d0202eff9ce76bcd8048738095d454fb";
 const OPERATION = "operation-809d78a788e6c36347410ead351adb3197e21552d6bcb6daf43198df383e3388";
 const OPERATION_DOC: ProviderOperation = {
@@ -34,7 +34,7 @@ const OPERATION_DOC: ProviderOperation = {
 };
 const RESERVATION_DOC = {
   actionId: OPERATION, productionId: FILM, maximumMicros: 60, status: "reserved", actualMicros: null, settlementEvidence: null,
-  accounting: { schema: 1, basis: "pending" },
+  accounting: { schema: 1, basis: "pending" }, productionOnly: true,
 };
 const BUDGET_DOC = { limitMicros: 10000, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 };
 const INDEX_DOC = {
@@ -80,7 +80,6 @@ function harness(stationId?: string): Harness {
 
 /** Open the production with its budgets and one claimed action. A station budget is added by the test after this. */
 async function open(h: Harness, state: Json | null): Promise<Run> {
-  await h.budget.createAccountBudget(10_000);
   await h.productions.create(FILM, state);
   await h.budget.createProductionBudget(FILM, 10_000);
   await h.productions.enqueue({ productionId: FILM, expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: ACTION, kind: "generate", paid: false, payload: null } });
@@ -99,7 +98,7 @@ async function written(h: Harness, operationId: string, stationId: string | null
   return {
     operation: await h.db.get(hostedOperationPath(ACCOUNT, operationId)),
     reservation: await h.db.get(reservationPath(ACCOUNT, operationId)),
-    accountBudget: await h.db.get(accountBudgetPath(ACCOUNT)),
+    accountBudget: await h.db.get(legacyAccountBudgetPath(ACCOUNT)),
     productionBudget: await h.db.get(productionBudgetPath(ACCOUNT, FILM)),
     stationBudget: stationId === null ? null : await h.db.get(stationBudgetPath(ACCOUNT, FILM, stationId)),
     index: await h.db.get(hostedActionOperationIndexPath(ACCOUNT, ACTION)),
@@ -107,7 +106,7 @@ async function written(h: Harness, operationId: string, stationId: string | null
   };
 }
 
-describe("a quote with no station writes what it wrote before E4b", () => {
+describe("a quote with no station writes a production-only reservation", () => {
   test("outbox-v2 production: operation, reservation, budgets and index are the captured documents, with no stationId anywhere", async () => {
     const h = harness();
     const run = await open(h, null);
@@ -117,7 +116,7 @@ describe("a quote with no station writes what it wrote before E4b", () => {
     expect(await written(h, OPERATION)).toStrictEqual({
       operation: OPERATION_DOC,
       reservation: RESERVATION_DOC,
-      accountBudget: BUDGET_DOC,
+      accountBudget: null,
       productionBudget: BUDGET_DOC,
       stationBudget: null,
       index: INDEX_DOC,
@@ -133,7 +132,7 @@ describe("a quote with no station writes what it wrote before E4b", () => {
     expect(await written(h, OPERATION)).toStrictEqual({
       operation: { ...OPERATION_DOC, admissionOrdinal: 0 },
       reservation: RESERVATION_DOC,
-      accountBudget: BUDGET_DOC,
+      accountBudget: null,
       productionBudget: BUDGET_DOC,
       stationBudget: null,
       index: INDEX_DOC,
@@ -155,7 +154,7 @@ describe("beginOperation with a quote that names a station", () => {
     expect(await written(h, OPERATION, STATION)).toStrictEqual({
       operation: { ...OPERATION_DOC, stationId: STATION },
       reservation: { ...RESERVATION_DOC, stationId: STATION },
-      accountBudget: BUDGET_DOC,
+      accountBudget: null,
       productionBudget: BUDGET_DOC,
       stationBudget: { limitMicros: 1000, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 },
       index: INDEX_DOC,

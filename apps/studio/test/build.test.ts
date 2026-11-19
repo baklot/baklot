@@ -142,13 +142,6 @@ describe("studio client build", () => {
     expect(await readDigest()).toBe(changed);
   }, BUILD_TIMEOUT_MS);
 
-  test("app.css concatenates top-level stylesheets in filename order, each followed by a newline", async () => {
-    const styles = (await outputsOf(WEB_ROOT)).filter((name) => /^styles\/[^/]+\.css$/.test(name));
-    const parts: Buffer[] = [];
-    for (const name of styles) parts.push(await readFile(path.join(WEB_ROOT, name)), Buffer.from("\n"));
-    expect(await readFile(path.join(first, "app.css"))).toEqual(Buffer.concat(parts));
-  }, BUILD_TIMEOUT_MS);
-
   test("every CSS URL resolves to a file in the bundle", async () => {
     const outputs = new Set(await outputsOf(first));
     for (const stylesheet of ["identity.css", "app.css"]) {

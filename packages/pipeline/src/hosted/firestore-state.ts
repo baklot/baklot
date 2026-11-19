@@ -13,6 +13,7 @@ export function adaptFirestoreTransaction(firestore: Firestore, transaction: Tra
   },
   create: <V>(path: string, value: V): void => { transaction.create(firestore.doc(path), encodeFirestoreDocument(value)); },
   set: <V>(path: string, value: V): void => { transaction.set(firestore.doc(path), encodeFirestoreDocument(value)); },
+  delete: (path: string): void => { transaction.delete(firestore.doc(path)); },
  };
 }
 

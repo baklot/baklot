@@ -6,7 +6,9 @@ import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest,
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
 import { keysRoutes } from "./routes/keys.ts";
-import { limitsRoutes } from "./routes/limits.ts";
+import { limitsRoutes, studioLimitsViewRoute } from "./routes/limits.ts";
+import { providerRoutes } from "./routes/providers.ts";
+import { operatorTariffRoutes } from "./operator-tariffs.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { stageRoutes } from "./routes/stages.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
@@ -15,6 +17,8 @@ import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
+import { studioWorkRoutes } from "./routes/work.ts";
+import { studioWorkMountOf } from "./runtime.ts";
 import { browserSessionOf } from "./session.ts";
 import { studioChangeInterpreterOf } from "./interpreter.ts";
 import { createStudioPlanAssessmentAdapter } from "./plan-assessment-adapter.ts";
@@ -93,6 +97,10 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     oauthRoutes,
     mcpRoutes(planAssessment),
     operatorProofRoutes(deps.proof),
+    studioWorkRoutes(studioWorkMountOf(deps, runtime)),
+    providerRoutes(deps),
+    [studioLimitsViewRoute],
+    operatorTariffRoutes(deps),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   const shells = compileRoutes(shellModules);

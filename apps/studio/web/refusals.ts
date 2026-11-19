@@ -36,6 +36,24 @@ export function passkeyRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
+/**
+ * What a refused limits save says (L-PROV 8.5). A budget below what its target has already spent and reserved, and a
+ * stage with too many runs in progress to add a budget, each have their own code; anything else is the passkey step's.
+ */
+export function limitsRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "below_committed") return "A budget cannot be below what it has already spent and reserved.";
+    if (error.code === "too_many_runs") return "Too many runs are in progress on this stage to add a budget now.";
+  }
+  return passkeyRefusal(error);
+}
+
+/** What a refused key test says. A second test within the minute is answered with the server's own sentence. */
+export function keyTestRefusal(error: unknown): string {
+  if (error instanceof ApiError && error.code === "rate_limited" && typeof error.body["message"] === "string" && error.body["message"] !== "") return error.body["message"];
+  return passkeyRefusal(error);
+}
+
 /** Whether a code is one the change pipeline registers (contracts/change-refusals.json), so its registered message says it. */
 function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_REFUSALS {
   return Object.hasOwn(CHANGE_REFUSALS, code);

@@ -32,8 +32,6 @@ const M4_EXPORTS = [
   "studioWithdrawStageNote",
   "studioPrepareStageDecision",
   "studioRecordStageDecision",
-  "studioKeysView",
-  "studioLimitsView",
   "studioNewView",
   "studioProductionIdOf",
   "studioProposalView",
@@ -63,6 +61,10 @@ function recording(db: StateDatabase, counter: Counter): StateDatabase {
           set: <V>(path: string, value: V) => {
             counter.writes += 1;
             tx.set(path, value);
+          },
+          delete: (path: string) => {
+            counter.writes += 1;
+            tx.delete(path);
           },
         }),
       );

@@ -1,0 +1,707 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { ArtifactDigest } from "../../../../core/src/domain.ts";
+import type { ArtifactStore } from "../../../../core/src/ports.ts";
+import { defaultClassRoutingRecords } from "../../../../core/src/default-class-routing.ts";
+import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
+import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
+import { studioRequestShape } from "./request-shape.ts";
+import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
+import type { ClassRoutingRecord, RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
+import { artifactIdSchema, artifactRefSchema, artifactTypeSchema, aspectRatioSchema, creativeStationSchema, digestSchema, modelCapabilitySchema, operationClassSchema, type CreativeStation, type ModelCapability } from "../../../../core/src/studio/common.ts";
+import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
+import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
+import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
+import { hostedActionId } from "../controller.ts";
+import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
+import { prepareOperationIndexTransition } from "../operation-index.ts";
+import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, nextStudioAdmissionOrdinal, operationInputDigest, operationTransportDigest, OperationRepository, prepareActionOperationMembership, type DispatchPermit, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
+import { assertStateMutationBudget } from "../state-values.ts";
+import { admitStudioRequest, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
+import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
+import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult } from "./contract.ts";
+import { assertStudioLease, asJson, outstandingStudioActions, studioCommitFence, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { loadStudioGenerationContext } from "./generation.ts";
+import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
+import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
+import { readStudioPolicy } from "./production.ts";
+import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
+import { captureStudioSynchronousReceipt } from "./settlement.ts";
+import { markStudioOpenWork } from "./work-index.ts";
+
+export interface StudioMediaJobInput {
+ readonly operationClass: OperationClass;
+ readonly unit: { readonly kind: string; readonly id: string };
+ readonly stationId: CreativeStation | null;
+ readonly scope: null | { readonly kind: "client" | "series"; readonly id: string };
+ readonly draft: StudioMediaRequestDraft;
+ readonly technique: string | null;
+ readonly pin: null | { readonly provider: string; readonly model: string };
+ readonly requiredCapabilities?: readonly ModelCapability[];
+ readonly attempt: number;
+ readonly result: StudioMediaResultTarget;
+ readonly priorOutcome?: StudioMediaOutcome;
+}
+
+export interface StudioMediaEnqueueOptions { readonly clock?: () => number }
+export interface StudioMediaRoute {
+ readonly endpointId: string;
+ readonly operationClass: OperationClass;
+ readonly provider: string;
+ readonly model: string;
+}
+export interface StudioProviderInputPolicy {
+ readonly sign: StudioArtifactSigner;
+ readonly minValidityMs: number;
+ readonly maxValidityMs: number;
+ readonly allowedHosts: readonly string[];
+}
+export interface StudioMediaRuntime {
+ readonly release: StudioGateRelease;
+ readonly transport: StudioMediaTransport;
+ readonly quotes: StudioQuoteSource;
+ readonly artifacts: ArtifactStore;
+ /** A route with input media must have a signing policy before its preparation can publish. */
+ readonly providerInput?: (route: StudioMediaRoute) => StudioProviderInputPolicy | null;
+ readonly credentials: StudioCredentials;
+ readonly pricing: StudioPricing;
+ readonly catalog?: (() => ProviderCatalog) | undefined;
+ readonly maxClockSkewMs: number;
+ readonly workerId: string;
+ readonly leaseMs: number;
+ /** Latest time at which this worker may acquire a new claim. */
+ readonly claimDeadlineMs?: number;
+ readonly withClaimScope?: <T>(lease: Lease, fn: () => Promise<T>) => Promise<T>;
+ readonly clock?: (() => number) | undefined;
+ /** Returns the stored media record's measured duration, never the caller's value. */
+ measuredDuration(address: StudioAddress, input: StudioInputRef): Promise<number | null>;
+ downloadMedia(endpointId: string, url: string, binding: StudioMediaFetchBinding): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+ readonly resultStore?: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, guard: (tx: StateTransaction) => Promise<void>) => ArtifactStore;
+}
+export interface StudioMediaStep { readonly kind: "sent" | "polled" | "finished" | "held" | "nothing"; readonly nextAtMs: number | null }
+
+const SYSTEM = { kind: "system", component: "studio.media" } as const;
+const EDIT_DETAIL = "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product";
+const DURATION_DETAIL = "The input's measured duration is unavailable. Nothing was sent or reserved.";
+const nonempty = (max: number) => z.string().min(1).max(max).refine((value) => /\S/.test(value));
+const inputRef = z.object({ artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), durationSeconds: z.number().finite().positive().nullable() }).strict();
+const area = z.object({ x: z.number().finite().min(0).max(1), y: z.number().finite().min(0).max(1), width: z.number().finite().positive().max(1), height: z.number().finite().positive().max(1) }).strict().refine((value) => value.x + value.width <= 1 && value.y + value.height <= 1).nullable();
+const draftSchema = z.discriminatedUnion("kind", [
+ z.object({ kind: z.literal("image"), prompt: nonempty(2500), steering: z.array(nonempty(200)).max(8), width: z.number().int().min(64).max(4096), height: z.number().int().min(64).max(4096), aspect: aspectRatioSchema }).strict(),
+ z.object({ kind: z.literal("image_edit"), base: inputRef, instruction: nonempty(1000), area }).strict(),
+ z.object({ kind: z.literal("video_edit"), base: inputRef, instruction: nonempty(1000), area }).strict(),
+ z.object({ kind: z.literal("mesh"), images: z.array(inputRef).min(1).max(4), textured: z.boolean() }).strict(),
+ z.object({ kind: z.literal("speech"), text: nonempty(5000), voice: z.object({ provider: z.enum(["elevenLabs", "atlasCloud"]), id: nonempty(200) }).strict(), languageCode: nonempty(50).nullable(), settings: z.unknown().nullable() }).strict(),
+ z.object({ kind: z.literal("sound_effect"), description: nonempty(450), durationSeconds: z.number().finite().min(1).max(22) }).strict(),
+ z.object({ kind: z.literal("lip_sync"), video: inputRef, audio: inputRef }).strict(),
+ z.object({ kind: z.literal("music"), brief: nonempty(1000), title: nonempty(80), durationSeconds: z.number().finite().min(5).max(240), instrumental: z.boolean() }).strict(),
+]);
+const priorOutcomeSchema = z.discriminatedUnion("outcome", [
+ z.object({ outcome: z.literal("result"), artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), operationId: nonempty(500), provider: nonempty(200), model: nonempty(500) }).strict(),
+ z.object({ outcome: z.literal("failed"), reason: nonempty(2000), operationId: nonempty(500).nullable() }).strict(),
+ z.object({ outcome: z.literal("not_submitted"), operationId: nonempty(500).nullable() }).strict(),
+ z.object({ outcome: z.literal("held"), reason: z.enum(["prohibition", "route_unavailable", "credential_unavailable", "quote_unavailable", "spend_refused", "budget_breached", "submission_unknown"]), detail: nonempty(2000) }).strict(),
+]);
+const stepComponent = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._~-]{0,199}$/);
+const jobSchema = z.object({
+ operationClass: operationClassSchema,
+ unit: z.object({ kind: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), id: stepComponent }).strict(),
+ stationId: creativeStationSchema.nullable(),
+ scope: z.object({ kind: z.enum(["client", "series"]), id: stepComponent }).strict().nullable(),
+ draft: draftSchema,
+ technique: nonempty(200).nullable(),
+ pin: z.object({ provider: nonempty(200), model: nonempty(500) }).strict().nullable(),
+ requiredCapabilities: z.array(modelCapabilitySchema).optional(),
+ attempt: z.number().int().positive().safe(),
+ result: z.object({ artifactId: artifactIdSchema, type: artifactTypeSchema, summary: nonempty(2000), inputs: z.array(artifactRefSchema) }).strict(),
+ priorOutcome: priorOutcomeSchema.optional(),
+}).strict();
+
+/** Library results live under their layer; production results keep their requested artifact id. */
+export function studioMediaResultArtifactId(scope: StudioMediaActionPayload["scope"], artifactId: string): string {
+ if (!artifactIdSchema.safeParse(artifactId).success) throw new StateConflict("invalid media result artifact id");
+ if (scope === null) return artifactId;
+ if ((scope.kind !== "client" && scope.kind !== "series") || !stepComponent.safeParse(scope.id).success) throw new StateConflict("invalid media result scope");
+ return `${scope.kind}/${scope.id}/${artifactId}`;
+}
+
+function assertTechniqueImage(job: Pick<StudioMediaJobInput, "operationClass" | "draft" | "technique" | "unit" | "attempt" | "result" | "scope">, scoped: boolean): void {
+ const allowed = job.technique === "composite-real-product" || job.technique === "place-the-mark";
+ if (job.operationClass !== "shot-still") {
+  if (job.draft.kind === "image" && allowed) throw new StateConflict("a technique image requires the shot-still class");
+  return;
+ }
+ const artifactId = `technique-image/${job.unit.id}/${job.attempt}`;
+ const expected = scoped ? studioMediaResultArtifactId(job.scope, artifactId) : artifactId;
+ if (job.draft.kind !== "image" || !allowed || job.unit.kind !== "technique" || job.result.type !== "source" || job.result.artifactId !== expected) {
+  throw new StateConflict("invalid technique image job");
+ }
+}
+
+function mediaRefs(draft: StudioMediaRequestDraft): readonly { readonly ref: StudioInputRef; readonly prefix: "image/" | "video/" | "audio/" }[] {
+ switch (draft.kind) {
+  case "image_edit": return [{ ref: draft.base, prefix: "image/" }];
+  case "video_edit": return [{ ref: draft.base, prefix: "video/" }];
+  case "mesh": return draft.images.map((ref) => ({ ref, prefix: "image/" as const }));
+  case "lip_sync": return [{ ref: draft.video, prefix: "video/" }, { ref: draft.audio, prefix: "audio/" }];
+  default: return [];
+ }
+}
+
+async function assertInputs(db: StateDatabase, address: StudioAddress, draft: StudioMediaRequestDraft): Promise<void> {
+ for (const { ref, prefix } of mediaRefs(draft)) {
+  if (!ref.mediaType.startsWith(prefix)) throw new StateConflict("provider input media type does not match the job");
+  const artifact = await readStudioArtifact(db, { ...address, artifactId: ref.artifactId });
+  if (artifact === null || artifact.pointer.revision !== ref.revision || artifact.pointer.digest !== ref.digest || artifact.content !== null) throw new StateConflict("provider input is not a current media artifact of this address");
+  if (draft.kind === "image_edit" && artifact.pointer.type !== "shot-still" && !(address.productionId === STUDIO_LIBRARY_PRODUCTION_ID && artifact.pointer.type === "source")) throw new StateConflict("an image edit requires a shot or library still");
+  if (draft.kind === "video_edit" && artifact.pointer.type !== "take" && artifact.pointer.type !== "bridge-take") throw new StateConflict("a video edit requires a take");
+  const allowed = await db.transaction(async (tx) => {
+   const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, ref.digest));
+   return owned !== null && owned.digest === ref.digest && owned.mediaType === ref.mediaType && owned.bytes > 0 && await hasArtifactProductionGrant(tx, address.accountId, ref.digest, address.productionId);
+  });
+  if (!allowed) throw new StateConflict("provider input is not granted to this address");
+ }
+}
+
+function payloadOf(action: Action | null, address: StudioAddress): StudioMediaActionPayload {
+ if (action === null || action.productionId !== address.productionId || action.kind !== STUDIO_MEDIA_ACTION_KIND) throw new StateConflict("action is not a media job at this address");
+ const payload = action.payload as unknown as StudioMediaActionPayload;
+ if (!payload || payload.format !== STUDIO_MEDIA_ACTION_FORMAT) throw new StateConflict("invalid media action payload");
+ return payload;
+}
+
+async function assertPriorResult(db: StateDatabase, address: StudioAddress, logicalStepId: string, inputDigest: string, result: StudioMediaResultTarget, outcome: StudioMediaOutcome): Promise<void> {
+ if (outcome.outcome !== "result" || outcome.artifactId !== result.artifactId) throw new StateConflict("a resumed media result must name a recorded result");
+ const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, outcome.operationId));
+ if (operation === null || operation.productionId !== address.productionId || operation.logicalStepId !== logicalStepId || !["result_ready", "settled"].includes(operation.state) || operation.resultDigest !== outcome.digest || operation.provider !== outcome.provider || operation.model !== outcome.model) throw new StateConflict("prior media operation does not match this job");
+ const sourceAction = await db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+ const source = payloadOf(sourceAction, address);
+ if (source.inputDigest !== inputDigest || sourceAction?.status !== "succeeded" || studioDigest(sourceAction.result) !== studioDigest(outcome)) throw new StateConflict("prior media action does not match this job");
+ const artifact = await readStudioArtifact(db, { ...address, artifactId: outcome.artifactId });
+ if (artifact === null || artifact.pointer.revision !== outcome.revision || artifact.pointer.digest !== outcome.digest || artifact.revision.operationId !== outcome.operationId) throw new StateConflict("prior media artifact is not current");
+ const allowed = await db.transaction(async (tx) => {
+  const owned = await tx.get<OwnedArtifact>(hostedArtifactPath(address.accountId, outcome.digest));
+  return owned !== null && owned.mediaType === outcome.mediaType && await hasArtifactProductionGrant(tx, address.accountId, outcome.digest, address.productionId);
+ });
+ if (!allowed) throw new StateConflict("prior media artifact is not granted to this address");
+}
+
+/** Enqueue one idempotent logical step, with its discovery entry in the same transaction. */
+export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput, options: StudioMediaEnqueueOptions = {}): Promise<{ readonly actionId: string; readonly payload: StudioMediaActionPayload }> {
+ const checked = jobSchema.safeParse(input);
+ if (!checked.success) throw new StateConflict("invalid media job request");
+ const value = checked.data as StudioMediaJobInput;
+ const definition = OPERATION_CLASSES[value.operationClass];
+ if (value.operationClass === "shot-video" || !definition.serviceCapabilities.includes(value.draft.kind as ServiceCapability)) throw new StateConflict("operation class does not match a media job");
+ assertTechniqueImage(value, false);
+ if (value.requiredCapabilities?.some((capability) => capability === "textToVideo" || capability === "textTo3d")) throw new StateConflict("a media job cannot require generation from words alone");
+ if (studioDocumentValidator(value.result.type) !== undefined) throw new StateConflict("a media job cannot write a document");
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ const library = isStudioLibrary(production);
+ if (production === null || (!library && !isStudioState(production.state)) || production.status !== "active") throw new StateConflict("media job address is not an active studio production or library");
+ if (library ? value.stationId !== null || value.scope === null || !definition.sharedLibrary : value.stationId === null || value.scope !== null) throw new StateConflict("media job is not permitted at this address");
+ if (!library && definition.owningStation.kind === "fixed" && value.stationId !== definition.owningStation.station) throw new StateConflict("media job station does not own its class");
+ const logicalStepId = value.scope === null
+  ? `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`
+  : `media/${value.scope.kind}/${value.scope.id}/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
+ if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
+ const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
+ const { priorOutcome: _priorOutcome, ...bindingInput } = normalized;
+ const inputDigest = studioDigest(bindingInput);
+ const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId) };
+ const actionId = hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId));
+ const existing = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+ if (existing !== null) {
+  const payload = payloadOf(existing, address);
+  if (payload.logicalStepId !== logicalStepId || payload.inputDigest !== inputDigest) throw new StateConflict("media logical step was already queued with different input");
+  return { actionId, payload };
+ }
+ const fence = await studioCommitFence(db, address);
+ const existingResult = await readStudioArtifact(db, { ...address, artifactId: result.artifactId });
+ if (existingResult !== null && existingResult.pointer.type !== result.type) throw new StateConflict("media result artifact is already a different type");
+ try { await assertInputs(db, address, value.draft); }
+ catch (error) {
+  if (error instanceof StateConflict && (value.draft.kind === "image_edit" || value.draft.kind === "video_edit")) throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
+  throw error;
+ }
+ if (value.priorOutcome !== undefined) await assertPriorResult(db, address, logicalStepId, inputDigest, result, value.priorOutcome);
+ const outstanding = await outstandingStudioActions(db, address);
+ const sameAction = outstanding.find((action) => action.id === actionId);
+ if (sameAction !== undefined) {
+  const stored = payloadOf(sameAction, address);
+  if (stored.inputDigest !== inputDigest || stored.logicalStepId !== logicalStepId) throw new StateConflict("media logical step was already queued with different input");
+  return { actionId, payload: stored };
+ }
+ if (outstanding.length > 0) throw new StateConflict("an action is outstanding for this production");
+ const expectedOrdinal = await nextStudioAdmissionOrdinal(db, address.accountId, { productionId: address.productionId, logicalStepId, inputBindingDigest: inputDigest });
+ const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest };
+ const clock = options.clock ?? Date.now;
+ const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
+ try {
+  await repository.enqueue({
+   productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state, action: { id: actionId, kind: STUDIO_MEDIA_ACTION_KIND, paid: false, payload: asJson(payload) }, guard: async (tx) => {
+    const current = await studioCommitFence(tx, address);
+    if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
+    await markStudioOpenWork(tx, address, clock());
+   }
+  });
+ } catch (error) {
+  const concurrent = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+  if (concurrent === null) throw error;
+  const stored = payloadOf(concurrent, address);
+  if (stored.logicalStepId !== logicalStepId || stored.inputDigest !== inputDigest) throw error;
+  return { actionId, payload: stored };
+ }
+ return { actionId, payload };
+}
+
+function requestRefsWithDuration(draft: StudioMediaRequestDraft, durations: ReadonlyMap<string, number>): StudioMediaRequestDraft {
+ if (draft.kind === "video_edit") return { ...draft, base: { ...draft.base, durationSeconds: durations.get(draft.base.digest)! } };
+ if (draft.kind === "lip_sync") return { ...draft, video: { ...draft.video, durationSeconds: durations.get(draft.video.digest)! }, audio: { ...draft.audio, durationSeconds: durations.get(draft.audio.digest)! } };
+ return draft;
+}
+
+async function trustedDraft(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, runtime: StudioMediaRuntime): Promise<StudioMediaRequestDraft> {
+ try { await assertInputs(db, address, payload.draft); }
+ catch (error) {
+  if (error instanceof StateConflict) throw new StudioAdmissionHeld("prohibition", payload.draft.kind === "image_edit" || payload.draft.kind === "video_edit" ? EDIT_DETAIL : "The input media is no longer available. Nothing was sent or reserved.");
+  throw error;
+ }
+ const durations = new Map<string, number>();
+ for (const { ref, prefix } of mediaRefs(payload.draft)) {
+  if (!(await runtime.artifacts.verify(ref.digest as ArtifactDigest))) throw new StudioAdmissionHeld("prohibition", "The input media cannot be read. Nothing was sent or reserved.");
+  if (prefix !== "video/" && prefix !== "audio/") continue;
+  const duration = await runtime.measuredDuration(address, ref);
+  if (duration === null || !Number.isFinite(duration) || duration <= 0) throw new StudioAdmissionHeld("prohibition", DURATION_DETAIL);
+  durations.set(ref.digest, duration);
+ }
+ return requestRefsWithDuration(payload.draft, durations);
+}
+
+function pinnedRoute(record: RoutingRecordRevision | null, pin: StudioMediaActionPayload["pin"]): RoutingRecordRevision | null {
+ if (record === null || record.record.scope.kind !== "class" || pin === null) return record;
+ const classRecord = record.record as ClassRoutingRecord;
+ if (!classRecord.rules.permitted.some((model) => model.provider === pin.provider && model.model === pin.model)) throw new StudioAdmissionHeld("route_unavailable", "the pinned model is not permitted for this job");
+ return { ...record, record: { ...classRecord, rules: { ...classRecord.rules, mode: "pinned", pin } } };
+}
+
+function prepareContext(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioMediaRuntime, operationId: string, route: StudioMediaRoute, admittedTransportDigest?: string): StudioPrepareContext {
+ return {
+  operationId, ...(admittedTransportDigest === undefined ? {} : { admittedTransportDigest }), async publishInput(input) {
+   const publisher = runtime.providerInput?.(route);
+   if (publisher == null) throw new StudioAdmissionHeld("route_unavailable", "Input signing is unavailable for this provider route. Nothing was sent or reserved.");
+   const binding = await publishStudioProviderInput(db, address, { lease, expectedRevision }, input, publisher.sign, {
+    maxClockSkewMs: runtime.maxClockSkewMs,
+    minValidityMs: publisher.minValidityMs,
+    maxValidityMs: publisher.maxValidityMs,
+    allowedHosts: publisher.allowedHosts,
+    routeDigest: studioDigest(route),
+    ...(admittedTransportDigest === undefined ? {} : { reuseLegacyBinding: true }),
+    ...(runtime.clock === undefined ? {} : { clock: runtime.clock }),
+   });
+   return { url: binding.url };
+  }
+ };
+}
+
+async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, actionId: string, lease: Lease, expectedRevision: number, runtime: StudioMediaRuntime): Promise<PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>> {
+ assertTechniqueImage(payload, true);
+ if ((payload.operationClass === "still-edit" && payload.technique !== "edit-by-note" && payload.technique !== "stage-real-product") ||
+  (payload.operationClass === "shot-edit" && payload.technique !== "edit-by-note")) throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
+ const fence = await studioCommitFence(db, address);
+ const result = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
+ if (result !== null && result.pointer.type !== payload.result.type) throw new StudioAdmissionHeld("prohibition", "The requested output already belongs to a different kind of artifact. Nothing was sent or reserved.");
+ const draft = await trustedDraft(db, address, payload, runtime);
+ const catalog = runtime.catalog?.() ?? loadProviderCatalog();
+ const facts = await loadStudioAdmissionFacts(db, address, payload.operationClass, runtime.clock ?? Date.now, catalog, payload.stationId);
+ const library = payload.stationId === null;
+ let record: RoutingRecordRevision | null;
+ if (library) {
+  const route = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries, operationClasses: [payload.operationClass] }).records[0];
+  record = route === undefined ? null : { record: route, revision: 1, digest: studioDigest(route) };
+ } else record = await storedRoutingOf(db, address, `routing/class/${payload.operationClass}`);
+ record = pinnedRoute(record, payload.pin);
+ const policy = library ? null : await readStudioPolicy(db, address);
+ const constraints = library ? null : await readStudioArtifact(db, { ...address, artifactId: "constraints" });
+ const checkedConstraints = constraints?.content == null ? null : validateConstraints(constraints.content);
+ if (checkedConstraints !== null && !checkedConstraints.valid) throw new StateConflict("stored production constraints are invalid");
+ const visual = draft.kind === "image" || draft.kind === "image_edit" || draft.kind === "video_edit" || draft.kind === "mesh" || draft.kind === "lip_sync";
+ const requirements = {
+  generatorProhibited: visual && checkedConstraints?.valid === true && checkedConstraints.value.prohibitions.some((item) => item.kind === "generated_imagery"),
+  capabilities: payload.requiredCapabilities,
+  limits: draft.kind === "image" ? { aspectRatio: draft.aspect, resolution: { width: draft.width, height: draft.height } } : draft.kind === "video_edit" ? { durationSeconds: draft.base.durationSeconds! } : draft.kind === "lip_sync" ? { durationSeconds: draft.video.durationSeconds! } : draft.kind === "sound_effect" || draft.kind === "music" ? { durationSeconds: draft.durationSeconds } : {},
+  commercialUse: policy?.nonCommercial !== true,
+ };
+ const plan = selectionDraftOver({ accountId: address.accountId, operationClass: payload.operationClass, facts, requirements, routing: () => ({ classRecord: record, shotRecord: null }) });
+ const previousId = await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId);
+ const previous = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, previousId));
+ let expectedOrdinal = payload.expectedOrdinal;
+ let readmissionBound: StudioReadmissionBound | undefined;
+ if (previous?.parentActionId === actionId && previous.state === "not_submitted" && previous.notSubmittedReason === "catalog_changed") {
+  const membership = await prepareActionOperationMembership(db, address.accountId, address.productionId, actionId);
+  const first = membership.operationIds[0] === undefined ? null : await db.get<ProviderOperation>(hostedOperationPath(address.accountId, membership.operationIds[0]));
+  if (first === null || !membership.operationIds.includes(previous.id)) throw new StateConflict("original request ceiling unavailable");
+  readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: membership.operationIds };
+  expectedOrdinal = (previous.admissionOrdinal ?? 0) + 1;
+ }
+ return admitStudioRequest({
+  db, address, actionId, operationClass: payload.operationClass, scope: payload.scope, payload, facts, plan, fence, logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, clock: runtime.clock ?? Date.now, lease, maxClockSkewMs: runtime.maxClockSkewMs,
+  requestShape: studioRequestShape,
+  requestFor: (candidate: ModelRef): StudioMediaRequest => ({ ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: candidate.provider, model: candidate.model }),
+  prepare: async (request, operationId) => {
+   const route = studioRouteFor(request.provider, request.operationClass);
+   if (route === null) throw new StudioAdmissionHeld("route_unavailable", "This provider route is unavailable. Nothing was sent or reserved.");
+   const prepared = await runtime.transport.prepare(request, prepareContext(db, address, lease, expectedRevision, runtime, operationId, { endpointId: route.endpointId, operationClass: request.operationClass, provider: request.provider, model: request.model }));
+   if (prepared.transport.endpointId !== route.endpointId) throw new StudioAdmissionHeld("route_unavailable", "The prepared request does not match its provider route. Nothing was sent or reserved.");
+   return prepared;
+  },
+  quote: ({ candidate, request, prepared, authorize }) => runtime.quotes.quote({ accountId: address.accountId, productionId: address.productionId, actionId, candidate, operationClass: payload.operationClass, request, prepared, authorize }),
+ });
+}
+
+function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioMediaRuntime, prepared?: PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>): OperationAuthority {
+ const base = createStudioOperationAuthority({
+  db, accountId: address.accountId, transport: runtime.transport, quotes: runtime.quotes, pricing: runtime.pricing, catalog: runtime.catalog, clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs, context: async (productionId): Promise<StudioAdmissionContext> => {
+   const context = await loadStudioGenerationContext(db, { accountId: address.accountId, productionId }, runtime.release);
+   return { state: context.state, run: context.run, review: context.review };
+  }
+ });
+ return { ...base, prepare: async ({ phase }) => phase === "begin" ? prepared ?? null : null };
+}
+function operationsOf(db: StateDatabase, address: StudioAddress, runtime: StudioMediaRuntime, prepared?: PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>): OperationRepository {
+ return new OperationRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs, authority: authorityOf(db, address, runtime, prepared) });
+}
+async function ownOperation(db: StateDatabase, address: StudioAddress, actionId: string, payload: StudioMediaActionPayload): Promise<ProviderOperation | null> {
+ const id = await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId);
+ const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+ return operation?.parentActionId === actionId ? operation : null;
+}
+async function assertClaim(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime): Promise<void> {
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production === null || production.revision !== revision) throw new StateConflict("production revision moved since the claim");
+ assertStudioLease(await db.get<Action>(hostedActionPath(address.accountId, lease.actionId)), lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+}
+function guardClaim(address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime) {
+ return async (tx: StateTransaction, operation: ProviderOperation): Promise<void> => {
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+  if (production === null || production.revision !== revision || operation.parentActionId !== lease.actionId) throw new StateConflict("media claim moved");
+  assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+ };
+}
+async function finish(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, outcome: StudioMediaOutcome): Promise<StudioMediaStep> {
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
+ await new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs }).finish({ productionId: address.productionId, expectedRevision: revision, lease, outcome: outcome.outcome === "failed" ? "failed" : "succeeded", result: asJson(outcome), nextStatus: "active", nextState: production.state });
+ return { kind: outcome.outcome === "held" ? "held" : "finished", nextAtMs: null };
+}
+async function release(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, kind: "sent" | "polled" | "nothing"): Promise<StudioMediaStep> {
+ await new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs }).release(address.productionId, revision, lease);
+ return { kind, nextAtMs: null };
+}
+function sendContext(address: StudioAddress, operation: ProviderOperation, payload: StudioMediaActionPayload, apiKey: string, runtime: StudioMediaRuntime, lease: Lease, fetchState: StudioMediaFetchState): StudioSendContext {
+ if (operation.operationClass !== undefined && operation.operationClass !== payload.operationClass) throw new StateConflict("media operation class does not match its action");
+ const endpointId = operation.endpointId ?? operation.provider;
+ const binding: StudioMediaFetchBinding = { operationId: operation.id, operationClass: operation.operationClass ?? payload.operationClass, provider: operation.provider, model: operation.model, leaseExpiresAtMs: lease.expiresAtMs };
+ const download = bindStudioMediaFetch(endpointId, binding, (endpoint, url, bound) => runtime.downloadMedia(endpoint, url, bound), fetchState);
+ return { accountId: address.accountId, operation: { operationClass: binding.operationClass, id: operation.id, provider: operation.provider, model: operation.model, credentialRevision: operation.credentialRevision, endpointId, providerJobId: operation.providerJobId }, apiKey, downloadMedia: download };
+}
+
+async function finishResult(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation, source: Uint8Array | string, mediaType: string, expectedBytes?: number): Promise<StudioMediaStep> {
+ await assertClaim(db, address, lease, revision, runtime);
+ const owner = { accountId: address.accountId, productionId: address.productionId, unitId: payload.logicalStepId, operation: payload.operationClass };
+ const claimGuard = async (tx: StateTransaction): Promise<void> => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  if (current === null || current.id !== operation.id || current.productionId !== address.productionId) throw new StateConflict("media operation moved");
+  await guardClaim(address, lease, revision, runtime)(tx, current);
+ };
+ const owned = runtime.resultStore?.(owner, claimGuard) ?? createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: runtime.artifacts, guard: claimGuard });
+ const stored = await owned.put(source, mediaType);
+ if (expectedBytes !== undefined && stored.bytes !== expectedBytes) throw new StateConflict("provider result file size changed");
+ await assertClaim(db, address, lease, revision, runtime);
+ const current = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
+ let resultRevision = current?.revision;
+ if (resultRevision?.operationId !== operation.id) {
+  const catalogRevision = (operation as ProviderOperation & { catalogRevision?: string }).catalogRevision;
+  if (!catalogRevision) throw new StateConflict("media operation has no catalog revision");
+  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now }, async (tx) => {
+   const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+   const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
+   const currentOperation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+   if (production === null || production.revision !== revision || currentOperation === null || currentOperation.id !== operation.id || currentOperation.productionId !== address.productionId || currentOperation.parentActionId !== lease.actionId) throw new StateConflict("media claim moved");
+   assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+   return null;
+  });
+ } else if (resultRevision.digest !== stored.digest || resultRevision.inputDigest !== payload.inputDigest) throw new StateConflict("media result conflicts with its recorded operation");
+ await operationsOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: guardClaim(address, lease, revision, runtime) });
+ return finish(db, address, lease, revision, runtime, { outcome: "result", artifactId: payload.result.artifactId, revision: resultRevision.revision, digest: stored.digest, mediaType, operationId: operation.id, provider: operation.provider, model: operation.model });
+}
+
+async function resumeResult(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation): Promise<StudioMediaStep> {
+ const artifact = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
+ if (artifact === null || artifact.revision.operationId !== operation.id || artifact.revision.inputDigest !== payload.inputDigest || (operation.resultDigest !== null && artifact.pointer.digest !== operation.resultDigest)) throw new StateConflict("recorded media result has no matching artifact revision");
+ const owned = await db.get<OwnedArtifact>(hostedArtifactPath(address.accountId, artifact.pointer.digest));
+ if (owned === null) throw new StateConflict("recorded media result is not owned");
+ if (operation.state === "acknowledged" || operation.state === "dispatching" || operation.state === "unknown") await operationsOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, artifact.pointer.digest, { guard: guardClaim(address, lease, revision, runtime) });
+ return finish(db, address, lease, revision, runtime, { outcome: "result", artifactId: payload.result.artifactId, revision: artifact.pointer.revision, digest: artifact.pointer.digest, mediaType: owned.mediaType, operationId: operation.id, provider: operation.provider, model: operation.model });
+}
+
+interface StudioMediaPollState {
+ readonly format: "studio-media-poll-v1";
+ readonly operationId: string;
+ readonly actionId: string;
+ readonly providerJobId: string;
+ readonly phase: Json;
+}
+
+function pollStatePath(address: StudioAddress, operation: ProviderOperation): string {
+ return `${hostedOperationPath(address.accountId, operation.id)}/studioMediaPoll/current`;
+}
+
+function pollPhase(state: StudioMediaPollState | null, operation: ProviderOperation): Json | null {
+ if (state === null) return null;
+ if (state.format !== "studio-media-poll-v1" || state.operationId !== operation.id || state.actionId !== operation.parentActionId || state.providerJobId !== operation.providerJobId || state.phase === undefined) throw new StateConflict("media poll phase is not bound to this operation");
+ return asJson(state.phase);
+}
+
+async function persistPollPhase(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, operation: ProviderOperation, before: Json | null, next: Json): Promise<void> {
+ const phase = asJson(next);
+ const path = pollStatePath(address, operation);
+ await db.transaction(async (tx) => {
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
+  const state = await tx.get<StudioMediaPollState>(path);
+  if (current === null || current.state !== "acknowledged" || current.providerJobId === null || current.providerJobId !== operation.providerJobId) throw new StateConflict("media poll operation moved");
+  await guardClaim(address, lease, revision, runtime)(tx, current);
+  if (studioDigest(pollPhase(state, current)) !== studioDigest(before)) throw new StateConflict("media poll phase moved");
+  const updated: StudioMediaPollState = { format: "studio-media-poll-v1", operationId: current.id, actionId: current.parentActionId, providerJobId: current.providerJobId, phase };
+  assertStateMutationBudget([updated]);
+  if (state === null) tx.create(path, updated); else tx.set(path, updated);
+ });
+}
+
+async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation): Promise<StudioMediaStep> {
+ const existing = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
+ if (existing?.revision.operationId === operation.id) return resumeResult(db, address, lease, revision, runtime, payload, operation);
+ const key = await runtime.credentials.forOperation(operation);
+ if (key === null || runtime.transport.poll === undefined || operation.providerJobId === null) return release(db, address, lease, revision, runtime, "nothing");
+ const phase = pollPhase(await db.get<StudioMediaPollState>(pollStatePath(address, operation)), operation);
+ const operations = operationsOf(db, address, runtime);
+ const fetchState = { refusal: null } as StudioMediaFetchState;
+ let refused: unknown = null;
+ let response;
+ try {
+  response = await withHostedExecution(() => withHostedSpendAuthority(async (transport) => {
+   try { await operations.authorizePoll({ operationId: operation.id, productionId: address.productionId, expectedRevision: revision, lease, transport }); }
+   catch (error) { refused = error; throw error; }
+  }, () => runtime.transport.poll!({ ...sendContext(address, operation, payload, key, runtime, lease, fetchState), providerJobId: operation.providerJobId!, phase })));
+ } catch (error) {
+  if (refused !== null) throw refused;
+  if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+  return release(db, address, lease, revision, runtime, "polled");
+ }
+ if (fetchState.refusal !== null) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+ if (response.state === "pending") {
+  if (response.nextPhase !== undefined) await persistPollPhase(db, address, lease, revision, runtime, operation, phase, response.nextPhase);
+  return release(db, address, lease, revision, runtime, "polled");
+ }
+ if (response.evidence !== null) await captureProviderPollEvidence({
+  db, store: runtime.artifacts, accountId: address.accountId, operation, providerJobId: operation.providerJobId, httpStatus: response.evidence.httpStatus, responseBytes: response.evidence.responseBytes, guard: guardClaim(address, lease, revision, runtime), assertLeaseActive: () => {
+   if (lease.expiresAtMs <= (runtime.clock ?? Date.now)() + runtime.maxClockSkewMs) throw new StateConflict("stale or expired lease");
+  }
+ });
+ if (response.state === "failed") return finish(db, address, lease, revision, runtime, { outcome: "failed", reason: response.reason, operationId: operation.id });
+ return finishResult(db, address, lease, revision, runtime, payload, operation, response.bytes, response.mediaType);
+}
+
+type MediaDispatchable = Pick<PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>, "requestDigest" | "transport" | "transportDigest" | "handle">;
+
+async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation, prepared: MediaDispatchable, permit?: DispatchPermit): Promise<StudioMediaStep> {
+ const operations = operationsOf(db, address, runtime);
+ const key = await runtime.credentials.forOperation(operation);
+ if (key === null) {
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true });
+  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "credential_unavailable", detail: `no saved key for ${operation.provider}` });
+ }
+ let sendPermit = permit;
+ try {
+  sendPermit ??= await operations.authorizeDispatch({ operationId: operation.id, productionId: address.productionId, expectedRevision: revision, lease });
+  await operations.consumeDispatch({ permit: sendPermit, productionId: address.productionId, expectedRevision: revision, lease, transport: prepared.transport });
+ } catch (error) {
+  const current = await operations.getOperation(operation.id);
+  if (current === null || !(current.state === "reserved" || (current.state === "dispatching" && current.dispatchConsumed === false))) throw error;
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+  if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
+  return finish(db, address, lease, revision, runtime, { outcome: "not_submitted", operationId: operation.id });
+ }
+ const fetchState = { refusal: null } as StudioMediaFetchState;
+ let sent: StudioSendResult;
+ try {
+  sent = await withHostedExecution(() => withHostedSpendAuthority(async (transport) => {
+   if (operationTransportDigest(transport) !== prepared.transportDigest) throw new StateConflict("media submit differs from its authorized transport");
+   await assertClaim(db, address, lease, revision, runtime);
+  }, () => runtime.transport.send({ operationClass: payload.operationClass, transport: prepared.transport, handle: prepared.handle }, sendContext(address, operation, payload, key, runtime, lease, fetchState))));
+ } catch (error) { sent = { providerJobId: null, failed: error instanceof Error ? error.message : String(error) }; }
+ try {
+  if (sent.providerJobId !== null) await operations.recordAcknowledgement(sendPermit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }), { guard: guardClaim(address, lease, revision, runtime) });
+  if ("receipt" in sent && sent.receipt !== undefined) await captureStudioSynchronousReceipt(db, address.accountId, operation, sendPermit.nonce, sent.receipt, guardClaim(address, lease, revision, runtime));
+  if (fetchState.refusal !== null) {
+   const nonce = sendPermit.nonce;
+   if (sent.providerJobId === null) await db.transaction(async (tx) => {
+    const path = hostedOperationPath(address.accountId, operation.id);
+    const current = await tx.get<ProviderOperation>(path);
+    if (current === null || current.id !== operation.id || current.productionId !== address.productionId || current.dispatchNonce !== nonce) throw new StateConflict("media operation moved");
+    await guardClaim(address, lease, revision, runtime)(tx, current);
+    if (current.state === "unknown") return;
+    if (current.state !== "dispatching" || current.dispatchConsumed !== true) throw new StateConflict("media dispatch moved");
+    const transition = await prepareOperationIndexTransition(tx, address.accountId, current, "unknown");
+    tx.set(path, { ...current, state: "unknown" } satisfies ProviderOperation);
+    transition();
+   });
+   return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail });
+  }
+  if ("failed" in sent) {
+   if (sent.providerJobId === null) {
+    await operations.markUnknown(sendPermit);
+    return await finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider may have received this request. Its reservation remains until it is resolved." });
+   }
+   return await finish(db, address, lease, revision, runtime, { outcome: "failed", reason: sent.failed, operationId: operation.id });
+  }
+  if ("pending" in sent) return await release(db, address, lease, revision, runtime, "sent");
+  const source = "file" in sent.result ? await checkedStudioSpooledFile(sent.result.file) : sent.result.bytes;
+  return await finishResult(db, address, lease, revision, runtime, payload, { ...operation, dispatchNonce: sendPermit.nonce }, source, sent.result.mediaType, "file" in sent.result ? sent.result.file.bytes : undefined);
+ } finally {
+  if ("result" in sent && "file" in sent.result) await sent.result.file.dispose();
+ }
+}
+
+async function admitAndDispatch(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload): Promise<StudioMediaStep> {
+ let prepared: PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>;
+ try { prepared = await prepareMedia(db, address, payload, lease.actionId, lease, revision, runtime); }
+ catch (error) {
+  if (error instanceof StudioAdmissionHeld) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+  if (error instanceof StudioControllerRefused) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "route_unavailable", detail: error.message });
+  throw error;
+ }
+ await db.transaction(async (tx) => {
+  const path = hostedActionOperationIndexPath(address.accountId, lease.actionId);
+  if ((await tx.get(path)) === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
+ });
+ const result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ if (result.disposition !== "send") throw new StateConflict("media operation is already in flight");
+ return dispatch(db, address, lease, revision, runtime, payload, result.operation, prepared);
+}
+
+/** Claim and advance exactly one media action. A consumed dispatch is never submitted a second time. */
+export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAddress, actionId: string, runtime: StudioMediaRuntime): Promise<StudioMediaStep> {
+ const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+ const payload = payloadOf(action, address);
+ if (action!.status === "succeeded" || action!.status === "failed") return { kind: "nothing", nextAtMs: null };
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production === null) throw new StateConflict("media production not found");
+ const repository = new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs });
+ let lease: Lease | null;
+ if (runtime.claimDeadlineMs === undefined) {
+  lease = await repository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs);
+ } else {
+  const deadline = runtime.claimDeadlineMs;
+  if (!Number.isSafeInteger(deadline) || deadline < 0) throw new StateConflict("invalid media claim deadline");
+  const expired = Symbol("media claim deadline");
+  const clock = runtime.clock ?? Date.now;
+  const claimRepository = new ProductionRepository(db, address.accountId, {
+   maxClockSkewMs: runtime.maxClockSkewMs, clock: () => {
+    const now = clock();
+    if (now >= deadline) throw expired;
+    return now;
+   }
+  });
+  try { lease = await claimRepository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs); }
+  catch (error) { if (error === expired) return { kind: "nothing", nextAtMs: null }; throw error; }
+ }
+ if (lease === null) return { kind: "nothing", nextAtMs: null };
+ const work = async (lease: Lease): Promise<StudioMediaStep> => {
+  try {
+   const operation = await ownOperation(db, address, actionId, payload);
+   if (operation === null) {
+    if (payload.priorOutcome !== undefined) {
+     await assertPriorResult(db, address, payload.logicalStepId, payload.inputDigest, payload.result, payload.priorOutcome);
+     return await finish(db, address, lease, production.revision, runtime, payload.priorOutcome);
+    }
+    return await admitAndDispatch(db, address, lease, production.revision, runtime, payload);
+   }
+   if (operation.state === "result_ready" || operation.state === "settled") return await resumeResult(db, address, lease, production.revision, runtime, payload, operation);
+   if (operation.state === "acknowledged") return await poll(db, address, lease, production.revision, runtime, payload, operation);
+   if (operation.state === "not_submitted") {
+    if (operation.notSubmittedReason === "catalog_changed") return await admitAndDispatch(db, address, lease, production.revision, runtime, payload);
+    return await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation.id });
+   }
+   if (operation.state === "unknown" || (operation.state === "dispatching" && operation.dispatchConsumed === true)) {
+    const recorded = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
+    if (recorded?.revision.operationId === operation.id) return await resumeResult(db, address, lease, production.revision, runtime, payload, operation);
+    if (operation.state === "dispatching") await operationsOf(db, address, runtime).markUnknown({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" });
+    return await finish(db, address, lease, production.revision, runtime, { outcome: "held", reason: "submission_unknown", detail: "The provider may have received this request. Its reservation remains until it is resolved." });
+   }
+   let rebuilt: MediaDispatchable | null = null;
+   try {
+    const draft = await trustedDraft(db, address, payload, runtime);
+    const request: StudioMediaRequest = { ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: operation.provider, model: operation.model };
+    const requestDigest = operationInputDigest(request as unknown as Json);
+    const ready = await runtime.transport.prepare(request, prepareContext(db, address, lease, production.revision, runtime, operation.id, { endpointId: operation.endpointId ?? operation.provider, operationClass: operation.operationClass ?? payload.operationClass, provider: operation.provider, model: operation.model }, operation.transportDigest));
+    const transportDigest = operationTransportDigest(ready.transport);
+    if (ready.operationClass === payload.operationClass && (operation.endpointId === undefined || ready.transport.endpointId === operation.endpointId) && requestDigest === operation.requestDigest && transportDigest === operation.transportDigest) rebuilt = { requestDigest, transport: ready.transport, transportDigest, handle: ready.handle };
+   } catch (error) {
+    if (!(error instanceof StudioAdmissionHeld || error instanceof StateConflict)) throw error;
+   }
+   if (rebuilt === null) {
+    await operationsOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, production.revision, runtime), unconsumedDispatch: true });
+    return await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation.id });
+   }
+   const permit = operation.state === "dispatching" ? { operationId: operation.id, nonce: operation.dispatchNonce ?? "" } : undefined;
+   return await dispatch(db, address, lease, production.revision, runtime, payload, operation, rebuilt, permit);
+  } catch (error) {
+   try { await repository.release(address.productionId, production.revision, lease); } catch { /* A completed or superseded claim cannot be released. */ }
+   throw error;
+  }
+ };
+ const heldLease = lease;
+ return runtime.withClaimScope === undefined ? work(heldLease) : runtime.withClaimScope(heldLease, () => work(heldLease));
+}
+
+/** Cancel only when the request is known not to have been sent. */
+export async function cancelStudioMediaJob(db: StateDatabase, address: StudioAddress, actionId: string, runtime: StudioMediaRuntime): Promise<StudioMediaJobView> {
+ const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+ const payload = payloadOf(action, address);
+ if (action!.status === "succeeded" || action!.status === "failed") throw new StateConflict("a completed media job cannot be cancelled");
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production === null) throw new StateConflict("media production not found");
+ const repository = new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs });
+ const lease = await repository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs);
+ if (lease === null) throw new StateConflict("media job is currently claimed");
+ try {
+  const operation = await ownOperation(db, address, actionId, payload);
+  if (operation !== null) {
+   if (!(operation.state === "reserved" || (operation.state === "dispatching" && operation.dispatchConsumed === false))) throw new StateConflict("the operation was dispatched and cannot be cancelled");
+   await operationsOf(db, address, runtime).cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, production.revision, runtime), unconsumedDispatch: true });
+  }
+  await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation?.id ?? null });
+  return await readStudioMediaJob(db, address, actionId);
+ } catch (error) {
+  try { await repository.release(address.productionId, production.revision, lease); } catch { /* A completed or superseded claim cannot be released. */ }
+  throw error;
+ }
+}
+
+/** Read the stored action and its own operation, never an unrelated step's operation. */
+export async function readStudioMediaJob(db: StateDatabase, address: StudioAddress, actionId: string): Promise<StudioMediaJobView> {
+ const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+ const payload = payloadOf(action, address);
+ const operation = await ownOperation(db, address, actionId, payload);
+ const outcome = action!.result as unknown as StudioMediaOutcome | null;
+ const state = action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : outcome?.outcome === "held" ? "held" : action!.status === "failed" ? "failed" : "done";
+ return { actionId, state, outcome, operationId: operation?.id ?? null, quotedMicros: operation?.maximumMicros ?? null };
+}

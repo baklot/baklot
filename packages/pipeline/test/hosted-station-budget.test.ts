@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Firestore } from "@google-cloud/firestore";
-import { accountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath } from "../src/hosted/budget-state.ts";
+import { legacyAccountBudgetPath, BudgetRepository, productionBudgetPath, reservationPath, stationBudgetPath } from "../src/hosted/budget-state.ts";
 import type { Budget, Reservation } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
@@ -22,7 +22,7 @@ function countTransactions(inner: StateDatabase): { db: StateDatabase; transacti
 
 async function snapshot(db: StateDatabase, actionId: string, stationIds: string[]): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {
-    account: await db.get<Budget>(accountBudgetPath(ACCOUNT)),
+    legacyAccount: await db.get<Budget>(legacyAccountBudgetPath(ACCOUNT)),
     production: await db.get<Budget>(productionBudgetPath(ACCOUNT, FILM)),
     reservation: await db.get<Reservation>(reservationPath(ACCOUNT, actionId)),
   };
@@ -30,10 +30,9 @@ async function snapshot(db: StateDatabase, actionId: string, stationIds: string[
   return out;
 }
 
-async function setup(db: StateDatabase, accountLimit: number, productionLimit: number): Promise<BudgetRepository> {
+async function setup(db: StateDatabase, productionLimit: number): Promise<BudgetRepository> {
   const budget = new BudgetRepository(db, ACCOUNT);
   const repo = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, reservePaid: budget.reservationAuthority(async () => 1) });
-  await budget.createAccountBudget(accountLimit);
   await repo.create(FILM, null);
   await budget.createProductionBudget(FILM, productionLimit);
   return budget;
@@ -45,10 +44,10 @@ function reserve(db: StateDatabase, budget: BudgetRepository, actionId: string, 
 
 function cases(name: string, database: () => StateDatabase): void {
   describe(name, () => {
-    test("a reservation with a station writes the account, production and station budgets and records stationId in one transaction", async () => {
+    test("a station reservation writes production and station budgets in one transaction", async () => {
       const counted = countTransactions(database());
       const db = counted.db;
-      const budget = await setup(db, 1000, 1000);
+      const budget = await setup(db, 1000);
       await expect(budget.createStationBudget("missing", "stage-a", 500)).rejects.toThrow("production not found");
       await budget.createStationBudget(FILM, "stage-a", 500);
       await expect(budget.createStationBudget(FILM, "stage-a", 500)).rejects.toThrow("station budget already exists");
@@ -58,14 +57,14 @@ function cases(name: string, database: () => StateDatabase): void {
       expect(counted.transactions() - before).toBe(1);
       expect(reservation.stationId).toBe("stage-a");
       expect(await db.get<Reservation>(reservationPath(ACCOUNT, "one"))).toStrictEqual(reservation);
-      expect(await db.get<Budget>(accountBudgetPath(ACCOUNT))).toStrictEqual({ limitMicros: 1000, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
+      expect(await db.get<Budget>(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
       expect(await db.get<Budget>(productionBudgetPath(ACCOUNT, FILM))).toStrictEqual({ limitMicros: 1000, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
       expect(await budget.getStationBudget(FILM, "stage-a")).toStrictEqual({ limitMicros: 500, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
     });
 
     test("a station budget that cannot take the maximum refuses the reservation, and nothing is written", async () => {
       const db = database();
-      const budget = await setup(db, 1000, 1000);
+      const budget = await setup(db, 1000);
       await budget.createStationBudget(FILM, "small", 50);
       await budget.createStationBudget(FILM, "ample", 500);
 
@@ -81,7 +80,7 @@ function cases(name: string, database: () => StateDatabase): void {
 
     test("a breached station budget refuses every reservation that names it", async () => {
       const db = database();
-      const budget = await setup(db, 1000, 1000);
+      const budget = await setup(db, 1000);
       await budget.createStationBudget(FILM, "stage-a", 500);
       const stationPath = stationBudgetPath(ACCOUNT, FILM, "stage-a");
       await db.transaction(async (tx) => {
@@ -98,17 +97,17 @@ function cases(name: string, database: () => StateDatabase): void {
 
       // The refusal is station-specific: a reservation that does not name the station still lands.
       await reserve(db, budget, "three", 60);
-      expect((await budget.getAccountBudget())?.reservedMicros).toBe(60);
+      expect((await budget.getProductionBudget(FILM))?.reservedMicros).toBe(60);
     });
 
-    test("a settlement above the reservation breaches the station budget with the other two, and the next reservation is refused", async () => {
+    test("an overage breaches the station and production budgets, and the next reservation is refused", async () => {
       const db = database();
-      const budget = await setup(db, 1000, 1000);
+      const budget = await setup(db, 1000);
       await budget.createStationBudget(FILM, "stage-a", 500);
       await reserve(db, budget, "one", 60, "stage-a");
 
       await budget.account("one", { basis: "provider_billed", micros: 70, evidenceDigest: "sha256:over" });
-      expect(await budget.getAccountBudget()).toStrictEqual({ limitMicros: 1000, reservedMicros: 0, spentMicros: 70, breached: true, revision: 2 });
+      expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
       expect(await budget.getProductionBudget(FILM)).toStrictEqual({ limitMicros: 1000, reservedMicros: 0, spentMicros: 70, breached: true, revision: 2 });
       expect(await budget.getStationBudget(FILM, "stage-a")).toStrictEqual({ limitMicros: 500, reservedMicros: 0, spentMicros: 70, breached: true, revision: 2 });
 
@@ -121,12 +120,11 @@ function cases(name: string, database: () => StateDatabase): void {
       const db = database();
       const budget = new BudgetRepository(db, ACCOUNT);
       const repo = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, reservePaid: budget.reservationAuthority(async () => 60) });
-      await budget.createAccountBudget(100);
       await repo.create(FILM, null);
       await budget.createProductionBudget(FILM, 100);
       await repo.enqueue({ productionId: FILM, expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "one", kind: "generate", paid: true, payload: null } });
 
-      expect(await db.get<Budget>(accountBudgetPath(ACCOUNT))).toStrictEqual({ limitMicros: 100, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
+      expect(await db.get<Budget>(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
       expect(await db.get<Budget>(productionBudgetPath(ACCOUNT, FILM))).toStrictEqual({ limitMicros: 100, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
       expect(await db.get<Reservation>(reservationPath(ACCOUNT, "one"))).toStrictEqual({
         actionId: "one",
@@ -136,11 +134,12 @@ function cases(name: string, database: () => StateDatabase): void {
         actualMicros: null,
         settlementEvidence: null,
         accounting: { schema: 1, basis: "pending" },
+        productionOnly: true,
       });
       expect(await db.get<Budget>(stationBudgetPath(ACCOUNT, FILM, "stage-a"))).toBeNull();
 
       await budget.account("one", { basis: "provider_billed", micros: 50, evidenceDigest: "sha256:bill" });
-      expect(await db.get<Budget>(accountBudgetPath(ACCOUNT))).toStrictEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 50, breached: false, revision: 2 });
+      expect(await db.get<Budget>(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
       expect(await db.get<Budget>(productionBudgetPath(ACCOUNT, FILM))).toStrictEqual({ limitMicros: 100, reservedMicros: 0, spentMicros: 50, breached: false, revision: 2 });
       expect(await db.get<Reservation>(reservationPath(ACCOUNT, "one"))).toStrictEqual({
         actionId: "one",
@@ -150,12 +149,13 @@ function cases(name: string, database: () => StateDatabase): void {
         actualMicros: 50,
         settlementEvidence: "sha256:bill",
         accounting: { schema: 1, basis: "provider_billed", priorMetered: null },
+        productionOnly: true,
       });
     });
 
     test("an invalid station id is refused before any read", async () => {
       const db = database();
-      const budget = await setup(db, 1000, 1000);
+      const budget = await setup(db, 1000);
       const invalid = ["", "1stage", "Stage-A", "stage_a", "stage/a", "../x", "stage a", "a".repeat(65)];
       const reads: string[] = [];
 
@@ -167,6 +167,7 @@ function cases(name: string, database: () => StateDatabase): void {
             get: <T>(path: string) => { reads.push(path); return tx.get<T>(path); },
             create: tx.create,
             set: tx.set,
+            delete: tx.delete,
           };
           return budget.reserveInTransaction(spy, FILM, "one", 60, { stationId });
         })).rejects.toThrow("invalid station id");

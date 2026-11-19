@@ -1,5 +1,5 @@
-import type { StudioRouteModule } from "../http.ts";
-import { keyStatuses, prepareKeyRemove, prepareKeySave, recordKeyRemove, recordKeySave } from "../keys.ts";
+import { HttpError, type StudioRouteModule } from "../http.ts";
+import { keyStatuses, prepareKeyRemove, prepareKeySave, recordKeyRemove, recordKeySave, testStudioKey } from "../keys.ts";
 import { relyingPartyOf } from "../passkeys.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readBrowserSession, refusals, stepReply, writeBrowserSession } from "./browser-act.ts";
@@ -7,6 +7,16 @@ import type { PasskeySessionOf } from "./passkeys.ts";
 
 function personOf(accountId: string): StudioPerson {
  return { kind: "person", accountId };
+}
+
+/** Never put an unexpected vault, verifier or provider error in the request log. */
+async function keyAction<T>(action: () => Promise<T>): Promise<T> {
+ try {
+  return await refusals(action);
+ } catch (error) {
+  if (error instanceof HttpError) throw error;
+  throw new HttpError(500, "internal_error");
+ }
 }
 
 /**
@@ -21,7 +31,7 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/keys",
    handle: async (ctx) => {
     const session = await readBrowserSession(ctx, sessionOf);
-    ctx.json(200, { keys: await keyStatuses(ctx.deps, session.accountId) });
+    ctx.json(200, { keys: await keyAction(() => keyStatuses(ctx.deps, session.accountId)) });
    },
   },
   {
@@ -29,7 +39,7 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/keys/save/options",
    handle: async (ctx) => {
     const session = await writeBrowserSession(ctx, sessionOf);
-    const prepared = await refusals(() => prepareKeySave(ctx.deps, personOf(session.accountId), ctx.readJson()));
+    const prepared = await keyAction(() => prepareKeySave(ctx.deps, personOf(session.accountId), ctx.readJson()));
     ctx.json(200, stepReply(prepared));
    },
   },
@@ -38,8 +48,21 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/keys/save",
    handle: async (ctx) => {
     const session = await writeBrowserSession(ctx, sessionOf);
-    const saved = await refusals(() => recordKeySave(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson()));
+    const saved = await keyAction(() => recordKeySave(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson()));
     ctx.json(200, saved);
+   },
+  },
+  {
+   method: "POST",
+   path: "/account/keys/test",
+   handle: async (ctx) => {
+    const session = await writeBrowserSession(ctx, sessionOf);
+    const result = await keyAction(() => testStudioKey(ctx.deps, session.accountId, ctx.readJson()));
+    if (result.status === "recorded") ctx.json(200, { probe: result.probe });
+    else if (result.status === "rate_limited") ctx.json(429, { error: "rate_limited", message: "Wait a minute before testing this key again." });
+    else if (result.status === "not_testable") ctx.json(400, { error: "not_testable" });
+    else if (result.status === "key_missing") ctx.json(404, { error: "key_missing" });
+    else ctx.json(409, { error: "key_changed" });
    },
   },
   {
@@ -47,7 +70,7 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/keys/remove/options",
    handle: async (ctx) => {
     const session = await writeBrowserSession(ctx, sessionOf);
-    const prepared = await refusals(() => prepareKeyRemove(ctx.deps, personOf(session.accountId), ctx.readJson()));
+    const prepared = await keyAction(() => prepareKeyRemove(ctx.deps, personOf(session.accountId), ctx.readJson()));
     ctx.json(200, stepReply(prepared));
    },
   },
@@ -56,7 +79,7 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/keys/remove",
    handle: async (ctx) => {
     const session = await writeBrowserSession(ctx, sessionOf);
-    const removed = await refusals(() => recordKeyRemove(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson()));
+    const removed = await keyAction(() => recordKeyRemove(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson()));
     ctx.json(200, removed);
    },
   },

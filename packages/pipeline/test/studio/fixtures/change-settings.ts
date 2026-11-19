@@ -1,10 +1,10 @@
 /**
  * Shared setup for the milestone M2 tests (Phase D, slices B10 and B11). The records the Change availability reads (L80) are
  * written the way the owner acts write them: the change-interpretation cap, the class routing record, a saved OpenAI key and
- * the account, production and pages budgets. The starter already seeds a zero production budget, so each budget is set, not
- * created. Test-only: no network, no spend.
+ * the production and pages budgets. The starter already seeds a zero production budget, so it is set, not created.
+ * Test-only: no network, no spend.
  */
-import { accountBudgetPath, productionBudgetPath, stationBudgetPath } from "../../../src/hosted/budget-state.ts";
+import { productionBudgetPath, stationBudgetPath } from "../../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../../src/hosted/credential-identity.ts";
 import { operationClassSettingsPath } from "../../../src/hosted/operation-class-settings.ts";
 import type { Json, StateDatabase } from "../../../src/hosted/production-state.ts";
@@ -45,7 +45,6 @@ export async function setChangeSettings(
   if (parts.cap) tx.set(operationClassSettingsPath(accountId), { schemaVersion: 1, revision: 1, classes: { [INTERPRETATION_CLASS]: { maxOperationMicroUsd: CHANGE_LIMIT_MICROS } } });
   if (parts.key) tx.set(`providerCredentials/${hostedCredentialDocumentId(accountId, "openai")}`, { schema: 1, revision: 1, state: "active" });
   if (parts.budgets) {
-   tx.set(accountBudgetPath(accountId), budget(CHANGE_LIMIT_MICROS));
    tx.set(productionBudgetPath(accountId, productionId), budget(CHANGE_LIMIT_MICROS));
    tx.set(stationBudgetPath(accountId, productionId, PAGES_STATION), budget(CHANGE_LIMIT_MICROS));
   }

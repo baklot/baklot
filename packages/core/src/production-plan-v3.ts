@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { boundElementSchema, castMemberSchema, charactersSchema, dialogueLineSchema, narrationCueSchema, shotMeasuresSchema, shotPrevizDeclarationSchema } from "./production-plan-v2.ts";
+import { requirementCapabilitySchema as requirementCapability } from "./studio/common.ts";
 
 export interface PlanV3ValidationFailure { field: string; reason: string; }
 export interface PlanV3ValidationResult { valid: boolean; failures: PlanV3ValidationFailure[]; }
@@ -10,7 +11,7 @@ export interface PlanV3ValidationResult { valid: boolean; failures: PlanV3Valida
  */
 export const BACKLOT_PRODUCTION_PLAN_V3_SCHEMA_VERSION = 3 as const;
 export const BACKLOT_PRODUCTION_PLAN_V3_SOURCE_REVISION = "studio-application phase B: DISPATCH.md 3.8 SD1 to SD6";
-export const BACKLOT_PRODUCTION_PLAN_V3_SCHEMA_SHA256 = "86608ed52bcd83bfba46b6edf63775f805433b6dddc200bea1bd63df9cd2f22c";
+export const BACKLOT_PRODUCTION_PLAN_V3_SCHEMA_SHA256 = "56036d0d82627c64198ec6c251707ea7c495c005325b70337830c9921b55b583";
 
 const nonEmptyString = z.string().refine((value) => /\S/.test(value), "must be a non-empty string");
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/, "must be a sha256 artifact digest");
@@ -27,17 +28,6 @@ const aspectRatio = z.enum(["16:9", "9:16", "1:1", "4:3"]);
 const stillSource = z.enum(["generated", "source_excerpt", "ui_capture", "composite"]);
 const startFrameRequirement = z.enum(["required", "none"]);
 const audioMode = z.enum(["none", "native_joint", "retained_source", "corrected_dub", "audio_conditioned_performance"]);
-const requirementCapability = z.enum([
-  "endFrame",
-  "referenceImage",
-  "referenceVideo",
-  "nativeAudio",
-  "lipSync",
-  "seedControl",
-  "deterministic",
-  "textToVideo",
-  "imageToVideo",
-]);
 
 /** The shot requirement capabilities the current plan format can consume. */
 export { requirementCapability as planRequirementCapabilitySchema };

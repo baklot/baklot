@@ -69,6 +69,10 @@ export function countingWrites(db: StateDatabase): { readonly db: StateDatabase;
       count += 1;
       tx.set<V>(path, value);
      },
+     delete(path: string): void {
+      count += 1;
+      tx.delete(path);
+     },
     }),
    );
   },

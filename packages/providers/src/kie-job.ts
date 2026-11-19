@@ -1,6 +1,7 @@
 import type { GenerationOutcome, Submission } from "../../core/src/ports.ts";
 import { KieError, type KieConfig } from "./kie.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
+import { responseContainsCredential } from "../../core/src/secret-scan.ts";
 
 interface KieCreateTaskResponse {
  readonly code?: number;
@@ -63,20 +64,25 @@ export class KieJobClient {
 
   const endpoint = `${this.baseUrl}/api/v1/jobs/createTask`;
 
-  const res = await paidFetch("kie.video", endpoint, {
-   method: "POST",
-   headers: {
-    Authorization: `Bearer ${key}`,
-    "Content-Type": "application/json",
-    "Idempotency-Key": idempotencyKey,
-   },
-   body: JSON.stringify({
-    model,
-    input,
-   }),
-  });
-
-  const responseText = await res.text();
+  let res: Response;
+  let responseText: string;
+  try {
+   res = await paidFetch("kie.video", endpoint, {
+    method: "POST",
+    headers: {
+     Authorization: `Bearer ${key}`,
+     "Content-Type": "application/json",
+     "Idempotency-Key": idempotencyKey,
+    },
+    body: JSON.stringify({ model, input }),
+   });
+   responseText = await res.text();
+  } catch (error) {
+   const message = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+   if (responseContainsCredential(message, key) || (error instanceof KieError && responseContainsCredential(error.responseBody, key))) throw new KieError(502, "UNSAFE_RESPONSE", "KIE response cannot be retained safely", "");
+   throw error;
+  }
+  if (responseContainsCredential(responseText, key) || responseContainsCredential(res.statusText, key)) throw new KieError(502, "UNSAFE_RESPONSE", "KIE response cannot be retained safely", "");
   if (!res.ok) {
    throw new KieError(res.status, res.status, res.statusText, responseText);
   }
@@ -108,6 +114,7 @@ export class KieJobClient {
    };
   }
 
+  if (responseContainsCredential(providerJobId, key)) return { kind: "failed", reason: "KIE poll response cannot be retained safely", retryable: true };
   const endpoint = `${this.baseUrl}/api/v1/jobs/recordInfo?taskId=${encodeURIComponent(providerJobId)}`;
   let res: Response;
   try {
@@ -119,10 +126,11 @@ export class KieJobClient {
   } catch (err) {
    return {
     kind: "failed",
-    reason: `Network error polling KIE task: ${err instanceof Error ? err.message : String(err)}`,
+    reason: responseContainsCredential(err instanceof Error ? err.message : String(err), key) ? "Network error polling KIE task" : `Network error polling KIE task: ${err instanceof Error ? err.message : String(err)}`,
     retryable: true,
    };
   }
+  if (responseContainsCredential(res.statusText, key)) return { kind: "failed", reason: "KIE poll response cannot be retained safely", retryable: true };
 
   if (res.status === 429) {
    return { kind: "pending" };
@@ -136,7 +144,10 @@ export class KieJobClient {
    };
   }
 
-  const responseText = await res.text();
+  let responseText: string;
+  try { responseText = await res.text(); }
+  catch { return { kind: "failed", reason: "KIE poll response could not be read", retryable: true }; }
+  if (responseContainsCredential(responseText, key)) return { kind: "failed", reason: "KIE poll response cannot be retained safely", retryable: true };
   if (!res.ok) {
    return {
     kind: "failed",
@@ -209,6 +220,7 @@ export class KieJobClient {
      retryable: false,
     };
    }
+   if (responseContainsCredential(fileUrl, key)) return { kind: "failed", reason: "KIE media URL cannot be retained safely", retryable: true };
 
    // Download bytes immediately: expiring vendor URLs are not storage
    try {
@@ -223,6 +235,7 @@ export class KieJobClient {
     const buffer = await fileRes.arrayBuffer();
     const bytes = new Uint8Array(buffer);
     const mediaType = fileRes.headers.get("content-type") || "video/mp4";
+    if (responseContainsCredential(bytes, key) || responseContainsCredential(mediaType, key)) return { kind: "failed", reason: "KIE media cannot be retained safely", retryable: true };
 
     const credits = typeof data.creditsConsumed === "number" ? data.creditsConsumed : 50;
     const costCents = Math.max(1, Math.round(credits * this.centsPerCredit));
@@ -236,7 +249,7 @@ export class KieJobClient {
    } catch (err) {
     return {
      kind: "failed",
-     reason: `Network error downloading media bytes from KIE: ${err instanceof Error ? err.message : String(err)}`,
+     reason: responseContainsCredential(err instanceof Error ? err.message : String(err), key) ? "Network error downloading media bytes from KIE" : `Network error downloading media bytes from KIE: ${err instanceof Error ? err.message : String(err)}`,
      retryable: true,
     };
    }

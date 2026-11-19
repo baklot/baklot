@@ -12,7 +12,7 @@ import { readStudioPolicy } from "../production.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioCurrentVersion, studioEligibility } from "../review.ts";
 import type { StudioStageDecisionHandler } from "../stage-calls.ts";
-import { studioNothingMade, type StudioMadeBy } from "../stage-view.ts";
+import { generationNames, studioNothingMade, type StudioMadeBy } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const decision: StudioStageDecisionHandler = {
@@ -87,7 +87,7 @@ export const stage: StudioStageModule = {
   let madeBy: StudioMadeBy | null = ctx.madeBy;
   if (madeBy === null) {
    const latest = records.reduce((a, b) => a.revision.createdAt >= b.revision.createdAt ? a : b).revision;
-   if (latest.generator !== undefined) madeBy = { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: null }, at: latest.createdAt };
+   if (latest.generator !== undefined) madeBy = { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: null, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
    else if (latest.author.kind === "person") {
     const account = latest.author.accountId === ctx.person.accountId ? null : await ctx.rt.db.get<{ format: string; email: string }>(`studioAccounts/${latest.author.accountId}`);
     madeBy = { maker: { kind: "person", name: latest.author.accountId === ctx.person.accountId ? "you" : account?.format === "studio-account-v1" ? account.email : "a person" }, at: latest.createdAt };
