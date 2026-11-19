@@ -97,12 +97,17 @@ function callRegion(view: StudioStageView, actions: StageScreenActions, hooks: C
           retry.disabled = false;
         });
       });
+      // A held stage with no target, invite or retry has one way forward: its single recovery link (Connect an assistant,
+      // Spending limits). It is the primary action, shown once: the sentence keeps its words and the link is the button.
+      const recovery = call.kind === "waiting" && view.status.stamp === "held" && call.target === null && invite === null && retry === null && call.links.length === 1
+        ? call.links[0] ?? null : null;
       return h(
         "div",
         { class: "stage-call" },
-        h("p", { class: "call-question" }, linkedLine(call.line, call.links)),
+        h("p", { class: "call-question" }, recovery === null ? linkedLine(call.line, call.links) : call.line),
         then("When it is ready, you will be asked: ", call.question),
-        call.target === null && invite === null && retry === null ? null : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry),
+        call.target === null && invite === null && retry === null && recovery === null ? null
+          : toolbar(call.target === null ? null : lit({ path: stagePath(view.productionId, call.target.id) }, `Go to ${call.target.label}`), invite, retry, recovery === null ? null : lit(recovery, recovery.text)),
         alert,
       );
     }
