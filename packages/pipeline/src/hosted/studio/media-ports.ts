@@ -38,9 +38,14 @@ export interface StudioReviewStagingStore {
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
   promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
 }
+export type StudioMediaIntegrity =
+  | { readonly kind: "matched" | "mismatch"; readonly bytes: number; readonly mediaType: string }
+  | { readonly kind: "unavailable"; readonly reason: "not_granted" | "object_missing" | "unreadable" };
+
 export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
+  checkIntegrity?(address: StudioAddress, digest: string, signal?: AbortSignal): Promise<StudioMediaIntegrity>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
   readonly staging?: StudioReviewStagingStore;
