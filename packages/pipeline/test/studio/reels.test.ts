@@ -10,11 +10,11 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { studioArtifactPointerPath, studioDigest, studioPolicyPath, studioReviewHeadPath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { studioAudioJoinGraph, studioAudioSegmentGraph, studioReelSampleOf } from "../../src/hosted/studio/l-prod-graphs.ts";
+import { studioAudioJoinGraph, studioAudioSegmentGraph, studioPictureJoinGraph, studioPictureSegmentGraph, studioReelSampleOf } from "../../src/hosted/studio/l-prod-graphs.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../../src/hosted/studio/media-ports.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
 import { buildStudioReviewTimeline } from "../../src/hosted/studio/review-timeline.ts";
-import { renderStudioReel, requestStudioReelReviewMedia, studioReelPlan, studioReelReviewSource, studioReelSegments, type StudioReelItem, type StudioReelPlan } from "../../src/hosted/studio/reels.ts";
+import { renderStudioReel, renderStudioReelSegments, requestStudioReelReviewMedia, studioReelPlan, studioReelReviewSource, studioReelSegments, type StudioReelItem, type StudioReelPlan } from "../../src/hosted/studio/reels.ts";
 import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../src/hosted/studio/tools.ts";
 import { f3Policy, interposed, seedF3 } from "./fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
@@ -236,6 +236,29 @@ describe("production reel planning", () => {
 });
 
 describe("production reel publication", () => {
+  test("renders 17 takes in 15 and 2 input jobs, preserving gaps through the picture join", async () => {
+    const w = await reelWorld(2);
+    const items = Array.from({ length: 17 }, (_, index) => item(`SH${index + 1}`, index * 12 + 3, true));
+    const reelPlan: StudioReelPlan = { ...plan(), frames: 208, items, segments: studioReelSegments(items, 208), markers: [] };
+    const result = await renderStudioReelSegments(w.rt, w.address, reelPlan);
+    expect(result.mediaType).toBe("video/mp4");
+    expect(w.jobs.map(({ job }) => [job.command, job.inputs.length])).toEqual([
+      ["ffmpeg/reel-picture-segment", 15], ["ffmpeg/reel-picture-segment", 2], ["ffmpeg/reel-picture-join", 2],
+    ]);
+    expect(w.jobs[0]!.job.params.graph).toBe(studioPictureSegmentGraph({
+      width: 320, height: 180, fps: 24,
+      clips: Array.from({ length: 15 }, (_, index) => ({ start: 3, frames: 10, before: index === 0 ? 3 : 0, after: 2 })),
+    }));
+    expect(w.jobs[1]!.job.params.graph).toBe(studioPictureSegmentGraph({
+      width: 320, height: 180, fps: 24,
+      clips: [{ start: 3, frames: 10, before: 0, after: 2 }, { start: 3, frames: 10, before: 0, after: 3 }],
+    }));
+    expect(w.jobs[2]!.job.params.graph).toBe(studioPictureJoinGraph([183, 25]));
+    expect(w.jobs[0]!.job.inputs.map((input) => input.name)).toEqual(Array.from({ length: 15 }, (_, index) => `take-${index}.mp4`));
+    expect(w.jobs[1]!.job.inputs.map((input) => input.name)).toEqual(["take-0.mp4", "take-1.mp4"]);
+    expect(w.jobs[2]!.job.inputs.map((input) => input.name)).toEqual(["segment-0.mp4", "segment-1.mp4"]);
+  });
+
   test("renders 17 sourced clips in two segments and joins them, then returns the current revision", async () => {
     const w = await reelWorld(17);
     const plan = await studioReelPlan(w.rt, w.address, "voice");

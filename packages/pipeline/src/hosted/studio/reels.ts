@@ -435,6 +435,26 @@ async function renderReelSegment(
     picture ? "video/mp4" : "audio/mp4");
 }
 
+/** Renders a plan's bounded jobs; publishing the result still requires the caller's commit fence. */
+export async function renderStudioReelSegments(rt: StudioRuntime, address: StudioAddress, plan: StudioReelPlan): Promise<ReelOutput> {
+  if (!plan.items.some((item) => item.source !== null)) throw new StudioReelUnavailable("the stage has nothing to show yet");
+  const owner: StudioToolOutputOwner = { unitId: `reel/${plan.stage}`, operation: `reel_${randomBytes(16).toString("hex")}` };
+  const segments: ReelOutput[] = [];
+  for (const segment of plan.segments) segments.push(await renderReelSegment(rt, address, owner, plan, segment));
+  if (segments.length === 1) return segments[0]!;
+  const picture = plan.stage === "takes";
+  const input = picture ? "segment-%d.mp4" : "segment-%d.m4a";
+  const output = picture ? "reel.mp4" : "reel.m4a";
+  const inputs: StudioRenderJob["inputs"] = segments.map((segment, index) => ({
+    name: studioRepeatedInputName(input, index), ...segment,
+  }));
+  const graph = picture
+    ? studioPictureJoinGraph(plan.segments.map((segment) => segment.duration))
+    : studioAudioJoinGraph(plan.segments.map((segment) => segmentSamples(segment, plan.fps)));
+  return runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-join`,
+    input, output, graph, inputs, picture ? "video/mp4" : "audio/mp4");
+}
+
 /** Renders the planned sources and publishes only against the same artifact and review fence. */
 export async function renderStudioReel(
   rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, timing: StudioReelTiming = { animatic: null },
@@ -448,24 +468,7 @@ export async function renderStudioReel(
     sameReelInputs(current.revision.inputs, plan.inputs)) {
     return { kind: "current", artifactId, revision: current.revision.revision, digest: current.revision.digest, unplaced: plan.unplaced };
   }
-  if (!plan.items.some((item) => item.source !== null)) throw new StudioReelUnavailable("the stage has nothing to show yet");
-  const owner: StudioToolOutputOwner = { unitId: artifactId, operation: `reel_${randomBytes(16).toString("hex")}` };
-  const segments: ReelOutput[] = [];
-  for (const segment of plan.segments) segments.push(await renderReelSegment(rt, address, owner, plan, segment));
-  let output = segments[0]!;
-  if (segments.length > 1) {
-    const picture = stage === "takes";
-    const input = picture ? "segment-%d.mp4" : "segment-%d.m4a";
-    const name = picture ? "reel.mp4" : "reel.m4a";
-    const inputs: StudioRenderJob["inputs"] = segments.map((segment, index) => ({
-      name: studioRepeatedInputName(input, index), ...segment,
-    }));
-    const graph = picture
-      ? studioPictureJoinGraph(plan.segments.map((segment) => segment.duration))
-      : studioAudioJoinGraph(plan.segments.map((segment) => segmentSamples(segment, plan.fps)));
-    output = await runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-join`,
-      input, name, graph, inputs, picture ? "video/mp4" : "audio/mp4");
-  }
+  const output = await renderStudioReelSegments(rt, address, plan);
   const revision = await writeStudioArtifact(rt.db, {
     ...address, artifactId, type: REEL_ARTIFACT_TYPE[stage], baseRevision: current?.revision.revision ?? null,
     content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest,
