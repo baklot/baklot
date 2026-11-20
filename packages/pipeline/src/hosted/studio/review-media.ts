@@ -80,6 +80,12 @@ const LEASE_MS = 10 * 60 * 1000;
 const RESTART_MS = 60 * 1000;
 const MAX_RESTART_MS = 60 * 60 * 1000;
 const REVIEW_RECOVERY_LIMIT = 16;
+/** The studio-media job's task timeout and runs per start (max_retries + 1). infra/studio/media.tf states both; a drift test in apps/studio fails if they differ. */
+export const MEDIA_JOB_TIMEOUT_SECONDS = 3600;
+export const MEDIA_JOB_ATTEMPTS = 2;
+const MEDIA_JOB_MAX_RUN_MS = MEDIA_JOB_TIMEOUT_SECONDS * 1000 * MEDIA_JOB_ATTEMPTS;
+/** Launches a copy that no worker has claimed gets before recovery stops relaunching it. */
+const REVIEW_LAUNCH_ATTEMPT_CAP = 6;
 const REVIEW_CLEANUP_LIMIT = STATE_MUTATION_MAX_DOCUMENTS - 1;
 const MAX_SOURCE_JSON_BYTES = 64 * 1024 * 1024;
 const ID = /^rm_[a-f0-9]{40}$/;
@@ -108,13 +114,15 @@ function sourceAttemptPath(address: StudioAddress, id: string): string {
 function launchPath(address: StudioAddress, id: string): string {
   return `${recordPath(address, id)}/launch/current`;
 }
-interface ReviewLaunch { readonly format: "studio-review-launch-v1"; readonly atMs: number; readonly attempts: number }
+/** `claim` is the claim generation when the launch was written; markers from before it existed omit it. */
+interface ReviewLaunch { readonly format: "studio-review-launch-v1"; readonly atMs: number; readonly attempts: number; readonly claim?: number }
 function checkedLaunch(value: unknown): ReviewLaunch | null {
   if (value === null) return null;
   if (typeof value !== "object" || Array.isArray(value) ||
     !("format" in value) || value.format !== "studio-review-launch-v1" ||
     !("atMs" in value) || !Number.isSafeInteger(value.atMs) || (value.atMs as number) < 0 ||
-    !("attempts" in value) || !Number.isSafeInteger(value.attempts) || (value.attempts as number) < 1) {
+    !("attempts" in value) || !Number.isSafeInteger(value.attempts) || (value.attempts as number) < 1 ||
+    ("claim" in value && value.claim !== undefined && (!Number.isSafeInteger(value.claim) || (value.claim as number) < 0))) {
     throw new StateConflict("invalid review launch marker");
   }
   return value as ReviewLaunch;
@@ -400,11 +408,13 @@ async function prepareReviewLaunch(
       !(state.state === "failed" && checkedClaim(rawClaim)?.committed !== undefined)) return null;
     if (options.waitForPending && state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS >= now) return null;
     if (options.force && canonicalStateJson(prior) !== canonicalStateJson(options.expectedLaunch ?? null)) return null;
+    // Markers without a claim generation predate the cap, so their next launch records one.
+    if (!options.force && state.state === "queued" && prior !== null && prior.claim !== undefined && prior.attempts >= REVIEW_LAUNCH_ATTEMPT_CAP) return null;
     const delay = prior === null ? 0 : Math.min(RESTART_MS * 2 ** Math.min(prior.attempts - 1, 6), MAX_RESTART_MS);
     if (!options.force && prior !== null && prior.atMs + delay >= now) return null;
     if (options.guard) await options.guard(tx);
     const attempts = options.force || prior === null ? 1 : Math.min(prior.attempts + 1, Number.MAX_SAFE_INTEGER);
-    tx.set(launchPath(address, id), { format: "studio-review-launch-v1", atMs: now, attempts } satisfies ReviewLaunch);
+    tx.set(launchPath(address, id), { format: "studio-review-launch-v1", atMs: now, attempts, claim: claimGeneration(rawClaim) } satisfies ReviewLaunch);
     return state;
   });
 }
@@ -461,18 +471,55 @@ async function failMissingLegacyReview(rt: StudioReviewReclaimRuntime, address: 
   });
 }
 
+/**
+ * Fails a queued copy that no worker claimed once its launches are spent and its
+ * latest launch is older than any run that launch could still have started. Nothing
+ * can claim it after that, so it no longer holds the production archive. A claim
+ * since that launch, or a committed one, keeps it live.
+ */
+async function failExhaustedLaunch(rt: Pick<StudioReviewReclaimRuntime, "db" | "clock" | "maxClockSkewMs">, address: StudioAddress, id: string): Promise<boolean> {
+  return rt.db.transaction(async (tx) => {
+    const [rawRecord, rawState, rawLaunch, rawClaim, work, archived] = await Promise.all([
+      tx.get<unknown>(recordPath(address, id)), tx.get<unknown>(statePath(address, id)), tx.get<unknown>(launchPath(address, id)),
+      tx.get<unknown>(claimPath(address, id)), readStudioReviewWorkIndex(tx, address), isStudioProductionArchived(tx, address),
+    ]);
+    if (archived || rawRecord === null || rawState === null) return false;
+    checkedRecord(rawRecord, address, id);
+    const state = checkedState(rawState), launch = checkedLaunch(rawLaunch), claim = checkedClaim(rawClaim), now = clock(rt), skew = rt.maxClockSkewMs;
+    if (launch === null || launch.claim === undefined || launch.attempts < REVIEW_LAUNCH_ATTEMPT_CAP ||
+      state.state !== "queued" || state.attempt !== 0 || state.runner !== null || state.leaseUntil !== null ||
+      claim?.committed !== undefined || launch.claim !== claimGeneration(rawClaim) ||
+      !Number.isSafeInteger(now) || now < 0 || typeof skew !== "number" || !Number.isSafeInteger(skew) || skew < 0 ||
+      now - launch.atMs <= MEDIA_JOB_MAX_RUN_MS + LEASE_MS + 2 * skew) return false;
+    const nextWork = syncStudioReviewWork(work, id, false);
+    if (nextWork === null) return false;
+    const failed: StudioReviewMediaState = { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null,
+      failure: { code: "worker_unavailable", detail: "Review media was never started after repeated launch attempts" } };
+    assertStateMutationBudget([failed, { format: STUDIO_REVIEW_WORK_FORMAT, ids: nextWork }]);
+    tx.set(statePath(address, id), failed);
+    writeStudioReviewWorkIndex(tx, address, nextWork);
+    return true;
+  });
+}
+
 /** Recover indexed work, including legacy reviews whose sources predate staging. */
 export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, address: StudioAddress): Promise<number> {
   const ids = await readStudioReviewWorkIndex(rt.db, address);
   let launched = 0;
   for (const id of ids) {
     if (launched >= REVIEW_RECOVERY_LIMIT) break;
-    const [rawRecord, rawState, rawClaim] = await Promise.all([
+    const [rawRecord, rawState, rawClaim, rawLaunch] = await Promise.all([
       rt.db.get<unknown>(recordPath(address, id)), rt.db.get<unknown>(statePath(address, id)), rt.db.get<unknown>(claimPath(address, id)),
+      rt.db.get<unknown>(launchPath(address, id)),
     ]);
     if (rawRecord === null || rawState === null) continue;
-    const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), claim = checkedClaim(rawClaim), now = clock(rt);
+    const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), claim = checkedClaim(rawClaim), launch = checkedLaunch(rawLaunch), now = clock(rt);
     if (state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS >= now) continue;
+    if (state.state === "queued" && claim?.committed === undefined && launch !== null && launch.attempts >= REVIEW_LAUNCH_ATTEMPT_CAP &&
+      await failExhaustedLaunch(rt, address, id)) {
+      launched++;
+      continue;
+    }
     if (state.state !== "queued" && !(state.state === "running" && (state.leaseUntil === null || Date.parse(state.leaseUntil) <= now)) &&
       !(state.state === "failed" && claim?.committed !== undefined)) continue;
     if (claim?.committed === undefined) {
@@ -612,6 +659,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     }).catch(() => { /* A later archive or retry can recover an unrecorded failure. */ });
     throw error;
   }
+  if (!result.forceLaunch && await failExhaustedLaunch(rt, address, id)) return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started: false };
   const launch = await prepareReviewLaunch(rt, address, id, { force: result.forceLaunch, expectedLaunch: result.previousLaunch, guard: sourceGuard });
   if (launch === null) return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started: false };
   let started = false;

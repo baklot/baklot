@@ -16,7 +16,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import { loadJsonValue, type JsonValueRef } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { reclaimStudioReviewStaging, requestStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { MEDIA_JOB_ATTEMPTS, MEDIA_JOB_TIMEOUT_SECONDS, reclaimStudioReviewStaging, requestStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob, readStudioMediaJobArguments, readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "../server/media-jobs.ts";
 import { isolatedReviewMediaTool } from "../server/media-tool.ts";
@@ -75,6 +75,16 @@ describe("review media job launch", () => {
     expect(await start("studio-media", async () => "").start(target)).toBe(false);
     expect(await start("bad/job", async () => "token").start(target)).toBe(false);
     expect(calls).toBe(0);
+  });
+
+  test("the studio-media job's timeout and retry budget are the ones the review engine bounds", () => {
+    const spec = readFileSync(new URL("../../../infra/studio/media.tf", import.meta.url), "utf8");
+    const start = spec.indexOf('resource "google_cloud_run_v2_job" "studio_media" {');
+    expect(start).toBeGreaterThanOrEqual(0);
+    const rest = spec.slice(start);
+    const job = rest.slice(0, rest.search(/^}/m));
+    expect([...job.matchAll(/^\s*timeout\s*=\s*"(\d+)s"\s*$/gm)].map((match) => Number(match[1]))).toEqual([MEDIA_JOB_TIMEOUT_SECONDS]);
+    expect([...job.matchAll(/^\s*max_retries\s*=\s*(\d+)\s*$/gm)].map((match) => Number(match[1]) + 1)).toEqual([MEDIA_JOB_ATTEMPTS]);
   });
 
   test("the decoder adapter sends the scoped output store and the authorized program facts", async () => {

@@ -1745,6 +1745,90 @@ describe("studio review media engine", () => {
     expect(await w.db.get(previous.claimDoc)).toEqual({ schemaVersion: 1, generation: 1 });
   });
 
+  // Cap and age: the longest run (two attempts of the one-hour job), the lease, and twice the clock skew world() allows.
+  const HOUR = 3_600_000;
+  const AGE_MS = 2 * HOUR + 10 * 60_000 + 2 * 1_000;
+  const copyDoc = (id: string, doc: "state/current" | "claim/current" | "launch/current") => `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}/${doc}`;
+  /** Refuses every launch until the copy's cap is spent; the last launch lands five hours in. */
+  async function refuseUntilCapped(w: { readonly db: MemoryStateDatabase; readonly rt: StudioReviewRuntime; readonly source: StudioReviewSource; setTime(value: number): void }) {
+    let starts = 0;
+    const refused: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, jobs: { async start() { starts++; return false; } } } };
+    const requested = await requestStudioReviewMedia(refused, ADDRESS, w.source, null);
+    for (let launch = 2; launch <= 6; launch++) {
+      w.setTime(INITIAL_TIME + (launch - 1) * HOUR);
+      expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(1);
+    }
+    w.setTime(INITIAL_TIME + 6 * HOUR);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(0);
+    expect(starts).toBe(6);
+    return { refused, id: requested.id, lastLaunch: INITIAL_TIME + 5 * HOUR, starts: () => starts };
+  }
+
+  test("a copy no worker claimed fails once its launches are spent and its age passes", async () => {
+    const w = await world();
+    const { refused, id, lastLaunch, starts } = await refuseUntilCapped(w);
+    w.setTime(lastLaunch + AGE_MS);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(0);
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([id]);
+    w.setTime(lastLaunch + AGE_MS + 1);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(1);
+    expect(starts()).toBe(6);
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state).toMatchObject({ state: "failed", failure: { code: "worker_unavailable" } });
+    // A worker that an earlier launch started settles without deriving or publishing.
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, id, { runner: "late-worker" })).state).toBe("failed");
+    expect(w.calls).toHaveLength(0);
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state.outputs).toBeNull();
+    // A later request restarts the copy through an ordinary forced launch.
+    expect(await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null)).toMatchObject({ id, started: true, state: { state: "queued" } });
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, id, { runner: "restarted" })).state).toBe("finished");
+    expect(w.calls).toHaveLength(1);
+  });
+
+  test("a replayed request fails an exhausted copy instead of launching it again", async () => {
+    const w = await world();
+    const { refused, id, lastLaunch, starts } = await refuseUntilCapped(w);
+    w.setTime(lastLaunch + AGE_MS + 1);
+    expect(await requestStudioReviewMedia(refused, ADDRESS, w.source, null)).toMatchObject({ id, started: false, state: { state: "failed", failure: { code: "worker_unavailable" } } });
+    expect(starts()).toBe(6);
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
+  });
+
+  test("a copy a worker claimed is never failed by its launch cap", async () => {
+    const w = await world();
+    const previous = await persistedRunning(w, new Date(INITIAL_TIME).toISOString());
+    await w.db.transaction(async (tx) => { tx.set(copyDoc(previous.id, "launch/current"), { format: "studio-review-launch-v1", atMs: INITIAL_TIME, attempts: 6, claim: 0 }); });
+    w.setTime(INITIAL_TIME + AGE_MS + 60_000);
+    expect(await recoverStudioReviewWork(w.rt, ADDRESS)).toBe(1);
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([previous.id]);
+    expect(await w.db.get(copyDoc(previous.id, "state/current"))).toMatchObject({ state: "running" });
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "retry" })).state).toBe("finished");
+  });
+
+  test("a claim recorded after the latest launch keeps a queued copy from failing", async () => {
+    const w = await world();
+    const { refused, id, lastLaunch } = await refuseUntilCapped(w);
+    await w.db.transaction(async (tx) => { tx.set(copyDoc(id, "claim/current"), { schemaVersion: 1, generation: 1 }); });
+    w.setTime(lastLaunch + AGE_MS + 1);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(0);
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([id]);
+    expect(await w.db.get(copyDoc(id, "state/current"))).toMatchObject({ state: "queued", attempt: 0 });
+  });
+
+  test("a launch marker from before claim generations relaunches once, then records one", async () => {
+    const w = await world();
+    let starts = 0;
+    const refused: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, jobs: { async start() { starts++; return false; } } } };
+    const requested = await requestStudioReviewMedia(refused, ADDRESS, w.source, null);
+    await w.db.transaction(async (tx) => { tx.set(copyDoc(requested.id, "launch/current"), { format: "studio-review-launch-v1", atMs: INITIAL_TIME, attempts: 6 }); });
+    w.setTime(INITIAL_TIME + HOUR);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(1);
+    expect(await w.db.get(copyDoc(requested.id, "launch/current"))).toEqual({ format: "studio-review-launch-v1", atMs: INITIAL_TIME + HOUR, attempts: 7, claim: 0 });
+    w.setTime(INITIAL_TIME + 2 * HOUR);
+    expect(await recoverStudioReviewWork(refused, ADDRESS)).toBe(0);
+    expect(starts).toBe(2);
+  });
+
   test("an unavailable launch cannot overwrite a replacement worker's live claim", async () => {
     const w = await world();
     const previous = await persistedRunning(w, new Date(INITIAL_TIME).toISOString());
