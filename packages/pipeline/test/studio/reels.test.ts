@@ -82,6 +82,7 @@ describe("production reel planning", () => {
     const reel = { revision: 2, digest: digest("d"), mediaType: "video/mp4", inputs: reelPlan.inputs, inputDigest: reelPlan.inputDigest };
     const review = studioReelReviewSource(reelPlan, reel, ADDRESS, "shot-review");
     expect(validateReviewSource(review).valid).toBe(true);
+    expect(review.itemClips).toBe(true);
     expect(review.tracks[0]?.items.map((entry) => entry.label)).toEqual(["SH01", "SH03"]);
     expect(review.tracks[0]?.items[0]?.source?.revision).toBe(1);
     const timeline = buildStudioReviewTimeline({ source: review, sourceDigest: digest("e"), frames: 30, rate: 24,
