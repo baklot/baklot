@@ -9,7 +9,7 @@ import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/
 import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { studioReviewMediaFrom, studioViewingDigests, studioViewMediaDigests } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readScopedStudioFrame, readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStageCallsHead, readStageNotesHead, readStagePinsFence, readStageSourceFence, stageCallFence, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -88,7 +88,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           const stageId = stage.data;
           const access = await accessOf(rt, ctx, session.accountId);
           if (ctx.signal.aborted) return;
-          const options = await optionsOf(rt, access, ctx);
+          const options = scopedStudioTimelineOptions(rt, access, await optionsOf(rt, access, ctx));
           if (ctx.signal.aborted) return;
           if (access.viewer.kind === "member") {
             const frame = await readScopedStudioFrame(rt, access, options, ownerAgentGrants);

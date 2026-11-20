@@ -151,15 +151,18 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   const items: StudioNotesCallsView["items"][number][] = [];
   for (const record of snapshot.records) {
     const stage = { id: record.stage.id, label: record.stage.label };
-    if (record.notes.length > 0) {
-      const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
+    const view = record.notes.length > 0 || (access.viewer.kind === "member" && record.calls.length > 0)
+      ? await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants) : null;
+    if (view !== null && record.notes.length > 0) {
       for (const note of view.notes) {
         if (!record.notes.some((stored) => stored.note.id === note.id && stored.note.createdAt === note.createdAt)) throw new StudioReviewRefused("view_changed");
         items.push({ kind: "note", at: note.createdAt, stage, note });
       }
-      if (view.notes.length !== record.notes.length) throw new StudioReviewRefused("view_changed");
+      if (access.viewer.kind === "owner" && view.notes.length !== record.notes.length) throw new StudioReviewRefused("view_changed");
     }
     for (const call of record.calls) {
+      if (access.viewer.kind === "member" && call.version !== null &&
+        (view === null || !view.versions.some((version) => version.version === call.version))) continue;
       const day = studioDayMonth(call.createdAt, timeZone);
       const who = await actorWords(rt.db, access, call.actor);
       items.push({ kind: "call", at: call.createdAt, when: day, stage,
@@ -167,6 +170,8 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
     }
     if (record.stage.decision !== null) {
       for (const version of snapshot.review.versions) for (const decision of version.decisions) {
+        if (access.viewer.kind === "member" && !(version.version.eligibleReviewersByRole[access.viewer.role] ?? [])
+          .some((person) => person.kind === "person" && person.accountId === access.person.accountId)) continue;
         if (decision.stage !== record.stage.decision.humanStage || decision.decision === undefined) continue;
         const day = studioDayMonth(decision.createdAt, timeZone);
         const who = await actorWords(rt.db, access, decision.actor);
