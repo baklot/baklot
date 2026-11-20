@@ -3,6 +3,7 @@ import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/ope
 import { selectProvider } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { validateRoutingRecord, type ShotRoutingRecord } from "../../../../core/src/routing-record.ts";
+import { validateStudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { validateReviewDecision, type StudioReviewDecision, type StudioReviewOutcome } from "../../../../core/src/studio/review.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";

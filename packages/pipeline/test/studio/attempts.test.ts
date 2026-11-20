@@ -337,6 +337,7 @@ describe("applied model escalation boundaries", () => {
     const applied = studioShotAttempts({ state, run: runOf(previous), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
     expect(applied.still.applied).toEqual({ decisionId: marker.decisionId, afterAttempt: 3 });
     expect(applied.still.used).toBe(0);
+    expect(applied.still.budget).toBe(2);
     expect(applied.still.attempts).toEqual(previous);
     expect(applied.escalation.required).toBe(false);
 
@@ -345,6 +346,11 @@ describe("applied model escalation boundaries", () => {
     const next = studioShotAttempts({ state, run: runOf([...previous, retry]), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
     expect(next.still.used).toBe(1);
     expect(next.still.attempts).toEqual([...previous, retry]);
+    const secondRetry = attempt("still", digest, "failed", 5);
+    const exhausted = studioShotAttempts({ state, run: runOf([...previous, retry, secondRetry]), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(exhausted.still.used).toBe(2);
+    expect(exhausted.still.exhausted).toBe(true);
+    expect(exhausted.escalation.required).toBe(true);
   });
 
   test("both route revision and digest must match; missing routing and other shots do not reset a budget", () => {

@@ -127,6 +127,8 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  const still = contextDigest(state, `shot-still/${shotId}/1`);
  const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && item.inputDigest === still.digest && (item.outcome === "result" || item.outcome === "failed"));
  const stillApplied = appliedBoundary(state, shotId, "still", applied);
+ // The model choice is presented and priced as two tries, including for a still escalation.
+ const stillLimit = stillApplied === null ? budget : STUDIO_VIDEO_ATTEMPT_BUDGET;
  // Unknown judged stills count in the current context and after the boundary.
  const stillRejects: StudioStillReject[] = [];
  let countedRejects = 0;
@@ -141,9 +143,9 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  const stillContext: StudioAttemptContext = {
   inputDigest: still.digest,
   reasons: still.reasons,
-  budget,
+  budget: stillLimit,
   used: stillUsed,
-  exhausted: stillUsed >= budget,
+  exhausted: stillUsed >= stillLimit,
   attempts: stillAttempts,
   rejects: stillRejects,
   applied: stillApplied,
