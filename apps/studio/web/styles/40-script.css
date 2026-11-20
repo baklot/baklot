@@ -46,6 +46,7 @@
 .text-card .clauses li + li { margin-top: 6px; }
 .text-card .read { color: #1a1a1a; }
 .card-sketch { display: block; max-width: 100%; height: auto; }
+.text-card .region-pick button { color: inherit; border-color: currentColor; --focus: currentColor; }
 .card-line { margin-top: auto; padding-top: 12px; border-top: 1px solid #b9b9b9; font-size: 18px; color: #1a1a1a; }
 
 /* ---- Proposal ------------------------------------------------------------------------------------------------ */
