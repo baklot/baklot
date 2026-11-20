@@ -36,12 +36,15 @@ async function acceptedInput(rt: StudioRuntime, address: StudioAddress, stageId:
 /** The latest send-back affecting this shot; unanchored notes affect the whole board. */
 async function sentFeedback(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, shotId: string | null): Promise<{ readonly id: string; readonly bodies: readonly string[] } | null> {
   const [notes, sends] = await Promise.all([readStageNotes(rt.db, address, stageId), readStageNoteSends(rt.db, address, stageId)]);
-  for (const send of [...sends].sort((a, b) => b.at.localeCompare(a.at))) {
+  const ordered = [...sends].sort((a, b) => a.at.localeCompare(b.at));
+  for (let index = ordered.length - 1; index >= 0; index--) {
+    const send = ordered[index]!;
+    const previous = ordered.slice(0, index).findLast((item) => item.kind === "decision");
     const matches = notes.filter(({ note, answer, withdrawal }) => {
       if (answer !== null || withdrawal !== null || note.target !== undefined) return false;
       if (shotId !== null && note.anchor !== null && studioAnchorShot(note.anchor) !== shotId) return false;
       if (send.kind === "stage_call") return send.noteIds.includes(note.id);
-      return Date.parse(note.createdAt) < Date.parse(send.at) && (send.shotId == null || send.shotId === shotId);
+      return Date.parse(note.createdAt) < Date.parse(send.at) && (previous === undefined || Date.parse(note.createdAt) >= Date.parse(previous.at)) && (send.shotId == null || send.shotId === shotId);
     });
     if (matches.length > 0) return { id: send.kind === "stage_call" ? send.callId : send.decisionId, bodies: matches.map(({ note }) => note.body) };
   }
@@ -55,7 +58,10 @@ async function generatedFor(rt: StudioRuntime, address: StudioAddress, artifactI
   if (operation === null || operation.productionId !== address.productionId) return false;
   const action = await rt.db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
   const payload = action?.payload as unknown as StudioMediaActionPayload | undefined;
-  return action?.productionId === address.productionId && action.status === "succeeded" && payload?.unit.id === unitId;
+  const result = action?.result;
+  return action?.productionId === address.productionId && action.status === "succeeded" && payload?.unit.id === unitId &&
+    result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome === "result" &&
+    result.artifactId === artifactId && result.revision === artifact.revision.revision && result.digest === artifact.revision.digest;
 }
 
 function prompt(parts: readonly (string | undefined)[], feedback: readonly string[]): string | null {
@@ -96,7 +102,15 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
       const current = state.artifacts.get(artifactId);
       if (current !== undefined && studioArtifactCurrency(state, artifactId).current && (feedback === null || await generatedFor(rt, address, artifactId, unitId))) continue;
       const contract = checked.value;
-      const text = prompt([`Shot: ${contract.prompt}`, contract.subjectAction === undefined ? undefined : `Action: ${contract.subjectAction}`, contract.cameraMotion === undefined ? undefined : `Camera: ${contract.cameraMotion}`, contract.requiredVisible.length === 0 ? undefined : `Must show: ${contract.requiredVisible.join("; ")}`, ...prohibited, ...contract.prohibitions.map((item) => item.detail)], feedback?.bodies ?? []);
+      const text = prompt([
+        `Shot: ${contract.prompt}`, `Purpose: ${contract.narrativePurpose}`,
+        contract.grammarRequest?.shotType === undefined ? undefined : `Shot type: ${contract.grammarRequest.shotType.replace(/_/g, " ")}`,
+        contract.subjectAction === undefined ? undefined : `Action: ${contract.subjectAction}`,
+        contract.cameraMotion === undefined ? undefined : `Camera: ${contract.cameraMotion}`,
+        contract.requiredVisible.length === 0 ? undefined : `Must show: ${contract.requiredVisible.join("; ")}`,
+        ...prohibited.map((detail) => `Prohibition: ${detail}`),
+        ...contract.prohibitions.map((item) => `Prohibition: ${item.detail}`),
+      ], feedback?.bodies ?? []);
       if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
       const queued = await enqueueStudioMediaJob(rt.db, address, {
         operationClass: "board-study", unit: { kind: "storyboard", id: unitId }, stationId: "storyboard", scope: null,
@@ -125,7 +139,7 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
     const revision = await readStudioArtifact(rt.db, { ...address, artifactId: latest.artifactId });
     if (studioDigest(revision?.revision.inputs ?? []) === studioDigest(inputs) && (feedback === null || await generatedFor(rt, address, latest.artifactId, unitId))) return { kind: "complete", startedBy, boardRevision: null };
   }
-  const text = prompt([chosen.text, checkedPremise.value.statement, ...prohibited], feedback?.bodies ?? []);
+  const text = prompt([chosen.text, checkedPremise.value.statement, ...prohibited.map((detail) => `Prohibition: ${detail}`)], feedback?.bodies ?? []);
   if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
   const next = latest === undefined ? 1 : Number(latest.artifactId.split("/")[1]) + 1;
   if (!Number.isSafeInteger(next)) throw new StateConflict("study number exceeds the supported range");
