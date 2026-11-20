@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-source-ledger-v1",
+  "productionId": "ledger-example",
+  "rows": [
+    { "what": "Stills", "count": 1, "madeWith": ["Example model, Example provider"] },
+    { "what": "Source files", "count": 1, "madeWith": [] }
+  ],
+  "files": [
+    { "artifactId": "shot-still/SH01/1", "revision": 1, "digest": "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "bytes": 3, "mediaType": "image/png", "matched": true, "checkedAt": "2026-11-19T00:00:00.000Z" },
+    { "artifactId": "source/archive", "revision": 1, "digest": "sha256:8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4", "bytes": 2, "mediaType": "video/mp4", "matched": true, "checkedAt": "2026-11-19T00:00:00.000Z" }
+  ],
+  "sources": [{ "artifactId": "source/archive", "rights": "covered" }],
+  "ranAt": "2026-11-19T00:00:00.000Z"
+}
