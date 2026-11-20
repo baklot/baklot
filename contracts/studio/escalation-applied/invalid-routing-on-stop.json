@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-escalation-applied-v1",
+  "decisionId": "decision-456",
+  "shotId": "SH03",
+  "outcome": { "kind": "stop_shot" },
+  "context": "take",
+  "routing": {
+    "artifactId": "routing/shot/SH03",
+    "revision": 2,
+    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "appliedAt": "2026-11-19T10:00:00.000Z"
+}

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-model.json": {
+      "class": "synthetic",
+      "sources": ["docs/plans/studio-application/build/L-PROD-spec.md (section 5.2)"],
+      "assumptions": ["The decision, shot, model, digest and timestamp are synthetic."],
+      "dropped": []
+    },
+    "valid-stop.json": {
+      "class": "synthetic",
+      "sources": ["docs/plans/studio-application/build/L-PROD-spec.md (section 5.2)"],
+      "assumptions": ["The decision, shot and timestamp are synthetic."],
+      "dropped": []
+    },
+    "invalid-routing-on-stop.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/escalation-applied/valid-stop.json"],
+      "assumptions": ["A stop cannot install a routing record."],
+      "dropped": [],
+      "rejects": { "layer": "mirror", "field": "routing" }
+    }
+  }
+}
