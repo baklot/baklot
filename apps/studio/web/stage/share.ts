@@ -1,5 +1,6 @@
-import { ApiError, type StudioStageView } from "../api.ts";
+import type { StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { sharedRefusal } from "../shared-refusals.ts";
 
 /** The page supplies the authenticated write and its own navigation callback. */
 export function shareOffer(view: StudioStageView, share: () => Promise<{ readonly assetPath: string }>, go: (path: string) => void): HTMLElement | null {
@@ -12,10 +13,7 @@ export function shareOffer(view: StudioStageView, share: () => Promise<{ readonl
   button.disabled = true;
   status.textContent = "";
   void share().then((reply) => go(reply.assetPath)).catch((error: unknown) => {
-   if (error instanceof ApiError && error.code === "view_changed") status.textContent = "This changed. Reload and try again.";
-   else if (error instanceof ApiError && error.code === "nothing_to_share") status.textContent = "Everything here is already shared.";
-   else if (error instanceof ApiError && error.code === "too_many_productions") status.textContent = "This would change more than 20 productions in one step, which the studio cannot do yet.";
-   else status.textContent = "The studio could not share this. Try again.";
+   status.textContent = sharedRefusal(error);
    button.disabled = false;
   });
  });

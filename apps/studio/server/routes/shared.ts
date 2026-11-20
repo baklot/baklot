@@ -1,11 +1,12 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
+import { studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
 import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPerson, StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioProductionLibrary, StudioProductionLibraryKindRefused } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import { readStudioPlacement } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
+import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -18,6 +19,7 @@ import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
+import { assetScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
 import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -84,6 +86,29 @@ async function checkLibraryAccess(rt: StudioRuntime, ctx: StudioContext, session
 export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
  const routes: StudioRouteModule = [
   {
+   method: "POST", path: "/api/studio/projects",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    const body = bodyOf(ctx, ["createToken", "parent", "kind", "title", "label", "plannedEpisodes"]);
+    const kind = studioProjectKindSchema.safeParse(body.kind);
+    if (!kind.success || typeof body.createToken !== "string" || typeof body.title !== "string" ||
+     !(body.parent === null || typeof body.parent === "string") || (body.label !== undefined && typeof body.label !== "string") ||
+     (body.plannedEpisodes !== undefined && (typeof body.plannedEpisodes !== "number" || !Number.isSafeInteger(body.plannedEpisodes)))) throw new HttpError(400, "invalid_body");
+    try {
+     ctx.json(200, await createStudioProject(rt, session.accountId, owner(session.accountId), {
+      createToken: body.createToken, parent: body.parent, kind: kind.data, title: body.title,
+      ...(typeof body.label === "string" ? { label: body.label } : {}), ...(typeof body.plannedEpisodes === "number" ? { plannedEpisodes: body.plannedEpisodes } : {}),
+     }));
+    } catch (error) {
+     if (error instanceof StudioProjectRefused) {
+      const status = ["title_taken", "too_many", "already_placed", "conflict"].includes(error.code) ? 409 : 400;
+      ctx.json(status, { error: error.code, message: error.message }); return;
+     }
+     throw error;
+    }
+   },
+  },
+  {
    method: "GET", path: "/api/studio/projects/:projectId",
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
@@ -92,7 +117,8 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const passkey = await hasStudioPasskey(rt.db, session.accountId);
      const requested = ctx.url.searchParams.get("tz") ?? "";
      const home = await readStudioHomeView(rt, session.accountId, owner(session.accountId), { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: grants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
-     ctx.json(200, await readStudioProjectView(rt, session.accountId, owner(session.accountId), ctx.params.projectId ?? "", home));
+     const view = await readStudioProjectView(rt, session.accountId, owner(session.accountId), ctx.params.projectId ?? "", home);
+     ctx.json(200, projectScreenView(view));
     });
    },
   },
@@ -100,14 +126,21 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
    method: "GET", path: "/api/studio/projects/:projectId/shared",
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
-    await guarded(async () => ctx.json(200, await readStudioSharedLibrary(rt, session.accountId, owner(session.accountId), ctx.params.projectId ?? "", ctx.url.searchParams.get("kind") ?? "All", ctx.url.searchParams.get("where") ?? "All")));
+    await guarded(async () => {
+     const view = await readStudioSharedLibrary(rt, session.accountId, owner(session.accountId), ctx.params.projectId ?? "", ctx.url.searchParams.get("kind") ?? "All", ctx.url.searchParams.get("where") ?? "All");
+     ctx.json(200, sharedLibraryScreenView(view));
+    });
    },
   },
   {
    method: "GET", path: "/api/studio/projects/:projectId/shared/:type/:key",
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
-    await guarded(async () => ctx.json(200, await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx))));
+    await guarded(async () => {
+     const view = await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx));
+     const hasPasskey = await hasStudioPasskey(rt.db, session.accountId);
+     ctx.json(200, assetScreenView(view, hasPasskey !== false));
+    });
    },
   },
   {
@@ -155,7 +188,8 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     await guarded(async () => {
      const address = await addressOf(rt, ctx, session.accountId);
      if (await readStudioPlacement(rt.db, address) === null) throw new HttpError(409, "unplaced");
-     ctx.json(200, await readStudioProductionShared(rt, address, owner(session.accountId)));
+     const view = await readStudioProductionShared(rt, address, owner(session.accountId));
+     ctx.json(200, productionSharedScreenView(view));
     });
    },
   },
@@ -179,7 +213,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const access = await libraryAccess(rt, ctx, session);
      const view = await readStudioProductionLibrary(rt, access.address, ctx.url.searchParams.get("kind"));
      await checkLibraryAccess(rt, ctx, session, access);
-     ctx.json(200, { ...view, items: view.items.map((item) => ({ ...item, media: { ...item.media, url: `/api/studio/productions/${encodeURIComponent(access.address.productionId)}/library/media/${item.digest.slice(7)}` } })) });
+     ctx.json(200, productionLibraryScreenView(view, access.viewer.kind === "owner"));
     });
    },
   },
