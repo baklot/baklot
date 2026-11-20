@@ -1,0 +1,139 @@
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
+import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
+import { validateDirections } from "../../../../core/src/studio/documents/directions.ts";
+import { validatePremise } from "../../../../core/src/studio/documents/premise.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
+import { hostedActionPath, StateConflict, type Action } from "../production-state.ts";
+import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
+import { StateValueIntegrityError } from "../state-values.ts";
+import { studioAnchorShot } from "./anchors.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import { deriveStudioBoard } from "./board.ts";
+import { studioDigest, type StudioMediaActionPayload, type StudioRuntime } from "./contract.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
+import { enqueueStudioMediaJob } from "./media-jobs.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, stageCallState } from "./stage-calls.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+
+export type StudioStudyStage = "storyboard" | "proof-of-concept";
+export type StudioStudyProgress =
+  | { readonly kind: "waiting"; readonly reason: string }
+  | { readonly kind: "queued"; readonly actionId: string; readonly startedBy: { readonly stageId: "shot-plan" | "directions"; readonly callId: string }; readonly boardRevision: number | null }
+  | { readonly kind: "complete"; readonly startedBy: { readonly stageId: "shot-plan" | "directions"; readonly callId: string }; readonly boardRevision: number | null };
+
+const SKETCH = "Rough pencil or marker storyboard sketch, a visual study rather than a finished plate. Do not render text, lettering, captions, labels, numbers or watermarks.";
+
+async function acceptedInput(rt: StudioRuntime, address: StudioAddress, stageId: "shot-plan" | "directions") {
+  const stage = loadStudioStageRegistry().byId[stageId];
+  const { binding } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+  const call = stageCallState(await readStageCalls(rt.db, address, stageId), binding.digest);
+  return call?.call === "accept" ? { stageId, callId: call.id } : null;
+}
+
+/** The latest send-back affecting this shot; unanchored notes affect the whole board. */
+async function sentFeedback(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, shotId: string | null): Promise<{ readonly id: string; readonly bodies: readonly string[] } | null> {
+  const [notes, sends] = await Promise.all([readStageNotes(rt.db, address, stageId), readStageNoteSends(rt.db, address, stageId)]);
+  for (const send of [...sends].sort((a, b) => b.at.localeCompare(a.at))) {
+    const matches = notes.filter(({ note, answer, withdrawal }) => {
+      if (answer !== null || withdrawal !== null || note.target !== undefined) return false;
+      if (shotId !== null && note.anchor !== null && studioAnchorShot(note.anchor) !== shotId) return false;
+      if (send.kind === "stage_call") return send.noteIds.includes(note.id);
+      return Date.parse(note.createdAt) < Date.parse(send.at) && (send.shotId == null || send.shotId === shotId);
+    });
+    if (matches.length > 0) return { id: send.kind === "stage_call" ? send.callId : send.decisionId, bodies: matches.map(({ note }) => note.body) };
+  }
+  return null;
+}
+
+async function generatedFor(rt: StudioRuntime, address: StudioAddress, artifactId: string, unitId: string): Promise<boolean> {
+  const artifact = await readStudioArtifact(rt.db, { ...address, artifactId });
+  if (artifact?.revision.operationId === undefined) return false;
+  const operation = await rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, artifact.revision.operationId));
+  if (operation === null || operation.productionId !== address.productionId) return false;
+  const action = await rt.db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  const payload = action?.payload as unknown as StudioMediaActionPayload | undefined;
+  return action?.productionId === address.productionId && action.status === "succeeded" && payload?.unit.id === unitId;
+}
+
+function prompt(parts: readonly (string | undefined)[], feedback: readonly string[]): string | null {
+  const value = [SKETCH, ...parts.filter((part): part is string => part !== undefined && part.length > 0), ...feedback.map((body) => `Revision note: ${body}`)].join("\n");
+  return value.length <= 2500 ? value : null;
+}
+
+/** Enqueue at most one eligible study. Completion re-enters this function to advance the next shot. */
+export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StudioStudyStage }): Promise<StudioStudyProgress> {
+  if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
+  const stageId = input.stageId;
+  const startedBy = await acceptedInput(rt, address, stageId === "storyboard" ? "shot-plan" : "directions");
+  if (startedBy === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
+  if ((await outstandingStudioActions(rt.db, address)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+  const rawConstraints = state.artifacts.get("constraints");
+  const checkedConstraints = rawConstraints?.content == null ? null : validateConstraints(rawConstraints.content);
+  if (checkedConstraints !== null && !checkedConstraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+  if (!checkedConstraints?.valid) return { kind: "waiting", reason: "Picture constraints are unavailable." };
+  const constraints = checkedConstraints.value;
+  const picture = constraints.timebase;
+  if (picture.kind !== "picture") return { kind: "waiting", reason: "Picture constraints are unavailable." };
+  const prohibited = constraints.prohibitions.filter((item) => item.kind !== "generated_imagery").map((item) => item.detail);
+  const board = stageId === "storyboard" ? await deriveStudioBoard(rt, address) : null;
+  const boardRevision = board?.revision ?? null;
+  if (stageId === "storyboard") {
+    if (!state.plan.ok) return { kind: "waiting", reason: "The shot plan is unavailable." };
+    for (const shot of state.plan.plan.shots) {
+      if (state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shot.id))) continue;
+      const artifactId = `board-study/${shot.id}`;
+      const source = state.artifacts.get(`shot-contract/${shot.id}`);
+      const checked = source?.content == null ? null : validateShotContract(source.content);
+      if (!checked?.valid) throw new StateValueIntegrityError(`the shot contract ${shot.id} is unavailable or invalid`);
+      const binding = studioArtifactInputDigest(state, artifactId);
+      if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
+      const feedback = await sentFeedback(rt, address, stageId, shot.id);
+      const unitId = `study-${studioDigest({ artifactId, binding: binding.digest, feedback: feedback?.id ?? null }).slice(7, 47)}`;
+      const current = state.artifacts.get(artifactId);
+      if (current !== undefined && studioArtifactCurrency(state, artifactId).current && (feedback === null || await generatedFor(rt, address, artifactId, unitId))) continue;
+      const contract = checked.value;
+      const text = prompt([`Shot: ${contract.prompt}`, contract.subjectAction === undefined ? undefined : `Action: ${contract.subjectAction}`, contract.cameraMotion === undefined ? undefined : `Camera: ${contract.cameraMotion}`, contract.requiredVisible.length === 0 ? undefined : `Must show: ${contract.requiredVisible.join("; ")}`, ...prohibited, ...contract.prohibitions.map((item) => item.detail)], feedback?.bodies ?? []);
+      if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
+      const queued = await enqueueStudioMediaJob(rt.db, address, {
+        operationClass: "board-study", unit: { kind: "storyboard", id: unitId }, stationId: "storyboard", scope: null,
+        draft: { kind: "image", prompt: text, steering: [], width: picture.resolution.width, height: picture.resolution.height, aspect: picture.aspect },
+        technique: null, pin: null, attempt: (current?.revision ?? 0) + 1,
+        result: { artifactId, type: "board-study", summary: `Storyboard study for ${shot.id}`, inputs: [] },
+      }, rt.clock === undefined ? {} : { clock: rt.clock });
+      return { kind: "queued", actionId: queued.actionId, startedBy, boardRevision };
+    }
+    return { kind: "complete", startedBy, boardRevision };
+  }
+  if (constraints.prohibitions.some((item) => item.kind === "generated_imagery")) return { kind: "waiting", reason: "Generated imagery is prohibited." };
+  const directions = state.artifacts.get("directions");
+  const premise = state.artifacts.get("premise");
+  const checkedDirections = directions?.content == null ? null : validateDirections(directions.content);
+  const checkedPremise = premise?.content == null ? null : validatePremise(premise.content);
+  if (!checkedDirections?.valid || !checkedPremise?.valid || checkedDirections.value.chosen === undefined || !directions || !premise || !rawConstraints) return { kind: "waiting", reason: "A chosen direction and premise are needed." };
+  const chosen = checkedDirections.value.alternatives[checkedDirections.value.chosen];
+  if (!chosen) throw new StateValueIntegrityError("the chosen direction is unavailable");
+  const inputs: ArtifactRef[] = [directions, premise, rawConstraints].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+  const studies = [...state.artifacts.values()].filter((item) => /^poc-study\/[1-9][0-9]*$/.test(item.artifactId)).sort((a, b) => Number(b.artifactId.split("/")[1]) - Number(a.artifactId.split("/")[1]));
+  const latest = studies[0];
+  const feedback = await sentFeedback(rt, address, stageId, null);
+  const unitId = `study-${studioDigest({ inputs, feedback: feedback?.id ?? null }).slice(7, 47)}`;
+  if (latest !== undefined) {
+    const revision = await readStudioArtifact(rt.db, { ...address, artifactId: latest.artifactId });
+    if (studioDigest(revision?.revision.inputs ?? []) === studioDigest(inputs) && (feedback === null || await generatedFor(rt, address, latest.artifactId, unitId))) return { kind: "complete", startedBy, boardRevision: null };
+  }
+  const text = prompt([chosen.text, checkedPremise.value.statement, ...prohibited], feedback?.bodies ?? []);
+  if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
+  const next = latest === undefined ? 1 : Number(latest.artifactId.split("/")[1]) + 1;
+  if (!Number.isSafeInteger(next)) throw new StateConflict("study number exceeds the supported range");
+  const queued = await enqueueStudioMediaJob(rt.db, address, {
+    operationClass: "poc-study", unit: { kind: "proof-of-concept", id: unitId }, stationId: "proof-of-concept", scope: null,
+    draft: { kind: "image", prompt: text, steering: [], width: picture.resolution.width, height: picture.resolution.height, aspect: picture.aspect },
+    technique: null, pin: null, attempt: next,
+    result: { artifactId: `poc-study/${next}`, type: "poc-study", summary: `Proof of concept study ${next}`, inputs },
+  }, rt.clock === undefined ? {} : { clock: rt.clock });
+  return { kind: "queued", actionId: queued.actionId, startedBy, boardRevision: null };
+}
