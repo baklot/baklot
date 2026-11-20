@@ -1,0 +1,166 @@
+import { describe, expect, test } from "bun:test";
+import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
+import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
+import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { hostedProductionPath, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { studioDigest, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewVersionStatePath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
+import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, readStudioEscalationApplied, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
+import { loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewVersionState } from "../../src/hosted/studio/review.ts";
+import type { StudioReads } from "../../src/hosted/studio/views.ts";
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import { ACCOUNT, ADDRESS, CLOCK_MS, OPTIONS, OWNER, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
+
+const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
+const choice = (id: string, enabled = true, maximumMicros: number | null = null): StudioEscalationChoice => ({ id, enabled, maximumMicros, label: id, line: "line", why: enabled ? null : "unavailable", link: null });
+const identity = (id: string) => ({ value: { id, name: id }, source: { kind: "price_index" as const, observedAt: "2026-11-11" } });
+function identityCatalog(): ProviderCatalog {
+ const entries = [
+  { provider: "fal", model: "first", identity: identity("family-a") },
+  { provider: "atlasCloud", model: "same", identity: identity("family-a") },
+  { provider: "atlasCloud", model: "other", identity: identity("family-b") },
+  { provider: "kie", model: "unknown", identity: { unknown: true } },
+ ] as unknown as CatalogEntry[];
+ return { revision: "test", entries, entry: (provider, model) => entries.find((item) => item.provider === provider && item.model === model), forClass: (operationClass) => entries.filter((item) => item.operationClasses?.includes(operationClass)) };
+}
+
+interface EscalationWorld {
+ readonly db: MemoryStateDatabase;
+ readonly release: StudioGateRelease;
+ readonly rt: StudioRuntime;
+ readonly reads: StudioReads;
+}
+
+/** Existing synthetic wire fakes supply two rejected stills. No request leaves the test. */
+async function exhaustedWorld(): Promise<EscalationWorld> {
+ const { db, release } = await seedWorld();
+ await lockIntent(db, release);
+ const generation = runtimeOf(release, spend);
+ for (const reason of ["The hand is wrong.", "The light is wrong."]) {
+  await generate(db, generation, "SH03", "shot-still");
+  await judgeStillGate(db, generation, release, "SH03");
+  await reviewStills(db, release, ["SH03"], { SH03: "reject" }, reason);
+ }
+ // Give unknown catalog identities synthetic identities so this test can exercise candidate changes.
+ const entries = loadProviderCatalog().entries.map((entry) => ({ ...entry, identity: "value" in entry.identity ? entry.identity : identity(`${entry.provider}:${entry.model}`) }));
+ const rt: StudioRuntime = { db, release, clock, leaseMs: 60_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, agentReadiness: fixedAgentReadiness(), catalog: entries };
+ return { db, release, rt, reads: { release, agentGrants: [] } };
+}
+
+async function modelChoice(world: EscalationWorld) {
+ const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
+ const candidate = choices.find((item) => item.id.startsWith("model:") && item.enabled);
+ if (!candidate) throw new Error("fixture needs an eligible alternate still model");
+ const digest = studioEscalationChoicesDigest(choices);
+ const selected = await prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", candidate.id, world.reads, digest);
+ return { choices, candidate, selected };
+}
+
+describe("escalation choice authority", () => {
+ test("the signed outcome names the chosen provider and distinguishes same-family from another model", () => {
+  const catalog = identityCatalog();
+  const failed = { provider: "fal", model: "first" };
+  const choices = [choice("model:atlasCloud/same"), choice("model:atlasCloud/other"), choice("model:kie/unknown"), choice("model:fal/first"), choice("stock", false)];
+  expect(studioEscalationOutcomeOf("model:atlasCloud/same", choices, failed, catalog)).toEqual({ kind: "execute_substitution", substitution: "same_family", model: { provider: "atlasCloud", model: "same" } });
+  expect(studioEscalationOutcomeOf("model:atlasCloud/other", choices, failed, catalog)).toEqual({ kind: "execute_substitution", substitution: "alternate_model", model: { provider: "atlasCloud", model: "other" } });
+  expect(() => studioEscalationOutcomeOf("model:kie/unknown", choices, failed, catalog)).toThrow();
+  expect(() => studioEscalationOutcomeOf("model:fal/first", choices, failed, catalog)).toThrow();
+  expect(() => studioEscalationOutcomeOf("model:atlasCloud/not-offered", choices, failed, catalog)).toThrow();
+  expect(() => studioEscalationOutcomeOf("stock", choices, failed, catalog)).toThrow();
+ });
+ test("the digest changes with the exact displayed ceiling and enabled state", () => {
+  const original = [choice("model:atlasCloud/other", true, 1_000_000)];
+  expect(studioEscalationChoicesDigest(original)).not.toBe(studioEscalationChoicesDigest([choice(original[0]!.id, true, 2_000_000)]));
+  expect(studioEscalationChoicesDigest(original)).not.toBe(studioEscalationChoicesDigest([choice(original[0]!.id, false, 1_000_000)]));
+ });
+ test("model-less new substitutions and unavailable transforms cannot be prepared", async () => {
+  const world = await exhaustedWorld();
+  const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
+  const digest = studioEscalationChoicesDigest(choices);
+  expect(choices.find((item) => item.id === "stock")?.enabled).toBe(false);
+  expect(choices.find((item) => item.id === "still_frame")?.enabled).toBe(false);
+  await expect(prepareStudioEscalationSelection(world.rt, ADDRESS, "SH03", { kind: "execute_substitution", substitution: "alternate_model" }, world.reads, digest)).rejects.toMatchObject({ code: "model_not_eligible" });
+  await expect(prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", "stock", world.reads, digest)).rejects.toMatchObject({ code: "choice_unavailable" });
+ });
+ test("increasing the class cap invalidates the displayed ceiling inside the transaction", async () => {
+  const world = await exhaustedWorld();
+  const { selected } = await modelChoice(world);
+  const path = operationClassSettingsPath(ACCOUNT);
+  const settings = await world.db.get<{ schemaVersion: 1; revision: number; classes: Record<string, { maxOperationMicroUsd: number }> }>(path);
+  if (!settings) throw new Error("missing fixture caps");
+  await world.db.transaction(async (tx) => { tx.set(path, { ...settings, revision: settings.revision + 1, classes: { ...settings.classes, "shot-still": { maxOperationMicroUsd: settings.classes["shot-still"]!.maxOperationMicroUsd + 1 } } }); });
+  await expect(world.db.transaction(selected.guard)).rejects.toMatchObject({ code: "view_changed" });
+ });
+ test("changing the shot route after choice preparation refuses the transaction", async () => {
+  const world = await exhaustedWorld();
+  const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
+  const selected = await prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", "stop_shot", world.reads, studioEscalationChoicesDigest(choices));
+  await writeStudioArtifact(world.db, { ...ADDRESS, artifactId: "routing/shot/SH03", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH03" }, rules: { "shot-still": { permitted: [{ provider: "fal", model: "fal-ai/flux/dev" }], mode: "pinned", pin: { provider: "fal", model: "fal-ai/flux/dev" }, fallback: false, estimates: false } } }, author: OWNER, origin: "human_edit", summary: "Change the shot route" }, { clock });
+  await expect(world.db.transaction(selected.guard)).rejects.toMatchObject({ code: "view_changed" });
+ });
+});
+
+describe("escalation application", () => {
+ test("stop applies once, including concurrent retries, and never changes routing", async () => {
+  const world = await exhaustedWorld();
+  const version = await openStudioEscalation(world.db, ADDRESS, "SH03", opening(world.release), OPTIONS);
+  await decide(world.db, world.release, OWNER, version.version, { outcome: { kind: "stop_shot" } });
+  const review = await loadStudioReviewState(world.db, ADDRESS);
+  const decision = review.versions.find((item) => item.version.version === version.version)!.decisions[0]!;
+  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }), applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads })]);
+  expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toMatchObject({ decisionId: decision.id, shotId: "SH03", context: "still", outcome: { kind: "stop_shot" } });
+  expect(await world.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/${decision.id}`)).not.toBeNull();
+ });
+ test("a model decision cannot be applied without a challenge-bound ceiling authority", async () => {
+  const world = await exhaustedWorld();
+  const version = await openStudioEscalation(world.db, ADDRESS, "SH03", opening(world.release), OPTIONS);
+  await decide(world.db, world.release, OWNER, version.version, { outcome: { kind: "stop_shot" } });
+  const review = await loadStudioReviewState(world.db, ADDRESS);
+  const original = review.versions.find((item) => item.version.version === version.version)!.decisions[0]!;
+  const { selected } = await modelChoice(world);
+  // Seed a structurally valid challenge and consumed decision in the in-memory database. This is not a passkey proof.
+  const oldChallenge = await world.db.get<StudioReviewChallengeRecord>(studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, original.challengeId));
+  if (!oldChallenge) throw new Error("missing fixture challenge");
+  const challengeId = `challenge-${studioDigest({ accountId: ACCOUNT, productionId: ADDRESS.productionId, version: version.version, actor: OWNER, payload: { outcome: selected.outcome }, createdAt: oldChallenge.createdAt }).slice(7)}`;
+  const decisionId = `decision-${studioDigest({ challengeId, subjectKey: "escalation|shot:SH03" }).slice(7)}`;
+  const challenge: StudioReviewChallengeRecord = { ...oldChallenge, challenge: { ...oldChallenge.challenge, id: challengeId, outcome: selected.outcome } };
+  const decision = { ...original, id: decisionId, challengeId, outcome: selected.outcome };
+  const consumed: StudioReviewConsumed = { format: "studio-review-consumed-v1", credentialId: original.credentialId, consumedAt: new Date(CLOCK_MS).toISOString(), decisionIds: [decisionId] };
+  const statePath = studioReviewVersionStatePath(ACCOUNT, ADDRESS.productionId, version.version);
+  await world.db.transaction(async (tx) => {
+   const state = await tx.get<StudioReviewVersionState>(statePath);
+   if (!state) throw new Error("missing fixture version state");
+   tx.create(studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, challengeId), challenge);
+   tx.create(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, challengeId), consumed);
+   tx.create(studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, decisionId), decision);
+   tx.set(statePath, { ...state, decisionIds: [...state.decisionIds, decisionId] });
+  });
+  await expect(applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads })).rejects.toMatchObject({ code: "choice_unavailable" });
+  expect(await readStudioEscalationApplied(world.db, ADDRESS, decisionId)).toBeNull();
+  const consentPath = `${studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, challengeId)}/escalationChoice/current`;
+  await world.db.transaction(async (tx) => {
+   tx.create(consentPath, { challengeId, shotId: "SH03", choiceId: selected.choice.id, maximumMicros: selected.choice.maximumMicros });
+  });
+  const approved: NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> = async (tx, appliedDecision, current) => {
+   const consent = await tx.get<{ challengeId: string; shotId: string; choiceId: string; maximumMicros: number }>(consentPath);
+   if (!consent || consent.challengeId !== appliedDecision.challengeId || consent.shotId !== "SH03" || consent.choiceId !== current.id || current.maximumMicros === null || current.maximumMicros > consent.maximumMicros) throw new Error("consent moved");
+  };
+  const outcome = selected.outcome;
+  if (outcome.kind !== "execute_substitution" || !("model" in outcome) || outcome.model === undefined) throw new Error("fixture selected no model");
+  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved }), applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved })]);
+  const marker = await readStudioEscalationApplied(world.db, ADDRESS, decisionId);
+  const routing = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "routing/shot/SH03" });
+  expect(marker?.routing).toEqual({ artifactId: "routing/shot/SH03", revision: routing?.pointer.revision, digest: routing?.pointer.digest });
+  expect(routing?.content).toMatchObject({ rules: { "shot-still": { mode: "pinned", fallback: false, permitted: [outcome.model], pin: outcome.model } } });
+ });
+ test("an invalid applied marker is refused rather than treated as missing", async () => {
+  const db: StateDatabase = (await seedWorld()).db;
+  const path = `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/decision-test`;
+  await db.transaction(async (tx) => { tx.create(path, { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId: "another" }); });
+  await expect(readStudioEscalationApplied(db, ADDRESS, "decision-test")).rejects.toThrow();
+ });
+});
