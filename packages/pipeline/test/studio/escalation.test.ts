@@ -154,8 +154,9 @@ describe("escalation application", () => {
   await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved }), applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved })]);
   const marker = await readStudioEscalationApplied(world.db, ADDRESS, decisionId);
   const routing = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "routing/shot/SH03" });
-  expect(marker?.routing).toEqual({ artifactId: "routing/shot/SH03", revision: routing?.pointer.revision, digest: routing?.pointer.digest });
-  expect(routing?.content).toMatchObject({ rules: { "shot-still": { mode: "pinned", fallback: false, permitted: [outcome.model], pin: outcome.model } } });
+  if (marker === null || routing === null) throw new Error("model substitution did not persist its marker and routing");
+  expect(marker.routing).toEqual({ artifactId: "routing/shot/SH03", revision: routing.pointer.revision, digest: routing.pointer.digest });
+  expect(routing.content).toMatchObject({ rules: { "shot-still": { mode: "pinned", fallback: false, permitted: [outcome.model], pin: outcome.model } } });
  });
  test("an invalid applied marker is refused rather than treated as missing", async () => {
   const db: StateDatabase = (await seedWorld()).db;
