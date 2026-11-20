@@ -1,0 +1,88 @@
+{
+  "schemaVersion": 1,
+  "lane": "l-prod",
+  "commands": [
+    {
+      "tool": "ffmpeg",
+      "id": "reel-picture-segment",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": "^take-%d\\.mp4$", "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^segment\\.mp4$", "min": null, "max": null }
+      },
+      "does": "Renders a picture reel segment from verified takes.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "reel-picture-join",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": "^segment-%d\\.mp4$", "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^reel\\.mp4$", "min": null, "max": null }
+      },
+      "does": "Joins verified picture reel segments.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "reel-audio-segment",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": "^clip-%d\\.audio$", "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^segment\\.m4a$", "min": null, "max": null }
+      },
+      "does": "Mixes a reel segment from verified audio clips.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "reel-audio-join",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": "^segment-%d\\.m4a$", "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^reel\\.m4a$", "min": null, "max": null }
+      },
+      "does": "Joins verified audio reel segments.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "loop-palindrome",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^loop\\.mp4$", "min": null, "max": null }
+      },
+      "does": "Renders a crossfaded palindrome loop.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "loop-seam",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-f", "null", "-"],
+      "params": {
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null }
+      },
+      "does": "Measures the frame differences across a loop.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "audio-envelope",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-f", "null", "-"],
+      "params": {
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null }
+      },
+      "does": "Measures an audio envelope for speech alignment.",
+      "timeoutMs": 600000
+    }
+  ]
+}
