@@ -6,6 +6,7 @@ import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { studioDigest, type StudioInstrumentCheck, type StudioRuntime } from "./contract.ts";
 import type { StudioProductionView } from "./controller.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 
 const measuredSchema = z.object({
  command: z.array(z.string()), input: z.array(z.string()), sha256: digestSchema,
@@ -48,10 +49,18 @@ export async function readStudioProductionChecks(rt: StudioRuntime, address: Stu
  const results = await Promise.all([...latest.values()].map(async (evidence) => {
   const action = await rt.db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId));
   const outcome = action?.result;
-  if (action === null || action.productionId !== address.productionId || outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) {
-   throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has no action outcome`);
+  const payload = action?.payload;
+  if (action === null || action.id !== evidence.evidenceId || action.productionId !== address.productionId ||
+   action.kind !== STUDIO_GATE_ACTION_KIND || action.status !== "succeeded" ||
+   payload === null || typeof payload !== "object" || Array.isArray(payload) ||
+   payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.unitId !== evidence.unitId ||
+   payload.gate !== evidence.gate || payload.authority !== evidence.authority ||
+   (payload.cost ?? null) !== (evidence.cost ?? null) ||
+   payload.binding === undefined || studioDigest(payload.binding) !== studioDigest(evidence.binding) ||
+   outcome === null || typeof outcome !== "object" || Array.isArray(outcome) ||
+   outcome.evidenceId !== evidence.evidenceId || outcome.result !== evidence.result) {
+   throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} disagrees with its action outcome`);
   }
-  if (outcome.result !== evidence.result) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} disagrees with its action outcome`);
   if (outcome.checks === undefined) return { unitId: evidence.unitId, checks: [] };
   if (!Array.isArray(outcome.checks)) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has invalid checks`);
   const checks = outcome.checks.map((raw): StudioShotCheck => {
