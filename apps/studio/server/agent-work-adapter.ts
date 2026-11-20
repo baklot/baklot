@@ -169,9 +169,9 @@ export function createStudioAgentWorkAdapter(options: {
         throw new StudioAgentWorkRefused("review_not_ready");
       }
       if (assembled.kind === "held") {
-        await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: assembled.reason, detail: assembled.detail });
+        await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: assembled.reason, detail: assembled.detail, ...(assembled.media === undefined ? {} : { media: assembled.media }) });
         resolved = true;
-        throw new StudioAgentWorkRefused(assembled.reason === "context_too_large" ? "context_too_large" : "review_not_ready");
+        throw new StudioAgentWorkRefused(assembled.reason === "context_too_large" ? "context_too_large" : assembled.media?.failure ? "media_unusable" : "review_not_ready");
       }
       if (studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
       const text = assembled.parts[0];
@@ -179,7 +179,7 @@ export function createStudioAgentWorkAdapter(options: {
       // The assembler itself produced this canonical JSON and its item structure.
       const envelope = JSON.parse(text.text) as { material: Material };
       const material = envelope.material;
-      const mediaItems = material.items.filter((item) => item.kind === "media");
+      const mediaItems = material.items.filter((item) => item.kind === "media" || item.kind === "media-audio" || /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(item.kind));
       const parts = assembled.parts.slice(1);
       if (parts.length !== mediaItems.length) throw new StateValueIntegrityError("agent media does not match its manifest");
       const media: StudioWorkMedia[] = [];
@@ -189,6 +189,7 @@ export function createStudioAgentWorkAdapter(options: {
       for (const [index, part] of parts.entries()) {
         const manifest = mediaItems[index]!;
         if (part.kind === "text") throw new StateValueIntegrityError("unexpected agent media part");
+        if (manifest.kind === "media-audio" && part.kind !== "audio") throw new StateValueIntegrityError("agent audio does not match its manifest");
         const ref = "input" in part ? part.input : part.rendition;
         if (ref.digest !== manifest.digest) throw new StateValueIntegrityError("agent media digest does not match its manifest");
         let metadata: StudioStoredMedia | null = null;
@@ -215,7 +216,7 @@ export function createStudioAgentWorkAdapter(options: {
         const value = item.value as { noteId: string; body: string; anchor: unknown };
         return { noteId: value.noteId, body: value.body, anchor: value.anchor };
       });
-      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts);
+      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
       const sent = await recordAgentWorkSend(rt, address, { workId: claimed.workId, lease, instructionsDigest: instructions.digest, context: assembled.context, fence });
       const challengeId = agentWorkChallenge(sent);
       if (challengeId === null) throw new StateValueIntegrityError("served work has no challenge");
@@ -247,7 +248,7 @@ export function createStudioAgentWorkAdapter(options: {
       let fence = await prepareAgentWorkFence(rt, address, work.workId);
       const assembled = await assembleAgentContext(rt, address, work, { reviewSource });
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
-      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts);
+      fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
       const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context)
         : instructions.answerSchemaName === "agent_generation" ? validateAgentGeneration(work, answer, work.context)
           : await validateAgentMade(rt, address, work, answer, work.context);

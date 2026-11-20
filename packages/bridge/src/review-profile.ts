@@ -1,4 +1,4 @@
-export const REVIEW_PROFILE_ID = "review-h264-v1";
+export const REVIEW_PROFILE_ID = "review-h264-v2";
 export const REVIEW_MAX_FRAMES = 216_000;
 export const REVIEW_MAX_WINDOWS = 200;
 export const REVIEW_MAX_WINDOW_FRAMES = 150;

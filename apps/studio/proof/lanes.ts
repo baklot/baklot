@@ -4,6 +4,7 @@ import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
+import { fakeSpeech } from "../test/fake-speech.ts";
 
 const PERSON = "reader@example.com";
 
@@ -37,7 +38,9 @@ async function main(): Promise<void> {
   const directory = new URL("./lanes/", import.meta.url);
   const files = selectLaneFiles(await readdir(directory), process.argv.slice(2));
   const providers = await createProviderLaneFakes();
-  const local = await startStudioLocalStack({ accounts: [PERSON], wireFakes: providers.wireFakes, providerIo: providers.io, pricing: providers.pricing, providerAffiliates: providers.affiliates });
+  // The lanes prove the studio's flows, not the recognizer: the real whisper model takes tens of seconds a clip on a CPU-only runner, and inspection-transcribe.test.ts keeps proving it.
+  const speech = await fakeSpeech();
+  const local = await startStudioLocalStack({ accounts: [PERSON], wireFakes: providers.wireFakes, providerIo: providers.io, pricing: providers.pricing, providerAffiliates: providers.affiliates, inspectionSpawn: speech.spawn });
   let session: BrowserSession | undefined;
   try {
     session = await openBrowserSession();
@@ -80,6 +83,7 @@ async function main(): Promise<void> {
   } finally {
     await session?.close().catch(() => undefined);
     await local.close();
+    await speech.dispose();
   }
 }
 

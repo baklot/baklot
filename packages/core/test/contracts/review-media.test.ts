@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { STUDIO_REVIEW_MEDIA_SCHEMA_SHA256, studioReviewMediaDefValidators, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource } from "../../src/studio/review-media.ts";
-import { readJson } from "./harness.ts";
+import {
+  REVIEW_FILES_MAX_BYTES, REVIEW_ITEMS_MAX_BYTES, REVIEW_MAX_ITEM_CLIPS, REVIEW_MAX_STAGED_FILES, REVIEW_MEDIA_PERMANENT_CODES,
+  REVIEW_OUTPUTS_MAX_BYTES, REVIEW_SOUND_MAX_BYTES, STUDIO_REVIEW_MEDIA_SCHEMA_SHA256, isStudioReviewPermanentCode, reviewMediaFilesRefSchema,
+  reviewMediaItemsSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema, reviewSoundSchema, studioReviewMediaDefValidators,
+  studioReviewMediaId, studioReviewRenditionFile, studioReviewRenditionRefSchema, validateReviewMediaRecord,
+  validateReviewMediaState, validateReviewSource,
+} from "../../src/studio/review-media.ts";
+import { readJson, validatorFor } from "./harness.ts";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
 
 runMirrorAgreement("contracts/studio/review-media.schema.json", zodMirror(validateReviewMediaRecord, studioReviewMediaDefValidators), STUDIO_REVIEW_MEDIA_SCHEMA_SHA256);
@@ -64,5 +70,151 @@ describe("review media cross-field invariants", () => {
     const cut = source();
     expect(validateReviewSource({ ...cut, title: "\u{1D11E}".repeat(500) }).valid).toBe(true);
     expect(validateReviewSource({ ...cut, title: "\u{1D11E}".repeat(501) }).valid).toBe(false);
+  });
+});
+
+function v2Outputs() {
+  const state = validateReviewMediaState(readJson("contracts/studio/review-media/valid-state-finished-v2.json"));
+  if (!state.valid || !state.value.outputs?.items || !state.value.outputs.sound) throw new Error("invalid v2 fixture");
+  return state.value.outputs;
+}
+
+describe("versioned review media contracts", () => {
+  test("profile-specific ids retain v1 and bind v2 to the complete source digest", () => {
+    const v1 = validateReviewMediaRecord(readJson("contracts/studio/review-media/valid-record.json"));
+    const v2 = validateReviewMediaRecord(readJson("contracts/studio/review-media/valid-record-v2.json"));
+    if (!v1.valid || !v2.valid) throw new Error("invalid record fixtures");
+    expect(studioReviewMediaId(v1.value.profile, v1.value.sourceDigest)).toBe(v1.value.id);
+    expect(studioReviewMediaId(v2.value.profile, v2.value.sourceDigest)).toBe(v2.value.id);
+    expect(v1.value.id).not.toBe(v2.value.id);
+    expect(validateReviewMediaRecord({ ...v2.value, profile: "review-h264-v1" }).valid).toBe(false);
+    expect(validateReviewMediaRecord({ ...v2.value, sourceDigest: `sha256:${"1".repeat(64)}` }).valid).toBe(false);
+    expect(validateReviewMediaRecord({ ...v2.value, sourceDigest: "not-a-digest" }).valid).toBe(false);
+    expect(validateReviewMediaRecord({ ...v2.value, profile: "review-h264-v3" }).valid).toBe(false);
+  });
+
+  test("v1 labelled and v2 compact windows validate, never a partial hybrid", () => {
+    const oldState = validateReviewMediaState(readJson("contracts/studio/review-media/valid-state-finished.json"));
+    if (!oldState.valid || !oldState.value.outputs) throw new Error("invalid v1 fixture");
+    const current = v2Outputs();
+    const compact = current.windows[0]!;
+    expect(Object.keys(compact).sort()).toEqual(["at", "bytes", "digest", "duration", "start"]);
+    expect(reviewMediaOutputsSchema.safeParse(oldState.value.outputs).success).toBe(true);
+    expect(reviewMediaOutputsSchema.safeParse(current).success).toBe(true);
+    const partial = { ...current, windows: [{ ...compact, label: "Only one label" }] };
+    expect(reviewMediaOutputsSchema.safeParse(partial).success).toBe(false);
+    expect(validatorFor("https://backlot.local/contracts/studio/review-media.schema.json#/$defs/outputs")(partial)).toBe(false);
+    for (const window of [oldState.value.outputs.windows[0]!, compact]) {
+      expect(reviewMediaOutputsSchema.safeParse({ ...current, windows: [{ ...window, duration: 151 }] }).success).toBe(false);
+    }
+    expect(reviewMediaOutputsSchema.safeParse({ ...current, frames: 240, windows: Array.from({ length: 200 }, (_, at) => ({ ...compact, at })) }).success).toBe(true);
+    expect(reviewMediaOutputsSchema.safeParse({ ...current, frames: 240, windows: Array.from({ length: 201 }, (_, at) => ({ ...compact, at })) }).success).toBe(false);
+  });
+
+  test("item clips require 1 to 240 unique sourced identities, including unknown program lengths", () => {
+    const cut = source();
+    const sourceRef = { artifactId: "take/SH1/1", revision: 1, digest: `sha256:${"1".repeat(64)}`, start: 0, duration: 1 };
+    const template = { ...cut.tracks[0]!.items[0]!, duration: 1, source: sourceRef };
+    const clips = Array.from({ length: REVIEW_MAX_ITEM_CLIPS }, (_, start) => ({ ...template, id: `SH${start}`, start }));
+    const track = { ...cut.tracks[0]!, items: clips };
+    const candidate = { ...cut, frames: 240, tracks: [track], itemClips: true };
+    expect(validateReviewSource(candidate).valid).toBe(true);
+    expect(validateReviewSource({ ...candidate, itemClips: false }).valid).toBe(false);
+    expect(validateReviewSource({ ...candidate, tracks: [{ ...track, items: [] }] }).valid).toBe(false);
+    expect(validateReviewSource({ ...candidate, frames: 241, tracks: [{ ...track, items: [...clips, { ...template, id: "SH240", start: 240 }] }] }).valid).toBe(false);
+    expect(validateReviewSource({ ...candidate, tracks: [{ ...track, items: [clips[0], { ...clips[1], id: clips[0]!.id }] }] }).valid).toBe(false);
+    expect(validateReviewSource({ ...candidate, frames: null, tracks: [{ ...track, items: [clips[0]] }] }).valid).toBe(true);
+  });
+
+  test("item index and sound refs have bounded, strict, self-consistent units", () => {
+    const outputs = v2Outputs();
+    const ref = outputs.items!;
+    const check = (items: unknown) => reviewMediaOutputsSchema.safeParse({ ...outputs, items }).success;
+    expect(check(ref)).toBe(true);
+    expect(check({ ...ref, bytes: REVIEW_ITEMS_MAX_BYTES, pageCount: 64 })).toBe(true);
+    expect(check({ ...ref, bytes: REVIEW_ITEMS_MAX_BYTES + 1, pageCount: 65 })).toBe(false);
+    expect(check({ ...ref, pageCount: 1 })).toBe(false);
+    expect(check({ ...ref, kind: "review-media-files" })).toBe(false);
+    expect(check({ ...ref, extra: true })).toBe(false);
+    expect(reviewMediaOutputsSchema.safeParse({ ...outputs, sound: { ...outputs.sound, bytes: REVIEW_SOUND_MAX_BYTES } }).success).toBe(true);
+    expect(reviewMediaOutputsSchema.safeParse({ ...outputs, sound: { ...outputs.sound, bytes: REVIEW_SOUND_MAX_BYTES + 1 } }).success).toBe(false);
+    const filesRef = { ...ref, kind: "review-media-files", bytes: REVIEW_FILES_MAX_BYTES, pageCount: 16 };
+    const outputsRef = { ...ref, kind: "review-media-outputs", bytes: REVIEW_OUTPUTS_MAX_BYTES, pageCount: 64 };
+    expect(reviewMediaFilesRefSchema.safeParse(filesRef).success).toBe(true);
+    expect(reviewMediaFilesRefSchema.safeParse({ ...filesRef, bytes: REVIEW_FILES_MAX_BYTES + 1, pageCount: 17 }).success).toBe(false);
+    expect(reviewMediaFilesRefSchema.safeParse({ ...filesRef, pageCount: 15 }).success).toBe(false);
+    expect(reviewMediaOutputsRefSchema.safeParse(outputsRef).success).toBe(true);
+    expect(reviewMediaOutputsRefSchema.safeParse({ ...outputsRef, kind: "review-media-files" }).success).toBe(false);
+    expect(reviewMediaOutputsRefSchema.safeParse({ ...outputsRef, bytes: REVIEW_OUTPUTS_MAX_BYTES + 1, pageCount: 65 }).success).toBe(false);
+  });
+
+  test("item indexes and staged files are bounded and have unambiguous identities", () => {
+    const items = reviewMediaItemsSchema.parse(readJson("contracts/studio/review-media/valid-items.json"));
+    const first = items[0]!;
+    const max = Array.from({ length: REVIEW_MAX_ITEM_CLIPS }, (_, i) => ({ ...first, id: `item-${i}` }));
+    expect(reviewMediaItemsSchema.safeParse(max).success).toBe(true);
+    expect(reviewMediaItemsSchema.safeParse([...max, { ...first, id: "item-240" }]).success).toBe(false);
+    expect(reviewMediaItemsSchema.safeParse([first, first]).success).toBe(false);
+    expect(reviewMediaItemsSchema.safeParse([{ ...first, strip: { ...first.strip!, frames: [0, 20, 80] } }]).success).toBe(false);
+    expect(reviewMediaItemsSchema.safeParse([{ ...first, mediaType: "audio/mp4" }]).success).toBe(false);
+    const files = reviewMediaStagedFilesSchema.parse(readJson("contracts/studio/review-media/valid-staged-files.json"));
+    const many = Array.from({ length: REVIEW_MAX_STAGED_FILES }, (_, i) => ({ ...files[0]!, digest: `sha256:${i.toString(16).padStart(64, "0")}` }));
+    expect(reviewMediaStagedFilesSchema.safeParse(many).success).toBe(true);
+    expect(reviewMediaStagedFilesSchema.safeParse([...many, { ...files[0]!, digest: `sha256:${REVIEW_MAX_STAGED_FILES.toString(16).padStart(64, "0")}` }]).success).toBe(false);
+    expect(reviewMediaStagedFilesSchema.safeParse([files[1], files[0]]).success).toBe(false);
+    expect(reviewMediaStagedFilesSchema.safeParse([files[0], files[0]]).success).toBe(false);
+    expect(reviewMediaStagedFilesSchema.safeParse([{ ...files[0], extra: true }]).success).toBe(false);
+  });
+
+  test("speech preserves silence separately from unavailable and validates word timing", () => {
+    const sound = reviewSoundSchema.parse(readJson("contracts/studio/review-media/valid-sound.json"));
+    const program = sound.entries[0]!;
+    if (!program.audio || program.speech.state !== "measured") throw new Error("missing measured program");
+    const replace = (entry: unknown) => reviewSoundSchema.safeParse({ ...sound, entries: [entry, ...sound.entries.slice(1)] }).success;
+    expect(replace(program)).toBe(true);
+    expect(replace({ ...program, speech: { state: "unavailable", code: "worker_unavailable", detail: "Timed out" } })).toBe(true);
+    expect(replace({ ...program, speech: { state: "skipped" } })).toBe(false);
+    expect(replace({ ...program, speech: { ...program.speech, decodedMs: program.durationUs / 1000 + 141 } })).toBe(false);
+    expect(replace({ ...program, speech: { ...program.speech, text: "different words" } })).toBe(false);
+    expect(replace({ ...program, speech: { ...program.speech, words: [...program.speech.words].reverse() } })).toBe(false);
+    expect(replace({ ...program, speech: { ...program.speech, words: [{ ...program.speech.words[0]!, endMs: 7000 }] } })).toBe(false);
+    expect(reviewSoundSchema.safeParse({ ...sound, entries: [sound.entries[1], sound.entries[0]] }).success).toBe(false);
+    expect(reviewSoundSchema.safeParse({ ...sound, entries: [...sound.entries, sound.entries[1]] }).success).toBe(false);
+    const silence = sound.entries[2]!;
+    expect(silence.audio && silence.speech.state === "measured" && silence.speech.words.length === 0).toBe(true);
+    expect(REVIEW_MEDIA_PERMANENT_CODES.every(isStudioReviewPermanentCode)).toBe(true);
+    expect(isStudioReviewPermanentCode("worker_unavailable")).toBe(false);
+    expect(isStudioReviewPermanentCode("source_missing")).toBe(false);
+  });
+
+  test("renditions bind exact identities to the verified index, not just shared bytes", () => {
+    const outputs = v2Outputs();
+    const entries = reviewMediaItemsSchema.parse(readJson("contracts/studio/review-media/valid-items.json"));
+    const index = { ref: outputs.items!, entries };
+    const item = entries[0]!;
+    const rendition = { role: "item" as const, track: item.track, id: item.id, index: index.ref.digest };
+    expect(studioReviewRenditionFile(outputs, rendition, index)).toEqual({ digest: item.digest, bytes: item.bytes, mediaType: item.mediaType });
+    expect(studioReviewRenditionFile(outputs, { ...rendition, role: "item-strip" }, index)).toEqual({ digest: item.strip!.digest, bytes: item.strip!.bytes, mediaType: "image/jpeg" });
+    expect(studioReviewRenditionFile(outputs, { role: "speech" })).toEqual({ ...outputs.sound!, mediaType: "application/json" });
+    expect(studioReviewRenditionFile(outputs, { ...rendition, id: "missing" }, index)).toBeNull();
+    expect(studioReviewRenditionFile(outputs, { ...rendition, track: "other-track" }, index)).toBeNull();
+    expect(studioReviewRenditionFile(outputs, { ...rendition, index: `sha256:${"f".repeat(64)}` }, index)).toBeNull();
+    expect(studioReviewRenditionFile(outputs, rendition, { ...index, ref: { ...index.ref, bytes: index.ref.bytes - 1 } })).toBeNull();
+    expect(studioReviewRenditionFile(outputs, rendition, { ...index, entries: [item, item] })).toBeNull();
+    expect(studioReviewRenditionFile(outputs, { ...rendition, id: entries[1]!.id, track: entries[1]!.track, role: "item-strip" }, index)).toBeNull();
+    expect(studioReviewRenditionFile(outputs, { ...rendition, unexpected: true } as typeof rendition, index)).toBeNull();
+    expect(studioReviewRenditionRefSchema.safeParse({
+      reviewMediaId: "rm_3911675d553028b76d62a4bfaf291cc6ce3a3df5", stageId: "animatic", version: 2,
+      rendition, digest: item.digest, bytes: item.bytes, mediaType: item.mediaType,
+    }).success).toBe(true);
+    const legacy = validateReviewMediaState(readJson("contracts/studio/review-media/valid-state-finished.json"));
+    if (!legacy.valid || !legacy.value.outputs) throw new Error("invalid legacy fixture");
+    const legacyOutputs = legacy.value.outputs;
+    const oldWindow = legacyOutputs.windows[0]!;
+    expect(studioReviewRenditionFile(legacyOutputs, { role: "window", at: oldWindow.at })).toEqual({ digest: oldWindow.digest, bytes: oldWindow.bytes, mediaType: "video/mp4" });
+    expect(studioReviewRenditionFile(legacyOutputs, { role: "speech" })).toBeNull();
+    expect(studioReviewRenditionFile(legacyOutputs, rendition, index)).toBeNull();
+    expect(studioReviewRenditionFile({ ...outputs, windows: [outputs.windows[0]!, outputs.windows[0]!] }, { role: "window", at: outputs.windows[0]!.at })).toBeNull();
+    expect(studioReviewRenditionFile({ ...outputs, proxies: [outputs.proxies[0]!, outputs.proxies[0]!] }, { role: "proxy", key: outputs.proxies[0]!.key })).toBeNull();
   });
 });

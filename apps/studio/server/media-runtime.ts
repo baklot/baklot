@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
+import type { spawn } from "node:child_process";
 import { join } from "node:path";
 import { IsolatedMediaClient, isolatedStudioMediaProbe } from "../../../packages/bridge/src/isolated-media.ts";
-import { localInspectionRunner, localStudioMediaProbe } from "../../../packages/bridge/src/local-inspection.ts";
+import { localInspectionRunner, localStudioMediaProbe, type LocalInspectionRunnerOptions } from "../../../packages/bridge/src/local-inspection.ts";
 import { CloudGcsStorageDriver, MemoryGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
@@ -55,13 +56,15 @@ export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: Non
   return { store, tool: null, jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event) };
 }
 
-export function localStudioMediaRuntime(deps: StudioServerDeps): StudioMediaRuntime {
+/** `inspectionSpawn` lets a test run the decoder with other tools on its path; it is for local stacks and tests only. */
+export function localStudioMediaRuntime(deps: StudioServerDeps, options: { readonly inspectionSpawn?: typeof spawn } = {}): StudioMediaRuntime {
+  const runnerOptions: LocalInspectionRunnerOptions = options.inspectionSpawn === undefined ? {} : { spawnChild: options.inspectionSpawn };
   const driver = new MemoryGcsStorageDriver();
   const bucket = "studio-local-media";
   const cacheDir = join(tmpdir(), `baklot-studio-local-media-${randomUUID()}`);
   const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source) });
-  const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner() }), store);
+  const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) }), store);
   const media: StudioMediaRuntime = {
     store, tool,
     jobs: {
@@ -72,7 +75,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps): StudioMediaRunt
         try {
           jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource) });
           const ownedStore = jobStore;
-          const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner() }), ownedStore);
+          const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner(runnerOptions) }), ownedStore);
           const jobMedia = { ...media, store: ownedStore, tool: jobTool };
           return await localMediaJobs({ ...studioRuntimeOf(deps), media: jobMedia }, undefined, async () => {
             await ownedStore.dispose!();

@@ -29,10 +29,15 @@ export interface ReviewImage {
  readonly width: number;
  readonly height: number;
 }
+export interface ReviewSound {
+ readonly durationUs: number;
+ readonly loudness: { readonly integratedLufs: number | null; readonly loudnessRangeLu: number; readonly truePeakDbtp: number | null } | null;
+}
 export interface ReviewMediaOutcome {
  readonly kind: "review-media";
  readonly sourceDigest: string;
  readonly probe: { readonly frames: number; readonly rate: number; readonly width: number | null; readonly height: number | null; readonly audio: boolean; readonly durationSeconds: number };
+ readonly sound: ReviewSound | null;
  readonly copy: { readonly digest: string; readonly bytes: number; readonly mediaType: "video/mp4" | "audio/mp4"; readonly frames: number; readonly keyframeInterval: number | null; readonly bFrames: 0; readonly moovFirst: true };
  readonly windows: readonly { readonly digest: string; readonly bytes: number; readonly start: number; readonly duration: number }[];
  readonly preview: ReviewImage | null;
@@ -40,13 +45,13 @@ export interface ReviewMediaOutcome {
  readonly tool: { readonly name: "ffmpeg"; readonly version: string };
 }
 export interface ReviewMediaResult { readonly outcome: ReviewMediaOutcome; readonly files: readonly ConstituentFile[] }
-export type ReviewMediaFailureCode = "invalid_source" | "source_unreadable" | "too_long" | "worker_unavailable";
+export type ReviewMediaFailureCode = "invalid_source" | "source_missing" | "source_unreadable" | "too_long" | "worker_unavailable";
 export class ReviewMediaError extends Error {
  constructor(readonly code: ReviewMediaFailureCode, message: string, readonly detail?: string) { super(message); this.name = "ReviewMediaError"; }
 }
 
 // All review operations run only these tools with argument arrays, never a shell.
-async function runTool(command: "ffmpeg" | "ffprobe", args: readonly string[], timeoutMs = TOOL_TIMEOUT_MS): Promise<string> {
+async function runTool(command: "ffmpeg" | "ffprobe", args: readonly string[], timeoutMs = TOOL_TIMEOUT_MS, stderrOutput = false): Promise<string> {
  if (command !== "ffmpeg" && command !== "ffprobe") throw new ReviewMediaError("worker_unavailable", "Unsupported media tool");
  const { promise, resolve, reject } = Promise.withResolvers<string>();
  const child = spawn(command, [...args], { stdio: ["ignore", "pipe", "pipe"] });
@@ -59,15 +64,22 @@ async function runTool(command: "ffmpeg" | "ffprobe", args: readonly string[], t
   else output.push(chunk);
  });
  child.stderr.on("data", (chunk: Buffer) => {
-  errorSize += chunk.length;
-  if (errorSize <= 64 * 1024) errors.push(chunk);
+  const tail = chunk.length > 64 * 1024 ? chunk.subarray(chunk.length - 64 * 1024) : chunk;
+  errors.push(tail);
+  errorSize += tail.length;
+  while (errorSize > 64 * 1024) {
+   const first = errors[0]!;
+   const excess = errorSize - 64 * 1024;
+   if (first.length <= excess) { errors.shift(); errorSize -= first.length; }
+   else { errors[0] = first.subarray(excess); errorSize -= excess; }
+  }
  });
  child.on("error", () => { failure = new ReviewMediaError("worker_unavailable", `${command} could not start`); });
  child.on("close", code => {
   clearTimeout(timer);
   if (failure) reject(failure);
   else if (code !== 0) reject(new ReviewMediaError("source_unreadable", `${command} failed: ${Buffer.concat(errors).toString("utf8").slice(-1000)}`));
-  else resolve(Buffer.concat(output).toString("utf8"));
+  else resolve(Buffer.concat(stderrOutput ? errors : output).toString("utf8"));
  });
  return promise;
 }
@@ -89,6 +101,24 @@ function durationOf(stream: ProbeStream, data: Probe): number {
   if (Number.isFinite(duration) && duration > 0) return duration;
  }
  throw new ReviewMediaError("source_unreadable", "Media duration unavailable");
+}
+
+async function reviewLoudness(path: string, mediaType: ReviewProgramMediaType): Promise<NonNullable<ReviewSound["loudness"]>> {
+ const stderr = await runTool("ffmpeg", ["-nostdin", "-hide_banner", "-nostats", "-v", "info",
+  ...reviewInputOptions(mediaType), "-i", path, "-map", "0:a:0", "-vn",
+  "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"], TOOL_TIMEOUT_MS, true);
+ const start = stderr.lastIndexOf("Summary:");
+ const summary = start < 0 ? "" : stderr.slice(start);
+ const integrated = /\bI:\s+(-?\d+\.\d|-inf)\s+LUFS\b/.exec(summary)?.[1];
+ const range = /\bLRA:\s+(-?\d+\.\d)\s+LU\b/.exec(summary)?.[1];
+ const peak = /\bPeak:\s+(-?\d+\.\d|-inf)\s+dBFS\b/.exec(summary)?.[1];
+ if (integrated === undefined || range === undefined || peak === undefined) throw new ReviewMediaError("source_unreadable", "Loudness summary is unavailable");
+ const integratedValue = integrated === "-inf" ? null : Number(integrated);
+ const rangeValue = Number(range), peakValue = peak === "-inf" ? null : Number(peak);
+ if ((integratedValue !== null && !Number.isFinite(integratedValue)) || !Number.isFinite(rangeValue) || rangeValue < 0 ||
+  (peakValue !== null && !Number.isFinite(peakValue))) throw new ReviewMediaError("source_unreadable", "Invalid loudness summary");
+ return { integratedLufs: integratedValue === null || integratedValue <= -70 ? null : integratedValue,
+  loudnessRangeLu: rangeValue, truePeakDbtp: peakValue };
 }
 
 /** Reads only container metadata inside the decoder. No review copy is made. */
@@ -141,7 +171,7 @@ function mediaTypeOf(value: string): ReviewProgramMediaType {
  throw new ReviewMediaError("invalid_source", "Unsupported review media type");
 }
 function validateRequest(request: ReviewMediaRequest): void {
- if (!/^sha256:[0-9a-f]{64}$/.test(request.sourceDigest) || (request.rate !== null && !validRate(request.rate)) ||
+ if (!request || typeof request.sourceDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(request.sourceDigest) || (request.rate !== null && !validRate(request.rate)) ||
   !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS || request.windows.some(window =>
    !window || !Number.isSafeInteger(window.start) || window.start < 0 || !Number.isSafeInteger(window.duration) || window.duration < 1 || window.duration > REVIEW_MAX_WINDOW_FRAMES)) {
   throw new ReviewMediaError("invalid_source", "Invalid review media request");
@@ -219,6 +249,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
   const source = await probe(path, mediaType, mediaType === "video/mp4");
   const picture = mediaType === "video/mp4";
   const stream = source.streams!.find(item => item.codec_type === (picture ? "video" : "audio"));
+  const audioStream = source.streams!.find(item => item.codec_type === "audio");
   if (!stream) throw new ReviewMediaError("source_unreadable", "Required source stream is missing");
   const durationSeconds = durationOf(stream, source);
   const sourceRate = picture ? rateOf(stream.avg_frame_rate) : NaN;
@@ -259,6 +290,13 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
    if (!audioStream || !await moovFirst(copyPath)) throw new ReviewMediaError("source_unreadable", "Encoded sound does not match the review profile");
    if (durationOf(audioStream, audioCopy) + 2048 / 48000 < durationSeconds) throw new ReviewMediaError("too_long", "Encoded sound was cut short by the output limit");
   }
+  const copyHasAudio = checked?.audio ?? true;
+  if (copyHasAudio && !audioStream) throw new ReviewMediaError("source_unreadable", "Source sound track is missing");
+  const audioDurationUs = audioStream ? Math.round(durationOf(audioStream, source) * 1_000_000) : null;
+  if (audioDurationUs !== null && (!Number.isSafeInteger(audioDurationUs) || audioDurationUs < 1)) throw new ReviewMediaError("source_unreadable", "Sound duration unavailable");
+  const sound: ReviewSound | null = copyHasAudio
+   ? { durationUs: audioDurationUs!, loudness: picture ? null : await reviewLoudness(path, mediaType) }
+   : null;
   if (used > limit) throw new ReviewMediaError("too_long", "Review output exceeds its limit");
   const files: ConstituentFile[] = [copyFile];
   const windows: Array<{ digest: string; bytes: number; start: number; duration: number }> = [];
@@ -295,7 +333,7 @@ export async function runReviewMedia(path: string, request: ReviewMediaRequest, 
   }
   const outcome: ReviewMediaOutcome = {
    kind: "review-media", sourceDigest: request.sourceDigest,
-   probe: { frames, rate, width: checked?.width ?? null, height: checked?.height ?? null, audio: checked?.audio ?? true, durationSeconds },
+   probe: { frames, rate, width: checked?.width ?? null, height: checked?.height ?? null, audio: copyHasAudio, durationSeconds }, sound,
    copy: { digest: copyFile.digest, bytes: copyFile.size, mediaType: picture ? "video/mp4" : "audio/mp4", frames, keyframeInterval: picture ? reviewKeyframeInterval(rate) : null, bFrames: 0, moovFirst: true },
    windows, preview, strip, tool: { name: "ffmpeg", version },
   };

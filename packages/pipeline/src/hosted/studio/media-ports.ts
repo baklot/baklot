@@ -4,8 +4,10 @@ import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
+import type { TranscribeOutcome, Transcription } from "../../../../bridge/src/inspection/transcribe.ts";
 import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
+import type { PreparedJsonValues } from "../state-prepared-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
 
 export interface StudioMediaOwner {
@@ -34,7 +36,7 @@ export interface StudioReviewStagingStore {
   stored(file: StudioStagedReviewFile): Promise<boolean>;
   storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
-  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean): Promise<StudioReviewPromotionProof | null>;
+  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
 }
 export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
@@ -48,6 +50,7 @@ export interface StudioMediaStore {
 
 export interface StudioReviewMediaTool {
   derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<ReviewMediaOutcome>;
+  transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
 }
 export interface StudioMediaJobs {
   start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
