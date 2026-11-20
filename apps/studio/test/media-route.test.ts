@@ -7,7 +7,7 @@ import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
 import { hostedArtifactLayerGrantPath, hostedArtifactProductionGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
@@ -124,6 +124,7 @@ interface MediaWorld {
   readonly reads: () => number;
   readonly setHiddenProbe: (value: boolean) => void;
   readonly afterRead: (action: () => Promise<void>) => void;
+  readonly beforeFence: (action: () => Promise<void>) => void;
   readonly close: () => Promise<void>;
 }
 
@@ -144,6 +145,7 @@ async function makeWorld(): Promise<MediaWorld> {
   const underlying = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
   let storeReads = 0;
   let afterRead: (() => Promise<void>) | null = null;
+  let beforeFence: (() => Promise<void>) | null = null;
   const store: StudioMediaStore = {
     ...underlying,
     async stat(...args) { storeReads++; return underlying.stat(...args); },
@@ -154,7 +156,16 @@ async function makeWorld(): Promise<MediaWorld> {
       return result;
     },
   };
-  const rt = { ...baseRuntime, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };
+  const state: StateDatabase = {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    async transaction(body) {
+      if (body.name === "mediaResponseFence" && beforeFence !== null) {
+        const action = beforeFence; beforeFence = null; await action();
+      }
+      return db.transaction(body);
+    },
+  };
+  const rt = { ...baseRuntime, db: state, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() { } } };
   const ownerOf = (operation: string) => ({ ...address, unitId: "fixture", operation });
   const shown = new Map<string, StudioStageMade>();
   let probeHidden = false;
@@ -216,6 +227,7 @@ async function makeWorld(): Promise<MediaWorld> {
     db, deps, rt, address, owner, productionId, driver, store, ownerOf, show, showMade, ref, path, screener,
     reads: () => storeReads, setHiddenProbe: (value: boolean) => { probeHidden = value; },
     afterRead: (action: () => Promise<void>) => { afterRead = action; },
+    beforeFence: (action: () => Promise<void>) => { beforeFence = action; },
     async close() { for (const [stage, descriptor] of originals) Object.defineProperty(STUDIO_STAGE_MODULES, stage, descriptor); await rm(dir, { recursive: true, force: true }); },
   };
 }
@@ -400,7 +412,12 @@ describe("studio media route", () => {
         const memberGranted = await request(port, w.path("screening", shared.digest), member.session, { range: "bytes=0-5" });
         expect(memberGranted.status).toBe(206);
         expect(memberGranted.body.toString()).toBe("shared");
-        await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(OWNER, shared.digest, w.productionId)));
+        w.afterRead(async () => w.beforeFence(async () => {
+          await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(OWNER, shared.digest, w.productionId)));
+        }));
+        const removedProductionGrant = await request(port, w.path("screening", shared.digest), member.session, { range: "bytes=0-5" });
+        expectError(removedProductionGrant, 404, "not_found");
+        expect(await w.store.stat(w.address, shared.digest)).not.toBeNull();
         const memberOwned = await request(port, w.path("screening", ordinary.digest), member.session, { range: "bytes=0-5" });
         expect(memberOwned.status).toBe(206);
         expect(memberOwned.body.toString()).toBe("produc");
@@ -428,6 +445,23 @@ describe("studio media route", () => {
         const revoked = await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" });
         expectError(revoked, 404, "not_found");
         expect(revoked.body.includes(Buffer.from("member"))).toBe(false);
+      });
+    });
+  });
+
+  test("a reviewer withdrawn before the final response snapshot receives no bytes", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const media = await w.store.put(w.ownerOf("withdraw-at-fence"), Buffer.from("reviewer media"), "image/png");
+      w.show("screening", [w.ref("screening", media.digest)]);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        expect((await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" })).status).toBe(206);
+        w.afterRead(async () => w.beforeFence(async () => {
+          await w.db.transaction(async (tx) => tx.create(studioInvitationWithdrawalPath(w.address, member.invitation.id), { by: PERSON, at: new Date(NOW).toISOString() }));
+        }));
+        const withdrawn = await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" });
+        expectError(withdrawn, 404, "not_found");
+        expect(withdrawn.body.includes(Buffer.from("review"))).toBe(false);
       });
     });
   });

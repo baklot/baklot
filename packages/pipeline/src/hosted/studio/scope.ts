@@ -123,9 +123,16 @@ export interface StudioMemberStageView {
 export interface StudioMemberPlayerSource {
   readonly address: StudioAccess["address"];
   readonly stageId: StageId;
-  readonly versions: readonly { readonly version: number; readonly recordId: string; readonly digests: readonly string[] }[];
+  readonly versions: readonly { readonly version: number; readonly recordId: string; readonly digests: readonly string[]; readonly eligible: boolean }[];
   readonly notes: readonly StudioStageNote[];
   readonly noteRecords: readonly StudioNoteState[];
+}
+
+/** A single review version must name the person and every digest in the media copy. */
+export function studioReviewMediaEligible(review: StudioReviewState, role: "approver" | "screener" | "delegate", accountId: string, digests: readonly string[]): boolean {
+  return digests.length > 0 && review.versions.some(({ version }) =>
+    (version.eligibleReviewersByRole[role] ?? []).some((person) => person.kind === "person" && person.accountId === accountId) &&
+    digests.every((digest) => version.viewingDigests.includes(digest)));
 }
 
 export type StudioMemberPatternMade = Extract<StudioStageMade, { readonly kind: "document" | "table" | "checks" }>;
@@ -377,8 +384,8 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
     || source.address.productionId !== input.access.address.productionId) return studioNothingMade();
   const byVersion = new Map(source.versions.map((record) => [record.version, record]));
   if (byVersion.size !== source.versions.length || source.versions.some((record) =>
-    !Number.isSafeInteger(record.version) || record.version < 1 || !/^rm_[a-f0-9]{40}$/.test(record.recordId)
-    || record.digests.some((digest) => !/^sha256:[a-f0-9]{64}$/.test(digest)))) return studioNothingMade();
+    !Number.isSafeInteger(record.version) || record.version < 1 || !/^rm_[a-f0-9]{40}$/.test(record.recordId) ||
+    typeof record.eligible !== "boolean" || record.digests.some((digest) => !/^sha256:[a-f0-9]{64}$/.test(digest)))) return studioNothingMade();
   if (player.records.some((id) => !source.versions.some((record) => record.recordId === id))) return studioNothingMade();
   const validRef = (ref: StudioMediaRef, version: number, kind: StudioMediaRef["kind"]): boolean => {
     const record = byVersion.get(version);
@@ -391,8 +398,10 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
   const timelines: typeof player.timelines[number][] = [];
   const seenVersions = new Set<number>();
   for (const timeline of player.timelines) {
-    if (seenVersions.has(timeline.version) || !validRef(timeline.otio, timeline.version, "timeline")) return studioNothingMade();
+    if (seenVersions.has(timeline.version) || !byVersion.has(timeline.version)) return studioNothingMade();
     seenVersions.add(timeline.version);
+    if (byVersion.get(timeline.version)?.eligible !== true) continue;
+    if (!validRef(timeline.otio, timeline.version, "timeline")) return studioNothingMade();
     const media: Record<string, StudioMediaRef> = {};
     for (const [target, ref] of Object.entries(timeline.media)) {
       if ((ref.kind !== "audio" && ref.kind !== "video") || !validRef(ref, timeline.version, ref.kind)
@@ -401,6 +410,8 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
     }
     timelines.push({ version: timeline.version, label: timeline.label, otio: copyRef(timeline.otio), media });
   }
+  if (player.timelines.length > 0 && timelines.length === 0) return studioNothingMade();
+  const permittedVersions = new Set(timelines.map((timeline) => timeline.version));
   const sourceNotes = memberNotes(input, source.notes, source.noteRecords, parsedStage.data);
   const pageNotes = parsedStage.data === input.stage.stage.id ? [] : memberNotes(input);
   const notesById = new Map([...sourceNotes, ...pageNotes].map((note) => [note.id, note]));
@@ -412,12 +423,15 @@ function memberPlayer(made: Extract<StudioStageMade, { kind: "player" }>, input:
     const note = notesById.get(raw.id);
     if (note === undefined || note.anchor?.kind !== "timeline") return studioNothingMade();
     pinIds.add(raw.id);
-    pins.push(note);
+    if (note.madeOn === null || permittedVersions.size === 0 || permittedVersions.has(note.madeOn)) pins.push(note);
   }
+  const selected = permittedVersions.has(player.current) ? player.current : timelines.at(-1)?.version ?? player.current;
   const rebuilt = {
     stageId: parsedStage.data, title: player.title, focus: player.focus, emphasize: [...player.emphasize],
-    shotDetails: player.shotDetails, range: player.range, current: player.current, timelines, pins,
-    state: player.state, line: player.line, records: [...player.records],
+    shotDetails: player.shotDetails, range: selected === player.current ? player.range : null, current: selected, timelines, pins,
+    state: selected === player.current ? player.state : "ready" as const,
+    line: selected === player.current ? player.line : "",
+    records: player.records.filter((id) => source.versions.some((record) => record.recordId === id && record.eligible)),
   };
   return { kind: "player", madeBy, player: rebuilt, blocks: [] };
 }
@@ -525,7 +539,10 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     .filter((item) => item.id !== id && visible.has(item.id) && shownStages.has(item.id))
     .map((item) => ({ id: item.id, label: item.label, stamp: item.stamp, word: item.word }));
   const revisions = new Set(documentRefs.map((ref) => ref.revision));
-  const versions = stage.versions.filter((version) => access.viewer.role === "delegate" || decision || revisions.has(version.version))
+  const mediaVersions = stage.made.kind === "player" && stage.made.player.stageId === id
+    ? new Set(made.kind === "player" ? made.player.timelines.map((timeline) => timeline.version) : []) : null;
+  const versions = stage.versions.filter((version) => (mediaVersions === null || mediaVersions.has(version.version)) &&
+    (access.viewer.role === "delegate" || decision || revisions.has(version.version)))
     .map((version) => ({
       version: version.version, date: version.date, when: version.when,
       summary: version.origin === "change_request" ? "Changed as requested." : version.proposalId !== null ? "Updated." : version.summary,
@@ -533,7 +550,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     }));
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
-    stage: stage.stage, status: memberStatus(input, visible), version: stage.version, call: memberCall(input, visible), made,
+    stage: stage.stage, status: memberStatus(input, visible), version: mediaVersions === null ? stage.version : made.kind === "player" ? made.player.current : null, call: memberCall(input, visible), made,
     madeWhen: made.kind === "nothing" || made.kind === "not_applicable" || made.madeBy === null || made.madeBy.at === null ? null : stage.madeWhen,
     inherited: (maySeeInherited ? stage.inherited : []).flatMap((from) => {
       if (from.links.length === 0) return [{ scope: from.scope, line: from.line, links: [], note: from.note }];
@@ -750,9 +767,12 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
       }
       playerSource = {
         address, stageId: sourceStage, notes: sourceView.notes, noteRecords: sourceNotes,
-        versions: media.flatMap((item) => item === null ? [] : [{
-          version: item.record.version, recordId: item.record.id, digests: studioViewingDigests(item),
-        }])
+        versions: media.flatMap((item) => {
+          if (item === null) return [];
+          const digests = studioViewingDigests(item);
+          const eligible = studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, digests);
+          return [{ version: item.record.version, recordId: item.record.id, digests, eligible }];
+        })
       };
     }
   }

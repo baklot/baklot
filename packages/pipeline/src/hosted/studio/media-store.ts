@@ -9,7 +9,7 @@ import { GcsArtifactStore } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
 import { hasArtifactLayerGrant, hasArtifactProductionGrant, hostedArtifactLayerGrantPath, hostedArtifactLayerSourceGrantPath, hostedArtifactPath, type ArtifactLayerGrant, type ArtifactLayerSourceGrant } from "../artifact-grants.ts";
 import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
-import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
 import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
 import { studioLayerSchema, type StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
@@ -184,6 +184,23 @@ function validOwnedMedia(record: OwnedMedia | null, digest: string): record is O
   return /^(audio|video)\//i.test(record.mediaType)
     ? typeof record.durationSeconds === "number" && Number.isFinite(record.durationSeconds) && record.durationSeconds > 0
     : record.durationSeconds === null;
+}
+
+/** Resolve metadata and its grant from the caller's state snapshot. */
+export async function studioGrantedMediaFrom(tx: StateTransaction, address: StudioAddress, digest: string, allowLayer: boolean): Promise<StudioStoredMedia | null> {
+  if (!DIGEST.test(digest)) return null;
+  const record = await tx.get<OwnedMedia>(hostedArtifactPath(address.accountId, digest));
+  if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId)) return null;
+  let granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
+  if (!granted && allowLayer && record.productionId === undefined) {
+    const placement = await readStudioPlacement(tx, address);
+    if (placement !== null) {
+      const layers = await Promise.all(placement.chain.map((project) =>
+        hasArtifactLayerGrant(tx, address.accountId, digest, { kind: "project", projectId: project.projectId })));
+      granted = layers.some(Boolean);
+    }
+  }
+  return granted ? { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null } : null;
 }
 
 /** Each subscriber can leave without canceling work still needed by another subscriber. */
@@ -597,22 +614,7 @@ export function createStudioMediaStore(input: {
   }
 
   async function stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null> {
-    if (!DIGEST.test(digest)) return null;
-    const path = hostedArtifactPath(address.accountId, digest);
-    return storageCall(() => db.transaction(async (tx) => {
-      const record = await tx.get<OwnedMedia>(path);
-      if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId)) return null;
-      let granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
-      if (!granted && record.productionId === undefined) {
-        const placement = await readStudioPlacement(tx, address);
-        if (placement !== null) {
-          const layers = await Promise.all(placement.chain.map((project) =>
-            hasArtifactLayerGrant(tx, address.accountId, digest, { kind: "project", projectId: project.projectId })));
-          granted = layers.some(Boolean);
-        }
-      }
-      return granted ? { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null } : null;
-    }));
+    return storageCall(() => db.transaction((tx) => studioGrantedMediaFrom(tx, address, digest, true)));
   }
 
   async function statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null> {
