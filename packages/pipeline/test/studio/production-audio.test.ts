@@ -4,6 +4,7 @@ import type { Cast } from "../../../core/src/studio/documents/cast.ts";
 import {
  studioProductionMusicCues,
  studioProductionMusicDraft,
+ studioProductionScorePlan,
  studioProductionSoundBeds,
  studioProductionSoundDraft,
  studioProductionSpeechDraft,
@@ -42,6 +43,19 @@ describe("production audio planning", () => {
   expect(() => studioProductionMusicCues(plan([shot("one", "a", 241)]), null)).toThrow("exceeds the score duration limit");
  });
 
+ test("holds authored breaks until the animatic resolves each hold id", () => {
+  const picture = plan([shot("one", "a", 10), shot("two", "b", 10)]);
+  const policy = { cueBreaks: ["hold-1"] };
+  const timing = { animatic: { artifactId: "animatic", revision: 2, digest: `sha256:${"a".repeat(64)}` }, framesByHoldId: { "hold-1": 240 } };
+  expect(studioProductionScorePlan(picture, policy, null)).toEqual({ kind: "held", reason: "waits for the animatic's timing" });
+  expect(studioProductionScorePlan(picture, { cueBreaks: ["missing"] }, timing)).toEqual({ kind: "held", reason: "waits for the animatic's timing" });
+  expect(studioProductionScorePlan(picture, policy, timing)).toEqual({ kind: "ready", cues: [
+   { number: 1, startFrame: 0, endFrame: 240, durationSeconds: 10 },
+   { number: 2, startFrame: 240, endFrame: 480, durationSeconds: 10 },
+  ] });
+  expect(() => studioProductionScorePlan(picture, { cueBreaks: "hold-1" }, timing)).toThrow("invalid score cue break ids");
+ });
+
  test("creates one bounded bed only for scenes with sound text", () => {
   const picture = plan([shot("one", "a", 8), shot("two", "a", 20, "Rain"), shot("three", "a", 2, "A door closes"), shot("four", "b", 8)]);
   const beds = studioProductionSoundBeds(picture);
@@ -62,6 +76,14 @@ describe("production audio planning", () => {
   const missing = { schemaVersion: 1, members: [{ role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice-1" }] } as Cast;
   expect(studioProductionSpeechDraft(line!, missing)).toMatchObject({ kind: "held", reason: "rights_missing" });
   expect(studioProductionSpeechDraft(line!, { schemaVersion: 1, members: [] })).toMatchObject({ kind: "held", reason: "rights_missing" });
+ });
+
+ test("does not invent a timeline position for dialogue without a placement", () => {
+  const picture = plan([shot("one", "a", 5)]);
+  const dialogueShot = { ...picture.shots[0]!, performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["speaker"] },
+   audio: { mode: "native_joint", sceneIntent: "Talk", dialogue: [{ id: "spoken", speakerId: "speaker", text: "Hello", language: "en" }] } } };
+  const withDialogue = { ...picture, shots: [dialogueShot] } as ProductionPlanV3;
+  expect(studioProductionVoiceLines(withDialogue)).toMatchObject([{ id: "spoken", shotId: "one", startFrame: null }]);
  });
 
  test("refuses a line placed outside its shot and a repeated scene", () => {

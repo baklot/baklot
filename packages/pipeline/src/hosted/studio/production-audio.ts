@@ -9,7 +9,8 @@ export interface StudioProductionVoiceLine {
  readonly text: string;
  readonly languageCode: string | null;
  readonly shotId: string;
- readonly startFrame: number;
+ /** Null when the plan has no timed placement for the line. */
+ readonly startFrame: number | null;
 }
 
 export interface StudioProductionMusicCue {
@@ -18,6 +19,16 @@ export interface StudioProductionMusicCue {
  readonly endFrame: number;
  readonly durationSeconds: number;
 }
+
+/** Supplied by the animatic timing reader; frame positions bind to this exact animatic revision. */
+export interface StudioAnimaticHoldTiming {
+ readonly animatic: { readonly artifactId: string; readonly revision: number; readonly digest: string };
+ readonly framesByHoldId: Readonly<Record<string, number>>;
+}
+
+export type StudioProductionScorePlan =
+ | { readonly kind: "ready"; readonly cues: readonly StudioProductionMusicCue[] }
+ | { readonly kind: "held"; readonly reason: "waits for the animatic's timing" };
 
 export interface StudioProductionSoundBed {
  readonly sceneId: string;
@@ -80,10 +91,10 @@ export function studioProductionVoiceLines(plan: ProductionPlanV3): readonly Stu
   }
   append({ id: cue.id, speakerId: cue.speakerId, text: cue.text, languageCode: null, shotId: cue.placement.shotId, startFrame: start + cue.placement.offsetFrames });
  }
- for (const { shot, start } of spans) {
+ for (const { shot } of spans) {
   if (!("dialogue" in shot.performance.audio)) continue;
   for (const line of shot.performance.audio.dialogue) append({
-   id: line.id, speakerId: line.speakerId, text: line.text, languageCode: line.language, shotId: shot.id, startFrame: start,
+   id: line.id, speakerId: line.speakerId, text: line.text, languageCode: line.language, shotId: shot.id, startFrame: null,
   });
  }
  return lines;
@@ -100,6 +111,24 @@ export function studioProductionSpeechDraft(line: StudioProductionVoiceLine, cas
  if (voice === null || !voice.provider || !voice.id) return { kind: "held", reason: "rights_missing", detail: "This speaker has no voice on record." };
  if (voice.provider !== "elevenLabs" && voice.provider !== "atlasCloud") return { kind: "held", reason: "route_unavailable", detail: "This speaker's voice provider has no speech route." };
  return { kind: "ready", draft: { kind: "speech", text: line.text, voice: { provider: voice.provider, id: voice.id }, languageCode: line.languageCode, settings: voice.settings as Json | null } };
+}
+
+/** Authored hold ids require measured positions from the matching animatic; they are not shot ids. */
+export function studioProductionScorePlan(plan: ProductionPlanV3, music: unknown, timing: StudioAnimaticHoldTiming | null): StudioProductionScorePlan {
+ if (music === null) return { kind: "ready", cues: studioProductionMusicCues(plan, null) };
+ if (typeof music !== "object" || Array.isArray(music)) throw new Error("invalid animatic music policy");
+ const value = "cueBreaks" in music ? music.cueBreaks : undefined;
+ if (value === undefined) return { kind: "ready", cues: studioProductionMusicCues(plan, null) };
+ if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !id)) throw new Error("invalid score cue break ids");
+ if (value.length === 0) return { kind: "ready", cues: studioProductionMusicCues(plan, []) };
+ if (timing === null) return { kind: "held", reason: "waits for the animatic's timing" };
+ const frames: number[] = [];
+ for (const id of value) {
+  const frame = timing.framesByHoldId[id];
+  if (frame === undefined) return { kind: "held", reason: "waits for the animatic's timing" };
+  frames.push(frame);
+ }
+ return { kind: "ready", cues: studioProductionMusicCues(plan, frames) };
 }
 
 /**
