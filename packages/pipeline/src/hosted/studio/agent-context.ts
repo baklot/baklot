@@ -6,7 +6,8 @@ import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import type { StudioCommission } from "../../../../core/src/studio/commission.ts";
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
-import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema, studioAgentWorkRecordSchema, type StudioAgentCandidate, type StudioAgentContext, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema, studioAgentWorkRecordSchema, type StudioAgentCandidate, type StudioAgentContext, type StudioAgentHoldMedia, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { isStudioReviewPermanentCode, REVIEW_WHOLE_AUDIO_MAX_BYTES, studioReviewRenditionFile, type StudioReviewItems } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, StateConflict, type Action, type Json } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import { readAgentWork, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
@@ -22,15 +23,15 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
-import { studioReviewMediaFor } from "./review-media.ts";
+import { loadStudioReviewItems, readStudioReviewSound, studioReviewMediaFor } from "./review-media.ts";
 import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
-  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly sourceFence: StudioStageSourceFence }
-  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string };
+  | { readonly kind: "ready"; readonly context: StudioAgentContext; readonly parts: readonly StudioAgentContextPart[]; readonly evidence: readonly StudioReviewRenditionRef[]; readonly items: ReadonlyMap<string, StudioReviewItems>; readonly sourceFence: StudioStageSourceFence }
+  | { readonly kind: "held"; readonly reason: "context_too_large" | "binding_unavailable"; readonly detail: string; readonly media?: StudioAgentHoldMedia };
 
 type Item = StudioAgentContext["items"][number] & { readonly value: Json };
 export type StudioAgentBaseDocument = { readonly artifactId: string; readonly revision: number | null; readonly digest: string; readonly type: ArtifactType; readonly content: Json };
@@ -40,6 +41,13 @@ const MAX_VIDEO = 48 * 1024 * 1024;
 const MAX_AUDIO = 24 * 1024 * 1024;
 const IMAGE_TYPES: Readonly<Record<string, true>> = { "image/png": true, "image/jpeg": true, "image/webp": true };
 export const STUDIO_AGENT_REVIEW_NOT_READY = "The review copy this reads is not ready.";
+export const STUDIO_AGENT_REVIEW_UNUSABLE = "The review copy cannot be made from this source.";
+export const STUDIO_AGENT_SPEECH_TOO_LONG = "This is too long for the studio to write down its words, so a connected assistant cannot read it.";
+export const STUDIO_AGENT_SPEECH_UNAVAILABLE = "The studio could not write down the words in this, so a connected assistant cannot read it.";
+export const STUDIO_AGENT_SPEECH_UNUSABLE = "The studio cannot write down the words in this, so a connected assistant cannot read it.";
+export function isStudioAgentReadMaterialKind(kind: string): boolean {
+  return kind === "subject" || kind === "media" || kind === "media-audio" || kind === "words" || kind === "no-speech" || kind === "no-sound" || /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(kind);
+}
 const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/", import.meta.url));
 const schemas = new Map<string, Json>();
 
@@ -502,6 +510,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   for (const artifact of usedDocuments.values()) for (const row of await effectiveSources(rt, address, source, artifact)) addSource(row);
 
   const mediaParts: StudioAgentContextPart[] = [];
+  const evidence: StudioReviewRenditionRef[] = [];
+  const reviewItems = new Map<string, StudioReviewItems>();
   type ReadSubject = Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   type MediaNeed = { readonly stageId: CreativeStation; readonly subject: ReadSubject; readonly kind: "image" | "video" | "audio" | null };
   const needs: MediaNeed[] = [];
@@ -538,7 +548,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (seen.has(key)) continue;
       seen.add(key);
       const review = await ports.reviewSource(rt, address, { stageId: need.stageId, subject: need.subject, version: null });
-      if (review.kind === "waiting") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+      const held = (detail: string, version: number | null, failure: StudioAgentHoldMedia["failure"] = null): StudioAgentContextResult => ({ kind: "held", reason: "binding_unavailable", detail, media: { stageId: need.stageId, version, failure } });
+      if (review.kind === "waiting") return held(STUDIO_AGENT_REVIEW_NOT_READY, null);
+      if (review.kind === "failed") return held(STUDIO_AGENT_REVIEW_UNUSABLE, review.version, { scope: "copy", code: review.code });
       if (review.kind === "no_source") {
         if (kind !== "image" || need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         const ref = need.subject;
@@ -551,17 +563,69 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         mediaParts.push({ kind: "image", input: { artifactId: ref.artifactId, revision: ref.revision, digest: ref.digest, mediaType: stored.mediaType, durationSeconds: null } });
         continue;
       }
-      // Until per-item renditions exist, a whole-program proxy cannot represent one timed item.
-      if ((kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       if (!Number.isSafeInteger(review.version) || review.version < 1 || !/^rm_[a-f0-9]{40}$/.test(review.reviewMediaId) || !/^sha256:[a-f0-9]{64}$/.test(review.sourceDigest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const record = await currentReview(rt, address, need.stageId, review.version);
       if (!record || record.record.id !== review.reviewMediaId || record.record.sourceDigest !== review.sourceDigest || record.state.state !== "finished" || !record.state.outputs) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       const outputs = record.state.outputs;
+      const loadedItems = await loadStudioReviewItems(rt.db, address, outputs);
+      if (loadedItems) reviewItems.set(loadedItems.ref.digest, loadedItems);
+      const isItem = (kind === "video" || kind === "audio") && need.subject.kind === "revision" && need.subject.artifactId !== definition(need.stageId).artifacts.primary;
+      const subjectRef = need.subject.kind === "revision" ? need.subject : null;
+      const itemMatches = isItem && subjectRef ? loadedItems?.entries.filter((entry) => entry.source.artifactId === subjectRef.artifactId && entry.source.revision === subjectRef.revision && entry.source.digest === subjectRef.digest) ?? [] : [];
+      if (isItem && (itemMatches.length !== 1 || !loadedItems)) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+      const item = isItem ? itemMatches[0]! : null;
+      if (work.executor === "assistant" && (kind === "video" || kind === "audio")) {
+        const copySelection = item ? { role: "item" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "proxy" as const, key: outputs.proxies.some((p) => p.key === "GRADED") ? "GRADED" as const : "DEFAULT_MEDIA" as const };
+        const copy = studioReviewRenditionFile(outputs, copySelection, loadedItems);
+        if (!copy || copy.mediaType !== `${kind}/mp4`) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+        if (kind === "audio" && copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES) {
+          const stored = await store.stat(address, copy.digest);
+          if (!stored || stored.digest !== copy.digest || stored.bytes !== copy.bytes || stored.mediaType !== copy.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+          const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: copySelection, ...copy };
+          add("media-audio", identity, { kind: "audio", mediaType: copy.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: copySelection as unknown as Json }, copy.digest);
+          mediaParts.push({ kind: "audio", rendition });
+        } else {
+          const sound = await readStudioReviewSound(store, address, record, loadedItems);
+          const soundEntry = item ? sound?.entries.find((entry) => entry.target.kind === "item" && entry.target.track === item.track && entry.target.id === item.id) : sound?.entries[0];
+          if (!sound || !soundEntry || !outputs.sound) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
+          let soundKind: "words" | "no-speech" | "no-sound";
+          let words: { text: string; startMs: number; endMs: number; voiced: boolean }[] = [];
+          if (!soundEntry.audio) soundKind = "no-sound";
+          else if (soundEntry.speech.state !== "measured") {
+            const code = soundEntry.speech.state === "unavailable" ? soundEntry.speech.code : null;
+            const failure = code !== null && isStudioReviewPermanentCode(code) ? { scope: "speech" as const, code } : null;
+            return held(code === "too_long" ? STUDIO_AGENT_SPEECH_TOO_LONG : failure ? STUDIO_AGENT_SPEECH_UNUSABLE : STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version, failure);
+          } else {
+            words = soundEntry.speech.words.filter((word) => word.voiced).map(({ text, startMs, endMs, voiced }) => ({ text, startMs, endMs, voiced }));
+            if (soundEntry.speech.words.length > 0 && words.length === 0) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
+            soundKind = words.length > 0 ? "words" : "no-speech";
+          }
+          const speechRef: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: { role: "speech" }, digest: outputs.sound.digest, bytes: outputs.sound.bytes, mediaType: "application/json" };
+          evidence.push(speechRef);
+          add(soundKind, identity, { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: { role: "speech" }, sound: outputs.sound, target: soundEntry.target, source: soundEntry.source, audio: soundEntry.audio, ...(soundEntry.audio ? { lengthMs: soundEntry.durationUs / 1000, loudness: soundEntry.loudness } : {}), words: { columns: ["startMs", "endMs", "text", "voiced"], rows: words.map((word) => [word.startMs, word.endMs, word.text, word.voiced]) } });
+          if (kind === "video") {
+            const strip = item ? item.strip : outputs.strip;
+            const stripSelection = item ? { role: "item-strip" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "strip" as const };
+            if (!strip) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+            const stored = await store.stat(address, strip.digest);
+            if (!stored || stored.digest !== strip.digest || stored.bytes !== strip.bytes || stored.mediaType !== strip.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
+            if (strip.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
+            const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: stripSelection, digest: strip.digest, bytes: strip.bytes, mediaType: strip.mediaType };
+            add(`strip-${strip.frames.length}`, identity, { kind: "image", mediaType: strip.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: stripSelection as unknown as Json, sampled: { rate: item?.rate ?? outputs.rate, frames: strip.frames } }, strip.digest);
+            mediaParts.push({ kind: "image", rendition });
+          }
+        }
+        records.push({ stageId: need.stageId, version: review.version, digest: studioDigest(record) });
+        continue;
+      }
       let selection: StudioReviewRenditionRef["rendition"];
       let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null;
       if (kind === "image") {
         selection = { role: "preview" };
         file = outputs.preview;
+      } else if (item) {
+        selection = { role: "item", track: item.track, id: item.id, index: loadedItems!.ref.digest };
+        file = studioReviewRenditionFile(outputs, selection, loadedItems);
       } else {
         const key = outputs.proxies.some((item) => item.key === "GRADED") ? "GRADED" : "DEFAULT_MEDIA";
         selection = { role: "proxy", key };
@@ -584,12 +648,12 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const current = await currentReview(rt, address, check.stageId, check.version);
       if (!current || studioDigest(current) !== check.digest) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     }
-    if (mediaParts.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+    if (mediaParts.length === 0 && evidence.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   }
 
   const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
-  if (isRead && !items.some((item) => item.kind === "subject" || item.kind === "media")) fail("read subject material is unavailable");
+  if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
   const manifest = items.map(({ kind, id, digest }) => ({ kind, id, digest }));
   const context = { items: manifest, digest: studioDigest(manifest) };
   const text = canonicalStateJson({ work: { kind: work.kind, stageId: work.stageId }, material: { items, digest: context.digest } });
@@ -597,7 +661,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   if (bytes > MAX_TEXT) return { kind: "held", reason: "context_too_large", detail: `The required context is ${bytes} bytes; the limit is ${MAX_TEXT}.` };
   const currentFence = await readStageSourceFence(rt.db, address, source.source.series?.id ?? null);
   if (studioDigest(currentFence) !== studioDigest(source.source)) throw new StateConflict("binding_moved");
-  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], sourceFence: source.source };
+  return { kind: "ready", context, parts: [{ kind: "text", text }, ...mediaParts], evidence, items: reviewItems, sourceFence: source.source };
 }
 
 function itemWords(item: StudioAgentContext["items"][number]): string {
@@ -611,12 +675,25 @@ function itemWords(item: StudioAgentContext["items"][number]): string {
 }
 export function studioAgentReadWords(context: StudioAgentContext, evidence: readonly { readonly id: string; readonly digest: string }[]): { readonly watched: string; readonly source: string | null } {
   if (context.digest !== studioDigest(context.items)) fail("invalid agent context manifest");
-  const subject = context.items.find((item) => item.kind === "media") ?? context.items.find((item) => item.kind === "subject");
+  const subject = context.items.find((item) => /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(item.kind)) ?? context.items.find((item) => item.kind === "media" || item.kind === "media-audio") ?? context.items.find((item) => ["words", "no-speech", "no-sound"].includes(item.kind)) ?? context.items.find((item) => item.kind === "subject");
   if (!subject) fail("read context has no subject");
   const cited = evidence.map((entry) => {
     const found = context.items.find((item) => item.id === entry.id && item.digest === entry.digest);
     if (!found) fail("read evidence is not in the context manifest");
     return found;
   });
-  return { watched: itemWords(subject), source: cited[0] === undefined ? null : itemWords(cited[0]) };
+  const label = (item: StudioAgentContext["items"][number]): string => {
+    const name = itemWords(item);
+    const lower = name.charAt(0).toLowerCase() + name.slice(1);
+    if (item.kind.startsWith("strip-")) return `A strip of ${item.kind.slice(6)} frames of ${lower}`;
+    if (item.kind === "words") return `The words of ${lower}`;
+    if (item.kind === "media-audio") return `The sound of ${lower}`;
+    return name;
+  };
+  const speech = context.items.find((item) => item.id === subject.id && ["words", "no-speech", "no-sound"].includes(item.kind));
+  let watched = label(subject);
+  if (subject.kind.startsWith("strip-") && speech) watched += speech.kind === "words" ? ", with its words" : speech.kind === "no-speech" ? ", in which no speech was heard" : ", which has no sound";
+  else if (subject.kind === "words") watched = `The words, length and loudness of ${itemWords(subject).replace(/^The /, "the ")}`;
+  else if (subject.kind === "no-speech") watched = `The length and loudness of ${itemWords(subject).replace(/^The /, "the ")}, in which no speech was heard`;
+  return { watched, source: cited[0] === undefined ? null : label(cited[0]) };
 }

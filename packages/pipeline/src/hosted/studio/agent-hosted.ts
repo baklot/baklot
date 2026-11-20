@@ -1,6 +1,8 @@
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
+import { studioReviewRenditionFile } from "../../../../core/src/studio/review-media.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import type { StudioAgentHoldMedia } from "../../../../core/src/studio/agent-work.ts";
 import { hostedActionId } from "../controller.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateTransaction } from "../production-state.ts";
@@ -18,7 +20,7 @@ import { asJson, outstandingStudioActions, studioProduction, type StudioAddress 
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
-import { studioReviewMediaFor } from "./review-media.ts";
+import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
 export interface StudioHostedAgentExecutorOptions {
@@ -53,14 +55,9 @@ async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress,
     catch (error) { if (error instanceof StateConflict) return false; throw error; }
     if (!current || current.state.state !== "finished" || !current.state.outputs) return false;
     const outputs = current.state.outputs, selected = ref.rendition;
-    let file: { readonly digest: string; readonly bytes: number; readonly mediaType: string } | null = null;
-    if (selected.role === "proxy") {
-      const matches = outputs.proxies.filter((item) => item.key === selected.key);
-      if (matches.length === 1) file = matches[0]!;
-    } else if (selected.role === "window") {
-      const matches = outputs.windows.filter((item) => item.at === selected.at);
-      if (matches.length === 1) file = { ...matches[0]!, mediaType: "video/mp4" };
-    } else file = outputs[selected.role];
+    const items = selected.role === "item" || selected.role === "item-strip"
+      ? await loadStudioReviewItems(rt.db, address, outputs) : null;
+    const file = studioReviewRenditionFile(outputs, selected, items);
     if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.mediaType !== ref.mediaType) return false;
     let stored;
     try { stored = await rt.media.store.stat(address, file.digest); } catch { return false; }
@@ -163,9 +160,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             actionClosed = true;
           }
         };
-        const hold = async (reason: StatusReasonCode, detail: string, unusable = false): Promise<null> => {
+        const hold = async (reason: StatusReasonCode, detail: string, fields: { media?: StudioAgentHoldMedia; unusable?: boolean } = {}): Promise<null> => {
           await close(reason);
-          await holdAgentWork(rt, address, { ...transition, reason, detail, ...(unusable ? { unusable: true } : {}) });
+          await holdAgentWork(rt, address, { ...transition, reason, detail, ...fields });
           return null;
         };
         const moved = async (finishFreeAction = false): Promise<null> => {
@@ -247,9 +244,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const maker = await subjectMaker(rt.db, address, work);
           const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
           const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource });
-          if (assembled.kind === "held") return hold(assembled.reason, assembled.detail);
+          if (assembled.kind === "held") return hold(assembled.reason, assembled.detail, assembled.media ? { media: assembled.media } : {});
           if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
-          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts);
+          const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts, assembled.evidence, assembled.items);
           await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
           await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
           const policy = await readStudioPolicy(rt.db, address);
@@ -319,7 +316,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               }
               failure = checked.failures.map((item) => `${item.field}: ${item.reason}`).join("; ");
             }
-            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", true);
+            if (paidAttempts === AGENT_WORK_ATTEMPT_LIMIT) return hold("work_unusable", failure ?? "The answer could not be read.", { unusable: true });
             steering = failure ?? "The answer did not match the requested schema.";
           }
           throw new StateConflict("agent attempt limit is invalid");

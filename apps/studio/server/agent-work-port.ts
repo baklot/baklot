@@ -1,5 +1,5 @@
 export interface StudioAgentPrincipal { readonly kind: "agent"; readonly clientId: string; readonly onBehalfOf: string }
-export const AGENT_WORK_REFUSAL_CODES = ["not_found", "claimed", "not_claimed", "lease_expired", "stale_challenge", "binding_moved", "wrong_tool", "context_too_large", "review_not_ready", "busy"] as const;
+export const AGENT_WORK_REFUSAL_CODES = ["not_found", "claimed", "not_claimed", "lease_expired", "stale_challenge", "binding_moved", "wrong_tool", "context_too_large", "review_not_ready", "media_unusable", "busy"] as const;
 export type StudioAgentWorkRefusalCode = (typeof AGENT_WORK_REFUSAL_CODES)[number];
 export function isAgentWorkRefusalCode(code: string): code is StudioAgentWorkRefusalCode { return (AGENT_WORK_REFUSAL_CODES as readonly string[]).includes(code); }
 /** The only error the MCP layer passes on, as { error: code }. Any other error is internal_error. */
