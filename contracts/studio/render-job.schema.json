@@ -69,7 +69,12 @@
               "image/webp",
               "image/svg+xml",
               "video/mp4",
-              "audio/mp4"
+              "audio/mp4",
+              "audio/wav",
+              "audio/x-wav",
+              "audio/mpeg",
+              "audio/flac",
+              "audio/x-flac"
             ]
           }
         }

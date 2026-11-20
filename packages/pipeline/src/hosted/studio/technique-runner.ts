@@ -11,7 +11,7 @@ import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { selectTechnique, studioGuaranteeStatus, studioTechniqueAskSchema, type StudioTechniqueAvailability, type StudioTechniqueBasePublication, type StudioTechniqueControls, type StudioTechniqueImplementation, type StudioTechniqueJob, type StudioTechniqueRegistry, type StudioTechniqueResult } from "./techniques.ts";
-import { studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder } from "./tools.ts";
+import { studioMediaInputOptions, studioToolArgvTemplate, studioToolInputCoder } from "./tools.ts";
 
 export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   /** The service supplies these ports. They are never assembled from production text. */
@@ -57,7 +57,7 @@ function requireMeasurementEvidence(
     let options: readonly string[] | null;
     try { options = studioMediaInputOptions(command, "input", mediaType); }
     catch { return false; }
-    const template = studioToolArgvWithInputOptions(command, options);
+    const template = studioToolArgvTemplate(command, [mediaType]);
     return argv.length === template.length && template.every((part, index) => {
       const actual = argv[index];
       if (typeof part === "string") return part === actual;
