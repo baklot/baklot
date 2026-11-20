@@ -68,5 +68,5 @@ export function productionLibraryScreenView(view: StudioProductionLibraryView, o
  return { productionId: view.productionId, kinds: view.kinds.filter((kind) => kind.id !== "all"), kind: view.kind === "all" ? null : view.kind,
   items: view.items.map((item) => ({ kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
    settled: owner && item.settledMicros !== null ? studioMoney(item.settledMicros) : null, stage: item.stage === null ? null : { id: item.stage.id, label: item.stage.label },
-   media: { kind: item.media.kind, url: `/api/studio/productions/${encodeURIComponent(view.productionId)}/library/media/${item.digest.slice(7)}` } })) };
+   media: { kind: item.media.kind, url: `/api/studio/productions/${encodeURIComponent(view.productionId)}/library/media/${item.media.digest.slice(7)}?${new URLSearchParams({ artifact: item.media.artifactId, revision: String(item.media.revision) })}` } })) };
 }

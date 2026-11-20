@@ -4,7 +4,7 @@ import { studioProjectKindSchema } from "../../../../packages/core/src/studio/pr
 import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPerson, StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
-import { readStudioProductionLibrary, StudioProductionLibraryKindRefused } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
+import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryKindRefused } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
@@ -222,14 +222,15 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
    handle: async (ctx) => {
     if (ctx.signal.aborted) return;
     const session = await requireBrowserSession(ctx, { members: true }), hex = ctx.params.hex ?? "";
-    if (!MEDIA_HEX.test(hex)) throw new HttpError(404, "not_found");
+    const artifacts = ctx.url.searchParams.getAll("artifact"), revisions = ctx.url.searchParams.getAll("revision");
+    if (!MEDIA_HEX.test(hex) || artifacts.length !== 1 || revisions.length !== 1 || !/^[1-9][0-9]{0,8}$/.test(revisions[0]!)) {
+     throw new HttpError(404, "not_found");
+    }
+    const descriptor = { artifactId: artifacts[0]!, revision: Number(revisions[0]), digest: `sha256:${hex}` };
     await guarded(async () => {
-     const access = await libraryAccess(rt, ctx, session), digest = `sha256:${hex}`;
-     const contains = async () => (await readStudioProductionLibrary(rt, access.address)).items.some((item) => item.digest === digest);
-     if (!(await contains())) throw new HttpError(404, "not_found");
-     const store = rt.media?.store;
+     const access = await libraryAccess(rt, ctx, session), store = rt.media?.store;
      if (store === undefined) throw new HttpError(404, "not_found");
-     const media = await store.stat(access.address, digest);
+     const media = await readStudioProductionLibraryMedia(rt, access.address, descriptor);
      if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) throw new HttpError(404, "not_found");
      const header = ctx.headers.range, range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
      if (range === "invalid" || (range === null && media.bytes > WHOLE_BODY_LIMIT)) {
@@ -239,9 +240,11 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
       return;
      }
      const selected = range ?? { start: 0, end: media.bytes - 1 };
-     const bytes = await store.readRange(access.address, digest, selected, ctx.signal);
+     const bytes = await store.readRange(access.address, descriptor.digest, selected, ctx.signal);
      if (ctx.signal.aborted) return;
-     if (bytes === null || bytes.byteLength !== selected.end - selected.start + 1 || !(await contains())) throw new HttpError(404, "not_found");
+     if (bytes === null || bytes.byteLength !== selected.end - selected.start + 1) throw new HttpError(404, "not_found");
+     const current = await readStudioProductionLibraryMedia(rt, access.address, descriptor);
+     if (current === null || current.mediaType !== media.mediaType || current.bytes !== media.bytes) throw new HttpError(404, "not_found");
      await checkLibraryAccess(rt, ctx, session, access);
      if (ctx.signal.aborted) return;
      ctx.send(range === null ? 200 : 206, {

@@ -1,16 +1,17 @@
-import { artifactTypeSchema, type ArtifactType } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, artifactTypeSchema, type ArtifactType } from "../../../../core/src/studio/common.ts";
 import { validateScript } from "../../../../core/src/studio/documents/script.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
-import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
+import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateConflict, type StateDatabase } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
-import type { StudioRuntime } from "./contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, type StudioArtifactIndex, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioArtifactTypeNode } from "./dependency-graph.ts";
+import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import type { StageId } from "./stage-view.ts";
@@ -160,6 +161,32 @@ function itemOf(address: StudioAddress, revision: StudioRevision, media: StudioS
     media: { artifactId: revision.artifactId, revision: revision.revision, digest: revision.digest, kind: mediaKindOf(media.mediaType) },
     mediaType: media.mediaType, bytes: media.bytes, durationSeconds: media.durationSeconds,
   };
+}
+
+/** Resolve one indexed media revision without loading the production's library history. */
+export async function readStudioProductionLibraryMedia(
+  rt: StudioRuntime, address: StudioAddress, media: Pick<StudioProductionLibraryMedia, "artifactId" | "revision" | "digest">,
+): Promise<StudioStoredMedia | null> {
+  const ref = artifactRefSchema.safeParse(media);
+  if (!ref.success || ref.data.artifactId.length > 500) return null;
+  if (rt.media === undefined) throw new StateConflict("production library media store unavailable");
+  const { artifactId, revision, digest } = ref.data;
+  const { accountId, productionId } = address;
+  const pointer = await rt.db.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, artifactId));
+  if (pointer === null || !mediaTypes.includes(pointer.type)) return null;
+  const record = await readStudioArtifact(rt.db, { ...address, artifactId, revision });
+  if (record === null) return null;
+  if (pointer.artifactId !== artifactId || record.pointer.artifactId !== artifactId || record.pointer.type !== pointer.type
+    || record.revision.artifactId !== artifactId || record.revision.type !== pointer.type || record.content !== null) {
+    throw new StateValueIntegrityError("production library artifact revision mismatch");
+  }
+  if (record.revision.digest !== digest) return null;
+  const index = await rt.db.get<StudioArtifactIndex>(studioArtifactIndexPath(accountId, productionId, pointer.type));
+  if (index === null) return null;
+  if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== pointer.type) throw new StateValueIntegrityError("invalid artifact index");
+  if (!Object.hasOwn(index.entries, artifactId)) return null;
+  const stored = await rt.media.store.stat(address, digest);
+  return stored !== null && stored.digest === digest ? stored : null;
 }
 
 /** The caller authorizes the production address and rechecks access before returning this view. */
