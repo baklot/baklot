@@ -57,7 +57,7 @@ export interface StudioSpendPage {
  readonly byStageRoundingNote: string | null;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
- readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
+ readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "answer_saved" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
 }
@@ -238,7 +238,7 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
   let why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
   const failure = row.state === "acknowledged" ? failures.get(row.operationId) : undefined;
   if (savedAnswer !== null) {
-   why = "unverified";
+   why = "answer_saved";
   } else if (failure !== undefined) {
    if (failure.accountId !== address.accountId || failure.productionId !== address.productionId || failure.operationId !== row.operationId) continue;
    try { await verifyStudioProviderFailureInTransaction(db, failure); why = "provider_failed"; }
@@ -251,7 +251,8 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
    operationId: row.operationId, what: studioRunWhat(row), providerName: studioProviderName(row.provider),
    reservedMicros: row.reservedMicros, reserved: studioMoney(row.reservedMicros), why,
    whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." :
-    why === "unverified" ? (savedAnswer === null ? UNVERIFIED_SETTLE_LINE : "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent.") :
+    why === "unverified" ? UNVERIFIED_SETTLE_LINE :
+    why === "answer_saved" ? "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent." :
     why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
   });
  }
