@@ -377,7 +377,7 @@ describe("studio media store", () => {
     const bytes = Buffer.from("integrity source");
     const media = await store.put(OWNER, bytes, "image/png");
     const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
-    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" } as const;
     driver.beginSegment();
 
     expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
@@ -399,8 +399,8 @@ describe("studio media store", () => {
     const { driver, store } = await setup();
     const bytes = Buffer.from("0123456789");
     const media = await store.put(OWNER, bytes, "image/png");
-    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
-    const mismatch = { kind: "mismatch", bytes: bytes.length, mediaType: "image/png" };
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" } as const;
+    const mismatch = { kind: "mismatch", bytes: bytes.length, mediaType: "image/png" } as const;
     expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
 
     const oldGeneration = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
@@ -431,8 +431,8 @@ describe("studio media store", () => {
     const { driver, store } = await setup();
     const bytes = Buffer.from("metadata source");
     const media = await store.put(OWNER, bytes, "image/png");
-    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
-    const missing = { kind: "unavailable", reason: "object_missing" };
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" } as const;
+    const missing = { kind: "unavailable", reason: "object_missing" } as const;
     expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
 
     driver.sizeOverride = bytes.length - 1;
@@ -464,8 +464,8 @@ describe("studio media store", () => {
     const { driver, store } = await setup();
     const bytes = Buffer.from("original");
     const media = await store.put(OWNER, bytes, "image/png");
-    const unreadable = { kind: "unavailable", reason: "unreadable" };
-    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    const unreadable = { kind: "unavailable", reason: "unreadable" } as const;
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" } as const;
     driver.beginSegment();
     driver.shortNextRange = true;
     expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(unreadable);
