@@ -420,6 +420,8 @@ export interface StudioMediaActionPayload {
   readonly logicalStepId: string;
   readonly expectedOrdinal: number;
   readonly inputDigest: string;
+  /** Graph inputs captured for a board study, distinct from the action's idempotency digest. */
+  readonly artifactInputDigest?: string;
 }
 
 export type StudioMediaOutcome =

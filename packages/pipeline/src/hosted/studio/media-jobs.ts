@@ -9,6 +9,7 @@ import { studioRequestShape } from "./request-shape.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { ClassRoutingRecord, RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { studioProjectIdSchema } from "../../../../core/src/studio/asset-ref.ts";
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { artifactIdSchema, artifactRefSchema, artifactTypeSchema, aspectRatioSchema, creativeStationSchema, digestSchema, modelCapabilitySchema, operationClassSchema, type CreativeStation, type ModelCapability } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
@@ -31,6 +32,8 @@ import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult } from "./contract.ts";
 import { assertStudioLease, asJson, outstandingStudioActions, studioCommitFence, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import { studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
@@ -176,6 +179,21 @@ async function assertInputs(db: StateDatabase, address: StudioAddress, draft: St
  }
 }
 
+/** Bind each storyboard image to its own shot and picture constraints before any provider call. */
+async function boardStudyBinding(db: StateDatabase, address: StudioAddress, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] }> {
+ const match = /^board-study\/([A-Za-z0-9][A-Za-z0-9._-]*)$/.exec(result.artifactId);
+ if (result.type !== "board-study" || match === null) throw new StudioAdmissionHeld("prohibition", "A storyboard study must name a shot.");
+ const shotId = match[1]!;
+ const state = await loadStudioBindingState(db, address);
+ if (!state.plan.ok || !state.plan.plan.shots.some((shot) => shot.id === shotId)) throw new StudioAdmissionHeld("prohibition", "The storyboard shot is unavailable. Nothing was sent or reserved.");
+ if (state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shotId))) throw new StudioAdmissionHeld("prohibition", "This shot prohibits generated imagery. Nothing was sent or reserved.");
+ const binding = studioArtifactInputDigest(state, result.artifactId);
+ const shot = state.artifacts.get(`shot-contract/${shotId}`);
+ const constraints = state.artifacts.get("constraints");
+ if (!binding.ok || shot === undefined || constraints === undefined) throw new StudioAdmissionHeld("prohibition", "The storyboard inputs are unavailable. Nothing was sent or reserved.");
+ return { digest: binding.digest, inputs: [shot, constraints].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
+}
+
 function payloadOf(action: Action | null, address: StudioAddress): StudioMediaActionPayload {
  if (action === null || action.productionId !== address.productionId || action.kind !== STUDIO_MEDIA_ACTION_KIND) throw new StateConflict("action is not a media job at this address");
  const payload = action.payload as unknown as StudioMediaActionPayload;
@@ -209,6 +227,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  assertTechniqueImage(value, false);
  if (value.requiredCapabilities?.some((capability) => capability === "textToVideo" || capability === "textTo3d")) throw new StateConflict("a media job cannot require generation from words alone");
  if (studioDocumentValidator(value.result.type) !== undefined) throw new StateConflict("a media job cannot write a document");
+ if ((value.operationClass === "board-study") !== (value.result.type === "board-study")) throw new StateConflict("a storyboard study requires its own operation class");
  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  const library = isStudioLibrary(production);
  if (production === null || (!library && !isStudioState(production.state)) || production.status !== "active") throw new StateConflict("media job address is not an active studio production or library");
@@ -217,10 +236,12 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  if (definition.owningStation.kind === "fixed" && value.stationId !== definition.owningStation.station) throw new StateConflict("media job station does not own its class");
  const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
+ const fence = await studioCommitFence(db, address);
+ const boardBinding = value.operationClass === "board-study" ? await boardStudyBinding(db, address, value.result) : null;
  const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
  const { priorOutcome: _priorOutcome, ...bindingInput } = normalized;
- const inputDigest = studioDigest(bindingInput);
- const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId) };
+ const inputDigest = studioDigest(boardBinding === null ? bindingInput : { ...bindingInput, artifactInputDigest: boardBinding.digest });
+ const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
  const actionId = hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId));
  const existing = await db.get<Action>(hostedActionPath(address.accountId, actionId));
  if (existing !== null) {
@@ -228,7 +249,6 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
   if (payload.logicalStepId !== logicalStepId || payload.inputDigest !== inputDigest) throw new StateConflict("media logical step was already queued with different input");
   return { actionId, payload };
  }
- const fence = await studioCommitFence(db, address);
  const existingResult = await readStudioArtifact(db, { ...address, artifactId: result.artifactId });
  if (existingResult !== null && existingResult.pointer.type !== result.type) throw new StateConflict("media result artifact is already a different type");
  try { await assertInputs(db, address, value.draft); }
@@ -246,7 +266,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  }
  if (outstanding.length > 0) throw new StateConflict("an action is outstanding for this production");
  const expectedOrdinal = await nextStudioAdmissionOrdinal(db, address.accountId, { productionId: address.productionId, logicalStepId, inputBindingDigest: inputDigest });
- const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest };
+ const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) };
  const clock = options.clock ?? Date.now;
  const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
  try {
@@ -391,6 +411,10 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
  if ((payload.operationClass === "still-edit" && payload.technique !== "edit-by-note" && payload.technique !== "stage-real-product") ||
   (payload.operationClass === "shot-edit" && payload.technique !== "edit-by-note")) throw new StudioAdmissionHeld("prohibition", EDIT_DETAIL);
  const fence = await studioCommitFence(db, address);
+ if (payload.operationClass === "board-study") {
+  const binding = await boardStudyBinding(db, address, payload.result);
+  if (payload.artifactInputDigest !== binding.digest || studioDigest(payload.result.inputs) !== studioDigest(binding.inputs)) throw new StudioAdmissionHeld("prohibition", "The storyboard inputs changed. Nothing was sent or reserved.");
+ }
  const result = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
  if (result !== null && result.pointer.type !== payload.result.type) throw new StudioAdmissionHeld("prohibition", "The requested output already belongs to a different kind of artifact. Nothing was sent or reserved.");
  const draft = await trustedDraft(db, address, payload, runtime);
@@ -453,7 +477,18 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
    return { state: context.state, run: context.run, review: context.review };
   }
  });
- return { ...base, prepare: async ({ phase }) => phase === "begin" ? prepared ?? null : null };
+ return {
+  ...base,
+  prepare: async ({ phase }) => phase === "begin" ? prepared ?? null : null,
+  dispatch: async (tx, context) => {
+   await base.dispatch(tx, context);
+   const payload = context.action.payload as unknown as StudioMediaActionPayload;
+   if (context.phase !== "dispatch" || payload.operationClass !== "board-study") return;
+   const saved = context.operation as ProviderOperation & { readonly studioFence?: { readonly artifacts: string; readonly reviewSequence: number | null } };
+   const current = await studioCommitFence(tx, address);
+   if (saved.studioFence === undefined || current.artifacts !== saved.studioFence.artifacts || current.reviewSequence !== saved.studioFence.reviewSequence) throw new StateConflict("storyboard inputs moved before dispatch");
+  },
+ };
 }
 function operationsOf(db: StateDatabase, address: StudioAddress, runtime: StudioMediaRuntime, prepared?: PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>): OperationRepository {
  return new OperationRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs, authority: authorityOf(db, address, runtime, prepared) });
@@ -558,7 +593,7 @@ async function finishResult(db: StateDatabase, address: StudioAddress, lease: Le
  if (resultRevision?.operationId !== operation.id) {
   const catalogRevision = (operation as ProviderOperation & { catalogRevision?: string }).catalogRevision;
   if (!catalogRevision) throw new StateConflict("media operation has no catalog revision");
-  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now }, async (tx) => {
+  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.artifactInputDigest ?? payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now }, async (tx) => {
    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    const currentOperation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));
@@ -566,14 +601,14 @@ async function finishResult(db: StateDatabase, address: StudioAddress, lease: Le
    assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
    return null;
   });
- } else if (resultRevision.digest !== stored.digest || resultRevision.inputDigest !== payload.inputDigest) throw new StateConflict("media result conflicts with its recorded operation");
+ } else if (resultRevision.digest !== stored.digest || resultRevision.inputDigest !== (payload.artifactInputDigest ?? payload.inputDigest)) throw new StateConflict("media result conflicts with its recorded operation");
  await operationsOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: guardClaim(address, lease, revision, runtime) });
  return finish(db, address, lease, revision, runtime, { outcome: "result", artifactId: payload.result.artifactId, revision: resultRevision.revision, digest: stored.digest, mediaType, operationId: operation.id, provider: operation.provider, model: operation.model });
 }
 
 async function resumeResult(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation): Promise<StudioMediaStep> {
  const artifact = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
- if (artifact === null || artifact.revision.operationId !== operation.id || artifact.revision.inputDigest !== payload.inputDigest || (operation.resultDigest !== null && artifact.pointer.digest !== operation.resultDigest)) throw new StateConflict("recorded media result has no matching artifact revision");
+ if (artifact === null || artifact.revision.operationId !== operation.id || artifact.revision.inputDigest !== (payload.artifactInputDigest ?? payload.inputDigest) || (operation.resultDigest !== null && artifact.pointer.digest !== operation.resultDigest)) throw new StateConflict("recorded media result has no matching artifact revision");
  const owned = await db.get<OwnedArtifact>(hostedArtifactPath(address.accountId, artifact.pointer.digest));
  if (owned === null) throw new StateConflict("recorded media result is not owned");
  if (operation.state === "acknowledged" || operation.state === "dispatching" || operation.state === "unknown") await operationsOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, artifact.pointer.digest, { guard: guardClaim(address, lease, revision, runtime) });
@@ -959,6 +994,10 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
    }
    let rebuilt: MediaDispatchable | null = null;
    try {
+    if (payload.operationClass === "board-study") {
+     const binding = await boardStudyBinding(db, address, payload.result);
+     if (payload.artifactInputDigest !== binding.digest || studioDigest(payload.result.inputs) !== studioDigest(binding.inputs)) throw new StateConflict("storyboard inputs moved");
+    }
     const draft = await trustedDraft(db, address, payload, runtime);
     const request: StudioMediaRequest = { ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: operation.provider, model: operation.model };
     const requestDigest = operationInputDigest(request as unknown as Json);
