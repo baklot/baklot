@@ -17,6 +17,7 @@ import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
 import { captureProviderPollEvidence } from "../provider-poll-evidence.ts";
 import { createOwnedArtifactStore } from "../artifact-registry-v2.ts";
@@ -29,6 +30,7 @@ import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperat
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
  assertActive,
@@ -130,6 +132,7 @@ export interface StudioGenerationContext {
  readonly state: StudioBindingState;
  readonly run: StudioRunValue;
  readonly review: StudioReviewState;
+ readonly applied: readonly StudioEscalationApplied[];
  readonly evaluation: StudioEvaluation;
 }
 
@@ -153,7 +156,8 @@ function refuse(message: string, reasons: readonly string[] = []): never {
 export async function loadStudioGenerationContext(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<StudioGenerationContext> {
  const view = await readStudioProductionView(db, address, release);
  if (view.head === null || view.run === null || view.evaluation === null) refuse("the production has no controller head");
- return { production: view.production, head: view.head, state: view.state, run: view.run, review: view.review, evaluation: view.evaluation };
+ const applied = await loadStudioAppliedEscalations(db, address, view.review);
+ return { production: view.production, head: view.head, state: view.state, run: view.run, review: view.review, applied, evaluation: view.evaluation };
 }
 
 function planShotOf(state: StudioBindingState, shotId: string): ProductionPlanShotV3 {
@@ -243,7 +247,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const { accountId, productionId } = address;
  const fence = await studioCommitFence(db, address);
  const context = await loadStudioGenerationContext(db, address, options.release);
- const { production, head, state, run, review, evaluation } = context;
+ const { production, head, state, run, review, applied, evaluation } = context;
  assertActive(production);
  if (production.status !== "active") refuse("the production is not active", [production.status]);
  const pointer = await readStudioPlanPointer(db, address);
@@ -261,7 +265,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const generated = shot.stillSource === "generated";
  if (kind === "still" && gatePassed(evaluation, unit.id, "still")) refuse(`the still gate of ${unit.id} has passed`, [unit.id]);
 
- const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: target.shotId });
+ const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: target.shotId, applied });
  const counted = kind === "still" ? attempts.still : attempts.take;
  if (counted.inputDigest === null) refuse(`the ${target.artifact} input digest is unavailable`, counted.reasons);
  const inputDigest = counted.inputDigest;
@@ -304,7 +308,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   guard: async (tx) => {
    const before = payload.mode === "transform" ? await readStudioRendererWaitDocument(tx, address) : null;
    const waiting = before?.steps[logicalStepId];
-   if (payload.mode === "transform" && !sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("renderer input moved");
+   if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict(payload.mode === "transform" ? "renderer input moved" : "generation input moved");
    if (resume !== null) {
     if (payload.mode !== "transform" || payload.inputDigest !== resume.inputDigest || payload.attempt !== resume.attempt || payload.logicalStepId !== resume.logicalStepId || !sameStudioRendererWaitEntry(waiting, resume)) throw new StateConflict("renderer wait moved");
    } else if (waiting !== undefined && waiting.inputDigest === inputDigest) {
@@ -332,7 +336,7 @@ export async function resumeStudioRendererWait(db: StateDatabase, address: Studi
  if (action.status !== "succeeded" || result?.outcome !== "held" || result.reason !== "renderer_unavailable" || original.mode !== "transform" || original.logicalStepId !== entry.logicalStepId || original.unitId !== entry.unitId || original.shotId !== entry.shotId || original.artifact !== entry.artifact || original.attempt !== entry.attempt || original.inputDigest !== entry.inputDigest) return "stale";
  if (await readStudioHead(db, address) === null) return "deferred";
  const context = await loadStudioGenerationContext(db, address, options.release);
- const { state, run, review, evaluation, head } = context;
+ const { state, run, review, applied, evaluation, head } = context;
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) return "busy";
  if ((await outstandingStudioActions(db, address)).length > 0) return "busy";
@@ -343,7 +347,7 @@ export async function resumeStudioRendererWait(db: StateDatabase, address: Studi
  if (entry.artifact === "shot-still" && gatePassed(evaluation, entry.unitId, "still")) return "stale";
  const kind = entry.artifact === "shot-still" ? "still" : "take";
  if (entry.logicalStepId !== `shot/${entry.shotId}/${kind}/${entry.attempt}` || nextAttemptNumber(state, run, kind, entry.shotId) !== entry.attempt) return "stale";
- const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: entry.shotId });
+ const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: entry.shotId, applied });
  const input = kind === "still" ? attempts.still.inputDigest : attempts.take.inputDigest;
  if (input === null) return "deferred";
  if (input !== entry.inputDigest) return "stale";
@@ -365,7 +369,7 @@ function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGe
   quotes: runtime.quotes,
   context: async (productionId: string): Promise<StudioAdmissionContext> => {
    const loaded = await loadStudioGenerationContext(db, { accountId, productionId }, runtime.release);
-   return { state: loaded.state, run: loaded.run, review: loaded.review };
+   return { state: loaded.state, run: loaded.run, review: loaded.review, applied: loaded.applied };
   },
   pricing: runtime.pricing,
   catalog: runtime.catalog,

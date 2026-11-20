@@ -3,14 +3,13 @@ import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/ope
 import { selectProvider } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { validateRoutingRecord, type ShotRoutingRecord } from "../../../../core/src/routing-record.ts";
-import { recordIdSchema } from "../../../../core/src/studio/common.ts";
-import { validateStudioEscalationApplied, type StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { validateReviewDecision, type StudioReviewDecision, type StudioReviewOutcome } from "../../../../core/src/studio/review.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { approvedStartFrame, loadStudioAdmissionFacts, studioGenerationRequest } from "./admission.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "./artifact-store.ts";
+import { loadStudioAppliedEscalations, readStudioEscalationApplied, studioEscalationAppliedPath } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
 import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioAttempt, type StudioControllerHead, type StudioRuntime } from "./contract.ts";
@@ -101,7 +100,9 @@ async function snapshotOf(rt: StudioRuntime, address: StudioAddress, shotId: str
  if (view.run === null || view.head === null || !view.state.plan.ok) throw new StudioEscalationRefused("choice_unavailable", "The shot has no current production run.");
  const shot = view.state.plan.plan.shots.find((item) => item.id === shotId);
  if (shot === undefined) throw new StudioEscalationRefused("choice_unavailable", "The shot is not in the current plan.");
- const attempts = studioShotAttempts({ state: view.state, run: view.run, review: withoutDecision(view.review, excludeDecisionId), policy: view.state.policy, shotId });
+ const review = withoutDecision(view.review, excludeDecisionId);
+ const applied = await loadStudioAppliedEscalations(rt.db, address, review);
+ const attempts = studioShotAttempts({ state: view.state, run: view.run, review, policy: view.state.policy, shotId, applied });
  const context = attempts.escalation.stage;
  if (!attempts.escalation.required || context === null) throw new StudioEscalationRefused("choice_unavailable", "This shot does not currently need escalation.");
  const candidate = [...attempts[context].attempts].filter((item) => item.operationId !== null).sort((a, b) => b.at.localeCompare(a.at) || b.n - a.n)[0];
@@ -199,7 +200,7 @@ async function choicesFrom(rt: StudioRuntime, reader: Reader, address: StudioAdd
  }
  models.sort((a, b) => {
   const left = modelOfChoice(a.id)!, right = modelOfChoice(b.id)!;
-  return (a.maximumMicros! - b.maximumMicros!) || left.model.localeCompare(right.model) || left.provider.localeCompare(right.provider);
+  return left.model.localeCompare(right.model) || left.provider.localeCompare(right.provider);
  });
  const stillPermitted = shot.permittedSubstitutions.some((item) => item.kind === "still_frame");
  const stockPermitted = shot.permittedSubstitutions.some((item) => item.kind === "stock");
@@ -280,18 +281,6 @@ export async function prepareStudioEscalationChoice(rt: StudioRuntime, address: 
  return selectionFrom(rt, address, snapshot, outcome, expectedChoicesDigest);
 }
 
-export function studioEscalationAppliedPath(address: StudioAddress, decisionId: string): string {
- if (!recordIdSchema.safeParse(decisionId).success) throw new StateConflict("invalid escalation decision id");
- return `${hostedProductionPath(address.accountId, address.productionId)}/escalationApplied/${decisionId}`;
-}
-/** A malformed application is an integrity error, not an absent application. */
-export async function readStudioEscalationApplied(reader: Reader, address: StudioAddress, decisionId: string): Promise<StudioEscalationApplied | null> {
- const value = await reader.get<unknown>(studioEscalationAppliedPath(address, decisionId));
- if (value === null) return null;
- const checked = validateStudioEscalationApplied(value);
- if (!checked.valid || checked.value.decisionId !== decisionId) throw new StateConflict("invalid escalation application record");
- return checked.value;
-}
 
 async function signedDecision(reader: Reader, address: StudioAddress, decisionId: string): Promise<StudioReviewDecision> {
  const checked = validateReviewDecision(await reader.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, decisionId)));
