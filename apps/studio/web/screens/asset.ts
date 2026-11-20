@@ -6,7 +6,7 @@
  * to the server through the page's actions, and the page is then read again.
  */
 
-import { ApiError, type StudioBlock, type StudioStageMeasurement, type StudioStageRead } from "../api.ts";
+import { ApiError, type StudioBlock } from "../api.ts";
 import {
   assetPath, capitalised, countOf, sharedStamp, sharedStatusLine, sharedWord,
   type AssetScreenView, type SharedAssetNote, type SharedAssetValue, type SharedNotice,
@@ -15,7 +15,7 @@ import { h, type Child } from "../dom.ts";
 import { NOTE_REQUIRED, passkeyRefusal } from "../refusals.ts";
 import { sharedRefusal } from "../shared-refusals.ts";
 import { genericBlock, ruleRow } from "../stage/blocks.ts";
-import { TOOL_WORD } from "../stage/evidence.ts";
+import { agentRead, toolFinding } from "../stage/evidence.ts";
 import { linkedLine, stagePath } from "../stage/head.ts";
 
 export interface AssetScreenActions {
@@ -30,7 +30,7 @@ export interface AssetScreenActions {
   readonly reload: () => Promise<void>;
 }
 
-/** What the open composer held when the asset changed under it, kept across the fresh read by the asset's address. */
+/** What the open composer held when the asset was read again, kept across the fresh read by the asset's address. */
 const DRAFTS = new Map<string, string>();
 
 interface Composer {
@@ -40,7 +40,7 @@ interface Composer {
   readonly draft: string;
 }
 
-export function assetScreen(view: AssetScreenView, actions: AssetScreenActions, notice: SharedNotice | null = null): HTMLElement {
+export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null): HTMLElement {
   const address = assetPath(view.asset);
   const kept = DRAFTS.get(address) ?? null;
   DRAFTS.delete(address);
@@ -48,8 +48,17 @@ export function assetScreen(view: AssetScreenView, actions: AssetScreenActions, 
 
   let notes: Node = document.createComment("notes");
   const typed = (): string => (notes instanceof HTMLElement ? notes.querySelector("textarea")?.value ?? "" : "");
+  // Every fresh read keeps what the open composer holds, so a call, a withdrawal or a changed asset loses no typed words.
+  const actions: AssetScreenActions = {
+    ...given,
+    reload: () => {
+      const draft = typed();
+      if (draft !== "") DRAFTS.set(address, draft);
+      return given.reload();
+    },
+  };
   const drawNotes = (): void => {
-    const next = notesSection(view, actions, composer, address, () => {
+    const next = notesSection(view, actions, composer, () => {
       composer = { open: false, why: null, draft: "" };
       drawNotes();
     }) ?? document.createComment("notes");
@@ -230,19 +239,19 @@ function noteCard(note: SharedAssetNote, actions: AssetScreenActions): HTMLEleme
 }
 
 /** Notes, newest first, and the composer when it is open. Nothing is drawn when there are no notes and no composer. */
-function notesSection(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, address: string, close: () => void): HTMLElement | null {
+function notesSection(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, close: () => void): HTMLElement | null {
   if (view.notes.length === 0 && !composer.open) return null;
   return h(
     "section",
     { class: "stage-notes glass-pane", "aria-labelledby": "notes-h" },
     h("h2", { id: "notes-h" }, "Notes"),
     view.notes.length === 0 ? h("p", { class: "notes-empty" }, "No notes yet.") : h("ol", { class: "note-list" }, [...view.notes].reverse().map((note) => noteCard(note, actions))),
-    composer.open ? composerForm(view, actions, composer, address, close) : null,
+    composer.open ? composerForm(view, actions, composer, close) : null,
   );
 }
 
 /** The composer. Pin note records the note on the state the page shows; a changed asset is read again with the words kept. */
-function composerForm(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, address: string, close: () => void): HTMLElement {
+function composerForm(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, close: () => void): HTMLElement {
   const field = h("textarea", { id: "note-field-asset", name: "note", "data-note-field": true, "aria-describedby": "note-hint-asset", maxlength: 2000 });
   field.value = composer.draft;
   const alert = h("p", { class: "call-alert", role: "alert", hidden: composer.why === null }, composer.why ?? "");
@@ -264,7 +273,7 @@ function composerForm(view: AssetScreenView, actions: AssetScreenActions, compos
       await actions.reload();
     } catch (error) {
       if (error instanceof ApiError && error.code === "view_changed") {
-        DRAFTS.set(address, field.value);
+        // The asset changed: it is read again, and the composer opens again with what was typed.
         await actions.reload();
         return;
       }
@@ -282,32 +291,6 @@ function composerForm(view: AssetScreenView, actions: AssetScreenActions, compos
     field,
     alert,
     h("div", { class: "toolbar" }, pin, cancel),
-  );
-}
-
-/** A tool's measurement, as a stage's evidence draws it (stage/evidence.ts). */
-function toolFinding(tool: StudioStageMeasurement): HTMLElement {
-  return h(
-    "li",
-    { class: "finding" },
-    h("div", { class: "finding-head" }, h("p", { class: "finding-lead" }, tool.lead), h("span", { class: "stamp", "data-status": tool.status }, TOOL_WORD[tool.status])),
-    h("p", { class: "finding-value" }, tool.value),
-    tool.tool === tool.lead ? null : h("p", { class: "finding-tool" }, tool.tool),
-  );
-}
-
-/** An agent's read, as a stage's evidence draws it: waiting for its agent, or its read with its stamp and any answer. */
-function agentRead(read: StudioStageRead): HTMLElement {
-  if (read.waiting !== null) {
-    return h("li", { class: "agent-read", "data-read-state": read.waiting.state }, h("p", { class: "agent-role" }, read.role), h("p", null, linkedLine(read.waiting.text, read.waiting.links)));
-  }
-  const word = read.status === "pending" ? (read.detail.decides === false && read.read !== "" ? "Does not decide" : "Not read yet.") : read.status === "held" ? "Concern" : "No concerns";
-  return h(
-    "li",
-    { class: "agent-read" },
-    h("div", { class: "finding-head" }, h("p", { class: "agent-role" }, read.role), h("span", { class: "stamp", "data-status": read.status }, word)),
-    h("p", { class: "read" }, read.read),
-    read.answered === null ? null : h("p", { class: "answered" }, `Answered: ${read.answered}`),
   );
 }
 

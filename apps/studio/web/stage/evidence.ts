@@ -5,7 +5,8 @@ import { linkedLine } from "./head.ts";
 /** The word a measurement's stamp carries. */
 export const TOOL_WORD: Readonly<Record<StudioStageMeasurement["status"], string>> = { passed: "Passed", held: "Held", failed: "Failed", pending: "Not measured" };
 
-function toolFinding(tool: StudioStageMeasurement): HTMLElement {
+/** A tool's measurement: what it measured, its stamp and value, and the tool when its name is not the lead. */
+export function toolFinding(tool: StudioStageMeasurement): HTMLElement {
   return h(
     "li",
     { class: "finding" },
@@ -15,7 +16,8 @@ function toolFinding(tool: StudioStageMeasurement): HTMLElement {
   );
 }
 
-function agentRead(read: StudioStageRead): HTMLElement {
+/** An agent's read: waiting for its agent, or its read with its stamp and any answer. */
+export function agentRead(read: StudioStageRead): HTMLElement {
   if (read.waiting !== null) {
     return h("li", { class: "agent-read", "data-read-state": read.waiting.state }, h("p", { class: "agent-role" }, read.role), h("p", null, linkedLine(read.waiting.text, read.waiting.links)));
   }

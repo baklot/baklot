@@ -1,6 +1,11 @@
 import type { StudioInvitedRole } from "../../../packages/core/src/studio/invitation.ts";
 import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
+import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
+import type {
+  AssetScreenView, NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedLibraryView,
+} from "./api-shared.ts";
+import type { OwnerActStep } from "./providers-api.ts";
 import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
@@ -19,9 +24,10 @@ export type { StudioHistoryView, StudioInvitedRole, StudioNotesCallsView };
 /**
  * What the home, frame and stage routes send (scope.ts): the owner's view, or an invited member's view rebuilt by
  * allowlist, which carries no spend, cost or files (`viewer.kind` is `member`). A home row shared with the person has
- * no spend either.
+ * no spend either. The owner's home also says how its rows sit under clients and projects (`grouping`, shared-views.ts);
+ * a member's home has no grouping and stays one list.
  */
-export type StudioHomeView = StudioScopedHomeView;
+export type StudioHomeView = StudioScopedHomeView & { readonly grouping?: StudioHomeGroups };
 export type StudioProductionFrameView = StudioOwnerFrameView | StudioMemberFrameView;
 export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
 
@@ -152,6 +158,32 @@ export const api = {
   saveAgentExecutor: (csrfToken: string, executor: StudioAgentsView["executor"]["choice"], expectedRevision: number) =>
     postJson<{ readonly revision: number }>("/account/agents/executor", { executor, expectedRevision }, csrfToken),
   revokeAgent: (csrfToken: string, path: string) => postJson<{ status: string }>(path, {}, csrfToken),
+  /** A project's home (C12), one page for every kind of project. */
+  project: (projectId: string) => getJson<ProjectScreenView>(withZone(projectPath(projectId))),
+  /** Makes a project inside another one. The request's token makes the same request make it once. */
+  createProject: (csrfToken: string, request: NewProjectRequest) => postJson<{ readonly projectId: string }>("/api/studio/projects", request, csrfToken),
+  /** A client's shared library under its Kind and Where filters; a null filter is All. */
+  sharedLibrary: (projectId: string, filter: { readonly kind: string | null; readonly where: string | null }) =>
+    getJson<SharedLibraryView>(withFilters(`${projectPath(projectId)}/shared`, filter)),
+  asset: (asset: SharedAssetAddress) => getJson<AssetScreenView>(sharedAssetPath(asset)),
+  /** Accept or send back the version that waits, on the state the page showed. */
+  callAsset: (csrfToken: string, asset: SharedAssetAddress, viewDigest: string, call: "accept" | "send_back") =>
+    postJson<unknown>(`${sharedAssetPath(asset)}/calls`, { viewDigest, call }, csrfToken),
+  pinAssetNote: (csrfToken: string, asset: SharedAssetAddress, viewDigest: string, body: string) =>
+    postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
+  withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>
+    postJson<unknown>(`${sharedAssetPath(asset)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, csrfToken),
+  /** A rights grant's withdrawal is an owner act: prepared here, then recorded with the passkey's answer. */
+  grantWithdrawalOptions: (csrfToken: string, asset: SharedAssetAddress) => postJson<OwnerActStep>(`${sharedAssetPath(asset)}/withdraw/options`, {}, csrfToken),
+  withdrawGrant: (csrfToken: string, asset: SharedAssetAddress, challengeId: string, response: unknown) =>
+    postJson<unknown>(`${sharedAssetPath(asset)}/withdraw`, { challengeId, response }, csrfToken),
+  /** A production's Shared page: what it takes from the projects above it and what it adds. */
+  productionShared: (productionId: string) => getJson<ProductionSharedView>(`${productionPath(productionId)}/shared`),
+  /** A production's Library, showing one kind, or All when the kind is null. */
+  productionLibrary: (productionId: string, kind: string | null) => getJson<ProductionLibraryView>(withFilters(`${productionPath(productionId)}/library`, { kind })),
+  /** Shares a stage's own document with the nearest project that holds such documents, on the state the page showed. */
+  shareStage: (csrfToken: string, productionId: string, input: { readonly stageId: StageId; readonly viewDigest: string }) =>
+    postJson<{ readonly proposalId: string; readonly assetPath: string }>(`${productionPath(productionId)}/shared/share`, input, csrfToken),
 };
 
 /**
@@ -200,6 +232,30 @@ function changeRequestPath(productionId: string, requestId: string): string {
 
 function consentPath(requestId: string): string {
   return `/oauth/consent/${encodeURIComponent(requestId)}`;
+}
+
+/** A shared asset as a page names it: from its own client path, or as the server sent it. */
+interface SharedAssetAddress {
+  readonly projectId: string;
+  readonly type: string;
+  readonly key: string;
+}
+
+function projectPath(projectId: string): string {
+  return `/api/studio/projects/${encodeURIComponent(projectId)}`;
+}
+
+/** A shared asset's reads and writes, under its project: the client path of C12 under /api/studio. */
+function sharedAssetPath(asset: SharedAssetAddress): string {
+  return `${projectPath(asset.projectId)}/shared/${encodeURIComponent(asset.type)}/${encodeURIComponent(asset.key)}`;
+}
+
+/** A path with the filters that are set. A null filter is All, which the server takes when the filter is absent. */
+function withFilters(path: string, filters: Readonly<Record<string, string | null>>): string {
+  const query = new URLSearchParams();
+  for (const [name, value] of Object.entries(filters)) if (value !== null) query.set(name, value);
+  const search = query.toString();
+  return search === "" ? path : `${path}?${search}`;
 }
 
 export async function getJson<T>(path: string): Promise<T> {
