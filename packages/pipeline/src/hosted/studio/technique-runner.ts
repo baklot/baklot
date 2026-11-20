@@ -153,7 +153,7 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
     const guarantee = choice.technique.guarantees.find((entry) => entry.id === measurement.guarantee);
     if (!guarantee) throw new Error(`measurement is not a technique guarantee: ${measurement.guarantee}`);
     if (guarantee.checkedBy.kind === "measurement") requireMeasurementEvidence(measurement, guarantee.checkedBy, job.registry, result.tools);
-    return measurement.status === "passed" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls, job.registry.guarantees) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
+    return measurement.status !== "pending" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls, job.registry.guarantees) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
   });
   for (const guarantee of choice.technique.guarantees) {
     if (!measurements.some((measurement) => measurement.guarantee === guarantee.id)) throw new Error(`technique did not record guarantee ${guarantee.id}`);
@@ -168,5 +168,5 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
     await result.recheck?.(tx);
     tx.create(studioTechniqueRunPath(address, runId), { format: STUDIO_TECHNIQUE_RUN_FORMAT, ...parsed.value });
   });
-  return { kind: "recorded", run: parsed.value, failed: result.measurements.some((measurement) => measurement.status === "failed") };
+  return { kind: "recorded", run: parsed.value, failed: parsed.value.measurements.some((measurement) => measurement.status === "failed") };
 }
