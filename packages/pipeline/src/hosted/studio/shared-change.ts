@@ -19,6 +19,7 @@ import { matchStudioArtifactId } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { listStudioRights, studioRightsCover } from "./rights-ledger.ts";
 import { prepareStudioLayerRefusals, readStudioLayerArtifact, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayer, type StudioLayerWrite, type StudioWriteLayer } from "./scope-store.ts";
+import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "./shared-proposal-write.ts";
 import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
@@ -209,10 +210,12 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
    if (!note.valid || !same(note.value.asset, input.asset) || existing !== null || withdrawn !== null || !answer.valid) throw new StudioSharedRefused("invalid_document", "A note cannot be answered.");
    answerRecords.push({ path: answerPath(root, reply.noteId), answer: answer.value });
   }
+  const assetIndex = await prepareStudioSharedAssetIndex(tx, accountId, input.asset);
   const next = { proposalIds: [...ids, proposalId] };
-  assertStateMutationBudget([proposal.value, next, ...answerRecords.map((item) => item.answer)]);
+  assertStateMutationBudget([proposal.value, next, ...(assetIndex.value === null ? [] : [assetIndex.value]), ...answerRecords.map((item) => item.answer)]);
   tx.create(proposalPath(root, proposalId), proposal.value);
   if (old === null) tx.create(indexPath, next); else tx.set(indexPath, next);
+  assetIndex.commit();
   for (const answer of answerRecords) tx.create(answer.path, answer.answer);
  });
  return { proposalId };

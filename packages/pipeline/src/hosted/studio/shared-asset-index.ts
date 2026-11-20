@@ -27,12 +27,12 @@ export async function readStudioSharedAssetIndex(reader: Pick<StateTransaction, 
 }
 
 /** Prepare the index read before writes, then commit alongside the proposal in the same transaction. */
-export async function prepareStudioSharedAssetIndex(tx: StateTransaction, accountId: string, asset: StudioAssetRef): Promise<{ commit(): void }> {
+export async function prepareStudioSharedAssetIndex(tx: StateTransaction, accountId: string, asset: StudioAssetRef): Promise<{ readonly value: SharedAssetIndex | null; commit(): void }> {
  if (!studioAssetRefSchema.safeParse(asset).success) throw new StateValueIntegrityError("invalid shared asset reference");
  const path = studioSharedAssetIndexPath(accountId, asset.projectId), existing = await tx.get<unknown>(path);
  const indexed = await readStudioSharedAssetIndex(tx, accountId, asset.projectId);
- if (indexed.some((entry) => entry.type === asset.type && entry.key === asset.key)) return { commit() {} };
+ if (indexed.some((entry) => entry.type === asset.type && entry.key === asset.key)) return { value: null, commit() {} };
  const next: SharedAssetIndex = { format: "studio-shared-assets-v1", assets: [...indexed, asset].sort((a, b) => a.type.localeCompare(b.type) || a.key.localeCompare(b.key)) };
  assertStateMutationBudget([next]);
- return { commit() { if (existing === null) tx.create(path, next); else tx.set(path, next); } };
+ return { value: next, commit() { if (existing === null) tx.create(path, next); else tx.set(path, next); } };
 }
