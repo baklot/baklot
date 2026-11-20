@@ -1,5 +1,6 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
+import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPerson, StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioProductionLibrary, StudioProductionLibraryKindRefused } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
@@ -238,7 +239,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const challenge = await rt.db.get<OwnerActChallengeRecord>(ownerActChallengePath(session.accountId, body.challengeId as string));
      if (challenge === null || challenge.act.kind !== "withdraw_rights_grant" || challenge.act.layer.kind !== "project" || challenge.act.layer.projectId !== asset.projectId || challenge.act.recordId !== asset.key) throw new HttpError(404, "not_found");
      const actor = owner(session.accountId);
-     await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as never }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
+     await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
      ctx.json(200, { ok: true });
     });
    },

@@ -110,6 +110,9 @@ export interface StudioAssetView {
  readonly version: number;
  readonly document: Json | null;
  readonly blocks: readonly StudioBlock[];
+ readonly image: { readonly state: "held"; readonly line: string } | null;
+ readonly checkedEmpty: string;
+ readonly compare: { readonly beforeVersion: number; readonly afterVersion: number; readonly before: readonly StudioBlock[]; readonly after: readonly StudioBlock[] } | null;
  readonly pending: { readonly proposalId: string; readonly summary: string; readonly question: string; readonly accept: { readonly enabled: boolean; readonly why: string | null }; readonly ifYouAccept: readonly string[] } | null;
  readonly notes: readonly { readonly id: string; readonly body: string; readonly createdAt: string; readonly state: string; readonly answer: string | null; readonly mayWithdraw: boolean }[];
  readonly versions: readonly { readonly version: number; readonly createdAt: string; readonly summary: string; readonly origin: string }[];
@@ -253,16 +256,25 @@ function assetSummary(asset: StudioAssetRef, selected: Json, holder: StudioProje
   const noun: Record<string, string> = { style: "motif", environment: "place", prop: "thing", character: "character" };
   if (asset.key === "rule") return "The rules every production keeps.";
   if (asset.key === "music") return text(object(selected[0]) && object(selected[0].body) ? selected[0].body.description : null) ?? "The music theme.";
-  return `${count(selected.length, noun[asset.key] ?? "entry")}${asset.key === "style" ? ` the ${holder.title} returns to` : ""}.`;
+  return `${count(selected.length, noun[asset.key] ?? "entry")}${asset.key === "style" ? ` the ${holder.kind === "series" || holder.kind === "campaign" ? holder.kind : "project"} returns to` : ""}.`;
  }
  if (object(selected)) {
   if (asset.type === "cast") {
    if (selected.role === "narrator") return `One voice: ${text(selected.provider) ? `${text(selected.provider)}, ` : ""}voice ${text(selected.voiceId) ?? "not chosen"}.`;
+   if (selected.role === "known_person" && object(selected.rightsRequired)) {
+    const required = [selected.rightsRequired.likeness === true ? "likeness" : "", selected.rightsRequired.voice === true ? "voice" : ""].filter(Boolean);
+    return required.length ? `${text(selected.name) ?? asset.key}, with ${required.join(" and ")} rights required.` : `${text(selected.name) ?? asset.key}.`;
+   }
    return text(selected.visualIdentity) ?? `${text(selected.name) ?? asset.key}.`;
   }
   if (asset.type === "direction-book") return text(selected.look) ?? "The look.";
   if (asset.type === "product") return `The client's ${text(selected.name) ?? asset.key}, with its true shape and size.`;
-  if (asset.type === "brand") return `${count(Array.isArray(selected.marks) ? selected.marks.length : 0, "mark")}, ${count(Array.isArray(selected.palette) ? selected.palette.length : 0, "colour")} and the rules from the client's guide.`;
+  if (asset.type === "brand") {
+   const marks = count(Array.isArray(selected.marks) ? selected.marks.length : 0, "mark"), colours = count(Array.isArray(selected.palette) ? selected.palette.length : 0, "colour");
+   return Array.isArray(selected.rules) && selected.rules.length ? `${marks}, ${colours} and the rules from the client's guide.` : `${marks}, ${colours}, no written rules yet.`;
+  }
+  if (asset.type === "ident" && typeof selected.durationFrames === "number" && typeof selected.fps === "number" && selected.fps > 0) return `${selected.durationFrames / selected.fps} seconds at the ${selected.placement === "open" ? "start" : "end"} of every piece.`;
+  if (asset.type === "series-state" && typeof selected.durationFrames === "number" && typeof selected.fps === "number" && selected.fps > 0) return `${selected.durationFrames / selected.fps} seconds, composited the same way in every episode.`;
   if (asset.type === "rights") return `${text(selected.kind) ?? "Rights"} for ${text(selected.subject) ?? asset.key}.`;
  }
  if (asset.type === "references") return `The ${holder.kind === "campaign" ? "campaign's" : "series'"} source ledger: every claim and the passage it rests on.`;
@@ -345,17 +357,53 @@ export async function readStudioSharedLibrary(rt: StudioRuntime, accountId: stri
 function blocksOf(asset: StudioAssetRef, selected: Json | null): StudioBlock[] {
  if (selected === null) return [];
  if (asset.type === "canon" && Array.isArray(selected)) return [{ type: "rows", rows: selected.filter(object).map((entry) => [String(entry.key ?? "").replace(/^[^:]+:/, "").replaceAll("-", " "), object(entry.body) ? text(entry.body.description) ?? "" : ""] as const) }];
- if (asset.type === "references" && object(selected) && Array.isArray(selected.entries)) return [{ type: "source", entries: selected.entries.filter(object).map((entry) => ({ id: text(entry.id), claim: text(entry.claim) ?? "", supportingPassage: text(entry.supportingPassage), useLimit: text(entry.useLimit), published: text(entry.published), note: text(entry.note) })) }];
+ if (asset.type === "references" && object(selected) && Array.isArray(selected.entries)) return [{ type: "table", head: ["Claim", "Rests on", "How far it can go"], rows: selected.entries.filter(object).map((entry) => [text(entry.claim) ?? "", text(entry.supportingPassage) ?? "", text(entry.useLimit) ?? ""]) }];
  if (!object(selected)) return [];
  const rows: [string, string][] = [];
- const add = (label: string, value: unknown): void => { const line = text(value); if (line !== null) rows.push([label, line]); };
- if (asset.type === "cast") { add("Looks", selected.visualIdentity); add("Voice", selected.voiceId); }
- else if (asset.type === "direction-book") { add("Style", selected.look); add("Camera", selected.cameraLanguage); add("Grade", selected.grade); }
- else if (asset.type === "series-state") { add("The frame", selected.fixedDescription); add("Each episode adds", selected.progressionDescription); if (object(selected.music)) add("Music", selected.music.brief); }
- else if (asset.type === "rights") { add("Subject", selected.subject); add("Kind", selected.kind); }
- else { add("Name", selected.name); if (object(selected.size)) rows.push(["Size", `${selected.size.widthMm} × ${selected.size.heightMm} × ${selected.size.depthMm} mm`]); }
+ const add = (label: string, value: unknown): void => {
+  const line = Array.isArray(value) && value.every((item) => typeof item === "string") ? value.join(", ") : text(value);
+  if (line !== null && line !== "") rows.push([label, line]);
+ };
+ if (asset.type === "cast") {
+  add("Looks", selected.visualIdentity);
+  if (object(selected.voice)) add("Voice", [selected.voice.provider, selected.voice.voiceId].filter((item): item is string => typeof item === "string").join(", "));
+  else add("Voice", [selected.provider, selected.voiceId].filter((item): item is string => typeof item === "string").join(", "));
+  const settings = object(selected.voice) ? selected.voice.settings : selected.settings;
+  if (object(settings)) add("Settings", Object.entries(settings).map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`).join(", "));
+  if (object(selected.rightsRequired)) add("Rights required", [selected.rightsRequired.likeness === true ? "likeness" : "", selected.rightsRequired.voice === true ? "voice" : ""].filter(Boolean).join(" and "));
+ } else if (asset.type === "direction-book") {
+  add("Style", selected.look); add("Camera", selected.cameraLanguage); add("Grade", selected.gradeIntent); add("Shot types", selected.shotTypes);
+ } else if (asset.type === "series-state") {
+  if (typeof selected.durationFrames === "number" && typeof selected.fps === "number" && selected.fps > 0) add("Length", `${selected.durationFrames / selected.fps} seconds, ${selected.durationFrames} frames`);
+  add("The frame", selected.fixedDescription); add("Each episode adds", selected.progressionDescription);
+  if (object(selected.music)) add("Music", selected.music.brief);
+ } else if (asset.type === "rights") {
+  add("Kind", selected.kind); add("Subject", selected.subject);
+  if (object(selected.terms)) { add("Covers", selected.terms.commercialUse === "allowed" ? "Commercial use allowed" : "No commercial use"); add("Ends", selected.terms.expires); }
+ } else if (asset.type === "product") {
+  add("Name", selected.name);
+  if (object(selected.size)) rows.push(["Size", `${selected.size.widthMm} by ${selected.size.heightMm} by ${selected.size.depthMm} mm, within ${selected.size.tolerancePercent} percent, from ${selected.size.source}`]);
+  add("Must show", selected.mustShow); add("Never show", selected.neverShow);
+  add("3D model", object(selected.model) ? selected.model.format : "No model yet");
+ } else if (asset.type === "ident") {
+  if (typeof selected.durationFrames === "number" && typeof selected.fps === "number" && selected.fps > 0) add("Length", `${selected.durationFrames / selected.fps} seconds, ${selected.durationFrames} frames`);
+  if (object(selected.props)) { add("Mark", selected.props.markId); add("Line", selected.props.line); add("Background", selected.props.background); }
+ } else if (asset.type === "brand") {
+  if (Array.isArray(selected.type)) add("Type", selected.type.filter(object).map((entry) => [text(entry.name), text(entry.role)].filter(Boolean).join(": ")));
+ }
  const blocks: StudioBlock[] = rows.length === 0 ? [] : [{ type: "rows", rows }];
- if (asset.type === "direction-book") for (const [heading, key] of [["Rules", "rules"], ["Shot defaults", "shotDefaults"]] as const) {
+ if (asset.type === "brand" && Array.isArray(selected.palette)) {
+  const colours = selected.palette.filter(object).flatMap((entry) => typeof entry.name === "string" && typeof entry.hex === "string" && typeof entry.use === "string" ? [{ name: entry.name, hex: entry.hex, use: entry.use }] : []);
+  if (colours.length) blocks.push({ type: "swatches", items: colours });
+  if (Array.isArray(selected.marks)) for (const mark of selected.marks.filter(object)) {
+   const caption = mark.raster === undefined ? "No picture of this mark yet." : "The image is not available yet.";
+   const background = colours.find((colour) => Array.isArray(mark.backgrounds) && mark.backgrounds.includes(colour.name))?.hex;
+   if (background === undefined) throw new StateValueIntegrityError("the mark has no allowed palette background");
+   blocks.push({ type: "mark", media: null, background, caption });
+  }
+ }
+ const lists: readonly (readonly [string, string])[] = asset.type === "direction-book" ? [["Rules", "rules"], ["Shot defaults", "shotDefaults"]] : asset.type === "brand" ? [["Rules", "rules"]] : [];
+ for (const [heading, key] of lists) {
   const value = selected[key]; if (Array.isArray(value) && value.every((item) => typeof item === "string") && value.length) blocks.push({ type: "heading", text: heading }, { type: "list", items: value as string[] });
  }
  return blocks;
@@ -369,15 +417,19 @@ async function inheritedUses(rt: StudioRuntime, accountId: string, projects: Stu
   const address = { accountId, productionId: placement.productionId };
   const production = await rt.db.get<Production>(hostedProductionPath(accountId, placement.productionId));
   if (production === null) continue;
-  const [own, layers, title] = await Promise.all([loadStudioArtifacts(rt.db, address), loadStudioLayers(rt.db, address), readStudioTitle(rt.db, address)]);
+  const [own, layers, title, rights] = await Promise.all([
+   loadStudioArtifacts(rt.db, address), loadStudioLayers(rt.db, address), readStudioTitle(rt.db, address),
+   asset.type === "rights" ? listStudioRights(rt.db, accountId, [{ kind: "production", productionId: placement.productionId }]) : Promise.resolve([]),
+  ]);
   const effective = effectiveStudioArtifacts(own, layers);
   const ref = effective.artifacts.flatMap((artifact) => (effective.sources.get(artifact.artifactId) ?? []).flatMap((source) => studioAssetVersionRefs(source, artifact.type))).find((entry) => entry.projectId === asset.projectId && entry.type === asset.type && entry.key === asset.key);
-  if (ref === undefined) continue;
+  const version = asset.type === "rights" && rights.some((entry) => entry.cites === asset.key) ? 1 : ref?.version;
+  if (version === undefined) continue;
   const stages = (def?.stages ?? []).flatMap((id) => {
    const stage = registry.byId[id];
    return stage === undefined ? [] : [{ id, label: stage.label, href: `/studio/${encodeURIComponent(placement.productionId)}/${encodeURIComponent(id)}` }];
   });
-  uses.push({ productionId: placement.productionId, title: title ?? placement.productionId, version: ref.version, href: `/studio/${encodeURIComponent(placement.productionId)}`, stages });
+  uses.push({ productionId: placement.productionId, title: title ?? placement.productionId, version, href: `/studio/${encodeURIComponent(placement.productionId)}`, stages });
  }
  return uses;
 }
@@ -465,12 +517,19 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
  const why = preview?.blocked.length ? preview.lines.at(-1) ?? "This change is blocked." : open ? "Each open note needs an answer, or withdraw it, before you accept." : null;
  const versions = current === null ? [] : (await Promise.all(Array.from({ length: current.revision.revision }, (_, index) => readStudioLayerArtifact(rt.db, accountId, layer, current.revision.artifactId, current.revision.revision - index)))).flatMap((item) => item === null ? [] : [{ version: item.revision.revision, createdAt: item.revision.createdAt, summary: item.revision.summary, origin: item.revision.origin }]);
  const [uses, value] = await Promise.all([inheritedUses(rt, accountId, projects, asset), assetValue(rt, accountId, projects, asset)]);
+ const previous = current !== null && current.revision.revision > 1 ? await readStudioLayerArtifact(rt.db, accountId, layer, current.revision.artifactId, current.revision.revision - 1) : null;
+ const before = previous === null ? null : studioAssetContent(asset, previous.content);
+ const compare = before === null || current === null ? null : { beforeVersion: current.revision.revision - 1, afterVersion: current.revision.revision, before: blocksOf(asset, before), after: blocksOf(asset, selected) };
+ const hasImage = object(selected) && ((asset.type === "cast" && Array.isArray(selected.referenceImages) && selected.referenceImages.length > 0)
+  || (asset.type === "product" && Array.isArray(selected.photos) && selected.photos.length > 0)
+  || (asset.type === "brand" && Array.isArray(selected.marks) && selected.marks.some((mark) => object(mark) && mark.raster !== undefined)));
  const def = asset.type === "rights" || asset.type === "series-state" ? undefined : sharedAssetDefinitionOf(asset.type);
  const noun = project.kind === "series" ? "episode" : project.kind === "campaign" ? "piece" : "production";
  return {
   asset, project: projectRow(project, chain, projects), name: summary.name, kind: summary.kind, kicker: `${summary.kind} · ${project.title}`, craft: def?.craft ?? null,
-  purpose: asset.type === "canon" && asset.key === "style" ? `The images ${project.title} returns to, so the ${noun}s rhyme.` : summary.summary,
+  purpose: asset.type === "canon" && asset.key === "style" ? `The images the ${project.kind === "series" || project.kind === "campaign" ? project.kind : "project"} returns to, so the ${noun}s rhyme.` : summary.summary,
   status: { stamp: summary.stamp, word: summary.word, line: summary.line }, version, document, blocks: blocksOf(asset, selected),
+  image: hasImage ? { state: "held", line: "The image is not available yet." } : null, checkedEmpty: "Nothing to check yet.", compare,
   pending: state.pending === null || preview === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question: `Should every ${noun} use this version?`, accept: { enabled: why === null, why }, ifYouAccept: preview.lines },
   notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state, answer: item.answer?.body ?? null, mayWithdraw: item.state === "open" && item.note.author.accountId === accountId })),
   versions, uses, value, viewDigest: state.viewDigest
@@ -483,16 +542,18 @@ export async function readStudioProductionShared(rt: StudioRuntime, address: { r
  if (placement === undefined) throw new StudioSharedRefused("not_found", "This production is not placed.");
  const chain = studioProjectChain(projects, placement.projectId), layers = await loadStudioLayers(rt.db, address);
  const own = await loadStudioArtifacts(rt.db, address), effective = effectiveStudioArtifacts(own, layers);
+ const rights = await listStudioRights(rt.db, address.accountId, [{ kind: "production", productionId: address.productionId }]);
+ const refs = effective.artifacts.flatMap((artifact) => (effective.sources.get(artifact.artifactId) ?? []).flatMap((source) => studioAssetVersionRefs(source, artifact.type)));
  const groups: StudioProductionSharedView["groups"][number][] = [];
  for (const project of chain) {
   const available = await assetsAt(rt, address.accountId, project);
-  const refs = effective.artifacts.flatMap((artifact) => (effective.sources.get(artifact.artifactId) ?? []).flatMap((source) => studioAssetVersionRefs(source, artifact.type)));
   const assets = available.flatMap((item) => {
    const ref = refs.find((entry) => entry.projectId === item.asset.projectId && entry.type === item.asset.type && entry.key === item.asset.key);
-   if (ref === undefined) return [];
-   const def = sharedAssetDefinitionOf(item.asset.type);
+   const version = item.asset.type === "rights" && rights.some((entry) => entry.cites === item.asset.key) ? 1 : ref?.version;
+   if (version === undefined) return [];
+   const def = item.asset.type === "rights" ? STUDIO_SHARED_ASSETS.rights : item.asset.type === "series-state" ? STUDIO_SHARED_ASSETS.intro : sharedAssetDefinitionOf(item.asset.type);
    const stages = (def?.stages ?? []).flatMap((id) => { const stage = loadStudioStageRegistry().byId[id]; return stage === undefined ? [] : [{ id, label: stage.label, href: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(id)}` }]; });
-   return [{ ...item, version: ref.version, stages }];
+   return [{ ...item, version, stages }];
   });
   if (assets.length) groups.push({ project: projectRow(project, studioProjectChain(projects, project.projectId), projects), assets });
  }

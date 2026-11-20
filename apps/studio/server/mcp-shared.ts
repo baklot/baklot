@@ -1,6 +1,7 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../packages/core/src/studio/asset-ref.ts";
 import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { proposeStudioSharedChange, studioAssetPath, StudioSharedRefused } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
@@ -36,6 +37,30 @@ function assetOf(value: Record<string, unknown>): StudioAssetRef | null {
  const parsed = studioAssetRefSchema.safeParse({ projectId: value.projectId, type: value.type, key: value.key });
  return parsed.success ? parsed.data : null;
 }
+/** Keyed layer documents can contain unrelated assets; expose and change only the named member or domain. */
+function scopedDocument(asset: StudioAssetRef, document: unknown): unknown {
+ if ((asset.type !== "cast" && asset.type !== "canon") || !record(document)) return document;
+ const collection = asset.type === "cast" ? "members" : "entries";
+ const entries = document[collection];
+ if (!Array.isArray(entries)) throw new StudioSharedRefused("invalid_document", "The shared document is invalid.");
+ const matches = (entry: unknown) => record(entry) && (asset.type === "cast" ? entry.id === asset.key : entry.domain === asset.key);
+ return { ...document, [collection]: entries.filter(matches) };
+}
+function mergeDocument(asset: StudioAssetRef, original: unknown, submitted: unknown): Json {
+ if (asset.type !== "cast" && asset.type !== "canon") return submitted as Json;
+ if (!record(original) || !record(submitted)) throw new StudioSharedRefused("invalid_document", "The shared document is invalid.");
+ const collection = asset.type === "cast" ? "members" : "entries";
+ const before = original[collection], after = submitted[collection];
+ const { [collection]: _oldEntries, ...oldFields } = original;
+ const { [collection]: _newEntries, ...newFields } = submitted;
+ if (!Array.isArray(before) || !Array.isArray(after) || canonicalStateJson(oldFields) !== canonicalStateJson(newFields)) throw new StudioSharedRefused("invalid_document", "The change names a different part of the document.");
+ const matches = (entry: unknown) => record(entry) && (asset.type === "cast" ? entry.id === asset.key : entry.domain === asset.key);
+ if (!after.every(matches)) throw new StudioSharedRefused("invalid_document", "The change names a different asset.");
+ const first = before.findIndex(matches);
+ const entries = before.filter((entry) => !matches(entry));
+ entries.splice(first < 0 ? entries.length : first, 0, ...after);
+ return { ...original, [collection]: entries } as Json;
+}
 const roleFor: Record<StudioAssetRef["type"], "casting" | "continuity" | "fact-checker" | "art-director" | "brand" | "rights"> = {
  cast: "casting", canon: "continuity", references: "fact-checker", "direction-book": "art-director", brand: "brand", product: "brand", ident: "art-director", "series-state": "continuity", rights: "rights",
 };
@@ -57,12 +82,12 @@ async function call(rt: StudioRuntime, principal: StudioAgentPrincipal, name: st
   const accountId = principal.onBehalfOf;
   const view = await readStudioAssetView(rt, accountId, { kind: "person", accountId }, asset);
   if (view.uses.length === 0 && view.pending === null) return result({ error: "not_found" }, true);
-  if (name === "studio_read_shared_asset") return result({ asset, version: view.version, document: view.document, usedBy: view.uses.map(({ productionId, title }) => ({ productionId, title })), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } });
+  if (name === "studio_read_shared_asset") return result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: view.uses.map(({ productionId, title }) => ({ productionId, title })), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } });
   if (asset.type === "rights") return result({ error: "invalid_document" }, true);
   const artifactId = asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
   const proposal = await proposeStudioSharedChange(rt, accountId, {
-   asset, maker: { kind: "agent", role: roleFor[asset.type], executor: "connected", model: null, clientId: principal.clientId }, summary: args.summary as string,
-   writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content: args.content as Json }],
+   asset, maker: { kind: "agent", role: asset.type === "canon" && asset.key === "music" ? "music" : roleFor[asset.type], executor: "connected", model: null, clientId: principal.clientId }, summary: args.summary as string,
+   writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content: args.baseRevision === null ? args.content as Json : mergeDocument(asset, view.document, args.content) }],
    request: null, answers: args.answers as { readonly noteId: string; readonly body: string }[],
   });
   return result({ proposalId: proposal.proposalId, assetPath: studioAssetPath(asset) });
