@@ -115,8 +115,9 @@ async function reelWorld(count: number) {
     await db.transaction(async (tx) => {
       const owned = hostedArtifactPath(address.accountId, digest);
       const grant = hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId);
-      if (await tx.get(owned) === null) tx.create(owned, { digest, mediaType, bytes, verifiedAtMs: clock() });
-      if (await tx.get(grant) === null) tx.create(grant, { digest, productionId: address.productionId });
+      const [existingOwned, existingGrant] = await Promise.all([tx.get(owned), tx.get(grant)]);
+      if (existingOwned === null) tx.create(owned, { digest, mediaType, bytes, verifiedAtMs: clock() });
+      if (existingGrant === null) tx.create(grant, { digest, productionId: address.productionId });
     });
   };
   const state = await loadStudioBindingState(db, address, seeded.release);

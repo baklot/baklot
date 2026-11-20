@@ -99,9 +99,9 @@ export function studioAudioSegmentGraph(s: { samples: number; clips: readonly St
     if (clip === null || typeof clip !== "object") throw new RangeError("invalid audio clip");
     const start = integer(clip.startSample, 0), end = integer(clip.endSample, 1), delay = integer(clip.delaySamples, 0);
     if (end <= start || delay > samples || end - start > samples - delay) throw new RangeError("audio clip exceeds its segment");
-    return `[${k}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=${start}:end_sample=${end},asetpts=PTS-STARTPTS,adelay=delays=${delay}S:all=1[a${k}]`;
+    return `[${k}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=${start}:end_sample=${end},asetpts=N/SR/TB,adelay=delays=${delay}S:all=1,asetpts=N/SR/TB[a${k}]`;
   });
-  chains.push(`${s.clips.map((_, k) => `[a${k}]`).join("")}amix=inputs=${s.clips.length}:duration=longest:normalize=0,apad=whole_len=${samples},atrim=end_sample=${samples}[out]`);
+  chains.push(`${s.clips.map((_, k) => `[a${k}]`).join("")}amix=inputs=${s.clips.length}:duration=longest:normalize=0,apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N/SR/TB[out]`);
   return graphSize(chains.join(";"));
 }
 
@@ -111,9 +111,9 @@ export function studioAudioJoinGraph(samples: readonly number[]): string {
   const chains = samples.map((length, k) => {
     integer(length, 1);
     total = sum(total, length);
-    return `[${k}:a:0]atrim=end_sample=${length},asetpts=PTS-STARTPTS[j${k}]`;
+    return `[${k}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=${length},asetpts=N/SR/TB[j${k}]`;
   });
-  chains.push(`${samples.map((_, k) => `[j${k}]`).join("")}concat=n=${samples.length}:v=0:a=1[out]`);
+  chains.push(`${samples.map((_, k) => `[j${k}]`).join("")}concat=n=${samples.length}:v=0:a=1,asetpts=N/SR/TB[out]`);
   return graphSize(chains.join(";"));
 }
 
@@ -133,9 +133,9 @@ export const STUDIO_AUDIO_ENVELOPE_GRAPH = "[0:a:0]aresample=16000,aformat=sampl
 
 const PICTURE_SEGMENT_CHAIN = /^\[\d+:v:0\]fps=(\d+),trim=start_frame=(\d+):end_frame=(\d+),setpts=PTS-STARTPTS,scale=(\d+):(\d+):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2,setsar=1,format=yuv420p(?:,tpad=(?:start=(\d+)(?::stop=(\d+))?|stop=(\d+)))?\[v\d+\]$/;
 const PICTURE_JOIN_CHAIN = /^\[\d+:v:0\]trim=end_frame=(\d+),setpts=PTS-STARTPTS\[j\d+\]$/;
-const AUDIO_SEGMENT_CHAIN = /^\[\d+:a:0\]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=(\d+):end_sample=(\d+),asetpts=PTS-STARTPTS,adelay=delays=(\d+)S:all=1\[a\d+\]$/;
-const AUDIO_SEGMENT_OUTPUT = /^(?:\[a\d+\])+amix=inputs=\d+:duration=longest:normalize=0,apad=whole_len=(\d+),atrim=end_sample=\d+\[out\]$/;
-const AUDIO_JOIN_CHAIN = /^\[\d+:a:0\]atrim=end_sample=(\d+),asetpts=PTS-STARTPTS\[j\d+\]$/;
+const AUDIO_SEGMENT_CHAIN = /^\[\d+:a:0\]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=(\d+):end_sample=(\d+),asetpts=N\/SR\/TB,adelay=delays=(\d+)S:all=1,asetpts=N\/SR\/TB\[a\d+\]$/;
+const AUDIO_SEGMENT_OUTPUT = /^(?:\[a\d+\])+amix=inputs=\d+:duration=longest:normalize=0,apad=whole_len=(\d+),atrim=end_sample=\d+,asetpts=N\/SR\/TB\[out\]$/;
+const AUDIO_JOIN_CHAIN = /^\[\d+:a:0\]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=(\d+),asetpts=N\/SR\/TB\[j\d+\]$/;
 const LOOP_PALINDROME = /^\[0:v:0\]fps=(\d+),trim=end_frame=(\d+),setpts=PTS-STARTPTS,split=2\[f\]\[r\];\[r\]reverse,setpts=PTS-STARTPTS\[b\];\[f\]\[b\]xfade=transition=fade:duration=\d+\.\d{6}:offset=\d+\.\d{6},format=yuv420p\[out\]$/;
 const LOOP_SEAM = /^\[0:v:0\]split=2\[a\]\[b\];\[b\]trim=end_frame=1,setpts=PTS-STARTPTS\[z\];\[a\]\[z\]concat=n=2:v=1:a=0,scale=(\d+):(\d+):flags=area,format=gray,tblend=all_mode=difference,scale=\d+:\d+:flags=area,signalstats,metadata=mode=print:key=lavfi\.signalstats\.YMAX:file=-\[out\]$/;
 

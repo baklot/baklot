@@ -372,6 +372,32 @@ describe("declared tool command boundary", () => {
       expect(frames.toString().trim()).toBe("11");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
+  for (const format of [
+    { mediaType: "audio/wav", muxer: "wav", codec: "pcm_s16le" },
+    { mediaType: "audio/mpeg", muxer: "mp3", codec: "libmp3lame" },
+    { mediaType: "audio/flac", muxer: "flac", codec: "flac" },
+    { mediaType: "audio/mp4", muxer: "mp4", codec: "aac" },
+  ] as const) {
+    test(`renders ${format.mediaType} with sample-aligned timestamps`, async () => {
+      const directory = await mkdtemp(join(tmpdir(), "studio-reel-format-"));
+      try {
+        const path = join(directory, "clip-0.audio");
+        fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+          "sine=frequency=440:sample_rate=48000:duration=0.25", "-c:a", format.codec, "-f", format.muxer, path]);
+        const params = {
+          input: "clip-%d.audio", output: "segment.m4a",
+          graph: studioAudioSegmentGraph({ samples: 49152, clips: [{ startSample: 0, endSample: 12000, delaySamples: 0 }] }),
+        };
+        const file = { path, digest: sha(await readFile(path)), mediaType: format.mediaType };
+        const result = await runToolCommand(registry, "ffmpeg", "reel-audio-segment", params, {
+          directory, resolveInput: async (name) => name === params.input ? { sequence: [file] } : null,
+        });
+        if (result.exitCode !== 0) throw new Error(result.stderr.toString("utf8"));
+        const pcm = fixtureTool("ffmpeg", ["-nostdin", "-v", "error", "-i", result.outputs.output!, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);
+        expect(pcm.length / 4).toBe(49152);
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+  }
   test("mixes WAV, MPEG, FLAC and MP4 audio with each file's own demuxer", async () => {
     const directory = await mkdtemp(join(tmpdir(), "studio-reel-audio-"));
     try {
@@ -402,6 +428,7 @@ describe("declared tool command boundary", () => {
         "-filter_complex", graph, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", join(root, "segment.m4a")];
       expect((await buildToolCommand(registry, "ffmpeg", "reel-audio-segment", params, workspace)).argv).toEqual(expected);
       const result = await runToolCommand(registry, "ffmpeg", "reel-audio-segment", params, workspace);
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString("utf8"));
       expect(result.exitCode).toBe(0);
       expect(result.argv).toEqual(expected);
       const pcm = fixtureTool("ffmpeg", ["-nostdin", "-v", "error", "-i", result.outputs.output!, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);

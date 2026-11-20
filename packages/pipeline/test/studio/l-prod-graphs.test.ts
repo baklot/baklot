@@ -66,14 +66,14 @@ describe("production filter graphs", () => {
 
   test("builds the exact picture and audio joins with per-input trims", () => {
     expect(pictureJoin).toBe("[0:v:0]trim=end_frame=22,setpts=PTS-STARTPTS[j0];[1:v:0]trim=end_frame=29,setpts=PTS-STARTPTS[j1];[j0][j1]concat=n=2:v=1:a=0[out]");
-    expect(audioJoin).toBe("[0:a:0]atrim=end_sample=240000,asetpts=PTS-STARTPTS[j0];[1:a:0]atrim=end_sample=96000,asetpts=PTS-STARTPTS[j1];[j0][j1]concat=n=2:v=0:a=1[out]");
+    expect(audioJoin).toBe("[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=240000,asetpts=N/SR/TB[j0];[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=96000,asetpts=N/SR/TB[j1];[j0][j1]concat=n=2:v=0:a=1,asetpts=N/SR/TB[out]");
   });
 
   test("builds the exact sample-aligned audio segment", () => {
     expect(audio).toBe(
-      "[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=10:end_sample=50,asetpts=PTS-STARTPTS,adelay=delays=60S:all=1[a0];" +
-      "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=20:end_sample=60,asetpts=PTS-STARTPTS,adelay=delays=0S:all=1[a1];" +
-      "[a0][a1]amix=inputs=2:duration=longest:normalize=0,apad=whole_len=100,atrim=end_sample=100[out]",
+      "[0:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=10:end_sample=50,asetpts=N/SR/TB,adelay=delays=60S:all=1,asetpts=N/SR/TB[a0];" +
+      "[1:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=start_sample=20:end_sample=60,asetpts=N/SR/TB,adelay=delays=0S:all=1,asetpts=N/SR/TB[a1];" +
+      "[a0][a1]amix=inputs=2:duration=longest:normalize=0,apad=whole_len=100,atrim=end_sample=100,asetpts=N/SR/TB[out]",
     );
   });
 
