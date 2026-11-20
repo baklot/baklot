@@ -5,6 +5,7 @@
   "shotId": "SH03",
   "outcome": { "kind": "stop_shot" },
   "context": "take",
+  "afterAttempt": 0,
   "routing": {
     "artifactId": "routing/shot/SH03",
     "revision": 2,

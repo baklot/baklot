@@ -5,7 +5,7 @@
   "description": "A create-only record of one person's escalation decision and the routing revision it installed. The mirror requires routing exactly when the outcome names a model.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "format", "decisionId", "shotId", "outcome", "context", "appliedAt"],
+  "required": ["schemaVersion", "format", "decisionId", "shotId", "outcome", "context", "afterAttempt", "appliedAt"],
   "properties": {
     "schemaVersion": { "const": 1 },
     "format": { "const": "studio-escalation-applied-v1" },
@@ -13,6 +13,7 @@
     "shotId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
     "outcome": { "$ref": "https://backlot.local/contracts/studio/escalation-applied.schema.json#/$defs/outcome" },
     "context": { "enum": ["still", "take"] },
+    "afterAttempt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger", "description": "The highest attempt number or numbered artifact in this shot and context before the application. A later attempt counts only if its number is greater." },
     "routing": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef" },
     "appliedAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
   },
