@@ -31,16 +31,18 @@ function cases(name: string, database: () => StateDatabase): void {
       expect(await budget.getReservation("blocked")).toBeNull();
       await budget.account("previous", { basis: "provider_billed", micros: 40, evidenceDigest: "bill" });
       expect(await budget.getProductionBudget("film")).toMatchObject({ spentMicros: 40, reservedMicros: 0 });
-      for (const id of ["studio-library", "studio-checks"]) {
-        await db.transaction((tx) => budget.reserveInTransaction({
-          get: <T>(path: string) => {
-            if (path === studioArchivedPath("account")) throw new Error("special ledger read production archive");
-            return tx.get<T>(path);
-          },
-          create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
-        }, id, `reservation-${id}`, 10));
-        expect((await budget.getProductionBudget(id))?.reservedMicros).toBe(10);
-      }
+      const unarchivedRead = (tx: StateTransaction): StateTransaction => ({
+        get: <T>(path: string) => {
+          if (path === studioArchivedPath("account")) throw new Error("special ledger read production archive");
+          return tx.get<T>(path);
+        },
+        create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+      });
+      await db.transaction((tx) => budget.reserveInTransaction(unarchivedRead(tx), "studio-checks", "reservation-studio-checks", 10));
+      expect((await budget.getProductionBudget("studio-checks"))?.reservedMicros).toBe(10);
+      // Shared-library work needs fee approval before any reservation, so it never reaches the archive check.
+      await expect(db.transaction((tx) => budget.reserveInTransaction(unarchivedRead(tx), "studio-library", "reservation-studio-library", 10))).rejects.toThrow("shared-library work requires fee approval");
+      expect((await budget.getProductionBudget("studio-library"))?.reservedMicros).toBe(0);
       await db.transaction(async (tx) => {
         tx.set(studioArchivedPath("account"), { format: STUDIO_ARCHIVED_FORMAT, productions: [] });
       });

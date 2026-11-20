@@ -200,7 +200,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
  });
 }
 
-async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId: string, claimId: string): Promise<void> {
+async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId: string, claimId: string, now: number, maxClockSkewMs: number): Promise<void> {
  const path = sentPath(address, requestId);
  await db.transaction(async (tx) => {
   if (await isStudioProductionArchived(tx, address)) return;
@@ -215,11 +215,13 @@ async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId
     uncertain = true;
    }
    if (uncertain) {
-    if (!activeSends.includes(requestId)) {
-     assertStateMutationBudget([marker, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [...activeSends, requestId] }]);
-     tx.set(path, marker);
-     writeStudioChangeSendIndex(tx, address, [...activeSends, requestId]);
-    }
+    // The marker stays `sending` and listed, so archive keeps refusing as busy, but its lease ends here: a replay is then
+    // refused as an unknown submission instead of being told the request is still being interpreted.
+    const ended = { ...marker, expiresAtMs: Math.min(marker.expiresAtMs, now - maxClockSkewMs - 1) } satisfies StudioChangeSendMarker;
+    const listed = activeSends.includes(requestId) ? activeSends : [...activeSends, requestId];
+    assertStateMutationBudget([ended, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: listed }]);
+    tx.set(path, ended);
+    if (listed !== activeSends) writeStudioChangeSendIndex(tx, address, listed);
     return;
    }
    const next = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } satisfies StudioChangeSendMarker;
@@ -316,7 +318,7 @@ export async function sendStudioChange(rt: StudioRuntime, address: StudioAddress
  try {
   return await sendClaimedChange(rt, address, input, record, claim.claimId);
  } finally {
-  await releaseClaim(rt.db, address, input.requestId, claim.claimId);
+  await releaseClaim(rt.db, address, input.requestId, claim.claimId, (rt.clock ?? Date.now)(), rt.maxClockSkewMs);
  }
 }
 

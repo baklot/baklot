@@ -70,7 +70,8 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     minify: true,
     sourcemap: "none",
     metafile: true,
-    naming: { entry: "app.js" },
+    splitting: true,
+    naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });
   if (!built.success) {
     const messages = built.logs.map((log) => log.message).join("\n");

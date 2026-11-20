@@ -86,12 +86,27 @@ describe("studio client build", () => {
     expect(identity).toContain("assets/fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2");
     expect(identity.some((name) => name.startsWith("assets/marks/"))).toBe(true);
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
-    expect(await outputsOf(first)).toEqual([...identity, "app.css", "app.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    const outputs = await outputsOf(first);
+    const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
+    expect(outputs.filter((name) => !chunks.includes(name))).toEqual([...identity, "app.css", "app.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    expect(chunks.map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
     for (const name of identity) {
       const source = await readFile(path.join(IDENTITY_ROOT, name));
       const output = await readFile(path.join(first, name));
       expect({ name, same: source.equals(output) }).toEqual({ name, same: true });
     }
+  }, BUILD_TIMEOUT_MS);
+
+  test("the archived screens load from their own file, and no eager file carries them", async () => {
+    const outputs = await outputsOf(first);
+    const lazy = outputs.filter((name) => name.startsWith("archived-"));
+    expect(lazy).toHaveLength(1);
+    const marker = "Nothing is archived.";
+    expect(await readFile(path.join(first, lazy[0]!), "utf8")).toContain(marker);
+    const eager = outputs.filter((name) => name.endsWith(".js") && name !== lazy[0] && name !== "identity.js");
+    for (const name of eager) expect({ name, carriesArchivedScreens: (await readFile(path.join(first, name), "utf8")).includes(marker) }).toEqual({ name, carriesArchivedScreens: false });
+    const loader = (await Promise.all(eager.map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
+    expect(loader).toContain(`import("./${lazy[0]}")`);
   }, BUILD_TIMEOUT_MS);
 
   test("the source digest includes the bundler inputs, copied identity files, styles and shell", async () => {

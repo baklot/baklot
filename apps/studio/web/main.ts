@@ -11,7 +11,8 @@ import { notesCallsScreen } from "./review/notes-calls.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
-import { archivedProductionScreen, archivedScreen } from "./screens/archived.ts";
+/** The archived screens are the owner's and rarely opened, so they load on demand from their own file, not with every page. */
+const archivedScreens = () => import("./screens/archived.ts");
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { limitsScreen } from "./screens/limits.ts";
@@ -121,7 +122,7 @@ function pathWithQuery(context: RouteContext): string {
 async function failed(error: unknown): Promise<void> {
   // An owner who opens a production they archived reads its archived page, with Restore: that answer is not a failure.
   const archived = archivedFrameOf(error);
-  if (archived !== null && session !== null) return showArchivedProduction(archived, session);
+  if (archived !== null && session !== null && await showArchivedProduction(archived, session).then(() => true, () => false)) return;
   console.error("studio screen failed:", error);
   if (error instanceof ApiError && error.status === 401) {
     session = null;
@@ -337,6 +338,8 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
   const view = await api.archived().catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return renderNotFound();
+  const { archivedScreen } = await archivedScreens();
+  if (context.signal.aborted) return;
   drawChrome({ place: null });
   show("archived", "Archived productions", [archivedScreen(view, signedIn, {
     refresh: (next) => void renderArchived(context, signedIn, next).catch(failed),
@@ -349,7 +352,8 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
  * A production its owner archived, at any of its addresses (the frame route's 409 `archived`): its archived page, with
  * Restore. Restored, the same address opens again, so the page that was asked for opens on the production as it was.
  */
-function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView): void {
+async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView): Promise<void> {
+  const { archivedProductionScreen } = await archivedScreens();
   const here = `${location.pathname}${location.search}`;
   drawChrome({ place: null });
   show("archived-production", `${frame.title} · Archived productions`, [archivedProductionScreen(frame, signedIn, {

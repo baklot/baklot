@@ -13,7 +13,7 @@
 /* ---- The confirmation: its two buttons, and a refusal said under them ------------------------------------------------- */
 .dialog-body .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .dialog-body .dialog-actions { margin-top: 22px; }
-:is(.dialog-body, .archived-rows) .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+.dialog-body .call-alert, .archived-rows .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
 
 /* ---- Archived productions and an archived production's own page --------------------------------------------------------- */
 /* Where the page sits, as links back up. */
@@ -27,7 +27,7 @@
 .archived-rows > li:first-child { padding-top: 0; }
 .archived-rows > li:last-child { padding-bottom: 0; }
 .archived-rows h2 { font-size: var(--size-h3); overflow-wrap: anywhere; }
-.archived-rows :is(.project-form, .meta) { margin-top: 4px; }
+.archived-rows .project-form, .archived-rows .meta { margin-top: 4px; }
 .archived-rows .spend { margin-top: 10px; }
 .archived-rows > li > .call-alert { grid-column: 1 / -1; margin-top: 0; }
 /* What an archive or a restore just did, or why a restore was refused, in a line under the page's head. */
