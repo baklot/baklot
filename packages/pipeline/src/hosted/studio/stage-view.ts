@@ -40,6 +40,7 @@ import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
+import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
@@ -1865,7 +1866,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: null,
+    status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: await readStudioShareOffer(rt.db, address, stageId),
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null || madeResult.madeBy.at === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },
