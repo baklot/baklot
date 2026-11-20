@@ -9,6 +9,7 @@
     "model": { "provider": "atlasCloud", "model": "example/image-to-video" }
   },
   "context": "take",
+  "afterAttempt": 2,
   "routing": {
     "artifactId": "routing/shot/SH03",
     "revision": 2,

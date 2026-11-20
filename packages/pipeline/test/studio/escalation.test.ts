@@ -9,7 +9,7 @@ import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/prov
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewVersionStatePath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
-import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, readStudioEscalationApplied, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
+import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, readStudioEscalationApplied, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
 import { loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewVersionState } from "../../src/hosted/studio/review.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
@@ -59,6 +59,29 @@ async function modelChoice(world: EscalationWorld) {
  const selected = await prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", candidate.id, world.reads, digest);
  return { choices, candidate, selected };
 }
+
+describe("escalation attempt boundary", () => {
+ test("a retry at the same timestamp remains after the saved number", () => {
+  const at = "2026-11-19T10:00:00.000Z";
+  const first = { unitId: "shot/SH03", kind: "still" as const, n: 1, outcome: "result" as const, at };
+  const boundary = studioEscalationAttemptBoundary("SH03", "still", [first], ["shot-still/SH03/2"]);
+  const retry = { ...first, n: 3 };
+  expect(boundary).toBe(2);
+  expect([first, retry].filter((attempt) => attempt.n > boundary)).toEqual([retry]);
+ });
+ test("still and take numbers are independent and reusable holds do not advance the boundary", () => {
+  const attempts = [
+   { unitId: "shot/SH03", kind: "still" as const, n: 2, outcome: "failed" as const },
+   { unitId: "shot/SH03", kind: "still" as const, n: 9, outcome: "held" as const },
+   { unitId: "shot/SH03", kind: "take" as const, n: 4, outcome: "result" as const },
+   { unitId: "shot/SH03", kind: "take" as const, n: 12, outcome: "not_submitted" as const },
+   { unitId: "shot/SH04", kind: "still" as const, n: 99, outcome: "result" as const },
+  ];
+  const artifacts = ["shot-still/SH03/3", "take/SH03/5", "shot-still/SH04/100", "shot-still/SH03/02"];
+  expect(studioEscalationAttemptBoundary("SH03", "still", attempts, artifacts)).toBe(3);
+  expect(studioEscalationAttemptBoundary("SH03", "take", attempts, artifacts)).toBe(5);
+ });
+});
 
 describe("escalation choice authority", () => {
  test("the signed outcome names the chosen provider and distinguishes same-family from another model", () => {
@@ -112,7 +135,7 @@ describe("escalation application", () => {
   const review = await loadStudioReviewState(world.db, ADDRESS);
   const decision = review.versions.find((item) => item.version.version === version.version)!.decisions[0]!;
   await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }), applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads })]);
-  expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toMatchObject({ decisionId: decision.id, shotId: "SH03", context: "still", outcome: { kind: "stop_shot" } });
+  expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toMatchObject({ decisionId: decision.id, shotId: "SH03", context: "still", afterAttempt: 2, outcome: { kind: "stop_shot" } });
   expect(await world.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/${decision.id}`)).not.toBeNull();
  });
  test("a model decision cannot be applied without a challenge-bound ceiling authority", async () => {

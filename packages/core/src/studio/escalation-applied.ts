@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { artifactRefSchema, localIdSchema, modelRefSchema, recordIdSchema, timestampSchema } from "./common.ts";
+import { artifactRefSchema, localIdSchema, modelRefSchema, nonNegativeIntegerSchema, recordIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/escalation-applied.schema.json. */
-export const STUDIO_ESCALATION_APPLIED_SCHEMA_SHA256 = "09ad0a8a87716554638b1d571380539f8196a0a7b2edfe9307bab6165a319e54";
+export const STUDIO_ESCALATION_APPLIED_SCHEMA_SHA256 = "f1da53521d27aef5a855b395154e9443cdcaaea45928351bb06ee72a37d9790a";
 
 const outcomeSchema = z.union([
   z.object({ kind: z.literal("execute_substitution"), substitution: z.enum(["same_family", "alternate_model"]), model: modelRefSchema }).strict(),
@@ -19,6 +19,7 @@ export const studioEscalationAppliedSchema = z.object({
   shotId: localIdSchema,
   outcome: outcomeSchema,
   context: z.enum(["still", "take"]),
+  afterAttempt: nonNegativeIntegerSchema,
   routing: artifactRefSchema.optional(),
   appliedAt: timestampSchema,
 }).strict().superRefine((record, ctx) => {

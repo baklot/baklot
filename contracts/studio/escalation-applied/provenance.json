@@ -13,6 +13,20 @@
       "assumptions": ["The decision, shot and timestamp are synthetic."],
       "dropped": []
     },
+    "invalid-negative-after-attempt.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/escalation-applied/valid-stop.json"],
+      "assumptions": ["An attempt boundary cannot be negative."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/afterAttempt", "keyword": "minimum" }
+    },
+    "invalid-missing-after-attempt.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/escalation-applied/valid-stop.json"],
+      "assumptions": ["Every application records its attempt boundary."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" }
+    },
     "invalid-routing-on-stop.json": {
       "class": "upgraded",
       "sources": ["contracts/studio/escalation-applied/valid-stop.json"],

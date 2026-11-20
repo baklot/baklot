@@ -13,7 +13,7 @@ import { approvedStartFrame, loadStudioAdmissionFacts, studioGenerationRequest }
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "./artifact-store.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
-import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioControllerHead, type StudioRuntime } from "./contract.ts";
+import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioAttempt, type StudioControllerHead, type StudioRuntime } from "./contract.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioCheckCalls } from "./control-standing.ts";
@@ -38,6 +38,7 @@ interface Snapshot {
  readonly view: StudioProductionView;
  readonly shotId: string;
  readonly context: Context;
+ readonly afterAttempt: number;
  readonly failedModel: ModelRef | null;
  readonly failedOperationId: string | null;
  readonly fence: StudioCommitFence;
@@ -73,6 +74,26 @@ function withoutDecision(review: StudioReviewState, decisionId: string | undefin
  return { ...review, versions: review.versions.map((item) => ({ ...item, decisions: item.decisions.filter((decision) => decision.id !== decisionId) })) };
 }
 
+/** Match generation's numbering: held and not-submitted numbers can be reused. */
+export function studioEscalationAttemptBoundary(shotId: string, context: "still" | "take", attempts: readonly Pick<StudioAttempt, "unitId" | "kind" | "n" | "outcome">[], artifactIds: Iterable<string>): number {
+ const prefix = `${context === "still" ? "shot-still" : "take"}/${shotId}/`;
+ let highest = 0;
+ for (const id of artifactIds) {
+  if (!id.startsWith(prefix)) continue;
+  const suffix = id.slice(prefix.length);
+  if (!/^[1-9][0-9]*$/.test(suffix)) continue;
+  const n = Number(suffix);
+  if (!Number.isSafeInteger(n)) throw new StateConflict("invalid numbered escalation artifact");
+  highest = Math.max(highest, n);
+ }
+ for (const attempt of attempts) {
+  if (attempt.unitId !== `shot/${shotId}` || attempt.kind !== context || (attempt.outcome !== "result" && attempt.outcome !== "failed")) continue;
+  if (!Number.isSafeInteger(attempt.n) || attempt.n < 1) throw new StateConflict("invalid escalation attempt number");
+  highest = Math.max(highest, attempt.n);
+ }
+ return highest;
+}
+
 /** Freeze the run, review sequence and artifact state used to decide what this shot can do. */
 async function snapshotOf(rt: StudioRuntime, address: StudioAddress, shotId: string, reads: StudioReads, excludeDecisionId?: string): Promise<Snapshot> {
  const before = await studioCommitFence(rt.db, address);
@@ -91,7 +112,7 @@ async function snapshotOf(rt: StudioRuntime, address: StudioAddress, shotId: str
   ? { provider: operation.provider, model: operation.model } : null;
  const after = await studioCommitFence(rt.db, address);
  if (!sameStudioCommitFence(before, after) || (view.review.head?.sequence ?? null) !== after.reviewSequence) throw new StudioEscalationRefused("view_changed", "The shot changed while its choices were read.");
- const snapshot: Snapshot = { view, shotId, context, failedModel, failedOperationId: operationId, fence: after, productionRevision: view.production.revision, headDigest: view.head.runRef.digest };
+ const snapshot: Snapshot = { view, shotId, context, afterAttempt: studioEscalationAttemptBoundary(shotId, context, view.run.attempts ?? [], view.state.artifacts.keys()), failedModel, failedOperationId: operationId, fence: after, productionRevision: view.production.revision, headDigest: view.head.runRef.digest };
  await rt.db.transaction((tx) => assertSnapshot(tx, address, snapshot));
  return snapshot;
 }
@@ -321,7 +342,7 @@ export async function applyStudioEscalationOutcome(rt: StudioRuntime, address: S
  const markerPath = studioEscalationAppliedPath(address, decisionId);
  if (model === undefined) {
   if (outcome.kind === "execute_substitution") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
-  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, appliedAt: at };
+  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
   await rt.db.transaction(async (tx) => {
@@ -349,7 +370,7 @@ export async function applyStudioEscalationOutcome(rt: StudioRuntime, address: S
   await selection.guard(tx);
   await options.assertApprovedChoice!(tx, decision, selection.choice);
   const revision = await prepareStudioArtifactRevision(tx, prepared, at);
-  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, routing: { artifactId, revision: revision.record.revision, digest: revision.record.digest }, appliedAt: at };
+  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, routing: { artifactId, revision: revision.record.revision, digest: revision.record.digest }, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
   writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);

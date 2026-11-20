@@ -5,5 +5,6 @@
   "shotId": "SH03",
   "outcome": { "kind": "stop_shot" },
   "context": "take",
+  "afterAttempt": 0,
   "appliedAt": "2026-11-19T10:00:00.000Z"
 }
