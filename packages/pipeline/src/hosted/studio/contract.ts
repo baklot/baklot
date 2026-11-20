@@ -22,6 +22,7 @@ import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHoste
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
+import type { StudioBoardIndex } from "./board-index-record.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
@@ -156,6 +157,8 @@ export type StudioArtifactSnapshot = {
   readonly digest: string;
   readonly content: Json | null;
   readonly inputDigest: string | null;
+  /** Present on board revisions made by the studio-records indexer. */
+  readonly boardIndex?: StudioBoardIndex;
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
@@ -401,6 +404,21 @@ export interface StudioMediaResultTarget {
   readonly inputs: readonly ArtifactRef[];
 }
 
+/** The person call and source state that authorized an automatically scheduled study. */
+export interface StudioStudyAuthorization {
+  readonly stageId: "shot-plan" | "directions";
+  readonly callId: string;
+  readonly bindingDigest: string;
+  readonly callsHeadDigest: string;
+  readonly source: {
+    readonly artifacts: string;
+    readonly production: string;
+    readonly controller: string;
+    readonly reviewSequence: number | null;
+    readonly series: { readonly id: string; readonly index: string } | null;
+  };
+}
+
 export interface StudioMediaActionPayload {
   readonly format: "studio-media-action-v1";
   readonly operationClass: OperationClass;
@@ -422,6 +440,7 @@ export interface StudioMediaActionPayload {
   readonly inputDigest: string;
   /** Graph inputs captured for a board study, distinct from the action's idempotency digest. */
   readonly artifactInputDigest?: string;
+  readonly studyAuthorization?: StudioStudyAuthorization;
 }
 
 export type StudioMediaOutcome =

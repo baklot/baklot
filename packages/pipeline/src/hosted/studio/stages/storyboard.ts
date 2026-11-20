@@ -107,7 +107,9 @@ export const stage: StudioStageModule = {
   const sketches = new Map(await Promise.all(records.map(async ({ shot }) => {
    const artifactId = `board-study/${shot.id}`;
    const snapshot = ctx.binding.artifacts.get(artifactId);
-   if (productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery") ||
+   const retired = snapshot !== undefined && ctx.binding.artifacts.get("board")?.boardIndex?.retiredStudies.some((item) =>
+    item.study.artifactId === artifactId && item.study.revision === snapshot.revision && item.study.digest === snapshot.digest) === true;
+   if (productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery") || retired ||
     snapshot === undefined || !studioArtifactCurrency(ctx.binding, artifactId).current || ctx.rt.media === undefined) return [shot.id, null] as const;
    const media = await ctx.rt.media.store.stat(ctx.address, snapshot.digest);
    if (media === null || !media.mediaType.startsWith("image/")) return [shot.id, null] as const;
