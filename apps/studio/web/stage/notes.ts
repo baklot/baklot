@@ -1,7 +1,7 @@
 import { api, ApiError, type StudioStageNote, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
 import { NO_NOTES_FROM_PLAYER, stagePlayerOf } from "../player/mount.ts";
-import { PIN_IT_TO } from "../player/words.ts";
+import { addressedIn, NOTE_ANSWERED, NOTE_OPEN, NOTE_SENT, NOTE_WITHDRAWN, PIN_IT_TO } from "../player/words.ts";
 import { NOTE_REQUIRED, stageRefusal } from "../refusals.ts";
 import { bindingLine, keepComposerDraft, pinChoices, type ComposerDraft, type PendingRegion } from "../review/anchors.ts";
 import { noteAnswer, unansweredLine } from "../review/answer.ts";
@@ -21,10 +21,10 @@ export interface ComposerState {
 
 export function noteStamp(note: StudioStageNote): HTMLElement {
   const [status, word] =
-    note.state === "open" ? ["waiting_human", "Open"]
-      : note.state === "sent" ? ["pending", "Sent"]
-        : note.state === "withdrawn" ? ["pending", "Withdrawn"]
-          : ["passed", note.answer === null || note.answer.version === null ? "Answered" : `Addressed in version ${note.answer.version}`];
+    note.state === "open" ? ["waiting_human", NOTE_OPEN]
+      : note.state === "sent" ? ["pending", NOTE_SENT]
+        : note.state === "withdrawn" ? ["pending", NOTE_WITHDRAWN]
+          : ["passed", note.answer === null || note.answer.version === null ? NOTE_ANSWERED : addressedIn(note.answer.version)];
   return h("span", { class: "stamp", "data-status": status }, word);
 }
 
