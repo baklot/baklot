@@ -7,7 +7,7 @@ import { GoogleAuth } from "google-auth-library";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore } from "../../core/src/ports.ts";
 import { validateStudioRenderOutcome, type StudioRenderJob, type StudioRenderOutcome } from "../../core/src/studio/render-job.ts";
-import { loadStudioToolRegistry, studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder, studioToolOutputSuffix } from "../../pipeline/src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, studioToolInputCoder, studioToolOutputSuffix } from "../../pipeline/src/hosted/studio/tools.ts";
 import { MEASURED_REFUSALS, renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
 import { finishRenderFrames, readRenderFrame, readRenderOutcome, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_METADATA_LIMIT, RENDER_TOTAL_LIMIT } from "../render-worker/framing.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "./media-framing.ts";
@@ -124,14 +124,16 @@ export class RenderWorkerClient {
       const expectedNames = refused ? [String(job.params[rule!.report])] : Object.entries(command.params).filter(([, param]) => param.kind === "output").map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
       const actualNames = outcome.outputs.map(output => output.name).sort();
       if ((!refused && (outcome.status !== "ok" || outcome.reason !== null)) || outcome.jobId !== job.jobId || outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]!.version || outcome.argv[0] !== command.argv[0] || JSON.stringify(actualNames) !== JSON.stringify(expectedNames) || new Set(actualNames).size !== actualNames.length || outcome.outputs.length > RENDER_FILE_COUNT || outcome.outputs.some(output => output.bytes > RENDER_FILE_LIMIT) || outcome.outputs.reduce((sum, output) => sum + output.bytes, 0) > RENDER_TOTAL_LIMIT) throw new Error("render outcome does not match the request");
+      const repeated = studioRepeatedInput(command);
       const sequence = typeof job.params.input === "string" && job.params.input.includes("%");
-      const mediaType = sequence ? job.inputs[0]?.mediaType : job.inputs.find(input => input.name === job.params.input)?.mediaType;
-      const options = studioMediaInputOptions(command, "input", mediaType, typeof job.params.format === "string" ? job.params.format : undefined);
-      const expectedArgv = studioToolArgvWithInputOptions(command, options);
+      const mediaTypes = repeated
+        ? job.inputs.map((_, index) => job.inputs.find(input => input.name === studioRepeatedInputName(repeated.name, index))?.mediaType)
+        : [sequence ? job.inputs[0]?.mediaType : job.inputs.find(input => input.name === job.params.input)?.mediaType];
+      const expectedArgv = studioToolArgvTemplate(command, mediaTypes, typeof job.params.format === "string" ? job.params.format : undefined);
       if (outcome.argv.length !== expectedArgv.length || expectedArgv.some((part, index) => {
         const actual = outcome.argv[index]!;
         if (typeof part === "string") return actual !== part;
-        const value = String(job.params[part.param]);
+        const value = part.file === undefined ? String(job.params[part.param]) : repeated ? studioRepeatedInputName(repeated.name, part.file) : "";
         const kind = command.params[part.param]!.kind;
         if (kind !== "input" && kind !== "output") return actual !== value;
         const coder = kind === "input" ? studioToolInputCoder(command, part.param) : "";

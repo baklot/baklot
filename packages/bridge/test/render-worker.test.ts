@@ -11,8 +11,9 @@ import { deflateSync } from "node:zlib";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
-import { loadStudioToolRegistry, studioMediaInputOptions, studioToolArgvWithInputOptions } from "../../pipeline/src/hosted/studio/tools.ts";
-import { executeRenderJob, isMeasuredNormalizeRefusal, readMeasuredNormalizeRefusal, RenderRefusal, RenderTimeout } from "../render-worker/execute.ts";
+import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../pipeline/src/hosted/studio/tools.ts";
+import { studioAudioSegmentGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
+import { executeRenderJob, isMeasuredNormalizeRefusal, readMeasuredNormalizeRefusal, RenderRefusal, RenderTimeout, validateRenderRequest } from "../render-worker/execute.ts";
 import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
 import { writeRenderOutcome } from "../render-worker/framing.ts";
 import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
@@ -409,6 +410,114 @@ describe("render worker boundary", () => {
     await expect(executeRenderJob(mixed, Readable.from([frame(playlist), frame(playlist)]), registry, () => { starts++; })).rejects.toThrow("input sequence media types differ");
     expect(starts).toBe(0);
   });
+  it("rejects unsafe repeated media bindings, bytes and graph counts before a process starts", async () => {
+    const wav = Buffer.from("RIFFxxxxWAVE"), mp3 = Buffer.from("ID3mpeg"), flac = Buffer.from("fLaCdata");
+    const makeGraph = (count: number) => studioAudioSegmentGraph({
+      samples: 100, clips: Array.from({ length: count }, () => ({ startSample: 0, endSample: 100, delaySamples: 0 })),
+    });
+    const inputs: StudioRenderJob["inputs"] = [
+      { name: "clip-0.audio", digest: digest(wav), bytes: wav.length, mediaType: "audio/wav" },
+      { name: "clip-1.audio", digest: digest(mp3), bytes: mp3.length, mediaType: "audio/mpeg" },
+      { name: "clip-2.audio", digest: digest(flac), bytes: flac.length, mediaType: "audio/flac" },
+    ];
+    const request: StudioRenderJob = {
+      schemaVersion: 1, jobId: "reel_boundary", command: "ffmpeg/reel-audio-segment",
+      params: { input: "clip-%d.audio", graph: makeGraph(3), output: "segment.m4a" }, inputs, deadlineMs: 30000,
+    };
+    expect(validateRenderRequest(request, registry)).toEqual(request);
+    const outOfOrder = { ...request, inputs: [inputs[2]!, inputs[0]!, inputs[1]!] };
+    expect(validateRenderRequest(outOfOrder, registry)).toEqual(outOfOrder);
+    const gap = { ...request, inputs: [inputs[0]!, inputs[2]!] };
+    const badPath = { ...request, inputs: [{ ...inputs[0]!, name: "../clip-0.audio" }, ...inputs.slice(1)] };
+    const duplicate = { ...request, inputs: [inputs[0]!, inputs[0]!, inputs[2]!] };
+    const badMime = { ...request, inputs: [{ ...inputs[0]!, mediaType: "audio/ogg" }, ...inputs.slice(1)] } as unknown as StudioRenderJob;
+    const disallowedMime = { ...request, inputs: [{ ...inputs[0]!, mediaType: "image/png" as const }, ...inputs.slice(1)] };
+    const tooMany: StudioRenderJob = {
+      ...request, command: "ffmpeg/reel-picture-segment",
+      params: { input: "take-%d.mp4", graph: studioPictureSegmentGraph({ width: 16, height: 16, fps: 24, clips: [{ start: 0, frames: 1, before: 0, after: 0 }] }), output: "segment.mp4" },
+      inputs: Array.from({ length: 16 }, (_, index) => ({ name: `take-${index}.mp4`, digest: digest(wav), bytes: wav.length, mediaType: "video/mp4" as const })),
+    };
+    for (const candidate of [gap, badPath, duplicate, badMime, disallowedMime, tooMany]) expect(() => validateRenderRequest(candidate, registry)).toThrow();
+    let starts = 0;
+    const started = () => { starts++; };
+    const claimedMp3: StudioRenderJob = { ...request, params: { ...request.params, graph: makeGraph(1) }, inputs: [{ ...inputs[0]!, mediaType: "audio/mpeg" }] };
+    await expect(executeRenderJob(claimedMp3, Readable.from([frame(wav)]), registry, started)).rejects.toThrow("media content does not match its type");
+    const box = (type: string, payload: Buffer) => {
+      const header = Buffer.alloc(8); header.writeUInt32BE(payload.length + 8); header.write(type, 4, "ascii");
+      return Buffer.concat([header, payload]);
+    };
+    const count = Buffer.alloc(8); count.writeUInt32BE(1, 4);
+    const entry = box("url ", Buffer.concat([Buffer.alloc(4), Buffer.from("file:///etc/passwd\0")]));
+    const external = Buffer.concat([
+      box("ftyp", Buffer.from("isom\0\0\0\0", "ascii")),
+      box("moov", box("trak", box("mdia", box("minf", box("dinf", box("dref", Buffer.concat([count, entry]))))))),
+    ]);
+    const externalInput: StudioRenderJob = {
+      ...request, params: { ...request.params, graph: makeGraph(2) },
+      inputs: [inputs[0]!, { name: "clip-1.audio", digest: digest(external), bytes: external.length, mediaType: "audio/mp4" }],
+    };
+    await expect(executeRenderJob(externalInput, Readable.from([frame(wav), frame(external)]), registry, started)).rejects.toThrow("External ISO-BMFF data references");
+    const wrongCount = { ...request, params: { ...request.params, graph: makeGraph(2) } };
+    const badGraph = { ...request, params: { ...request.params, graph: `${makeGraph(3)},movie=x` } };
+    for (const candidate of [wrongCount, badGraph]) {
+      await expect(executeRenderJob(candidate, Readable.from([frame(wav), frame(mp3), frame(flac)]), registry, started)).rejects.toThrow("unsafe filter parameter: graph");
+    }
+    expect(starts).toBe(0);
+  });
+
+  it("accepts an exact mixed-audio transport receipt and refuses reordered files or per-file options", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "render-reel-client-")), server = createServer();
+    const bytes = [Buffer.from("RIFFwav"), Buffer.from("ID3mpeg"), Buffer.from("fLaCflac"), Buffer.from("mp4sample")];
+    const media = ["audio/wav", "audio/mpeg", "audio/flac", "audio/mp4"] as const;
+    const graph = studioAudioSegmentGraph({ samples: 100, clips: media.map(() => ({ startSample: 0, endSample: 100, delaySamples: 0 })) });
+    const request: StudioRenderJob = {
+      schemaVersion: 1, jobId: "mixed_receipt", command: "ffmpeg/reel-audio-segment", deadlineMs: 30000,
+      params: { input: "clip-%d.audio", graph, output: "segment.m4a" },
+      inputs: bytes.map((data, index) => ({ name: `clip-${index}.audio`, digest: digest(data), bytes: data.length, mediaType: media[index]! })),
+    };
+    const output = Buffer.from("rendered segment");
+    const expected = [
+      "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+      ...["wav", "mp3", "flac", "mov"].flatMap((format, index) => [
+        "-protocol_whitelist", "file,pipe", "-format_whitelist", format, "-f", format,
+        ...(format === "mov" ? ["-enable_drefs", "0", "-use_absolute_path", "0"] : []), "-i", `/workspace/clip-${index}.audio`,
+      ]),
+      "-filter_complex", graph, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", "/workspace/segment.m4a",
+    ];
+    let argv = expected;
+    server.on("stream", (stream, headers) => {
+      if (!isRenderHttp2Stream(stream)) throw new Error("not a server stream");
+      stream.on("error", () => {});
+      const header = String(headers["x-backlot-render"]);
+      stream.resume();
+      stream.once("end", () => {
+        stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
+        writeRenderOutcome({ schemaVersion: 1, jobId: request.jobId, status: "ok", reason: null,
+          outputs: [{ name: "segment.m4a", digest: digest(output), bytes: output.length, mediaType: "audio/mp4" }],
+          values: {}, tool: { id: "ffmpeg", version: registry.byId.ffmpeg!.version }, argv, wallMs: 1 }, stream);
+        stream.write(frame(output));
+        stream.once("wantTrailers", () => stream.sendTrailers({ "x-backlot-status": "ok" }));
+        stream.end();
+      });
+    });
+    try {
+      const port = await listen(server), store = new Store(directory);
+      for (const [index, data] of bytes.entries()) await store.put(data, media[index]!);
+      const client = new RenderWorkerClient(store, { serviceUrl: `http://127.0.0.1:${port}`, getAuthToken: async () => "loopback" });
+      expect((await client.render(request)).argv).toEqual(expected);
+      const reordered = { ...request, inputs: [request.inputs[3]!, request.inputs[0]!, request.inputs[2]!, request.inputs[1]!] };
+      expect((await client.render(reordered)).argv).toEqual(expected);
+      const paths = [...expected], first = paths.indexOf("/workspace/clip-0.audio"), second = paths.indexOf("/workspace/clip-1.audio");
+      [paths[first], paths[second]] = [paths[second]!, paths[first]!];
+      const options = [...expected], wav = options.indexOf("wav"), mp3 = options.indexOf("mp3");
+      [options[wav], options[mp3]] = [options[mp3]!, options[wav]!];
+      const formats = [...expected]; formats[formats.indexOf("-f") + 1] = "mp3";
+      for (const forged of [paths, options, formats]) {
+        argv = forged;
+        await expect(client.render(request)).rejects.toThrow("render command does not match the request");
+      }
+    } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
+  });
   it("retains the same external-resource refusals for Blender mark-sign", async () => {
     const pin = /^\^(sha256:[a-f0-9]{64})\$$/.exec(registry.commandsById["blender/mark-sign"]!.params.code!.pattern!);
     if (!pin) throw new Error("missing mark-sign code pin");
@@ -620,8 +729,7 @@ describe("render worker boundary", () => {
         stream.respond({ ":status": 200, "content-type": "application/octet-stream", "x-backlot-render-request-digest": `sha256:${createHash("sha256").update(header).digest("hex")}` }, { waitForTrailers: true });
         const expected = Buffer.from("expected");
         const command = registry.commandsById[request.command]!;
-        const inputOptions = studioMediaInputOptions(command, "input", request.inputs.find(input => input.name === request.params.input)?.mediaType);
-        const argv = studioToolArgvWithInputOptions(command, inputOptions).map(part => {
+        const argv = studioToolArgvTemplate(command, [request.inputs.find(input => input.name === request.params.input)?.mediaType]).map(part => {
           if (typeof part === "string") return part;
           const kind = command.params[part.param]!.kind;
           const value = String(request.params[part.param]);
