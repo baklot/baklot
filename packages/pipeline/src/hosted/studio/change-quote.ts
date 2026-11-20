@@ -14,6 +14,7 @@ import { readStudioChangeSendIndex, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudio
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
+import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
@@ -234,6 +235,33 @@ export async function readStudioChangeSendHistory(tx: Pick<StateTransaction, "ge
  }
  return { kind: "unresolved", operationId: last.operation.id };
 }
+/**
+ * A saved response proves this interpretation completed, but not its cost.
+ * The owner may write off its reservation after the action ends.
+ */
+export async function savedInterpretationWriteOffEvidence(
+ tx: Pick<StateTransaction, "get">, accountId: string, operation: ProviderOperation,
+): Promise<string | null> {
+ if (operation.operationClass !== INTERPRETATION_CLASS || !["dispatching", "acknowledged", "result_ready"].includes(operation.state)
+  || operation.dispatchConsumed !== true || !operation.dispatchNonce) return null;
+ const address = { accountId, productionId: operation.productionId };
+ const action = await tx.get<Action>(hostedActionPath(accountId, operation.parentActionId));
+ const payload = action?.payload;
+ if (!action || action.id !== operation.parentActionId || action.productionId !== operation.productionId || action.paid !== false
+  || action.kind !== STUDIO_INTERPRET_ACTION_KIND || (action.status !== "failed" && action.status !== "succeeded")
+  || typeof payload !== "object" || payload === null || Array.isArray(payload) || payload.format !== STUDIO_INTERPRET_ACTION_FORMAT
+  || typeof payload.requestId !== "string" || operation.logicalStepId !== `interpret/${payload.requestId}`) return null;
+ try {
+  const history = await readStudioChangeSendHistory(tx, address, payload.requestId);
+  if (history.kind !== "answered" || history.answer.operationId !== operation.id || history.answer.nonce !== operation.dispatchNonce
+   || history.answer.resultDigest === null || (operation.state === "result_ready" && operation.resultDigest !== history.answer.resultDigest)) return null;
+  return studioDigest(history.answer);
+ } catch (error) {
+  if (error instanceof StateValueIntegrityError || error instanceof StateConflict) return null;
+  throw error;
+ }
+}
+
 
 export const STUDIO_CHANGE_ANSWER_LOSS_FORMAT = "studio-change-answer-loss-ack-v1";
 type LossHistory = Extract<SendHistory, { kind: "lost" }>;

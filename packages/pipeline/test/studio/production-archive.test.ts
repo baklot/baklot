@@ -25,7 +25,7 @@ import { readStudioChangeSendIndex, studioChangeSendIndexPath, studioChangeSendR
 import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError } from "../../src/hosted/studio/review-media-index.ts";
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_ADMISSION, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, studioReviewSourceStagingObjectName } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
@@ -776,6 +776,70 @@ describe("production archive", () => {
       await rm(world.dir, { recursive: true, force: true });
     }
   });
+  for (const source of ["absent", "object", "staged-object", "accepted", "racing-launch", "racing-grant", "racing-attempt"] as const) {
+    test(`archive handles a legacy source-less queued review with ${source}`, async () => {
+      const db = await fixture();
+      const world = await reviewWorld(db, async () => { });
+      const input = { ...world.source, version: 1, label: `Legacy ${source}` };
+      const bytes = Buffer.from(canonicalStateJson(input));
+      const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+      const id = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${digest}`).digest("hex").slice(0, 40)}`;
+      const path = `${productionPath}/reviewMedia/${id}`;
+      const updatedAt = new Date(NOW - 120_000).toISOString();
+      try {
+        await db.transaction(async (tx) => {
+          tx.create(path, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: input.stageId, version: input.version,
+            sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: updatedAt, requestedBy: null });
+          tx.create(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+            leaseUntil: null, updatedAt, outputs: null, failure: null });
+          tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+          if (source === "accepted") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW - 120_000, attempts: 1 });
+        });
+        if (source === "object") {
+          const hex = digest.slice(7);
+          await world.driver.upload("archive-review", `store-v2/sha256/${hex.slice(0, 2)}/${hex}`, bytes, { contentType: "application/json" });
+        }
+        if (source === "staged-object") {
+          const name = studioReviewSourceStagingObjectName({ ...ADDRESS, unitId: `review-media/${input.stageId}`, operation: id }, digest);
+          await world.driver.upload("archive-review", name, bytes, { contentType: "application/json" });
+        }
+        const staging = world.store.staging!;
+        let raced = false;
+        const raceStore: StudioMediaStore = { ...world.store, staging: { ...staging, async sourceMetadata(name) {
+          const metadata = await staging.sourceMetadata!(name);
+          if (!raced && source.startsWith("racing-")) {
+            raced = true;
+            await db.transaction(async (tx) => {
+              if (source === "racing-launch") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW, attempts: 1 });
+              if (source === "racing-grant") tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
+              if (source === "racing-attempt") {
+                tx.create(`${path}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "new-attempt", phase: "uploading" });
+                tx.set(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+                  leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null });
+              }
+            });
+          }
+          return metadata;
+        } } };
+        const rt = { ...world.rt, media: { ...world.rt.media, store: raceStore } };
+        expect(await db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId))).toBeNull();
+        await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+        if (source === "absent") {
+          expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({ state: "failed", failure: { code: "source_missing" } });
+          expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+          expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
+          expect(world.starts).toEqual([]);
+        } else {
+          expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({ state: "queued" });
+          expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([id]);
+          await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+        }
+      } finally {
+        await rm(world.dir, { recursive: true, force: true });
+      }
+    });
+  }
+
 
   for (const failure of ["throw", "halt"] as const) {
     test(`archive recovers an obsolete review request whose source upload ${failure === "throw" ? "failed" : "never began"}`, async () => {

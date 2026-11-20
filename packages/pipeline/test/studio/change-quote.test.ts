@@ -2,26 +2,29 @@ import { describe, expect, test } from "bun:test";
 import { acceptStudioProposal, fillProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView, type StudioChangeRequestRecord } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex, studioChangeSendIndexPath } from "../../src/hosted/studio/change-send-index.ts";
-import { BudgetRepository, productionBudgetPath } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
 import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { nudgeStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, operationInputDigest, type OperationAdmission, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { studioChangeSendPath, studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
+import { studioChangeSendPath, studioProposalPath, type StudioChangeSendMarker, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { createHostedChangeInterpreter } from "../../src/hosted/studio/interpretation.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
-import { ADDRESS, PERSON, NOW_MS, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, MODELS, PERSON, NOW_MS, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 import { ADDRESS as CHANGE_ADDRESS, OWNER, STARTER_SCRIPT, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 import { answer, literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { SpendHoldReason } from "../../../core/src/provider-vocabulary.ts";
+import { studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { studioMoney, type StudioLineLink } from "../../src/hosted/studio/stage-view.ts";
 
 const HOLD_CASES: Readonly<Record<SpendHoldReason, { readonly line: string; readonly links: readonly StudioLineLink[] }>> = {
@@ -561,7 +564,7 @@ describe("interpretation quote and ceiling", () => {
  });
 });
 
-type CrashBoundary = "claim" | "enqueued" | "reserved" | "permit" | "consumed" | "answer" | "settled" | "finished" | "proposal";
+type CrashBoundary = "claim" | "enqueued" | "reserved" | "permit" | "consumed" | "answer" | "acknowledged" | "result_ready" | "settled" | "finished" | "proposal";
 type CapturedWrite = { readonly path: string; readonly value: unknown };
 type SavedAnswer = {
  readonly context: { readonly digest: string };
@@ -580,7 +583,7 @@ function boundaryWrite(boundary: CrashBoundary, markerPath: string, write: Captu
  const value = write.value !== null && typeof write.value === "object" ? write.value as Record<string, unknown> : {};
  if (boundary === "claim") return write.path === markerPath && value.state === "sending";
  if (boundary === "enqueued") return write.path.includes("/actions/") && value.kind === STUDIO_INTERPRET_ACTION_KIND && value.status === "pending";
- if (boundary === "reserved" || boundary === "settled") return write.path.includes("/operations/") && value.state === boundary;
+ if (boundary === "reserved" || boundary === "acknowledged" || boundary === "result_ready" || boundary === "settled") return write.path.includes("/operations/") && value.state === boundary;
  if (boundary === "permit" || boundary === "consumed") return write.path.includes("/operations/") && value.state === "dispatching" && value.dispatchConsumed === (boundary === "consumed");
  if (boundary === "answer") return write.path.includes("/changeAnswers/");
  if (boundary === "finished") return write.path.includes("/actions/") && value.kind === STUDIO_INTERPRET_ACTION_KIND && value.status === "succeeded";
@@ -613,8 +616,8 @@ function crashAfter(db: StateDatabase, boundary: CrashBoundary, markerPath: stri
  return { db: connection, didCrash: () => crashed };
 }
 
-async function quotedWireWorld(label: string, fakes = fakesWith()) {
- const db = await seed({ keys: ["openai", "gemini"] });
+async function quotedWireWorld(label: string, fakes = fakesWith(), options: Parameters<typeof seed>[0] = { keys: ["openai", "gemini"] }) {
+ const db = await seed(options);
  const owner = { kind: "person", accountId: ADDRESS.accountId } as const;
  let now = NOW_MS;
  const clock = () => now;
@@ -654,6 +657,14 @@ async function writeOffForRecovery(db: StateDatabase, owner: { readonly kind: "p
   ...options, verifier: { verify: async () => ({ credentialId: "key" }) },
  });
 }
+async function writeOffManyForRecovery(db: StateDatabase, owner: { readonly kind: "person"; readonly accountId: string }, address: { readonly productionId: string }, operationId: string, clock: () => number) {
+ const options = { authority: personAccountAuthority, clock };
+ const prepared = await prepareOwnerAct(db, owner.accountId, { actor: owner, act: { kind: "write_off_many", productionId: address.productionId, operationIds: [operationId] } }, options);
+ await recordOwnerAct(db, owner.accountId, { actor: owner, challengeId: prepared.challengeId, response: "passkey-ok" }, {
+  ...options, verifier: { verify: async () => ({ credentialId: "key" }) },
+ });
+}
+
 
 async function prepareLossAct(db: StateDatabase, owner: { readonly kind: "person"; readonly accountId: string },
  address: { readonly productionId: string }, requestId: string, clock: () => number) {
@@ -725,6 +736,152 @@ describe("paid change crash recovery", () => {
    });
   }
  }
+});
+
+test("a replaced send claim during catalog readmission can be taken over without a duplicate charge", async () => {
+ const world = await quotedWireWorld("claim-replaced-during-readmission", fakesWith(), {
+  keys: ["openai"], routing: { mode: "pinned", pin: MODELS.openaiCheap },
+ });
+ const { db, fakes, owner, address, requestId, clock } = world;
+ const path = studioChangeSendPath(owner.accountId, address.productionId, requestId);
+ const port = providerPort(fakes, newLog()), original = loadProviderCatalog();
+ const changed = { ...original, revision: `sha256:${"5".repeat(64)}` };
+ let enqueued = false, replaced = false;
+ const watched: StateDatabase = {
+  get: <T>(key: string) => db.get<T>(key),
+  listActions: (account, production) => db.listActions(account, production),
+  transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+   const writes: CapturedWrite[] = [];
+   const result = await db.transaction((tx) => body({
+    get: <V>(key: string) => tx.get<V>(key),
+    create: <V>(key: string, value: V) => { writes.push({ path: key, value }); tx.create(key, value); },
+    set: <V>(key: string, value: V) => { writes.push({ path: key, value }); tx.set(key, value); },
+    delete: (key) => tx.delete(key),
+   }));
+   if (writes.some((write) => boundaryWrite("enqueued", path, write))) enqueued = true;
+   return result;
+  },
+ };
+ const stale = createHostedChangeInterpreter({
+  db: watched, keys: testKeys, clock, catalog: () => enqueued ? changed : original,
+  text: { ...port, count: async (call, options) => {
+   const result = await port.count(call, options);
+   if (enqueued && !replaced) await db.transaction(async (tx) => {
+    replaced = true;
+    const marker = await tx.get<StudioChangeSendMarker>(path);
+    if (!marker || "result" in marker || marker.state !== "sending") throw new Error("missing live send claim");
+    tx.set(path, { ...marker, claimId: "replacement-claim" });
+   });
+   return result;
+  } },
+ });
+ await expect(sendStudioChange(runtimeOver(watched, stale, clock), address, { person: owner, requestId }))
+  .rejects.toThrow("the change send claim moved");
+ expect(requestCounts(fakes).paid).toBe(0);
+ expect(await db.get(path)).toMatchObject({ state: "sending", claimId: "replacement-claim" });
+ expect(storedOperations(db).filter((operation) => operation.productionId === address.productionId)).toEqual([]);
+ const oldAction = (await db.listActions(hostedAccountKey(owner.accountId), address.productionId))
+  .find((action) => action.kind === STUDIO_INTERPRET_ACTION_KIND);
+ expect(oldAction).toMatchObject({ status: "running", result: null });
+ world.expire();
+ const recovered = await sendStudioChange(runtimeOver(db, createHostedChangeInterpreter({ db, keys: testKeys, clock, text: port }), clock),
+  address, { person: owner, requestId });
+ expect(recovered.kind).toBe("proposal");
+ expect(requestCounts(fakes).paid).toBe(1);
+ if (!oldAction) throw new Error("missing replaced action");
+ expect(await db.get(hostedActionPath(owner.accountId, oldAction.id))).toMatchObject({ status: "failed", result: { reason: "change_claim_replaced" } });
+ expect(await sendStudioChange(runtimeOver(db, null, clock), address, { person: owner, requestId })).toEqual(recovered);
+ expect(requestCounts(fakes).paid).toBe(1);
+});
+
+describe("recovered interpretation accounting", () => {
+ for (const boundary of ["acknowledged", "result_ready"] as const) {
+  test(`a crash after ${boundary} allows the owner to settle the saved answer and archive`, async () => {
+   const world = await quotedWireWorld(`account-${boundary}`);
+   const { db, fakes, owner, address, requestId, clock } = world;
+   const marker = studioChangeSendPath(owner.accountId, address.productionId, requestId);
+   const fault = crashAfter(db, boundary, marker);
+   await expect(sendStudioChange(runtimeOver(fault.db, interpreterFor(fault.db, fakes), clock), address, { person: owner, requestId }))
+    .rejects.toThrow(`process stopped after ${boundary}`);
+   expect(fault.didCrash()).toBe(true);
+   const operation = storedOperations(db).find((entry) => entry.productionId === address.productionId);
+   if (!operation) throw new Error("missing interpretation operation");
+   expect(operation.state).toBe(boundary);
+   expect(await db.get(savedAnswerPath(address, operation.id))).not.toBeNull();
+   const reservation = await db.get<Reservation>(reservationPath(owner.accountId, operation.id));
+   expect(reservation).toMatchObject({ status: "reserved", maximumMicros: operation.maximumMicros });
+   world.expire();
+   await sweepExpired(db, address, clock);
+   const rt = runtimeOver(db, null, clock);
+   const recovered = await sendStudioChange(rt, address, { person: owner, requestId });
+   expect(recovered.kind).toBe("proposal");
+   expect((await studioSpendPage(db, address)).toSettle).toContainEqual(expect.objectContaining({
+    operationId: operation.id, why: "unverified", reservedMicros: operation.maximumMicros,
+    whyLine: "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent.",
+   }));
+   await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
+   if (boundary === "acknowledged") await writeOffManyForRecovery(db, owner, address, operation.id, clock);
+   else await writeOffForRecovery(db, owner, operation.id, clock);
+   expect(await db.get<Reservation>(reservationPath(owner.accountId, operation.id))).toMatchObject({
+    status: "settled", actualMicros: operation.maximumMicros, accounting: { basis: "owner_write_off" },
+   });
+   await expect(writeOffForRecovery(db, owner, operation.id, clock)).rejects.toMatchObject({ code: "invalid_payload" });
+   expect(await sendStudioChange(rt, address, { person: owner, requestId })).toEqual(recovered);
+   expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
+   expect(requestCounts(fakes).paid).toBe(1);
+  });
+ }
+
+ for (const [boundary, damage] of [
+  ["acknowledged", "nonce"], ["acknowledged", "missing"], ["result_ready", "nonce"], ["result_ready", "missing"],
+ ] as const) {
+  test(`the owner cannot settle a ${boundary} interpretation with ${damage} answer evidence`, async () => {
+   const world = await quotedWireWorld(`answer-${boundary}-${damage}`);
+   const { db, fakes, owner, address, requestId, clock } = world;
+   const marker = studioChangeSendPath(owner.accountId, address.productionId, requestId);
+   const fault = crashAfter(db, boundary, marker);
+   await expect(sendStudioChange(runtimeOver(fault.db, interpreterFor(fault.db, fakes), clock), address, { person: owner, requestId })).rejects.toThrow();
+   const operation = storedOperations(db).find((entry) => entry.productionId === address.productionId);
+   if (!operation) throw new Error("missing interpretation operation");
+   world.expire();
+   await sweepExpired(db, address, clock);
+   const path = savedAnswerPath(address, operation.id);
+   await db.transaction(async (tx) => {
+    const saved = await tx.get<Record<string, unknown>>(path);
+    if (!saved) throw new Error("missing saved answer");
+    if (damage === "missing") tx.delete(path);
+    else tx.set(path, { ...saved, nonce: "different-nonce" });
+   });
+   await expect(writeOffForRecovery(db, owner, operation.id, clock)).rejects.toThrow();
+   expect(await db.get(reservationPath(owner.accountId, operation.id))).toMatchObject({ status: "reserved" });
+   expect((await studioSpendPage(db, address)).toSettle.some((row) => row.operationId === operation.id)).toBe(false);
+   expect(requestCounts(fakes).paid).toBe(1);
+  });
+ }
+
+ test("the passkey challenge cannot settle an answer whose nonce changed", async () => {
+  const world = await quotedWireWorld("answer-changed-after-challenge");
+  const { db, fakes, owner, address, requestId, clock } = world;
+  const fault = crashAfter(db, "acknowledged", studioChangeSendPath(owner.accountId, address.productionId, requestId));
+  await expect(sendStudioChange(runtimeOver(fault.db, interpreterFor(fault.db, fakes), clock), address, { person: owner, requestId })).rejects.toThrow();
+  const operation = storedOperations(db).find((entry) => entry.productionId === address.productionId);
+  if (!operation) throw new Error("missing interpretation operation");
+  world.expire();
+  await sweepExpired(db, address, clock);
+  const options = { authority: personAccountAuthority, clock };
+  const prepared = await prepareOwnerAct(db, owner.accountId, { actor: owner, act: { kind: "write_off", operationId: operation.id } }, options);
+  await db.transaction(async (tx) => {
+   const path = savedAnswerPath(address, operation.id);
+   const saved = await tx.get<Record<string, unknown>>(path);
+   if (!saved) throw new Error("missing saved answer");
+   tx.set(path, { ...saved, nonce: "different-nonce" });
+  });
+  await expect(recordOwnerAct(db, owner.accountId, { actor: owner, challengeId: prepared.challengeId, response: "passkey-ok" }, {
+   ...options, verifier: { verify: async () => ({ credentialId: "key" }) },
+  })).rejects.toMatchObject({ code: "moved" });
+  expect(await db.get(reservationPath(owner.accountId, operation.id))).toMatchObject({ status: "reserved" });
+  expect(requestCounts(fakes).paid).toBe(1);
+ });
 });
 
 describe("paid change recovery fences", () => {

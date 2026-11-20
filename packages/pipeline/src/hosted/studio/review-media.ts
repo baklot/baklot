@@ -8,6 +8,7 @@ import { reviewMediaOutputsSchema, reviewMediaItemsSchema, reviewMediaItemsRefSc
 import { TRANSCRIBE_MAX_WAV_BYTES, TranscribeError } from "../../../../bridge/src/inspection/transcribe.ts";
 import { TRANSCRIBE_TIMEOUT_MS } from "../../../../bridge/src/sandbox-launch.ts";
 import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../artifact-grants.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, publishJsonValue, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError, verifyPublishedJsonValue, type JsonValueRef, type StateScope } from "../state-values.ts";
 import { prepareJsonValues, verifyPreparedJsonValues, type PreparedJsonValues } from "../state-prepared-values.ts";
@@ -15,9 +16,10 @@ import { encodeFirestoreDocument } from "../firestore-codec.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath } from "./media-store.ts";
+import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
 import type { StudioReviewSourceStagingName } from "./media-store.ts";
 import type { StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioStagedReviewFile, StudioStagedReviewSource, StudioStoredMedia } from "./media-ports.ts";
+import { readStudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_FORMAT, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, syncStudioReviewWork, writeStudioReviewWorkIndex } from "./review-media-index.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
@@ -417,6 +419,48 @@ function dispatchReviewRecovery(rt: StudioReviewReclaimRuntime, address: StudioA
   }
 }
 
+/**
+ * Old requesters queued before upload or launch. Only the rollout's drained
+ * legacy writers and the absence of every source/launch record make this safe.
+ */
+async function failMissingLegacyReview(rt: StudioReviewReclaimRuntime, address: StudioAddress, record: ReviewMediaRecord, observed: StudioReviewMediaState): Promise<boolean> {
+  const staging = rt.media.store.staging;
+  if (!staging?.sourceMetadata) return false;
+  const owner = ownerOf(address, record.stageId, record.id);
+  const name = studioReviewSourceStagingObjectName(owner, record.sourceDigest);
+  const [stored, staged] = await Promise.all([staging.storedMetadata(record.sourceDigest), staging.sourceMetadata(name)]);
+  if (stored !== null || staged !== null) return false;
+  return rt.db.transaction(async (tx) => {
+    const [rawRecord, rawState, rawClaim, rawAttempt, rawLaunch, source, artifact, productionGrant, sourceGrant, work, ready, archived] = await Promise.all([
+      tx.get<unknown>(recordPath(address, record.id)), tx.get<unknown>(statePath(address, record.id)),
+      tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(sourceAttemptPath(address, record.id)),
+      tx.get<unknown>(launchPath(address, record.id)), readStudioReviewSourceRecord(tx, address, record.id),
+      tx.get<unknown>(hostedArtifactPath(address.accountId, record.sourceDigest)),
+      tx.get<unknown>(hostedArtifactProductionGrantPath(address.accountId, record.sourceDigest, address.productionId)),
+      tx.get<unknown>(hostedArtifactSourceGrantPath(address.accountId, record.sourceDigest, owner)),
+      readStudioReviewWorkIndex(tx, address), readStudioChangeSendReadiness(tx, address), isStudioProductionArchived(tx, address),
+    ]);
+    const now = clock(rt), skew = rt.maxClockSkewMs;
+    const updated = Date.parse(observed.updatedAt);
+    if (!ready || archived || !work.includes(record.id) || rawRecord === null || rawState === null ||
+      rawClaim !== null || rawAttempt !== null || rawLaunch !== null || source !== null ||
+      artifact !== null || productionGrant !== null || sourceGrant !== null ||
+      canonicalStateJson(rawRecord) !== canonicalStateJson(record) || canonicalStateJson(rawState) !== canonicalStateJson(observed) ||
+      !Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime()) ||
+      typeof skew !== "number" || !Number.isSafeInteger(skew) || skew < 0 || !Number.isFinite(updated) ||
+      observed.state !== "queued" || observed.attempt !== 0 || observed.runner !== null || observed.leaseUntil !== null ||
+      now - updated <= RESTART_MS + 2 * skew) return false;
+    const nextWork = syncStudioReviewWork(work, record.id, false);
+    if (nextWork === null) return false;
+    const failed: StudioReviewMediaState = { ...observed, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(),
+      outputs: null, failure: { code: "source_missing", detail: "Review source was never uploaded" } };
+    assertStateMutationBudget([failed, { format: STUDIO_REVIEW_WORK_FORMAT, ids: nextWork }]);
+    tx.set(statePath(address, record.id), failed);
+    writeStudioReviewWorkIndex(tx, address, nextWork);
+    return true;
+  });
+}
+
 /** Recover indexed work, including legacy reviews whose sources predate staging. */
 export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, address: StudioAddress): Promise<number> {
   const ids = await readStudioReviewWorkIndex(rt.db, address);
@@ -433,7 +477,11 @@ export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, ad
       !(state.state === "failed" && claim?.committed !== undefined)) continue;
     if (claim?.committed === undefined) {
       const file = await rt.media.store.stat(address, record.sourceDigest);
-      if (!file || file.mediaType !== "application/json" || file.bytes < 1 || file.bytes > MAX_SOURCE_JSON_BYTES) continue;
+      if (!file) {
+        if (state.state === "queued" && claim === null && await failMissingLegacyReview(rt, address, record, state)) launched++;
+        continue;
+      }
+      if (file.mediaType !== "application/json" || file.bytes < 1 || file.bytes > MAX_SOURCE_JSON_BYTES) continue;
       const staged = await rt.media.store.staging?.sourceSlot?.(ownerOf(address, record.stageId, id), file);
       if (!staged && (await rt.media.store.readRange(address, record.sourceDigest, { start: 0, end: 0 }))?.byteLength !== 1) continue;
     }
