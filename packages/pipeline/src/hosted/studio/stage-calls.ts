@@ -9,7 +9,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
+import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
@@ -549,7 +549,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  const candidate = {
   schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: input.view.stageId,
   madeOn: input.candidateTarget === undefined
-   ? { version: input.view.version, bindingDigest: input.view.binding.digest }
+   ? { version: isStudioMediaAnchor(input.anchor) ? input.targets?.version ?? null : input.view.version, bindingDigest: input.view.binding.digest }
    : { version: null, bindingDigest: input.candidateTarget.digest },
   anchor: input.anchor ?? null, ...(input.candidateTarget === undefined ? {} : { target: input.candidateTarget }),
   author: input.person, body: input.body, createdAt

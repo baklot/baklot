@@ -9,8 +9,9 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { hostedProductionPath, type Json, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioReviewHeadPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { studioReviewMediaFor, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { studioReviewMediaFor, studioViewingDigests, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { openStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review.ts";
 import { STUDIO_REVIEW_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStageBinding, readStageCallsHead, readStageNotesHead, readStagePinsFence, stageViewDigest, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -31,6 +32,7 @@ afterAll(async () => { await speech.dispose(); });
 const APPROVER = "notes-approver@example.test";
 const DELEGATE = "notes-delegate@example.test";
 const SCREENER = "notes-screener@example.test";
+const LIMITED = "notes-limited-delegate@example.test";
 
 function refusal(response: LoopbackResponse, status: number, code: string): void {
   expect(response.status).toBe(status);
@@ -73,7 +75,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
   let mediaStatePath = "";
   let trackGrants = false;
   const grantReads: string[] = [];
-  const mediaSettled = Promise.withResolvers<void>();
+  let mediaSettled = Promise.withResolvers<void>();
   let decode: DecoderHold | undefined;
   // The starter guard takes only a MemoryStateDatabase, so the hooks sit on one that forwards every call to `actual`.
   class HookedDatabase extends MemoryStateDatabase {
@@ -115,9 +117,11 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     await invite(APPROVER, "approver");
     const delegateInvitation = await invite(DELEGATE, "delegate");
     await invite(SCREENER, "screener");
+    await invite(LIMITED, "delegate");
     const approver = await signIn(stack, APPROVER);
     const delegate = await signIn(stack, DELEGATE);
     const screener = await signIn(stack, SCREENER);
+    const limited = await signIn(stack, LIMITED);
     await db.transaction(async (tx) => {
       for (const [accountId, client] of [[owner.accountId, "owner-agent"], [delegate.accountId, "delegate-agent"]] as const) {
         const grantId = `grant-${client}`;
@@ -148,6 +152,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const video = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
     await writeStudioArtifact(db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: null, content: null,
       digest: video.digest, author: principal, origin: "human_edit", summary: "Animatic." });
+    const emptyMissing = await stage(limited, "animatic");
     const mediaView = await stage(owner, "animatic");
     const requested = await send(stack, "POST", `${root}/stages/animatic/review-media`, { ...owner, json: { viewDigest: mediaView.viewDigest } });
     expect(requested.status).toBe(200);
@@ -157,6 +162,16 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const copyStatePath = mediaStatePath;
     await hold.entered;
     const preparing = await stage(owner, "animatic");
+    const emptyQueued = await stage(limited, "animatic");
+    const runningState = await actual.get<Record<string, unknown>>(copyStatePath);
+    if (runningState === null) throw new Error("review copy state missing");
+    await actual.transaction(async (tx) => tx.set(copyStatePath, {
+      ...runningState, state: "failed", runner: null, leaseUntil: null,
+      outputs: null, failure: { code: "source_missing", detail: "PRIVATE_FAILURE_991771923" }
+    }));
+    const emptyFailed = await stage(limited, "animatic");
+    await actual.transaction(async (tx) => tx.set(copyStatePath, runningState));
+    mediaSettled = Promise.withResolvers<void>();
     if (preparing.made.kind !== "player") throw new Error("animatic player missing");
     expect(preparing.made.player.state).toBe("preparing");
     hold.release();
@@ -167,6 +182,12 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     }
     expect(copy?.state.state).toBe("finished");
     if (copy?.state.outputs == null) throw new Error("review copy did not finish");
+    const reviewBinding = { artifactDigest: copy.record.sourceDigest, inputDigest: copy.record.sourceDigest,
+      rubricDigest: copy.record.sourceDigest, configDigest: copy.record.sourceDigest,
+      controlDigest: copy.record.sourceDigest, implementationDigest: copy.record.sourceDigest };
+    await openStudioReviewVersion(db, address, { stage: "screening", subject: { kind: "production" },
+      binding: reviewBinding, eligibleReviewersByRole: { delegate: [{ kind: "person", accountId: delegate.accountId }] },
+      viewingDigests: studioViewingDigests(copy), workingDocumentsShown: [], openedAtProductionRevision: 0 });
     mediaStatePath = "";
     const readyView = await stage(owner, "animatic");
     const readyCallView = await readStudioStageCallView(studioRuntimeOf(stack.deps), address, principal, "animatic",
@@ -206,7 +227,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect(changedMedia).toBe(true);
     refusal(race, 409, "view_changed");
     expect(await readStageNotesHead(db, address, "animatic")).toEqual(beforeStale);
-    const momentReply = await pin(owner, "animatic", moment, "Owner moment.");
+    const momentReply = await pin(owner, "animatic", moment, "PRIVATE_TIMELINE_991771923");
     expect(momentReply.status).toBe(200);
     const momentId = textOf(momentReply, "noteId");
     const ownerPinned = await stage(owner, "animatic");
@@ -215,7 +236,21 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const delegateMoment = await pin(delegate, "animatic", moment, "Delegate moment.");
     expect(delegateMoment.status).toBe(200);
     const delegateMomentId = textOf(delegateMoment, "noteId");
-    for (const anchor of [shot, trackAnchor, { kind: "frame", frame: frames - 1 }, { kind: "time", ms: 1000 }] as StageNoteAnchor[]) expect((await pin(owner, "animatic", anchor)).status).toBe(200);
+    const hiddenIds = [momentId, delegateMomentId];
+    for (const [anchor, body] of [
+      [shot, "PRIVATE_SHOT_991771923"], [trackAnchor, "PRIVATE_TRACK_991771923"],
+      [{ kind: "frame", frame: frames - 1 }, "PRIVATE_FRAME_991771923"],
+      [{ kind: "time", ms: 1000 }, "PRIVATE_TIME_991771923"],
+    ] as [StageNoteAnchor, string][]) {
+      const reply = await pin(owner, "animatic", anchor, body);
+      expect(reply.status).toBe(200);
+      hiddenIds.push(textOf(reply, "noteId"));
+    }
+    const generalView = await stage(owner, "animatic");
+    const generalReply = await send(stack, "POST", `${root}/stages/animatic/notes`, { ...owner,
+      json: { viewDigest: generalView.viewDigest, body: "A general note stays visible." } });
+    expect(generalReply.status).toBe(200);
+    const generalId = textOf(generalReply, "noteId");
     const ownerPins = await stage(owner, "animatic"), delegatePins = await stage(delegate, "animatic");
     if (ownerPins.made.kind !== "player" || delegatePins.made.kind !== "player") throw new Error("player missing after pin");
     expect(delegatePins.made.player.pins.map((note) => note.id)).toEqual(ownerPins.made.player.pins.map((note) => note.id));
@@ -231,17 +266,12 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const previousScreening = modules["screening"]!;
     screeningDefinition.artifacts = { ...originalArtifacts, patterns: ["animatic"] };
     try {
-      const screeningBinding = (await readStageBinding(db, address, registry.byId.screening)).binding;
-      const crossId = "note_screening_cross";
-      await db.transaction(async (tx) => {
-        tx.create(studioStageNotePath(address, "screening", crossId), { schemaVersion: 1, id: crossId, productionId,
-          stageId: "screening", madeOn: { version: null, bindingDigest: screeningBinding.digest }, anchor: moment,
-          author: { kind: "person", accountId: delegate.accountId }, body: "Screening note.", createdAt: new Date().toISOString() });
-        tx.create(studioStageNotesHeadPath(address, "screening"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId,
-          stageId: "screening", notes: [{ id: crossId, answer: false, withdrawal: false }] });
-      });
       const player = { ...ownerPins.made, player: { ...ownerPins.made.player, pins: [] } };
       modules["screening"] = { ...previousScreening, made: async () => player };
+      const crossReply = await pin(delegate, "screening", moment, "Screening note.");
+      expect(crossReply.status).toBe(200);
+      const crossId = textOf(crossReply, "noteId");
+      expect(await db.get(studioStageNotePath(address, "screening", crossId))).toMatchObject({ madeOn: { version: 1 } });
       const ownerScreen = await stage(owner, "screening"), delegateScreen = await stage(delegate, "screening");
       if (ownerScreen.made.kind !== "player" || delegateScreen.made.kind !== "player") throw new Error("cross-stage player missing");
       const ids = [...ownerPins.made.player.pins.map((note) => note.id), crossId];
@@ -316,6 +346,62 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     for (const note of openAnimatic.notes) {
       const session = note.id === delegateMomentId ? delegate : owner;
       expect((await send(stack, "POST", `${root}/stages/animatic/notes/${note.id}/withdraw`, { ...session, json: {} })).status).toBe(200);
+    }
+    const noEligibleWritten = await stage(limited, "animatic");
+    const noEligibleCalls = await send(stack, "GET", `${root}/notes-calls`, { cookie: limited.cookie });
+    const noEligibleHistory = await send(stack, "GET", `${root}/history`, { cookie: limited.cookie });
+    expect(noEligibleCalls.status).toBe(200);
+    expect(noEligibleHistory.status).toBe(200);
+    for (const id of hiddenIds) {
+      refusal(await send(stack, "POST", `${root}/stages/animatic/notes/${id}/answer`, { ...limited,
+        json: { viewDigest: noEligibleWritten.viewDigest, body: "Not authorized." } }), 404, "not_found");
+      refusal(await send(stack, "POST", `${root}/stages/animatic/notes/${id}/withdraw`, { ...limited, json: {} }), 404, "not_found");
+    }
+    refusal(await send(stack, "POST", `${root}/stages/animatic/notes/${generalId}/withdraw`, { ...limited, json: {} }), 403, "not_author");
+
+    const nextVideo = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "animatic-two" },
+      fixture.versions[1].bytes, "video/mp4"));
+    await writeStudioArtifact(db, { ...address, artifactId: "animatic", type: "animatic", baseRevision: 1, content: null,
+      digest: nextVideo.digest, author: principal, origin: "human_edit", summary: "A new animatic." });
+    mediaSettled = Promise.withResolvers<void>();
+    const beforeNextCopy = await stage(owner, "animatic");
+    const nextRequest = await send(stack, "POST", `${root}/stages/animatic/review-media`, { ...owner,
+      json: { viewDigest: beforeNextCopy.viewDigest } });
+    expect(nextRequest.status).toBe(200);
+    const nextPayload: unknown = JSON.parse(nextRequest.body);
+    if (typeof nextPayload !== "object" || nextPayload === null || !("ids" in nextPayload) || !Array.isArray(nextPayload.ids)
+      || typeof nextPayload.ids.at(-1) !== "string") throw new Error("second review request has no record");
+    const nextId = nextPayload.ids.at(-1) as string;
+    mediaStatePath = `${hostedProductionPath(address.accountId, productionId)}/reviewMedia/${nextId}/state/current`;
+    let nextCopy = await studioReviewMediaFor(db, address, "animatic", 2);
+    if (nextCopy?.state.state !== "finished" && nextCopy?.state.state !== "failed") {
+      await mediaSettled.promise;
+      nextCopy = await studioReviewMediaFor(db, address, "animatic", 2);
+    }
+    mediaStatePath = "";
+    if (nextCopy?.state.state !== "finished" || nextCopy.state.outputs === null) throw new Error("second review copy did not finish");
+    await openStudioReviewVersion(db, address, { stage: "screening", subject: { kind: "production" },
+      binding: reviewBinding, eligibleReviewersByRole: { delegate: [{ kind: "person", accountId: limited.accountId }] },
+      viewingDigests: studioViewingDigests(nextCopy), workingDocumentsShown: [], openedAtProductionRevision: 0 });
+    const allowed = await stage(limited, "animatic");
+    if (allowed.made.kind !== "player") throw new Error("eligible second timeline missing");
+    expect(allowed.made.player.timelines.map((timeline) => timeline.version)).toEqual([2]);
+    expect(allowed.notes.find((note) => note.id === generalId)).toMatchObject({ madeOn: null, unansweredIn: null });
+    const allowedCalls = await send(stack, "GET", `${root}/notes-calls`, { cookie: limited.cookie });
+    const allowedHistory = await send(stack, "GET", `${root}/history`, { cookie: limited.cookie });
+    expect(allowedCalls.status).toBe(200);
+    expect(allowedHistory.status).toBe(200);
+    const wholeMemberResponse = JSON.stringify({ emptyMissing, emptyQueued, emptyFailed, noEligibleWritten,
+      noEligibleCalls: JSON.parse(noEligibleCalls.body), noEligibleHistory: JSON.parse(noEligibleHistory.body), allowed,
+      allowedCalls: JSON.parse(allowedCalls.body), allowedHistory: JSON.parse(allowedHistory.body) },
+    (key, value) => key === "viewDigest" ? undefined : value);
+    for (const secret of ["991771923", "PRIVATE_", copy.record.id, copy.record.sourceDigest, video.digest, ...hiddenIds]) {
+      expect(wholeMemberResponse).not.toContain(secret);
+    }
+    for (const empty of [emptyMissing, emptyQueued, emptyFailed, noEligibleWritten]) {
+      expect(empty.made.kind).toBe("nothing");
+      expect(empty.version).toBeNull();
+      expect(empty.madeWhen).toBeNull();
     }
     const readyCall = await stage(owner, "animatic");
     expect((await send(stack, "POST", `${root}/stages/animatic/calls`, { ...owner,

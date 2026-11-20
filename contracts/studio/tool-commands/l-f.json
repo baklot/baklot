@@ -1,0 +1,921 @@
+{
+  "schemaVersion": 1,
+  "lane": "l-f",
+  "commands": [
+    {
+      "tool": "ffprobe",
+      "id": "review-probe",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,avg_frame_rate,nb_read_frames,duration,width,height,has_b_frames:format=duration",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-probe operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "review-count",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-count_frames",
+        "-show_entries",
+        "stream=codec_type,avg_frame_rate,nb_read_frames,duration,width,height,has_b_frames:format=duration",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-count operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "review-keyframes",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_frames",
+        "-show_entries",
+        "frame=key_frame,best_effort_timestamp_time",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-keyframes operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffprobe",
+      "id": "review-duration",
+      "argv": [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "stream=codec_type,duration:format=duration",
+        "-of",
+        "json",
+        {
+          "param": "input"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-duration operation.",
+      "timeoutMs": 120000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-version",
+      "argv": [
+        "ffmpeg",
+        "-version"
+      ],
+      "params": {},
+      "does": "Runs the fixed review-version operation.",
+      "timeoutMs": 30000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-loudness",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-hide_banner",
+        "-nostats",
+        "-v",
+        "info",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-af",
+        "ebur128=peak=true:framelog=quiet",
+        "-f",
+        "null",
+        "-"
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-loudness operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-picture",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        {
+          "param": "picture-filter"
+        },
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-profile:v",
+        "high",
+        "-g",
+        {
+          "param": "keyframes"
+        },
+        "-keyint_min",
+        {
+          "param": "keyframes"
+        },
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "0",
+        "-x264-params",
+        "open-gop=0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "sound-filter"
+        },
+        "-avoid_negative_ts",
+        "disabled",
+        "-movflags",
+        "+faststart",
+        "-use_editlist",
+        "0",
+        "-f",
+        "mp4",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "picture-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "keyframes": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 60
+        },
+        "sound-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-picture operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-picture-short",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-t",
+        {
+          "param": "duration"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-vf",
+        {
+          "param": "picture-filter"
+        },
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-profile:v",
+        "high",
+        "-g",
+        {
+          "param": "keyframes"
+        },
+        "-keyint_min",
+        {
+          "param": "keyframes"
+        },
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "0",
+        "-x264-params",
+        "open-gop=0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "sound-filter"
+        },
+        "-bsf:a",
+        {
+          "param": "bitstream-filter"
+        },
+        "-avoid_negative_ts",
+        "disabled",
+        "-movflags",
+        "+faststart",
+        "-use_editlist",
+        "0",
+        "-f",
+        "mp4",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "duration": {
+          "kind": "time",
+          "pattern": "^[0-9]+\\.[0-9]{6}$",
+          "min": null,
+          "max": null
+        },
+        "picture-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "keyframes": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 60
+        },
+        "sound-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "bitstream-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-picture-short operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-window",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-ss",
+        {
+          "param": "start"
+        },
+        "-i",
+        {
+          "param": "input"
+        },
+        "-t",
+        {
+          "param": "duration"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-frames:v",
+        {
+          "param": "frames"
+        },
+        "-vf",
+        {
+          "param": "picture-filter"
+        },
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-profile:v",
+        "high",
+        "-g",
+        {
+          "param": "keyframes"
+        },
+        "-keyint_min",
+        {
+          "param": "keyframes"
+        },
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "0",
+        "-x264-params",
+        "open-gop=0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "sound-filter"
+        },
+        "-avoid_negative_ts",
+        "disabled",
+        "-movflags",
+        "+faststart",
+        "-use_editlist",
+        "0",
+        "-f",
+        "mp4",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "start": {
+          "kind": "time",
+          "pattern": "^[0-9]+\\.[0-9]{6}$",
+          "min": null,
+          "max": null
+        },
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "duration": {
+          "kind": "time",
+          "pattern": "^[0-9]+\\.[0-9]{6}$",
+          "min": null,
+          "max": null
+        },
+        "frames": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 150
+        },
+        "picture-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "keyframes": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 60
+        },
+        "sound-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-window operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-window-short",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-ss",
+        {
+          "param": "start"
+        },
+        "-i",
+        {
+          "param": "input"
+        },
+        "-t",
+        {
+          "param": "duration"
+        },
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0?",
+        "-frames:v",
+        {
+          "param": "frames"
+        },
+        "-vf",
+        {
+          "param": "picture-filter"
+        },
+        "-fps_mode",
+        "cfr",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-profile:v",
+        "high",
+        "-g",
+        {
+          "param": "keyframes"
+        },
+        "-keyint_min",
+        {
+          "param": "keyframes"
+        },
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "0",
+        "-x264-params",
+        "open-gop=0",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        {
+          "param": "sound-filter"
+        },
+        "-bsf:a",
+        {
+          "param": "bitstream-filter"
+        },
+        "-avoid_negative_ts",
+        "disabled",
+        "-movflags",
+        "+faststart",
+        "-use_editlist",
+        "0",
+        "-f",
+        "mp4",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "start": {
+          "kind": "time",
+          "pattern": "^[0-9]+\\.[0-9]{6}$",
+          "min": null,
+          "max": null
+        },
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "duration": {
+          "kind": "time",
+          "pattern": "^[0-9]+\\.[0-9]{6}$",
+          "min": null,
+          "max": null
+        },
+        "frames": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 150
+        },
+        "picture-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "keyframes": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 60
+        },
+        "sound-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "bitstream-filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-window-short operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-audio",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-af",
+        "aresample=async=1:first_pts=0",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-audio operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-preview",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        {
+          "param": "filter"
+        },
+        "-frames:v",
+        "1",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "6",
+        "-update",
+        "1",
+        "-f",
+        "image2",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-preview operation.",
+      "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "review-strip",
+      "argv": [
+        "ffmpeg",
+        "-nostdin",
+        "-y",
+        "-v",
+        "error",
+        "-xerror",
+        "-i",
+        {
+          "param": "input"
+        },
+        "-map",
+        "0:v:0",
+        "-an",
+        "-vf",
+        {
+          "param": "filter"
+        },
+        "-frames:v",
+        "1",
+        "-c:v",
+        "mjpeg",
+        "-q:v",
+        "6",
+        "-update",
+        "1",
+        "-f",
+        "image2",
+        "-flush_packets",
+        "1",
+        "-fs",
+        {
+          "param": "limit"
+        },
+        {
+          "param": "output"
+        }
+      ],
+      "params": {
+        "input": {
+          "kind": "input",
+          "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "filter": {
+          "kind": "filter",
+          "pattern": ".+",
+          "min": null,
+          "max": null
+        },
+        "limit": {
+          "kind": "number",
+          "pattern": "^[1-9][0-9]*$",
+          "min": 1,
+          "max": 2147483648
+        },
+        "output": {
+          "kind": "output",
+          "pattern": null,
+          "min": null,
+          "max": null
+        }
+      },
+      "does": "Runs the fixed review-strip operation.",
+      "timeoutMs": 1800000
+    }
+  ]
+}

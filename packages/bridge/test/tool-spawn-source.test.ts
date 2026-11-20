@@ -231,7 +231,6 @@ function allSites(): Site[] {
 const ALLOWED: Readonly<Record<string, number>> = {
   "packages/bridge/src/tool-command.ts#runToolCommand": 1,
   "packages/bridge/src/inspection/index.ts#run": 1,
-  "packages/bridge/src/inspection/review-media.ts#runTool": 1,
   "packages/bridge/src/inspection/transcribe.ts#runTranscribeTool": 1,
   "packages/bridge/inspection-worker/decode.ts#runBinary": 1,
   // Canary entry points generate synthetic media with a fixed /usr/bin/ffmpeg.
@@ -465,12 +464,10 @@ describe("worker process source boundary", () => {
   });
   test("legacy inspection starts check their executable before spawning", () => {
     const index = moduleSource("packages/bridge/src/inspection/index.ts");
-    const review = moduleSource("packages/bridge/src/inspection/review-media.ts");
     const transcribe = moduleSource("packages/bridge/src/inspection/transcribe.ts");
     const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
     for (const [source, name, param, allowed, count] of [
       [index, "run", "command", ["ffmpeg", "ffprobe"], 6],
-      [review, "runTool", "command", ["ffmpeg", "ffprobe"], 8],
       [transcribe, "runTranscribeTool", "command", ["ffmpeg", "whisper-cli", "whisper-vad-speech-segments"], 4],
       [decoder, "runBinary", "executable", ["ffmpeg", "ffprobe"], 3],
     ] as const) {
@@ -502,7 +499,7 @@ describe("worker process source boundary", () => {
   test("canary entry points choose their ffmpeg themselves", () => {
     for (const file of ["packages/bridge/inspection-worker/isolation-canary.ts", "packages/bridge/assembly-worker/assembly-canary.ts"]) {
       const source = moduleSource(file);
-      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], 2);
+      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], file.includes("inspection-worker") ? 3 : 2);
     }
   });
   test("launcher readiness uses fixed scripts and a separately passed nonce", () => {

@@ -364,7 +364,10 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   no_technique: "Nothing the studio can use can do this yet.",
 };
 
-export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string; readonly includeCandidate?: boolean }
+export interface StudioStageViewOptions {
+  readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string; readonly includeCandidate?: boolean;
+  readonly allowTimelineSource?: (stageId: StageId, version: number) => Promise<boolean>;
+}
 
 interface DecisionView {
   readonly ready: boolean;
@@ -966,7 +969,8 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
 }
 
 async function noteViews(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>): Promise<StudioStageNote[]> {
+  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>,
+  allowTimelineSource?: StudioStageViewOptions["allowTimelineSource"]): Promise<StudioStageNote[]> {
   const notes = stage.notes, version = stage.version;
   const artifacts = stage.binding?.artifacts ?? [];
   const revisions = new Map(artifacts.map((ref) => [ref.artifactId, ref.revision]));
@@ -1016,7 +1020,8 @@ async function noteViews(rt: StudioRuntime, address: StudioAddress, person: Stud
     for (const { note } of notes) if (note.anchor?.kind === "timeline" && note.anchor.item !== null && note.madeOn.version !== null) versions.add(note.madeOn.version);
   }
   const sources = new Map(await Promise.all([...versions].map(async (number) => {
-    const source = await hook?.(rt, address, number, stage.definition.id) ?? null;
+    const permitted = allowTimelineSource === undefined || await allowTimelineSource(stage.definition.id, number);
+    const source = permitted ? await hook?.(rt, address, number, stage.definition.id) ?? null : null;
     return [number, source !== null && source.productionId === address.productionId && source.stageId === stage.definition.id && source.version === number ? source : null] as const;
   })));
   return Promise.all(notes.map(async ({ note, answer, state }) => {
@@ -1699,7 +1704,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const measurements = selected.notApplicable !== null || module.measurements === undefined
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
-    noteViews(rt, address, person, options.reads, selected, formatter, made), changeOf(rt, address, selected, projection.placement),
+    noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), measurements,
@@ -1721,7 +1726,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const sends = await readStageNoteSends(rt.db, address, sourceStage.definition.id, calls);
       const sourceNotes = noteStates(records.filter(({ note }) => note.target === undefined), sends).filter((entry) => entry.note.anchor?.kind === "timeline");
       const sourcePins = await noteViews(rt, address, person, options.reads, { ...sourceStage, notes: sourceNotes },
-        formatter, Promise.resolve(madeResult));
+        formatter, Promise.resolve(madeResult), options.allowTimelineSource);
       pins = [...sourcePins, ...pagePins];
       sourceFence = { stageId: sourceStage.definition.id, notesHead: studioDigest(notesHead), callsHead: studioDigest(callsHead), review };
     }
@@ -1809,7 +1814,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const candidate = candidateView.candidate;
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
-        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made),
+        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, options.allowTimelineSource),
         role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,

@@ -33,6 +33,11 @@ export class StudioAnchorRefused extends Error {
 }
 
 const sameRef = (a: ArtifactRef, b: ArtifactRef): boolean => a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
+
+/** These anchors name a specific review-media version rather than a general stage note. */
+export function isStudioMediaAnchor(anchor: StageNoteAnchor | null | undefined): anchor is Extract<StageNoteAnchor, { kind: "timeline" | "frame" | "time" }> {
+  return anchor?.kind === "timeline" || anchor?.kind === "frame" || anchor?.kind === "time";
+}
 const includesRef = (items: readonly ArtifactRef[], ref: ArtifactRef): boolean => items.some((item) => sameRef(item, ref));
 
 /** The player resolves duplicate item ids to the first item in timeline order. */
