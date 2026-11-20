@@ -23,7 +23,7 @@ const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(byte
 const model = join(homedir(), ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin");
 const vadModel = join(homedir(), ".cache/whisper/ggml-silero-v5.1.2.bin");
 const whisper = Bun.which("whisper-cli"), vad = Bun.which("whisper-vad-speech-segments");
-const hasRealSpeech = process.platform === "darwin" && existsSync("/usr/bin/say") && existsSync(model) && existsSync(vadModel) && !!whisper && !!vad;
+const hasRealSpeech = process.platform === "darwin" && existsSync(model) && existsSync(vadModel) && !!whisper && !!vad;
 
 interface DecoderServer {
  readonly server: Http2Server;
@@ -75,6 +75,32 @@ async function fileDigest(path: string): Promise<string> {
  const hash = createHash("sha256");
  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
  return hash.digest("hex");
+}
+/** A fixed, audible synthetic phrase made with espeak-ng, not the runner's speech service. */
+async function spokenFixture(dir: string): Promise<{ path: string; meanVolume: number }> {
+ const encoded = await readFile(join(import.meta.dir, "fixtures/spoken-hello.mp3.b64"), "utf8");
+ const bytes = Buffer.from(encoded, "base64");
+ expect(String(digest(bytes))).toBe("sha256:426898047f0152573b50116b3f72e327aaad57d49193291c90b8348669e72fef");
+ const path = join(dir, "spoken.mp3");
+ await writeFile(path, bytes);
+ const heard = spawnSync("ffmpeg", ["-nostdin", "-i", path, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" });
+ if (heard.error || heard.status !== 0) throw new Error(`speech fixture could not be measured: ${heard.error?.message ?? heard.stderr}`);
+ const meanVolume = Number(/mean_volume:\s*(-?[0-9.]+) dB/.exec(heard.stderr)?.[1] ?? "NaN");
+ expect(meanVolume, `speech fixture is inaudible (mean volume ${meanVolume} dB, ${bytes.length} bytes)`).toBeGreaterThan(-45);
+ return { path, meanVolume };
+}
+
+async function observeRealTranscription<T>(label: string, run: () => Promise<T>): Promise<T> {
+ const started = performance.now();
+ console.log(`real transcription ${label}: started`);
+ try {
+  const result = await run();
+  console.log(`real transcription ${label}: completed in ${Math.round(performance.now() - started)} ms`);
+  return result;
+ } catch (error) {
+  console.error(`real transcription ${label}: failed after ${Math.round(performance.now() - started)} ms: ${error instanceof Error ? error.message : String(error)}`);
+  throw error;
+ }
 }
 async function decoderServer(path: string): Promise<DecoderServer> {
  const server = createServer();
@@ -583,13 +609,13 @@ setInterval(() => {}, 60000);
   try {
    expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
    expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
-   const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
-   command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
-   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+   const spoken = await spokenFixture(dir), wav = join(dir, "spoken.wav");
+   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken.path, "-ar", "16000", "-ac", "1", "-y", wav]);
    const bytes = await readFile(wav), input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
    const source = await input.put(bytes, "audio/wav");
    const client = new IsolatedMediaClient(input, { localRunner: localInspectionRunner() });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
+   const measured = (await probeMediaDuration(wav, "audio/wav")) * 1000;
+   const result = await observeRealTranscription("local speech WAV", () => client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: measured }, output));
    expect(result.outcome.sourceDigest).toBe(digest(bytes));
    expect(result.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
    expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
@@ -608,58 +634,59 @@ setInterval(() => {}, 60000);
   expect(outcome).toMatchObject({ kind: "transcription-error", code: "worker_unavailable", detail: "whisper-cli failed" });
  }, 60_000);
 
- it.skipIf(!hasRealSpeech)("recognizes real speech in audio and MP4 and measures silence and tone without words", async () => {
-  const dir = await mkdtemp(join(tmpdir(), "transcribe-real-"));
-  let server: DecoderServer | undefined;
-  try {
-   expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
-   expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
-   await realToolWrappers(dir);
-   const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
-   // The macOS synthesizer sometimes returns a silent, header-only clip under load (seen on a runner: 250 bytes, -91 dB). That says
-   // nothing about the recognizer, so the clip is made again until it is audible and the test fails with its measurement if it never is.
-   let meanVolume = Number.NaN, attempts = 0;
-   while (!(meanVolume > -45) && attempts < 5) {
-    attempts++;
-    command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
-    command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
-    const heard = spawnSync("ffmpeg", ["-nostdin", "-i", wav, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr;
-    meanVolume = Number(/mean_volume:\s*(-?[0-9.]+) dB/.exec(heard)?.[1] ?? "NaN");
-   }
-   expect(meanVolume, `say produced an inaudible clip in ${attempts} attempts (mean volume ${meanVolume} dB, ${(await readFile(wav)).length} bytes)`).toBeGreaterThan(-45);
-   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
-   const source = await input.put(await readFile(wav), "audio/wav");
-   server = await decoderServer(dir);
-   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
-   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
-   expect(result.transcription.text.toLowerCase(), `the recognizer returned no words for an audible clip (mean volume ${meanVolume} dB, ${result.transcription.words.length} words)`).toContain("hello");
-   expect(result.transcription.words.length).toBeGreaterThan(0);
-   expect(result.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
-   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
-   const movie = join(dir, "spoken.mp4");
-   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=6",
-    "-i", spoken, "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-c:v", "libx264", "-c:a", "aac", movie]);
-   for (const [path, audioInput] of [[join(dir, "silent.mp4"), "anullsrc=r=16000:cl=mono"],
-    [join(dir, "tone.mp4"), "sine=frequency=440:sample_rate=16000"]] as const) {
-    command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=2",
-     "-f", "lavfi", "-i", audioInput, "-t", "2", "-c:v", "libx264", "-c:a", "aac", path]);
-   }
-   for (const [path, spokenWords] of [[movie, true], [join(dir, "silent.mp4"), false], [join(dir, "tone.mp4"), false]] as const) {
-    const bytes = await readFile(path), owned = await input.put(bytes, "video/mp4");
-    const audio = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "json", path]).toString("utf8"));
-    const measured = Number(audio.streams[0].duration) * 1000;
-    const transcribed = await client.transcribe({ sourceDigest: owned.digest, mediaType: "video/mp4", measuredSourceDurationMs: measured }, output);
+ for (const kind of ["speech-wav", "speech-mp4", "silence-mp4", "tone-mp4"] as const) {
+  it.skipIf(!hasRealSpeech)(`recognizes real-model ${kind}`, async () => {
+   const dir = await mkdtemp(join(tmpdir(), `transcribe-real-${kind}-`));
+   let server: DecoderServer | undefined;
+   try {
+    expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
+    expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
+    await realToolWrappers(dir);
+    const speech = kind === "speech-wav" || kind === "speech-mp4";
+    const mediaType = kind === "speech-wav" ? "audio/wav" : "video/mp4";
+    const path = join(dir, kind === "speech-wav" ? "source.wav" : "source.mp4");
+    let meanVolume: number | null = null;
+    if (speech) {
+     const spoken = await spokenFixture(dir);
+     meanVolume = spoken.meanVolume;
+     if (kind === "speech-wav") {
+      command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken.path, "-ar", "16000", "-ac", "1", "-y", path]);
+     } else {
+      command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=6",
+       "-i", spoken.path, "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-c:v", "libx264", "-c:a", "aac", path]);
+     }
+    } else {
+     const audioInput = kind === "silence-mp4" ? "anullsrc=r=16000:cl=mono" : "sine=frequency=440:sample_rate=16000";
+     command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=2",
+      "-f", "lavfi", "-i", audioInput, "-t", "2", "-c:v", "libx264", "-c:a", "aac", path]);
+    }
+    const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+    const bytes = await readFile(path), source = await input.put(bytes, mediaType);
+    const measured = mediaType === "audio/wav"
+     ? (await probeMediaDuration(path, mediaType)) * 1000
+     : Number(JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "json", path]).toString("utf8")).streams[0].duration) * 1000;
+    server = await decoderServer(dir);
+    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+    const transcribed = await observeRealTranscription(kind, () => client.transcribe({ sourceDigest: source.digest, mediaType, measuredSourceDurationMs: measured }, output));
     expect(transcribed.outcome.sourceDigest).toBe(digest(bytes));
     expect(server.received()).toEqual(bytes);
-    if (spokenWords) {
-     expect(transcribed.transcription.text.toLowerCase()).toContain("hello");
+    if (speech) {
+     expect(transcribed.transcription.text.toLowerCase(), `the recognizer returned no words for an audible clip (mean volume ${meanVolume} dB, ${transcribed.transcription.words.length} words)`).toContain("hello");
      expect(transcribed.transcription.words.length).toBeGreaterThan(0);
-     expect(transcribed.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
+     if (kind === "speech-wav") expect(transcribed.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
+     else expect(transcribed.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
     } else {
      expect(transcribed.transcription.words.filter(word => word.voiced)).toEqual([]);
     }
     expect(await output.verify(transcribed.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+   } finally {
+    if (server) {
+     const { promise, resolve, reject } = Promise.withResolvers<void>();
+     server.server.close((error) => error ? reject(error) : resolve());
+     await promise;
+    }
+    await rm(dir, { recursive: true, force: true });
    }
-  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
- }, 300_000);
+  }, 300_000);
+ }
 });
