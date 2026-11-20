@@ -76,10 +76,18 @@ const REVIEW_PARAMETERS: Readonly<Record<string, { readonly kind: "input" | "out
   "bitstream-filter": { kind: "filter", pattern: ".+", min: null, max: null },
   filter: { kind: "filter", pattern: ".+", min: null, max: null },
 };
+const PRODUCTION_BASE = ["ffmpeg", "-nostdin", "-v", "error", "-xerror"] as const;
+const PRODUCTION_FILTER = ["-filter_complex", param("graph"), "-map", "[out]"] as const;
+const PRODUCTION_PICTURE = [...PRODUCTION_FILTER, "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+  "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", param("output")] as const;
+const PRODUCTION_AUDIO = [...PRODUCTION_FILTER, "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", param("output")] as const;
+const PRODUCTION_MEASURE = [...PRODUCTION_FILTER, "-f", "null", "-"] as const;
+
 const MEDIA_INPUTS: Readonly<Record<string, {
   readonly argv: readonly (string | { readonly param: string })[];
   readonly mediaTypes: readonly string[];
   readonly filter?: string;
+  readonly files?: { readonly min: number; readonly max: number; readonly name: string };
 }>> = {
   ...REVIEW_COMMANDS,
   "ffprobe/streams": {
@@ -150,6 +158,34 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     argv: ["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-i", { param: "input" }, "-vf", { param: "sampling" }, "-f", "rawvideo", "-pix_fmt", "gray", "-"],
     mediaTypes: ["video/mp4"], filter: "sampling",
   },
+  "ffmpeg/reel-picture-segment": {
+    argv: [...PRODUCTION_BASE, "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph", files: { min: 1, max: 15, name: "take-%d.mp4" },
+  },
+  "ffmpeg/reel-picture-join": {
+    argv: [...PRODUCTION_BASE, "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph", files: { min: 2, max: 16, name: "segment-%d.mp4" },
+  },
+  "ffmpeg/reel-audio-segment": {
+    argv: [...PRODUCTION_BASE, "-i", param("input"), ...PRODUCTION_AUDIO],
+    mediaTypes: AUDIO_MEDIA, filter: "graph", files: { min: 1, max: 15, name: "clip-%d.audio" },
+  },
+  "ffmpeg/reel-audio-join": {
+    argv: [...PRODUCTION_BASE, "-i", param("input"), ...PRODUCTION_AUDIO],
+    mediaTypes: ["audio/mp4"], filter: "graph", files: { min: 2, max: 16, name: "segment-%d.m4a" },
+  },
+  "ffmpeg/loop-palindrome": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph",
+  },
+  "ffmpeg/loop-seam": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_MEASURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph",
+  },
+  "ffmpeg/audio-envelope": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_MEASURE],
+    mediaTypes: REVIEW_MEDIA_TYPES, filter: "graph",
+  },
 };
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
 export function validateStudioCommandSafety(command: StudioToolCommand): void {
@@ -217,6 +253,9 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
       command.params.input?.kind !== "input" ||
       (mediaProfile.filter !== undefined && command.params[mediaProfile.filter]?.kind !== "filter")) {
       throw new Error("media command must use its fixed input grammar");
+    }
+    if (mediaProfile.files && command.params.input?.pattern !== `^${mediaProfile.files.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) {
+      throw new Error("repeated media input must use its fixed name grammar");
     }
   } else if ((command.tool === "ffmpeg" || command.tool === "ffprobe") &&
     Object.values(command.params).some(parameter => parameter.kind === "input")) {
@@ -289,14 +328,41 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
   ...(format === "mov" ? ["-enable_drefs", "0", "-use_absolute_path", "0"] : [])];
 }
 
-/** Expand fixed input options before the input; all other argv positions remain unchanged. */
-export function studioToolArgvWithInputOptions(command: StudioToolCommand, options: readonly string[] | null): readonly (string | { readonly param: string })[] {
-  if (options === null) return command.argv;
+export type StudioToolArgvPart = string | { readonly param: string; readonly file?: number };
+
+/** Repeated files are explicit argv inputs, not an ffmpeg image sequence. */
+export function studioRepeatedInput(command: StudioToolCommand): { readonly min: number; readonly max: number; readonly name: string } | null {
+  return MEDIA_INPUTS[`${command.tool}/${command.id}`]?.files ?? null;
+}
+
+export function studioRepeatedInputName(name: string, index: number): string {
+  if (!/^[^%]*%d[^%]*$/.test(name) || !Number.isInteger(index) || index < 0 || index > 15) {
+    throw new Error("invalid repeated input name or index");
+  }
+  return name.replace("%d", String(index));
+}
+
+/** Expand fixed per-file options without allowing a job to supply argv. */
+export function studioToolArgvTemplate(command: StudioToolCommand, mediaTypes: readonly (string | undefined)[], requestedFormat?: string): readonly StudioToolArgvPart[] {
+  const profile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
+  if (!profile) return command.argv;
+  const files = profile.files;
+  if (!Array.isArray(mediaTypes) || (files
+    ? mediaTypes.length < files.min || mediaTypes.length > files.max
+    : mediaTypes.length !== 1)) throw new Error("invalid media input count");
   const input = command.argv.findIndex(part => typeof part !== "string" && part.param === "input");
   const insertion = command.tool === "ffmpeg" ? input - 1 : input;
   if (input < 1 || insertion < 1 || (command.tool === "ffmpeg" && command.argv[insertion] !== "-i") ||
     (command.tool !== "ffmpeg" && command.tool !== "ffprobe")) throw new Error("invalid media input position");
-  return [...command.argv.slice(0, insertion), ...options, ...command.argv.slice(insertion)];
+  if (!files) {
+    const options = studioMediaInputOptions(command, "input", mediaTypes[0], requestedFormat)!;
+    return [...command.argv.slice(0, insertion), ...options, ...command.argv.slice(insertion)];
+  }
+  const expanded: StudioToolArgvPart[] = [];
+  for (let file = 0; file < mediaTypes.length; file++) {
+    expanded.push(...studioMediaInputOptions(command, "input", mediaTypes[file], requestedFormat)!, "-i", { param: "input", file });
+  }
+  return [...command.argv.slice(0, insertion), ...expanded, ...command.argv.slice(input + 1)];
 }
 
 /** Text is data only, never a Blender argv position or an interpreter program. */
