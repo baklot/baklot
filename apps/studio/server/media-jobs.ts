@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { StudioMediaJobs } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { MEDIA_JOB_TIMEOUT_SECONDS, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import type { StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import type { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { executeStudioMediaJob } from "./media-job.ts";
 import type { VendorFetch } from "./deps.ts";
+
+const MEDIA_JOB_TIMEOUT_SECONDS = 3600;
 
 /** One Run Admin request per start; the review engine owns retries. */
 export function cloudRunMediaJobs(input: {

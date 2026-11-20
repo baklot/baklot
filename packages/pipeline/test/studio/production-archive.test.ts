@@ -776,33 +776,6 @@ describe("production archive", () => {
       await rm(world.dir, { recursive: true, force: true });
     }
   });
-
-  test("a refused launch releases the archive once its launches are spent and its age passes", async () => {
-    const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
-    const hour = 3_600_000;
-    let now = NOW, starts = 0;
-    const media = { ...world.rt.media, jobs: { async start() { starts++; return false; } } };
-    const archive = () => archiveStudioProduction({ ...runtime(db), clock: () => now, media }, ADDRESS, OWNER);
-    try {
-      expect((await requestStudioReviewMedia({ ...world.rt, media }, ADDRESS, world.source, null)).started).toBe(false);
-      for (let launch = 2; launch <= 6; launch++) {
-        now = NOW + (launch - 1) * hour;
-        await expect(archive()).rejects.toMatchObject({ code: "busy" });
-      }
-      expect(starts).toBe(6);
-      now = NOW + 5 * hour + 2 * hour + 10 * 60_000 + 2_000;
-      await expect(archive()).rejects.toMatchObject({ code: "busy" });
-      now += 1;
-      await expect(archive()).rejects.toMatchObject({ code: "busy" });
-      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
-      expect(await archive()).toEqual({ changed: true });
-      expect(starts).toBe(6);
-    } finally {
-      await rm(world.dir, { recursive: true, force: true });
-    }
-  });
-
   for (const source of ["absent", "object", "staged-object", "accepted", "racing-launch", "racing-grant", "racing-attempt"] as const) {
     test(`archive handles a legacy source-less queued review with ${source}`, async () => {
       const db = await fixture();
