@@ -1,16 +1,14 @@
 import { createHash } from "node:crypto";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
-import { recordIdSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { validateSoundEdit } from "../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../core/src/studio/documents/timeline.ts";
 import { validateStudioSourceLedger, type StudioSourceLedgerRecord, type StudioSourceLedgerWhat } from "../../../../core/src/studio/source-ledger.ts";
-import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
-import type { RightsRecord } from "../../../../core/src/studio/rights.ts";
 import { validateReviewSource, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
-import { hostedProductionPath, StateConflict, type Production, type StateTransaction } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { readStudioProductionView } from "./controller.ts";
@@ -20,9 +18,8 @@ import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState } from "./kind.ts";
 import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines, type StudioAnimaticHoldTiming } from "./production-audio.ts";
-import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, studioRightsCover, studioRightsIndexPath } from "./rights-ledger.ts";
-import type { StudioWriteLayer } from "./scope-store.ts";
+import { ledgerRights } from "./production-rights.ts";
+import { studioRightsCover } from "./rights-ledger.ts";
 
 const LEDGER_CHUNK_BYTES = 1024 * 1024;
 const MEDIA_KIND: Readonly<Record<string, StudioSourceLedgerWhat>> = {
@@ -35,35 +32,6 @@ const KIND_ORDER: readonly StudioSourceLedgerWhat[] = [
   "Picture clips in the cut", "Sound clips in the cut",
 ];
 
-/** A digest identifies the exact source revision; a free-text title cannot grant rights to its replacement. */
-async function ledgerRights(tx: StateTransaction, address: StudioAddress): Promise<RightsRecord[]> {
-  const projects = await readStudioProjects(tx, address.accountId);
-  const placement = studioPlacementOf(projects, address.productionId);
-  const chain = placement === null ? [] : studioProjectChain(projects, placement.projectId);
-  const layers: StudioWriteLayer[] = [
-    ...chain.map((project): StudioWriteLayer => ({ kind: "project", projectId: project.projectId })),
-    { kind: "production", productionId: address.productionId },
-  ];
-  const records: RightsRecord[] = [];
-  for (const layer of layers) {
-    const raw = await tx.get<unknown>(studioRightsIndexPath(address.accountId, layer));
-    if (raw === null) continue;
-    if (typeof raw !== "object" || Array.isArray(raw) || !("recordIds" in raw) ||
-      Object.keys(raw).length !== 1 || !Array.isArray(raw.recordIds)) {
-      throw new StateValueIntegrityError("invalid rights index");
-    }
-    const ids: unknown[] = raw.recordIds;
-    if (!ids.every((id): id is string => recordIdSchema.safeParse(id).success) || new Set(ids).size !== ids.length) {
-      throw new StateValueIntegrityError("invalid rights index");
-    }
-    for (const id of ids) {
-      const record = await readStudioRightsRecord(tx, address.accountId, layer, id);
-      if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
-      records.push(record);
-    }
-  }
-  return records;
-}
 
 /** Hashes bounded ranges of each distinct file and records the result against every current revision. */
 export async function buildStudioSourceLedger(rt: StudioRuntime, address: StudioAddress): Promise<StudioSourceLedgerRecord> {
