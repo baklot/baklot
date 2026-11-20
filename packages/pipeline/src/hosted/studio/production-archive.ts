@@ -1,14 +1,13 @@
 import { randomBytes } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
-import { validateReviewMediaState } from "../../../../core/src/studio/review-media.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import { afterStudioAct } from "./after-act.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
-import { studioChangeSendClaimLive, studioChangeSendSettled } from "./change-quote.ts";
+import { studioChangeSendClaimEnded, studioChangeSendSettled } from "./change-quote.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -17,7 +16,7 @@ import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../co
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { readStudioReviewWorkIndex, studioReviewWorkStatePath } from "./review-media-index.ts";
+import { abandonStudioStaleReviewWork, inspectStudioReviewArchive } from "./review-media.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, type StudioSpendView } from "./stage-view.ts";
@@ -126,15 +125,15 @@ function sendingMarker(value: unknown): value is Extract<StudioChangeSendMarker,
     && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
 }
 
-/** A lapsed claim is clear only when its submitted operations and their actions are all terminal. */
-async function changeSendObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<{ state: Obligation; settled: readonly string[] }> {
+/** A claim is clear only when its send explicitly ended and its operations and actions are terminal. */
+async function changeSendObligation(tx: StateTransaction, address: StudioAddress): Promise<{ state: Obligation; settled: readonly string[] }> {
   try {
     const requestIds = await readStudioChangeSendIndex(tx, address);
     const markers = await Promise.all(requestIds.map((requestId) =>
       tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
     if (!markers.every(sendingMarker)) return { state: "not_ready", settled: [] };
     const checks = await Promise.all(requestIds.map(async (requestId, index): Promise<Obligation> => {
-      if (studioChangeSendClaimLive(markers[index]!.expiresAtMs, now, skew)) return "busy";
+      if (!studioChangeSendClaimEnded(markers[index]!.expiresAtMs)) return "busy";
       return await studioChangeSendSettled(tx, address, requestId) ? "clear" : "busy";
     }));
     return checks.includes("busy") ? { state: "busy", settled: [] } : { state: "clear", settled: requestIds };
@@ -142,21 +141,6 @@ async function changeSendObligation(tx: StateTransaction, address: StudioAddress
     if (error instanceof StateValueIntegrityError) return { state: "not_ready", settled: [] };
     throw error;
   }
-}
-
-/** A queued or running derivation is busy whatever its lease; a finished, failed, missing or malformed state is unverifiable. */
-async function reviewMediaObligation(tx: StateTransaction, address: StudioAddress): Promise<Obligation> {
-  let ids: readonly string[];
-  try {
-    ids = await readStudioReviewWorkIndex(tx, address);
-  } catch (error) {
-    if (error instanceof StateValueIntegrityError) return "not_ready";
-    throw error;
-  }
-  const states = await Promise.all(ids.map((id) => tx.get<unknown>(studioReviewWorkStatePath(address, id))));
-  const checked = states.map((state) => validateReviewMediaState(state));
-  if (checked.some((result) => !result.valid || result.value.state === "finished" || result.value.state === "failed")) return "not_ready";
-  return ids.length > 0 ? "busy" : "clear";
 }
 
 async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
@@ -172,11 +156,12 @@ async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioA
 export async function archiveStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   const productionPath = hostedProductionPath(address.accountId, address.productionId);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let movedAttempts = 0;
+  for (;;) {
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved"> => {
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup"> => {
       const [index, archived, production, verifiedArchiveCoverage] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
         hasVerifiedArchiveCoverage(tx, address),
@@ -196,19 +181,32 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
-        changeSendObligation(tx, address, now, rt.maxClockSkewMs),
-        reviewMediaObligation(tx, address),
+        changeSendObligation(tx, address),
+        inspectStudioReviewArchive(tx, address, now, rt.maxClockSkewMs),
         actPath(tx, address, now, "archive"),
       ]);
-      if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia === "not_ready") throw new StudioArchiveRefused("not_ready");
-      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || reviewMedia === "busy"
+      if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia.state === "not_ready") throw new StudioArchiveRefused("not_ready");
+      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || reviewMedia.state === "busy"
         || freshActions.some((action, i) => busyAction(action, address, actions[i]!.id, now, rt.maxClockSkewMs))) throw new StudioArchiveRefused("busy");
+      if (reviewMedia.stale.length > 0) {
+        abandonStudioStaleReviewWork(tx, address, reviewMedia, now, STATE_MUTATION_MAX_DOCUMENTS - 1);
+        return "cleanup";
+      }
+      const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
+      // Leave room for the index, archived entry and act. Large sets are cleared in separate bounded transactions.
+      if (changeSends.settled.length > STATE_MUTATION_MAX_DOCUMENTS - 3) {
+        const batch = changeSends.settled.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
+        const remaining = changeSends.settled.slice(batch.length);
+        assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
+        for (const requestId of batch) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
+        writeStudioChangeSendIndex(tx, address, remaining);
+        return "cleanup";
+      }
       const at = new Date(now).toISOString();
       const next = new Map(archived);
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person } as const;
-      const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
       assertStateMutationBudget([document, event, ...(changeSends.settled.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.settled.map(() => idle),
       ])]);
@@ -218,9 +216,13 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
       tx.create(eventPath, event);
       return "changed";
     });
-    if (result !== "moved") return { changed: result === "changed" };
+    if (result === "cleanup") { movedAttempts = 0; continue; }
+    if (result === "moved") {
+      if (++movedAttempts >= 2) throw new StudioArchiveRefused("busy");
+      continue;
+    }
+    return { changed: result === "changed" };
   }
-  throw new StudioArchiveRefused("busy");
 }
 
 /** Restoration only removes the marker; the normal after-act resumes the existing work. */

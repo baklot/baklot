@@ -2,7 +2,9 @@
  * The player on the stage page (L-F 6.1, 6.6, 7.4). A stage whose view carries a player source shows in What was made
  * either the player or, while the review copy is made, the server's line. Waiting, the page asks for the copy again at
  * least once a minute (a copy left queued is started again only when it is asked for) and polls the records it knows;
- * a finished or failed copy makes it read the stage again, and after 20 minutes it stops and says so. Ready, it reads
+ * a finished or failed copy makes it read the stage again, and after 20 minutes it stops and says so. A request refused
+ * because the production has no room for another copy, while waiting or from Try again, says so and is asked again on
+ * the same schedule; once one is accepted, the page reads the stage again. Ready, it reads
  * each version's timeline from the media route and mounts the player with the media table the server sent: a file is
  * loaded only from this production's media route, never from an address a timeline names. The player's pins go to the
  * stage's note route; a refused pin opens the note form again with what was typed, and a pin made while the stage
@@ -19,6 +21,8 @@ import { PICTURE_DID_NOT_LOAD, PLAY, timecode } from "./words.ts";
 
 /** The made region's own words (6.6). The preparing and failed lines are the server's `line`. */
 export const TAKING_LONGER = "This is taking longer than expected. Reload to check again.";
+/** Why the copy has not started while the production has as many review copies being made as it may. */
+export const WAITING_FOR_ROOM = "The review copy limit has been reached. The studio will try again.";
 /** Notes on a stage with a player, when there are none (7.4). */
 export const NO_NOTES_FROM_PLAYER = "No notes yet. Add one from the player.";
 export const TRY_AGAIN = "Try again";
@@ -44,6 +48,8 @@ const ASK_EVERY_MS = 50_000;
 const POLL_EVERY_MS = 3_000;
 /** How long the page waits for a copy before it stops and says so (6.6). */
 const WAIT_LIMIT_MS = 20 * 60_000;
+/** The studio's refusal while the production has as many review copies being made as it may. It passes, so the page asks again. */
+const NO_ROOM = "review_work_full";
 /** A file the studio serves: this production's media route, one stage, one digest. */
 const MEDIA_PATH = /^\/api\/studio\/productions\/[^/]+\/stages\/[a-z][a-z0-9-]*\/media\/[a-f0-9]{64}$/;
 
@@ -117,14 +123,18 @@ async function askForCopy(view: StudioStageView, source: StudioPlayerSource): Pr
 
 /**
  * The made region while the copy is made: the server's line, the request repeated while it waits, and the records polled.
- * A record that finished or failed reads the stage again; the page stops at 20 minutes, or when it is no longer shown.
+ * A record that finished or failed reads the stage again; the page stops at 20 minutes, or when it is no longer shown. A
+ * request refused for room (`noRoom` when Try again was) shows why and is asked again on the same schedule until the
+ * studio answers otherwise, which reads the stage again.
  */
-function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions): void {
-  const line = h("p", { role: "status" }, source.line);
+function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions, noRoom = false): void {
+  let full = noRoom;
+  const line = h("p", { role: "status" }, full ? WAITING_FOR_ROOM : source.line);
   host.append(h("div", { class: "made-wait glass-pane" }, line));
   const records = new Set(source.records);
   let asking = true;
-  let askedAt = Number.NEGATIVE_INFINITY;
+  // A request just refused for room is asked again only after the usual interval.
+  let askedAt = full ? Date.now() : Number.NEGATIVE_INFINITY;
   let stopped = false;
   let next: number | null = null;
   const stop = (): void => {
@@ -143,14 +153,26 @@ function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPla
     if (asking && Date.now() - askedAt >= ASK_EVERY_MS) {
       askedAt = Date.now();
       try {
-        for (const id of await askForCopy(view, source)) records.add(id);
-      } catch (error) {
-        if (error instanceof ApiError && error.code === "view_changed" && source.stageId === view.stage.id) {
+        const ids = await askForCopy(view, source);
+        if (stopped) return;
+        // Room opened after a refusal: the stage read again shows the copy this request started.
+        if (full) {
           stop();
           return actions.reload();
         }
-        // A request the studio refuses for another reason is not asked again; one that did not arrive is.
-        if (error instanceof ApiError) asking = false;
+        for (const id of ids) records.add(id);
+      } catch (error) {
+        if (error instanceof ApiError && error.code === NO_ROOM) {
+          full = true;
+          line.textContent = WAITING_FOR_ROOM;
+        } else if (error instanceof ApiError && (full || (error.code === "view_changed" && source.stageId === view.stage.id))) {
+          // The stage changed, or the line about room no longer holds: the stage read again says where the copy stands.
+          stop();
+          return actions.reload();
+        } else if (error instanceof ApiError) {
+          // A request the studio refuses for another reason is not asked again; one that did not arrive is.
+          asking = false;
+        }
       }
       if (stopped) return;
     }
@@ -167,16 +189,24 @@ function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPla
   next = window.setTimeout(() => void tick(), 0);
 }
 
-/** The made region when the copy could not be made: the server's line and `Try again`, which asks for it again. */
+/**
+ * The made region when the copy could not be made: the server's line and `Try again`, which asks for it again. Refused
+ * for room, the page waits for room as above instead.
+ */
 function showFailed(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions): void {
   const line = h("p", { role: "alert" }, source.line);
   const again = h("button", { type: "button", class: "quiet", "data-action": "review-again" }, TRY_AGAIN);
+  const pane = h("div", { class: "made-error glass-pane" }, line, h("div", { class: "toolbar" }, again));
   again.addEventListener("click", async () => {
     again.disabled = true;
     try {
       await askForCopy(view, source);
     } catch (error) {
-      // The stage read again says where the copy stands after any refusal; only a request that did not arrive says so here.
+      if (error instanceof ApiError && error.code === NO_ROOM) {
+        pane.remove();
+        return waitForCopy(host, view, source, actions, true);
+      }
+      // The stage read again says where the copy stands after any other refusal; only a request that did not arrive says so here.
       if (!(error instanceof ApiError)) {
         line.textContent = stageRefusal(error);
         again.disabled = false;
@@ -185,7 +215,7 @@ function showFailed(host: HTMLElement, view: StudioStageView, source: StudioPlay
     }
     await actions.reload();
   });
-  host.append(h("div", { class: "made-error glass-pane" }, line, h("div", { class: "toolbar" }, again)));
+  host.append(pane);
 }
 
 /**

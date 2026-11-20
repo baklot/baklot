@@ -118,6 +118,11 @@ export function studioChangeSendClaimLive(expiresAtMs: number, now: number, skew
  return expiresAtMs !== ENDED_SEND_LEASE && expiresAtMs > now - skew;
 }
 
+/** Only releaseClaim writes this sentinel after the send has stopped without recording a result. */
+export function studioChangeSendClaimEnded(expiresAtMs: number): boolean {
+ return expiresAtMs === ENDED_SEND_LEASE;
+}
+
 async function previousOperation(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeHeld | null> {
  const logicalStepId = `interpret/${requestId}`;
  const admission = await tx.get<OperationAdmission>(hostedOperationAdmissionPath(address.accountId, address.productionId, logicalStepId));

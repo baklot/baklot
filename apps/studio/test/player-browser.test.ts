@@ -12,6 +12,7 @@ import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { requestStudioReviewMedia } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
@@ -36,6 +37,9 @@ const SCREENS = process.env["STUDIO_SCREENS_DIR"] ?? null;
 const DESKTOP: StudioViewport = { width: 1440, height: 900 };
 const PREPARING = "Preparing this for review.";
 const TAKING_LONGER = "This is taking longer than expected. Reload to check again.";
+const WAITING_FOR_ROOM = "The review copy limit has been reached. The studio will try again.";
+/** As many review jobs as a production may have in progress, none of them this page's: a request for another is refused for room. */
+const FULL = Array.from({ length: STUDIO_REVIEW_WORK_MAX }, (_, index) => `rm_${(index + 1).toString(16).padStart(40, "0")}`);
 const NOTE = "Hold the second shot a beat longer before the cut.";
 const ANSWER = "Version 2 holds it for twelve more frames.";
 const KEPT = "The magenta ground on the second shot is too loud.";
@@ -59,6 +63,11 @@ let holding = true;
 let gate = Promise.withResolvers<void>();
 let heldDigest = "";
 let restoreDecoder: (() => void) | null = null;
+/** The animatic at version 1, no copy asked for yet: the page asks while the production has no room for another job. */
+let crowded = "";
+/** The animatic at version 1, a second picture whose copy cannot be made, its copy failed: Try again is refused for room. */
+let crowdedFailed = "";
+let crowdedFailedRecord = "";
 const measured: Record<string, unknown>[] = [];
 
 const apiRoot = (productionId: string): string => `/api/studio/productions/${encodeURIComponent(productionId)}`;
@@ -152,11 +161,16 @@ async function settled(productionId: string, stageId: string, id: string): Promi
 }
 
 /** A picture whose rate is not a whole number of frames a second: its review copy cannot be made. */
-async function ntscPicture(directory: string): Promise<Uint8Array> {
-  const file = path.join(directory, "ntsc.mp4");
-  await exec("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x404040:s=320x180:r=30000/1001:d=2",
+async function ntscPicture(directory: string, colour = "0x404040"): Promise<Uint8Array> {
+  const file = path.join(directory, `ntsc-${colour}.mp4`);
+  await exec("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", `color=c=${colour}:s=320x180:r=30000/1001:d=2`,
     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", "-f", "mp4", file]);
   return readFile(file);
+}
+
+/** Sets the production's index of review jobs in progress, as the studio keeps it. */
+async function setReviewWork(productionId: string, ids: readonly string[]): Promise<void> {
+  await stack.deps.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, { accountId: owner.accountId, productionId }, ids); });
 }
 
 async function visit(page: Page, productionId: string, stageId: string): Promise<void> {
@@ -283,6 +297,8 @@ beforeAll(async () => {
   compared = await createProduction(stack, owner, "player-compared");
   whole = await commissionProduction(stack, owner, "Player whole", "player-whole");
   held = await commissionProduction(stack, owner, "Player held", "player-held");
+  crowded = await commissionProduction(stack, owner, "Player crowded", "player-crowded");
+  crowdedFailed = await commissionProduction(stack, owner, "Player crowded and failed", "player-crowded-failed");
 
   browser = await openBrowserSession();
   await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
@@ -305,6 +321,14 @@ beforeAll(async () => {
   const heldPicture = await ntscPicture(dir);
   heldDigest = `sha256:${createHash("sha256").update(heldPicture).digest("hex")}`;
   await seedAnimatic(held, [heldPicture]);
+
+  await seedAnimatic(crowded, [fixture.versions[0].bytes]);
+  // A picture of its own, so the held production's gate never holds this copy: it fails as soon as it runs.
+  await seedAnimatic(crowdedFailed, [await ntscPicture(dir, "0x606060")]);
+  const refused = await requestCopies(crowdedFailed, "animatic");
+  expect(refused).toHaveLength(1);
+  crowdedFailedRecord = refused[0] ?? "";
+  expect(await settled(crowdedFailed, "animatic", crowdedFailedRecord)).toBe("failed");
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
@@ -661,6 +685,70 @@ describe("the player on real stage pages", () => {
     expect(await settled(held, "animatic", record)).toBe("failed");
 
     expect(misses).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("a copy refused for room says why and keeps asking until there is room, from the wait and from Try again, at five viewports", async () => {
+    const page = browser.page;
+    const misses: string[] = [];
+    await setReviewWork(crowded, FULL);
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, crowded, "animatic");
+      await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${WAITING_FOR_ROOM}`);
+      misses.push(...await capture(page, "animatic-no-room", viewport, "animatic"));
+    }
+    // From here only the page on its own clock asks.
+    await page.goto("about:blank");
+    expect(misses).toEqual([]);
+    expect(playerOf(await stageView(crowded, "animatic"))).toMatchObject({ state: "missing", records: [] });
+
+    const context = await browserOf(browser).newContext();
+    try {
+      await context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+      const clocked = await context.newPage();
+      await clocked.clock.install();
+      const answers = (requests: readonly Request[]): Promise<(number | null)[]> => Promise.all(requests.map(async (request) => (await request.response())?.status() ?? null));
+      const waiting = (): Promise<string | null> => clocked.locator('.made-player .made-wait p[role="status"]').textContent({ timeout: 1_000 }).catch(() => null);
+      const failure = '.made-player .made-error p[role="alert"]';
+
+      // No room: the page says why, and a minute later asks again.
+      const asks = requestsTo(clocked, (request) => request.method() === "POST" && new URL(request.url()).pathname === `${apiRoot(crowded)}/stages/animatic/review-media`);
+      await clocked.goto(`${stack.origin}/studio/${encodeURIComponent(crowded)}/animatic`, { waitUntil: "load" });
+      await until(waiting, (text) => text === WAITING_FOR_ROOM, "the line about room");
+      expect(await (await asks[0]?.response())?.json()).toEqual({ error: "review_work_full" });
+      await clocked.clock.fastForward("01:00");
+      await until(() => answers(asks), (codes) => codes.length === 2, "the page asking again");
+      expect({ codes: await answers(asks), line: await waiting() }).toEqual({ codes: [409, 409], line: WAITING_FOR_ROOM });
+
+      // Room opens: the next request starts the copy and the page follows it to the player, with no reload by the person.
+      await setReviewWork(crowded, []);
+      await clocked.clock.fastForward("01:00");
+      await until(() => answers(asks), (codes) => codes.length >= 3, "the request once there is room");
+      expect((await answers(asks)).slice(0, 3)).toEqual([409, 409, 200]);
+      await until(() => clocked.locator(".made-player section.player").count(), (count) => count === 1, "the player once the copy is made", 300_000);
+      expect(playerOf(await stageView(crowded, "animatic")).state).toBe("ready");
+
+      // Try again on a failed copy with no room: the page says why in place of the failure, then asks again on its own.
+      const failed = playerOf(await stageView(crowdedFailed, "animatic"));
+      expect(failed.state).toBe("failed");
+      const tries = requestsTo(clocked, (request) => request.method() === "POST" && new URL(request.url()).pathname === `${apiRoot(crowdedFailed)}/stages/animatic/review-media`);
+      await clocked.goto(`${stack.origin}/studio/${encodeURIComponent(crowdedFailed)}/animatic`, { waitUntil: "load" });
+      await until(() => clocked.locator(failure).textContent({ timeout: 1_000 }).catch(() => null), (text) => text === failed.line, "the failed copy's line");
+      await setReviewWork(crowdedFailed, FULL);
+      await clocked.click('.made-player [data-action="review-again"]');
+      await until(waiting, (text) => text === WAITING_FOR_ROOM, "the line about room after Try again");
+      expect({ codes: await answers(tries), failures: await clocked.locator(".made-player .made-error").count() }).toEqual({ codes: [409], failures: 0 });
+      await setReviewWork(crowdedFailed, []);
+      await clocked.clock.fastForward("01:00");
+      await until(() => answers(tries), (codes) => codes.length >= 2, "the request once there is room after Try again");
+      const reply = await tries[1]?.response();
+      expect({ status: reply?.status(), body: await reply?.json() }).toEqual({ status: 200, body: { ids: [crowdedFailedRecord], started: true } });
+      // The stage read again follows the copy this request started, which fails again for its picture's rate.
+      await until(() => clocked.locator(failure).textContent({ timeout: 1_000 }).catch(() => null), (text) => text === failed.line, "the copy failing again");
+    } finally {
+      await context.close();
+    }
     expect(browser.nonLoopbackRequests()).toEqual([]);
   }, BROWSER_TIMEOUT_MS);
 });

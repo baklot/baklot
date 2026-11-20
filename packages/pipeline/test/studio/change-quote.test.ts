@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { acceptStudioProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView, studioChangeSendSettled } from "../../src/hosted/studio/change-quote.ts";
-import { readStudioChangeSendIndex } from "../../src/hosted/studio/change-send-index.ts";
+import { readStudioChangeSendIndex, studioChangeSendIndexPath } from "../../src/hosted/studio/change-send-index.ts";
 import { BudgetRepository, productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, type OperationAdmission, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { studioChangeSendPath, studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
@@ -236,6 +237,70 @@ describe("interpretation quote and ceiling", () => {
   expect(calls).toBe(2);
  });
 
+ test("archive cannot discard a paid proposal while its send is still recording after the lease expires", async () => {
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith();
+  const underlying = interpreterFor(db, fakes);
+  const interpreted = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const interpreter = {
+   ...underlying,
+   interpret: async (...args: Parameters<typeof underlying.interpret>) => {
+    const result = await underlying.interpret(...args);
+    interpreted.resolve();
+    await resume.promise;
+    return result;
+   },
+  };
+  let now = NOW_MS;
+  const rt = runtimeOver(db, interpreter, () => now);
+  const owner = { kind: "person", accountId: ADDRESS.accountId } as const;
+  const productionId = await seedStarterFixture(rt, owner.accountId, "Paid proposal", "archive-paid-proposal-race");
+  const address = { accountId: owner.accountId, productionId };
+  await new BudgetRepository(db, owner.accountId).createStationBudget(productionId, "pages", 1_000_000);
+  await db.transaction(async (tx) => {
+   tx.set(productionBudgetPath(owner.accountId, productionId), { limitMicros: 1_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
+   tx.set(studioChangeSendReadinessPath(address), {
+    format: "studio-change-send-readiness-v2", sourceRevision: "a".repeat(40),
+    verifiedAt: new Date(NOW_MS).toISOString(), coverage: { changeSends: true, reviewMedia: true },
+    evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+   });
+  });
+  const quoted = await quoteStudioChange(rt, address, {
+   person: owner, stageId: "pages", artifactId: "script", baseRevision: 1,
+   text: 'Replace "Energy storage" with "Battery storage"',
+  });
+  if (quoted.kind !== "quoted") throw new Error("expected a quote");
+  const sending = sendStudioChange(rt, address, { person: owner, requestId: quoted.requestId });
+  void sending.catch(() => undefined);
+  try {
+   await interpreted.promise;
+   const operations = storedOperations(db).filter((operation) => operation.productionId === productionId);
+   expect(operations).toHaveLength(1);
+   expect(operations[0]!.state).toBe("settled");
+   const action = await db.get<Action>(hostedActionPath(owner.accountId, operations[0]!.parentActionId));
+   expect(action?.status).toBe("succeeded");
+   expect(requestCounts(fakes).paid).toBe(1);
+   const marker = await db.get<{ state: string; expiresAtMs: number }>(studioChangeSendPath(owner.accountId, productionId, quoted.requestId));
+   expect(marker?.state).toBe("sending");
+   expect(marker?.expiresAtMs).toBeGreaterThan(now);
+   now += rt.leaseMs + rt.maxClockSkewMs + 1;
+   await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
+   expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
+  } finally {
+   resume.resolve();
+  }
+  const result = await sending;
+  if (result.kind !== "proposal") throw new Error("expected the original paid proposal");
+  const proposal = await loadStudioProposal(db, address, result.proposalId);
+  expect(proposal?.operationIds).toEqual(storedOperations(db).filter((operation) => operation.productionId === productionId).map((operation) => operation.id));
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+  expect(await db.get(studioChangeSendPath(owner.accountId, productionId, quoted.requestId))).toMatchObject({ result });
+  expect(requestCounts(fakes).paid).toBe(1);
+  expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
+  expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
+  expect(await loadStudioProposal(db, address, result.proposalId)).toEqual(proposal);
+ });
+
  test("owner write-off closes the uncertain send for archive without allowing a second charge", async () => {
   const db = await seed({ keys: ["openai", "gemini"] });
   const fakes = fakesWith();
@@ -307,6 +372,103 @@ describe("interpretation quote and ceiling", () => {
   expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
   await expect(sendStudioChange(rt, address, { person: owner, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
   expect(requestCounts(fakes).paid).toBe(1);
+ });
+
+ test("archive clears more than 61 written-off sends in bounded transactions without permitting replay", async () => {
+  for (const size of [62, 130]) {
+   const db = new MemoryStateDatabase();
+   const text = 'Replace "Energy storage" with "Battery storage"';
+   const scripted = scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT));
+   const interpreter = {
+    ...scripted,
+    quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
+   };
+   const rt = runtimeOver(db, interpreter);
+   const productionId = await seedStarterFixture(rt, OWNER.accountId, "Many settled sends", `archive-batch-${size}`);
+   const address = { accountId: OWNER.accountId, productionId };
+   await db.transaction(async (tx) => {
+    tx.set(studioChangeSendReadinessPath(address), {
+     format: "studio-change-send-readiness-v2", sourceRevision: "a".repeat(40),
+     verifiedAt: new Date(NOW_MS).toISOString(), coverage: { changeSends: true, reviewMedia: true },
+     evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+    });
+   });
+   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
+   if (quoted.kind !== "quoted") throw new Error("expected a quote");
+   const requests = [quoted.requestId, ...Array.from({ length: size - 1 }, (_, index) => `req_batch_${index}`)];
+   for (const [index, requestId] of requests.entries()) {
+    const logicalStepId = `interpret/${requestId}`;
+    const operationId = hostedOperationId(productionId, logicalStepId, 0);
+    const actionId = `batch-action-${index}`;
+    const action: Action = {
+     id: actionId, productionId, kind: STUDIO_INTERPRET_ACTION_KIND, paid: false,
+     payload: { format: STUDIO_INTERPRET_ACTION_FORMAT, requestId }, fingerprint: actionId,
+     status: "failed", epoch: 0, owner: null, claimId: null, expiresAtMs: null,
+     createdAtMs: NOW_MS, updatedAtMs: NOW_MS, result: { outcome: "submission_unknown" },
+    };
+    const operation = {
+     id: operationId, productionId, parentActionId: actionId, logicalStepId, admissionOrdinal: 0,
+     state: "settled", maximumMicros: 1, actualMicros: 1, accounting: { schema: 1, basis: "owner_write_off" },
+    };
+    await db.transaction(async (tx) => {
+     tx.create(hostedActionPath(OWNER.accountId, actionId), action);
+     tx.create(hostedOperationPath(OWNER.accountId, operationId), operation);
+     tx.create(hostedOperationAdmissionPath(OWNER.accountId, productionId, logicalStepId), {
+      format: "operation-admission-v1", productionId, logicalStepId, ordinal: 0, operationId,
+     });
+     tx.create(studioChangeSendPath(OWNER.accountId, productionId, requestId), {
+      format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId: `ended-${index}`, expiresAtMs: Number.MIN_SAFE_INTEGER,
+     });
+    });
+   }
+   await db.transaction(async (tx) => {
+    tx.set(studioChangeSendIndexPath(address), { format: "studio-change-send-index-v1", requestIds: requests });
+   });
+   const writes: number[] = [];
+   let interrupt = size === 130;
+   const bounded: StateDatabase = {
+    get: (path) => db.get(path), listActions: (accountKey, production) => db.listActions(accountKey, production),
+    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+     let count = 0;
+     const result = await db.transaction(async (tx) => {
+      const value = await body({
+       get: (path) => tx.get(path),
+       create: (path, value) => { count++; tx.create(path, value); },
+       set: (path, value) => { count++; tx.set(path, value); },
+       delete: (path) => { count++; tx.delete(path); },
+      });
+      writes.push(count);
+      if (count > 64) throw new Error(`transaction attempted ${count} writes`);
+      return value;
+     });
+     if (interrupt && count > 0) { interrupt = false; throw new Error("interrupted after cleanup committed"); }
+     return result;
+    },
+   };
+   if (size === 130) {
+    await expect(archiveStudioProduction(runtimeOver(bounded, interpreter), address, OWNER)).rejects.toThrow("interrupted after cleanup committed");
+    const remaining = await readStudioChangeSendIndex(db, address);
+    expect(remaining.length).toBeGreaterThan(0);
+    expect(remaining.length).toBeLessThan(size);
+    const markerPath = studioChangeSendPath(OWNER.accountId, productionId, remaining[0]!);
+    const marker = await db.get<{ format: string; state: string; claimId: string; expiresAtMs: number }>(markerPath);
+    if (marker === null) throw new Error("remaining marker missing");
+    // A lapsed but not explicitly ended claim must stop subsequent cleanup batches.
+    await db.transaction(async (tx) => { tx.set(markerPath, { ...marker, expiresAtMs: 0 }); });
+    await expect(archiveStudioProduction(runtimeOver(bounded, interpreter), address, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(await readStudioChangeSendIndex(db, address)).toEqual(remaining);
+    await db.transaction(async (tx) => { tx.set(markerPath, marker); });
+   }
+   expect(await archiveStudioProduction(runtimeOver(bounded, interpreter), address, OWNER)).toEqual({ changed: true });
+   expect(writes.every((count) => count <= 64)).toBe(true);
+   expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+   for (const requestId of requests) {
+    expect(await db.get(studioChangeSendPath(OWNER.accountId, productionId, requestId))).toMatchObject({ state: "idle" });
+   }
+   expect(await restoreStudioProduction(rt, address, OWNER)).toEqual({ changed: true });
+   await expect(sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+   expect(scripted.calls).toHaveLength(0);
+  }
  });
 
  test("an unresolved submission keeps its sending reference until it is proven not submitted", async () => {

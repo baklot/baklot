@@ -128,6 +128,13 @@ export type StudioProposalPreview = {
   readonly operationCount: number;
  };
  readonly decision: StudioProposalDecision | null;
+ /**
+  * The revision this proposal already wrote while its decision was never recorded (an acceptance cut short between the
+  * two), or null. `readingId` is the reading that finishing it sends: the first, in the proposal's order, whose result
+  * that revision holds (the clarification keeps every reading that gives the same content); null for a proposal without
+  * readings. `completes` is false when nothing in the proposal gives that content, so nothing can finish it.
+  */
+ readonly applied: { readonly revision: number; readonly readingId: string | null; readonly completes: boolean } | null;
 };
 
 type Validation = { readonly ok: true } | { readonly ok: false; readonly refusal: ChangeRefusal };
@@ -1004,9 +1011,35 @@ async function appliedProposalRevision(db: StateDatabase, address: StudioAddress
  return revision?.revision.proposalId === record.proposal.proposalId ? revision : null;
 }
 
+/** Whether the operations, applied to the base content, give exactly the content with this digest. Operations that no longer apply give nothing. */
+function resultsIn(baseContent: Json | null | undefined, operations: readonly ChangeOperation[], digest: string): boolean {
+ if (baseContent === null || baseContent === undefined) return false;
+ try {
+  return studioDigest(applyOperations(baseContent, operations)) === digest;
+ } catch {
+  return false;
+ }
+}
+
+/**
+ * The readings whose result a revision this proposal wrote holds, in the proposal's order, by the test accept's retry
+ * applies (several when they give the same content), and whether anything in the proposal can finish it.
+ */
+function appliedReadings(record: StudioProposalRecord, baseContent: Json | null, digest: string): { readonly readingIds: readonly string[]; readonly completes: boolean } {
+ const proposal = record.proposal;
+ if (!record.validation.ok) return { readingIds: [], completes: false };
+ if (proposal.status === "needs_clarification") {
+  const readingIds = (proposal.clarification?.readings ?? []).filter((item) => resultsIn(baseContent, item.operations, digest)).map((item) => item.id);
+  return { readingIds, completes: readingIds.length > 0 };
+ }
+ return { readingIds: [], completes: proposal.status === "proposed" && resultsIn(baseContent, proposal.operations, digest) };
+}
+
 /**
  * The preview of a proposal (06 section 2.5). It reads the record, the current revisions and the operations, and writes
  * nothing. The release is the gate release the process runs; without one no gate binding is available and no gate is listed.
+ * A proposal whose revision was written without its decision previews what that revision holds: only the readings that
+ * give its content, the one asked for or else the first, and no reading or diff when nothing in the proposal gives it.
  */
 export async function studioProposalPreview(
  rt: StudioRuntime,
@@ -1019,13 +1052,18 @@ export async function studioProposalPreview(
  const decision = await readDecision(rt.db, address, input.proposalId);
  const target = record.request.target;
  const current = await currentOf(rt.db, address, target.artifactId);
- const applied = decision === null && current !== null && current.revision !== target.baseRevision
+ const written = decision === null && current !== null && current.revision !== target.baseRevision
   ? await appliedProposalRevision(rt.db, address, record) : null;
- const expired = current !== null && current.revision !== target.baseRevision && applied === null;
+ const expired = current !== null && current.revision !== target.baseRevision && written === null;
  const base = await readStudioArtifact(rt.db, { accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId, revision: target.baseRevision });
  const baseContent = base?.content ?? null;
- const operations = record.validation.ok ? chosenOperations(record.proposal, input.readingId) : null;
- const clarification = record.proposal.status === "needs_clarification" && record.proposal.clarification !== undefined ? record.proposal.clarification : null;
+ const match = written === null ? null : appliedReadings(record, baseContent, written.revision.digest);
+ const applied = written === null || match === null ? null : { revision: written.revision.revision, readingId: match.readingIds[0] ?? null, completes: match.completes };
+ const shown = match === null || (input.readingId !== undefined && match.readingIds.includes(input.readingId)) ? input.readingId : match.readingIds[0];
+ const operations = !record.validation.ok || applied?.completes === false ? null : chosenOperations(record.proposal, shown);
+ const recorded = record.proposal.status === "needs_clarification" && record.proposal.clarification !== undefined ? record.proposal.clarification : null;
+ const clarification = recorded === null || match === null ? recorded
+  : { question: recorded.question, readings: recorded.readings.filter((reading) => match.readingIds.includes(reading.id)) };
  const diff =
   operations === null || baseContent === null
    ? []
@@ -1075,7 +1113,7 @@ export async function studioProposalPreview(
    clarification === null
     ? null
     : { question: clarification.question, readings: clarification.readings.map((reading) => ({ id: reading.id, summary: reading.summary })) },
-  readingId: operations === null || record.proposal.status !== "needs_clarification" ? null : (input.readingId ?? null),
+  readingId: operations === null || record.proposal.status !== "needs_clarification" ? null : (shown ?? null),
   diff,
   stale,
   paidRegeneration: "none",
@@ -1083,6 +1121,7 @@ export async function studioProposalPreview(
   compileFailures,
   interpreter: await costOf(rt.db, address, record.operationIds),
   decision,
+  applied,
  };
 }
 
@@ -1128,7 +1167,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  const retried = await appliedProposalRevision(rt.db, address, record);
  if (retried !== null) {
   const base = await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
-  if (base?.content == null || studioDigest(applyOperations(base.content, operations)) !== retried.revision.digest) {
+  if (!resultsIn(base?.content, operations, retried.revision.digest)) {
    throw new StudioChangeRefused("not_permitted", "this reading does not match the change already applied");
   }
   await recompileStudioPlan(rt.db, address, clock);

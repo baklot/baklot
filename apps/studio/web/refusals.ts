@@ -104,6 +104,9 @@ export function proposalRefusal(error: unknown): string {
       case "not_owner":
       case "forbidden":
         return "You cannot decide this proposal.";
+      case "not_permitted":
+        // The proposal was decided, applied or archived since this page drew it.
+        return "This proposal can no longer be decided this way. Reload to see where it stands.";
       case "not_found":
         return "This proposal is not in your studio.";
     }
