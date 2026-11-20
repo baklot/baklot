@@ -31,13 +31,19 @@ const KIND_WORD: Readonly<Record<StudioProjectKind, string>> = {
 /** What usually goes inside each kind, offered first. */
 const SUGGEST: Readonly<Partial<Record<StudioProjectKind, StudioProjectKind>>> = { brand: "campaign", franchise: "series", series: "season" };
 
-/**
- * The refusals a new project answers (the projects engine's codes), each printed with the server's own sentence. Listed
- * against the type, so a code the engine adds or drops fails the build here rather than printing the general line.
- */
-const PROJECT_REFUSALS: Readonly<Record<StudioProjectRefusalCode, true>> = {
-  invalid_choice: true, name_empty: true, name_too_long: true, title_taken: true, unknown_project: true, kind_not_allowed: true,
-  too_deep: true, too_many: true, form_not_allowed: true, already_placed: true, conflict: true,
+/** The project engine's closed refusal codes and the words shown to the person making the project. */
+const PROJECT_REFUSALS: Readonly<Record<StudioProjectRefusalCode, string>> = {
+  invalid_choice: "Choose a valid project and planned episode count.",
+  name_empty: "Give it a name.",
+  name_too_long: "A name is at most 120 characters.",
+  title_taken: "This project already holds something with this name.",
+  unknown_project: "Choose a project for this client.",
+  kind_not_allowed: "Choose a kind that belongs in this project.",
+  too_deep: "Projects go at most eight levels deep.",
+  too_many: "This studio holds as many projects and productions as it can.",
+  form_not_allowed: "This kind of production cannot be placed here.",
+  already_placed: "This production already belongs to a project and cannot be moved.",
+  conflict: "This project request conflicts with an existing project.",
 };
 
 function stampOf(status: StageStamp, word: string): HTMLElement {
@@ -317,11 +323,10 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
   name.focus();
 }
 
-/** What a refused new project says: the server's own sentence for an engine refusal, a reload for a refused token. */
+/** What a refused new project says: known engine codes use studio words, not raw server messages. */
 function projectRefusal(error: unknown): string {
   if (error instanceof ApiError) {
-    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
-    if (Object.hasOwn(PROJECT_REFUSALS, error.code) && message !== "") return message;
+    if (Object.hasOwn(PROJECT_REFUSALS, error.code)) return PROJECT_REFUSALS[error.code as StudioProjectRefusalCode];
     if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this request. Reload the page and try again.";
   }
   return "The project could not be made. Try again.";
