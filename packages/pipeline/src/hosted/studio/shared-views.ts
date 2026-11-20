@@ -258,7 +258,8 @@ export function studioAssetContent(asset: StudioAssetRef, content: Json | null):
 function assetName(asset: StudioAssetRef, selected: Json): string {
  if (asset.type === "canon") return STUDIO_SHARED_ASSETS.types.canon.domains[asset.key as keyof typeof STUDIO_SHARED_ASSETS.types.canon.domains]?.name ?? asset.key;
  if (asset.type === "series-state") return "Intro";
- if (object(selected)) return text(selected.name) ?? (asset.type === "rights" ? text(selected.subject) : null) ?? sharedAssetDefinitionOf(asset.type)?.name ?? asset.key;
+ if (asset.type === "rights") return object(selected) ? text(selected.name) ?? text(selected.subject) ?? asset.key : asset.key;
+ if (object(selected)) return text(selected.name) ?? sharedAssetDefinitionOf(asset.type)?.name ?? asset.key;
  return sharedAssetDefinitionOf(asset.type)?.name ?? asset.key;
 }
 function assetKind(asset: StudioAssetRef): string {

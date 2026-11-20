@@ -2,7 +2,7 @@ import { STUDIO_PROJECT_MAX_DEPTH, studioProjectKindSchema } from "../../../pack
 import { studioDayMonth, studioMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioAssetView, StudioProductionSharedView, StudioProjectRow, StudioProjectView, StudioSharedAssetSummary, StudioSharedLibraryView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type { StudioProductionLibraryView } from "../../../packages/pipeline/src/hosted/studio/production-library.ts";
-import type { AssetScreenView, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAsset, SharedPlace, SharedProject } from "../web/api-shared.ts";
+import type { AssetScreenView, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAsset, SharedLibraryView, SharedPlace, SharedProject } from "../web/api-shared.ts";
 
 function sharedProject(project: StudioProjectRow): SharedProject {
  return { projectId: project.projectId, kind: project.kind, title: project.title, kindWord: project.kindWord, placeName: project.placeName };

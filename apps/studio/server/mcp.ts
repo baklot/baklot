@@ -3,15 +3,17 @@ import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./http.ts";
 import type { StudioAgentPrincipal, StudioAgentWorkPort } from "./agent-work-port.ts";
 import { MCP_WORK_TOOLS } from "./mcp-work-tools.ts";
+import { MCP_SHARED_TOOLS } from "./mcp-shared.ts";
 import { AGENT_SCOPE, verifyAccessToken, type AgentAccess } from "./oauth.ts";
 
 const PROTOCOL_SERVER = { name: "backlot-studio", version: "1.0.0" } as const;
 
 /** Module lists compose here so later work modules share one registry. */
-export const MCP_TOOLS: readonly Tool[] = [...MCP_WORK_TOOLS.tools];
+export const MCP_TOOLS: readonly Tool[] = [...MCP_WORK_TOOLS.tools, ...MCP_SHARED_TOOLS.tools];
 
 /** The bearer token of a request, or undefined. Only `Authorization: Bearer <token>` counts; a cookie never does. */
 function bearerOf(headers: IncomingHttpHeaders): string | undefined {
@@ -86,15 +88,20 @@ function authInfoOf(agent: AgentAccess): AuthInfo {
 }
 
 /** A stateless MCP server for one request, bound to the verified agent. Nothing outlives the request. */
-function agentServer(port: StudioAgentWorkPort, agent: AgentAccess): Server {
+function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: AgentAccess): Server {
   const principal: StudioAgentPrincipal = { kind: "agent", clientId: agent.clientId, onBehalfOf: agent.accountId };
   const server = new Server(PROTOCOL_SERVER, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [...MCP_TOOLS] }));
-  server.setRequestHandler(CallToolRequestSchema, (request) => MCP_WORK_TOOLS.call(port, principal, request.params.name, request.params.arguments ?? {}));
+  server.setRequestHandler(CallToolRequestSchema, (request) => {
+    const { name, arguments: args } = request.params;
+    return MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)
+      ? MCP_SHARED_TOOLS.call(runtime, principal, name, args ?? {})
+      : MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
+  });
   return server;
 }
 
-async function serve(ctx: StudioContext, port: StudioAgentWorkPort): Promise<void> {
+async function serve(ctx: StudioContext, port: StudioAgentWorkPort, runtime: StudioRuntime): Promise<void> {
   const agent = await authenticateAgent(ctx);
   if (agent === null) {
     unauthorized(ctx, bearerOf(ctx.headers) !== undefined);
@@ -104,7 +111,7 @@ async function serve(ctx: StudioContext, port: StudioAgentWorkPort): Promise<voi
     insufficientScope(ctx);
     return;
   }
-  const server = agentServer(port, agent);
+  const server = agentServer(port, runtime, agent);
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);
   try {
@@ -137,9 +144,9 @@ async function refuseStreamOrSession(ctx: StudioContext): Promise<void> {
 /**
  * The MCP endpoint is stateless and bearer-only. Account and client come from the verified grant, never the request.
  */
-export function mcpRoutes(port: StudioAgentWorkPort): StudioRouteModule {
+export function mcpRoutes(port: StudioAgentWorkPort, runtime: StudioRuntime): StudioRouteModule {
   return [
-    { method: "POST", path: "/mcp", bodyLimit: MCP_BODY_LIMIT, handle: (ctx) => serve(ctx, port) },
+    { method: "POST", path: "/mcp", bodyLimit: MCP_BODY_LIMIT, handle: (ctx) => serve(ctx, port, runtime) },
     { method: "GET", path: "/mcp", handle: refuseStreamOrSession },
     { method: "DELETE", path: "/mcp", handle: refuseStreamOrSession },
   ];

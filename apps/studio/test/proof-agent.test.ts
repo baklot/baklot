@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { judgePlan, PROOF_AGENT_CLIENT_NAME, PROOF_AGENT_SUMMARY, ProofAgentRefused, runProofAgent, type BoundPlanRead } from "../proof/agent.ts";
 import { consentOverJsonRoute } from "../proof/consent.ts";
 import { mcpRoutes } from "../server/mcp.ts";
+import { studioRuntimeOf } from "../server/app.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
 import { ACCOUNT, loopbackFetch, recordingPort, sessionChannel, signIn, withServer } from "./agent-support.ts";
 import { testDeps } from "./support.ts";
@@ -24,7 +25,7 @@ describe("the connected proof agent", () => {
     const port = recordingPort();
     const deps = testDeps();
     const session = await signIn(deps, ACCOUNT);
-    await withServer(deps, [oauthRoutes, mcpRoutes(port)], async (listening) => {
+    await withServer(deps, [oauthRoutes, mcpRoutes(port, studioRuntimeOf(deps))], async (listening) => {
       const result = await runProofAgent({
         origin: `http://127.0.0.1:${listening}`, productionId: "prod_0001",
         consent: consentOverJsonRoute(sessionChannel(listening, session.cookie), deps.config.publicOrigin), fetch: loopbackFetch(listening),
@@ -60,7 +61,7 @@ describe("the connected proof agent", () => {
     };
     const deps = testDeps();
     const session = await signIn(deps, ACCOUNT);
-    await withServer(deps, [oauthRoutes, mcpRoutes(port)], async (listening) => {
+    await withServer(deps, [oauthRoutes, mcpRoutes(port, studioRuntimeOf(deps))], async (listening) => {
       const result = await runProofAgent({
         origin: `http://127.0.0.1:${listening}`, productionId: "prod_0001",
         consent: consentOverJsonRoute(sessionChannel(listening, session.cookie), deps.config.publicOrigin), fetch: loopbackFetch(listening),
@@ -94,7 +95,7 @@ describe("the connected proof agent", () => {
     port.readResultOverride = { workId: "work-plan-1", result: "refused", refusal: { code: "invalid_answer", detail: "try again" } };
     const deps = testDeps();
     const session = await signIn(deps, ACCOUNT);
-    await withServer(deps, [oauthRoutes, mcpRoutes(port)], async (listening) => {
+    await withServer(deps, [oauthRoutes, mcpRoutes(port, studioRuntimeOf(deps))], async (listening) => {
       await expect(runProofAgent({
         origin: `http://127.0.0.1:${listening}`, productionId: "prod_0001",
         consent: consentOverJsonRoute(sessionChannel(listening, session.cookie), deps.config.publicOrigin), fetch: loopbackFetch(listening),
@@ -106,7 +107,7 @@ describe("the connected proof agent", () => {
     const port = recordingPort();
     const deps = testDeps();
     const session = await signIn(deps, ACCOUNT);
-    await withServer(deps, [oauthRoutes, mcpRoutes(port)], async (listening) => {
+    await withServer(deps, [oauthRoutes, mcpRoutes(port, studioRuntimeOf(deps))], async (listening) => {
       const run = () => runProofAgent({
         origin: `http://127.0.0.1:${listening}`, productionId: "prod_0001",
         consent: consentOverJsonRoute(sessionChannel(listening, session.cookie), deps.config.publicOrigin), fetch: loopbackFetch(listening),

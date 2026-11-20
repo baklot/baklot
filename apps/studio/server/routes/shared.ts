@@ -102,7 +102,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     } catch (error) {
      if (error instanceof StudioProjectRefused) {
       const status = ["title_taken", "too_many", "already_placed", "conflict"].includes(error.code) ? 409 : 400;
-      ctx.json(status, { error: error.code, message: error.message }); return;
+      ctx.json(status, { error: error.code }); return;
      }
      throw error;
     }

@@ -5,6 +5,7 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { StudioRoundRefused } from "../../../../packages/pipeline/src/hosted/studio/rounds.ts";
 import {
@@ -170,7 +171,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
           const options = await optionsOf(rt, session.accountId, timeZoneOf(ctx.url.searchParams.get("tz")));
-          ctx.json(200, await readScopedStudioHome(rt, session, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+          const home = await readScopedStudioHome(rt, session, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+          const grouping = session.standing === "owner" ? await readStudioHomeGroups(rt.db, session.accountId, personOf(session.accountId), home.items) : undefined;
+          ctx.json(200, grouping === undefined ? home : { ...home, grouping });
         });
       },
     },
