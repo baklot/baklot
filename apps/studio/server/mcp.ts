@@ -8,7 +8,7 @@ import { MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./ht
 import type { StudioAgentPrincipal, StudioAgentWorkPort } from "./agent-work-port.ts";
 import { MCP_WORK_TOOLS } from "./mcp-work-tools.ts";
 import { MCP_SHARED_TOOLS } from "./mcp-shared.ts";
-import { AGENT_SCOPE, verifyAccessToken, type AgentAccess } from "./oauth.ts";
+import { AGENT_SCOPE, assertAgentAccessCurrent, verifyAccessToken, type AgentAccess } from "./oauth.ts";
 
 const PROTOCOL_SERVER = { name: "backlot-studio", version: "1.0.0" } as const;
 
@@ -88,14 +88,15 @@ function authInfoOf(agent: AgentAccess): AuthInfo {
 }
 
 /** A stateless MCP server for one request, bound to the verified agent. Nothing outlives the request. */
-function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: AgentAccess): Server {
+function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: AgentAccess, now: () => number): Server {
   const principal: StudioAgentPrincipal = { kind: "agent", clientId: agent.clientId, onBehalfOf: agent.accountId };
+  const sharedAgent = { principal, fence: (reader: Parameters<typeof assertAgentAccessCurrent>[0]) => assertAgentAccessCurrent(reader, agent, now()) };
   const server = new Server(PROTOCOL_SERVER, { capabilities: { tools: {} } });
   server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [...MCP_TOOLS] }));
   server.setRequestHandler(CallToolRequestSchema, (request) => {
     const { name, arguments: args } = request.params;
     return MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)
-      ? MCP_SHARED_TOOLS.call(runtime, principal, name, args ?? {})
+      ? MCP_SHARED_TOOLS.call(runtime, sharedAgent, name, args ?? {})
       : MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
   });
   return server;
@@ -111,7 +112,7 @@ async function serve(ctx: StudioContext, port: StudioAgentWorkPort, runtime: Stu
     insufficientScope(ctx);
     return;
   }
-  const server = agentServer(port, runtime, agent);
+  const server = agentServer(port, runtime, agent, () => ctx.deps.clock.now());
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);
   try {

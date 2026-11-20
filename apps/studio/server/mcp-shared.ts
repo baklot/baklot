@@ -4,9 +4,10 @@ import type { Json } from "../../../packages/pipeline/src/hosted/production-stat
 import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
-import { proposeStudioSharedChange, studioAssetPath, StudioSharedRefused } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { proposeStudioSharedChange, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import type { StudioAgentPrincipal } from "./agent-work-port.ts";
 import { logRequestFailure } from "./http.ts";
+import { AgentAccessLost } from "./oauth.ts";
 
 const identity = {
  projectId: { type: "string", minLength: 1, maxLength: 80 },
@@ -65,8 +66,13 @@ const roleFor: Record<StudioAssetRef["type"], "casting" | "continuity" | "fact-c
  cast: "casting", canon: "continuity", references: "fact-checker", "direction-book": "art-director", brand: "brand", product: "brand", ident: "art-director", "series-state": "continuity", rights: "rights",
 };
 
-/** The enclosing MCP server has verified the grant's account, client and studio:work scope. */
-async function call(rt: StudioRuntime, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
+export interface StudioSharedAgent {
+ readonly principal: StudioAgentPrincipal;
+ readonly fence: StudioSharedChangeFence;
+}
+
+/** The enclosing MCP server binds the verified principal and its transactional grant check. */
+async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, args: unknown): Promise<CallToolResult> {
  if (name !== "studio_read_shared_asset" && name !== "studio_propose_shared_change") return result({ error: "unknown_tool" }, true);
  if (!record(args)) return result({ error: "invalid_arguments" }, true);
  const allowed = name === "studio_read_shared_asset" ? ["projectId", "type", "key"] : ["projectId", "type", "key", "baseRevision", "content", "summary", "answers"];
@@ -78,23 +84,41 @@ async function call(rt: StudioRuntime, principal: StudioAgentPrincipal, name: st
   !record(args.content) || typeof args.summary !== "string" || !args.summary.trim() || [...args.summary].length > 200 ||
   !Array.isArray(args.answers) || args.answers.length > 20 || args.answers.some((answer: unknown) => !record(answer) || Object.keys(answer).some((key) => key !== "noteId" && key !== "body") || typeof answer.noteId !== "string" || !answer.noteId || typeof answer.body !== "string" || !answer.body.trim() || [...answer.body].length > 2000)
  )) return result({ error: "invalid_arguments" }, true);
+ let response: CallToolResult;
  try {
+  const principal = agent.principal;
   const accountId = principal.onBehalfOf;
   const view = await readStudioAssetView(rt, accountId, { kind: "person", accountId }, asset);
-  if (view.uses.length === 0 && view.pending === null) return result({ error: "not_found" }, true);
-  if (name === "studio_read_shared_asset") return result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: view.uses.map(({ productionId, title }) => ({ productionId, title })), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } });
-  if (asset.type === "rights") return result({ error: "invalid_document" }, true);
-  const artifactId = asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
-  const proposal = await proposeStudioSharedChange(rt, accountId, {
-   asset, maker: { kind: "agent", role: asset.type === "canon" && asset.key === "music" ? "music" : roleFor[asset.type], executor: "connected", model: null, clientId: principal.clientId }, summary: args.summary as string,
-   writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content: args.baseRevision === null ? args.content as Json : mergeDocument(asset, view.document, args.content) }],
-   request: null, answers: args.answers as { readonly noteId: string; readonly body: string }[],
-  });
-  return result({ proposalId: proposal.proposalId, assetPath: studioAssetPath(asset) });
+  if (view.uses.length === 0 && view.pending === null) {
+   response = result({ error: "not_found" }, true);
+  } else if (name === "studio_read_shared_asset") {
+   response = result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: view.uses.map(({ productionId, title }) => ({ productionId, title })), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } });
+  } else if (asset.type === "rights") {
+   response = result({ error: "invalid_document" }, true);
+  } else {
+   const artifactId = asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
+   const proposal = await proposeStudioSharedChange(rt, accountId, {
+    asset, maker: { kind: "agent", role: asset.type === "canon" && asset.key === "music" ? "music" : roleFor[asset.type], executor: "connected", model: null, clientId: principal.clientId }, summary: args.summary as string,
+    writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content: args.baseRevision === null ? args.content as Json : mergeDocument(asset, view.document, args.content) }],
+    request: null, answers: args.answers as { readonly noteId: string; readonly body: string }[],
+   }, agent.fence);
+   return result({ proposalId: proposal.proposalId, assetPath: studioAssetPath(asset) });
+  }
  } catch (error) {
-  if (error instanceof StudioSharedRefused) return result({ error: error.code }, true);
+  if (error instanceof AgentAccessLost) return result({ error: "invalid_token" }, true);
+  if (error instanceof StudioSharedRefused) response = result({ error: error.code }, true);
+  else {
+   logRequestFailure("POST", `/mcp ${name}`, error);
+   response = result({ error: "internal_error" }, true);
+  }
+ }
+ try {
+  await rt.db.transaction((tx) => agent.fence(tx));
+  return response;
+ } catch (error) {
+  if (error instanceof AgentAccessLost) return result({ error: "invalid_token" }, true);
   logRequestFailure("POST", `/mcp ${name}`, error);
   return result({ error: "internal_error" }, true);
  }
 }
-export const MCP_SHARED_TOOLS: { readonly tools: readonly Tool[]; call(rt: StudioRuntime, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> } = { tools, call };
+export const MCP_SHARED_TOOLS: { readonly tools: readonly Tool[]; call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, args: unknown): Promise<CallToolResult> } = { tools, call };

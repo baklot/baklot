@@ -115,6 +115,107 @@ class AfterPreflight implements StateDatabase {
 
 const product = (id: string, scope: "client" | "production"): Json => ({ schemaVersion: 1, scope: scope === "client" ? "project" : scope, id, name: id, size: { widthMm: 120, heightMm: 400, depthMm: 160, tolerancePercent: 5, source: "Measured" }, model: null, photos: [], finishes: [], mustShow: [], neverShow: [] });
 
+test("a connected agent's fence shares the transaction that creates its proposal and note answer", async () => {
+ const { db, rt } = await setup();
+ const state = await readStudioAssetState(db, accountId, referenceAsset);
+ const { noteId } = await pinStudioAssetNote(rt, accountId, person, { asset: referenceAsset, viewDigest: state.viewDigest, body: "Check the source." });
+ const transactions: { tx: StateTransaction; created: string[] }[] = [];
+ const probe: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => {
+   const created: string[] = [];
+   const wrapped: StateTransaction = {
+    get: tx.get.bind(tx),
+    create: (path, value) => { created.push(path); tx.create(path, value); },
+    set: tx.set.bind(tx),
+    delete: tx.delete.bind(tx),
+   };
+   transactions.push({ tx: wrapped, created });
+   return body(wrapped);
+  }),
+ };
+ let checked: Pick<StateTransaction, "get"> | undefined;
+ const maker = { kind: "agent", role: "fact-checker", executor: "connected", model: null, clientId: "assistant" } as const;
+ const proposal = await proposeStudioSharedChange({ ...rt, db: probe }, accountId, {
+  asset: referenceAsset, maker, summary: "Add a reference", writes: referenceWrites, request: null,
+  answers: [{ noteId, body: "The source is checked." }],
+ }, async (tx) => { checked = tx; });
+ const root = studioLayerRoot(accountId, layer);
+ const transaction = transactions.find((entry) => entry.created.includes(`${root}/sharedProposals/${proposal.proposalId}`));
+ expect(transaction).toBeDefined();
+ expect(transaction?.tx).toBe(checked);
+ expect(transaction?.created).toContain(`${root}/assetNoteAnswers/${noteId}`);
+ expect(await db.get(`${root}/sharedProposals/${proposal.proposalId}`)).toMatchObject({ proposalId: proposal.proposalId, maker });
+ expect(await db.get(`${root}/assetNoteAnswers/${noteId}`)).toMatchObject({ proposalId: proposal.proposalId });
+});
+
+test("a failed connected-agent fence propagates unchanged and creates no proposal or answer", async () => {
+ const { db, rt } = await setup();
+ const state = await readStudioAssetState(db, accountId, referenceAsset);
+ const { noteId } = await pinStudioAssetNote(rt, accountId, person, { asset: referenceAsset, viewDigest: state.viewDigest, body: "Check the source." });
+ const root = studioLayerRoot(accountId, layer);
+ const indexPath = `${root}/sharedProposalIndex/${Buffer.from("references/references", "utf8").toString("base64url")}`;
+ const assetIndexPath = studioSharedAssetIndexPath(accountId, seriesId);
+ const beforeIndex = await db.get(indexPath);
+ const beforeAssetIndex = await db.get(assetIndexPath);
+ const authoritativeWrites: string[] = [];
+ const probe: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => {
+   const record = (path: string) => {
+    if (path.startsWith(`${root}/sharedProposals/`) || path === indexPath || path === assetIndexPath || path === `${root}/assetNoteAnswers/${noteId}`) authoritativeWrites.push(path);
+   };
+   return body({
+    get: tx.get.bind(tx),
+    create: (path, value) => { record(path); tx.create(path, value); },
+    set: (path, value) => { record(path); tx.set(path, value); },
+    delete: tx.delete.bind(tx),
+   });
+  }),
+ };
+ const error = new Error("fence failed");
+ const maker = { kind: "agent", role: "fact-checker", executor: "connected", model: null, clientId: "assistant" } as const;
+ await expect(proposeStudioSharedChange({ ...rt, db: probe }, accountId, {
+  asset: referenceAsset, maker, summary: "Add a reference", writes: referenceWrites, request: null,
+  answers: [{ noteId, body: "The source is checked." }],
+ }, async () => { throw error; })).rejects.toBe(error);
+ expect(authoritativeWrites).toEqual([]);
+ expect((await readStudioAssetState(db, accountId, referenceAsset)).pending).toBeNull();
+ expect(await db.get(indexPath)).toEqual(beforeIndex);
+ expect(await db.get(assetIndexPath)).toEqual(beforeAssetIndex);
+ expect(await db.get(`${root}/assetNoteAnswers/${noteId}`)).toBeNull();
+});
+
+test("a connected agent without a fence is refused before any database read", async () => {
+ const { db, rt } = await setup();
+ let reads = 0, transactions = 0;
+ const probe: StateDatabase = {
+  get: (path) => { reads++; return db.get(path); },
+  listActions: db.listActions.bind(db),
+  transaction: (body) => { transactions++; return db.transaction(body); },
+ };
+ const maker = { kind: "agent", role: "fact-checker", executor: "connected", model: null, clientId: "assistant" } as const;
+ await expect(proposeStudioSharedChange({ ...rt, db: probe }, accountId, {
+  asset: referenceAsset, maker, summary: "Add a reference", writes: referenceWrites, request: null,
+ })).rejects.toThrow("requires an access fence");
+ expect(reads).toBe(0);
+ expect(transactions).toBe(0);
+ expect((await readStudioAssetState(db, accountId, referenceAsset)).pending).toBeNull();
+});
+
+test("person and hosted-agent proposals do not require a connected-agent fence", async () => {
+ for (const maker of [
+  { kind: "person" } as const,
+  { kind: "agent", role: "fact-checker", executor: "hosted", model: null, clientId: null } as const,
+ ]) {
+  const { db, rt } = await setup();
+  const proposal = await proposeStudioSharedChange(rt, accountId, { asset: referenceAsset, maker, summary: "Add a reference", writes: referenceWrites, request: null });
+  expect((await readStudioAssetState(db, accountId, referenceAsset)).pending?.proposalId).toBe(proposal.proposalId);
+ }
+});
+
 test("proposals atomically register their assets in the owning project's index", async () => {
  const { db, rt } = await setup();
  await Promise.all([

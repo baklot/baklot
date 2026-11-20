@@ -143,6 +143,8 @@ export type SharedProposalInput = {
  readonly answers?: readonly { readonly noteId: string; readonly body: string }[];
 };
 
+export type StudioSharedChangeFence = (tx: Pick<StateTransaction, "get">) => Promise<void>;
+
 /** Stores a proposed batch and its immutable published values. A conflict is retained for the preview. */
 async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, guard?: (tx: StateTransaction) => Promise<void>): Promise<{ readonly proposalId: string }> {
  const root = await rootFor(rt.db, accountId, input.asset);
@@ -182,6 +184,7 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
    if (sharedAssetDefinitionOf(write.type)?.merge !== "one_layer" || current?.content === null || current === null || destination === undefined || destination.remove === true || !same(normalize(current.content), normalize(destination.content))) throw new StudioSharedRefused("invalid_document", "A shared removal needs an identical document at its inherited layer.");
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current.pointer.digest, remove: true });
   } else {
+   // Immutable values can be staged before the guard; the proposal transaction controls their authoritative use.
    const published = await publishJsonValue(rt.db, scopeFor(accountId, write.layer), "studio-document", write.content);
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current?.pointer.digest ?? null, after: published.digest });
   }
@@ -221,9 +224,10 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
  return { proposalId };
 }
 
-export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput): Promise<{ readonly proposalId: string }> {
+export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, fence?: StudioSharedChangeFence): Promise<{ readonly proposalId: string }> {
+ if (input.maker.kind === "agent" && input.maker.executor === "connected" && fence === undefined) throw new Error("A connected agent proposal requires an access fence.");
  if (input.maker.kind === "system") throw new StudioSharedRefused("invalid_document", "The proposal does not validate.");
- return proposeSharedChange(rt, accountId, input);
+ return proposeSharedChange(rt, accountId, input, fence);
 }
 
 export interface StudioSharedPreview {
