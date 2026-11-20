@@ -9,7 +9,7 @@ const input = { call: "accept" as const, labels: ["Takes"], budgetMicros: 20_000
 describe("call start ceilings", () => {
  test("shows the maximum and rounds upward rather than understating it", () => {
   expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 1_234_551, withinLimits: true }] })).toEqual({
-   line: "Accepting starts Takes: at most $1.2346 on your keys.", links: [],
+   line: "Accepting starts Takes: at most $1.2346 on the production owner's keys.", links: [],
   });
  });
  test("does not show a held or absent cap as free", () => {
@@ -23,7 +23,7 @@ describe("call start ceilings", () => {
  test("connected-only work is free and mixed priced and held work is not represented as entirely held", () => {
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "connected" }] })?.line).toBe("Accepting starts Takes. Your connected assistant makes them, so the studio charges nothing.");
   const mixed = studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }, { kind: "held", reason: "route_unavailable" }] });
-  expect(mixed?.line).toBe("Accepting starts Takes: at most $0.10 on your keys. Some work cannot start yet: No allowed model can do this with the keys saved.");
+  expect(mixed?.line).toBe("Accepting starts Takes: at most $0.10 on the production owner's keys. Some work cannot start yet: No allowed model can do this with the keys saved.");
  });
  test("includes the existing shot-video cap and budget when pricing a real F3 production", async () => {
   const db = new MemoryStateDatabase();
@@ -34,7 +34,7 @@ describe("call start ceilings", () => {
    accept: { stages: ["takes"], operations: [{ stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 }], agentCeilings: [] },
    sendBack: { stages: [], operations: [], agentCeilings: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
-  expect(starts?.accept?.line).toBe("Accepting starts Takes: at most $16.00 on your keys.");
+  expect(starts?.accept?.line).toBe("Accepting starts Takes: at most $16.00 on the production owner's keys.");
   expect(starts?.sendBack).toBeNull();
   const mixed = await studioStageStarts(rt, address, {
    accept: { stages: ["takes", "sources"], operations: [
@@ -43,7 +43,7 @@ describe("call start ceilings", () => {
    ], agentCeilings: [] },
    sendBack: { stages: [], operations: [], agentCeilings: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
-  expect(mixed?.accept?.line).toContain("at most $16.00 on your keys");
+  expect(mixed?.accept?.line).toContain("at most $16.00 on the production owner's keys");
   expect(mixed?.accept?.line).toContain("Some work cannot start yet");
  });
 });

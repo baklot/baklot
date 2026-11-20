@@ -62,7 +62,7 @@ export function studioStartLine(input: {
  const shown = rounded <= BigInt(Number.MAX_SAFE_INTEGER) ? studioMoney(Number(rounded))
   : `$${Math.floor(maximum / 1_000_000)}.${String(maximum % 1_000_000).padStart(6, "0")}`;
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on your keys.${suffix}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason) };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason) };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */
