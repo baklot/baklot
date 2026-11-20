@@ -1,0 +1,433 @@
+import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
+import { studioProjectChain, studioProjectSubtree, type StudioProjectNode, type StudioProjects } from "../../../../core/src/studio/projects.ts";
+import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
+import { validateStudioRevision } from "../../../../core/src/studio/revision.ts";
+import { readOperationLedger } from "../operation-ledger.ts";
+import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
+import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
+import { loadStudioArtifacts } from "./artifact-store.ts";
+import { readStudioAssetFee } from "./asset-fee-record.ts";
+import { studioArtifactRevisionPath, studioDigest, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { readStudioProjects, studioProjectUsers } from "./projects.ts";
+import { readStudioLedger } from "./provider-views.ts";
+import { listStudioRights, readStudioRightsRecord } from "./rights-ledger.ts";
+import { loadStudioLayerArtifacts, readStudioLayerArtifact, sharedLayerTypes, studioLayerStateScope } from "./scope-store.ts";
+import { readStudioAssetState, studioAssetPath, studioSharedPreview, StudioSharedRefused } from "./shared-change.ts";
+import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { readStudioProductionSpend, studioMoney, type StageStamp, type StudioBlock, type StudioHomeView } from "./stage-view.ts";
+import { readStudioTitle } from "./views.ts";
+
+/** These views are owner-scoped. Routes resolve the authenticated owner before calling them. */
+function owner(accountId: string, person: StudioPerson): void {
+ if (person.kind !== "person" || person.accountId !== accountId) throw new StudioSharedRefused("not_found", "Not found.");
+}
+function projectOf(projects: StudioProjects, id: string): { readonly project: StudioProjectNode; readonly chain: readonly StudioProjectNode[] } {
+ try {
+  const chain = studioProjectChain(projects, id);
+  return { project: chain[chain.length - 1]!, chain };
+ } catch { throw new StudioSharedRefused("not_found", "Project not found."); }
+}
+function object(value: unknown): value is Record<string, Json> {
+ return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function text(value: unknown): string | null { return typeof value === "string" && value.trim() ? value : null; }
+function count(n: number, singular: string, plural = `${singular}s`): string { return `${n} ${n === 1 ? singular : plural}`; }
+function projectHref(id: string): string { return `/projects/${encodeURIComponent(id)}`; }
+function assetId(asset: StudioAssetRef): string {
+ return asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
+}
+function kindWord(project: StudioProjectNode, parent?: StudioProjectNode): string {
+ if (project.kind === "other") return project.label!;
+ if (project.kind === "franchise" && parent?.kind === "franchise") return "Sub-franchise";
+ return project.kind[0]!.toUpperCase() + project.kind.slice(1);
+}
+function kindLabel(id: string): string { return STUDIO_SHARED_ASSETS.kinds.find((kind) => kind.id === id)?.label ?? id; }
+
+export interface StudioSharedAssetSummary {
+ readonly asset: StudioAssetRef;
+ readonly href: string;
+ readonly name: string;
+ readonly kind: string;
+ readonly kindId: string;
+ readonly summary: string;
+ readonly version: number;
+ readonly stamp: StageStamp;
+ readonly word: string;
+ readonly line: string;
+}
+export interface StudioProjectSpend { readonly spentMicros: number; readonly reservedMicros: number; readonly line: string }
+export interface StudioProjectRow {
+ readonly projectId: string; readonly title: string; readonly href: string; readonly kind: string; readonly kindWord: string; readonly meta: string;
+}
+export interface StudioProjectView {
+ readonly project: StudioProjectRow;
+ readonly ancestors: readonly StudioProjectRow[];
+ readonly clientId: string;
+ readonly lead: string;
+ readonly spend: StudioProjectSpend;
+ readonly children: readonly StudioProjectRow[];
+ readonly productions: StudioHomeView["items"];
+ readonly shared: readonly StudioSharedAssetSummary[];
+ readonly inherited: readonly StudioSharedAssetSummary[];
+ readonly plannedEpisodes: number | null;
+ readonly nextEpisode: number | null;
+ readonly continuity: "series" | "campaign" | null;
+}
+export interface StudioSharedLibraryView {
+ readonly client: StudioProjectRow;
+ readonly kinds: readonly { readonly id: string; readonly label: string }[];
+ readonly places: readonly StudioProjectRow[];
+ readonly kind: string;
+ readonly where: string;
+ readonly groups: readonly { readonly project: StudioProjectRow; readonly assets: readonly StudioSharedAssetSummary[] }[];
+}
+export interface StudioAssetUse { readonly productionId: string; readonly title: string; readonly version: number; readonly href: string; readonly stages: readonly { readonly id: string; readonly label: string; readonly href: string }[] }
+export interface StudioAssetValue {
+ /** Only immutable, digest-verified output citations count; inheritance and page views do not. */
+ readonly verifiedProductions: number;
+ readonly actualCostMicros: number | null;
+ readonly costPerUseMicros: number | null;
+ readonly avoidedMicros: number | null;
+ readonly versions: readonly { readonly version: number; readonly verifiedProductions: number; readonly actualCostMicros: number | null }[];
+}
+export interface StudioAssetView {
+ readonly asset: StudioAssetRef;
+ readonly project: StudioProjectRow;
+ readonly name: string;
+ readonly kind: string;
+ readonly kicker: string;
+ readonly craft: string | null;
+ readonly purpose: string;
+ readonly status: { readonly stamp: StageStamp; readonly word: string; readonly line: string };
+ readonly version: number;
+ readonly document: Json | null;
+ readonly blocks: readonly StudioBlock[];
+ readonly pending: { readonly proposalId: string; readonly summary: string; readonly question: string; readonly accept: { readonly enabled: boolean; readonly why: string | null }; readonly ifYouAccept: readonly string[] } | null;
+ readonly notes: readonly { readonly id: string; readonly body: string; readonly createdAt: string; readonly state: string; readonly answer: string | null; readonly mayWithdraw: boolean }[];
+ readonly versions: readonly { readonly version: number; readonly createdAt: string; readonly summary: string; readonly origin: string }[];
+ readonly uses: readonly StudioAssetUse[];
+ readonly value: StudioAssetValue;
+ readonly viewDigest: string;
+}
+export interface StudioProductionSharedView {
+ readonly productionId: string;
+ readonly groups: readonly { readonly project: StudioProjectRow; readonly assets: readonly (StudioSharedAssetSummary & { readonly stages: readonly { readonly id: string; readonly label: string; readonly href: string }[] })[] }[];
+ readonly adds: readonly string[];
+}
+
+function projectRow(project: StudioProjectNode, chain: readonly StudioProjectNode[], projects: StudioProjects): StudioProjectRow {
+ const users = studioProjectUsers(projects, project.projectId).length;
+ const children = projects.projects.filter((item) => item.parentId === project.projectId).length;
+ const kind = kindWord(project, chain.at(-2));
+ let meta: string;
+ if (project.kind === "series") meta = `${kind} · ${project.plannedEpisodes === null ? count(users, "episode") : `${users} of ${count(project.plannedEpisodes, "episode")}`} started`;
+ else if (project.kind === "campaign") meta = `${kind} · ${count(users, "piece")}`;
+ else meta = `${kind} · ${[children ? `${count(children, "project")} inside` : "", users ? count(users, "production") : ""].filter(Boolean).join(", ") || "Nothing inside yet"}`;
+ return { projectId: project.projectId, title: project.title, href: projectHref(project.projectId), kind: project.kind, kindWord: kind, meta };
+}
+
+/** Sum each placed production once, including terminal and archived ones, and freeform fees at owned project layers. */
+export async function readStudioProjectSpend(db: StateDatabase, accountId: string, projects: StudioProjects, projectId: string): Promise<StudioProjectSpend> {
+ const nodes = studioProjectSubtree(projects, projectId);
+ const ids = new Set(nodes.map((node) => node.projectId));
+ const productions = projects.placements.filter((placement) => ids.has(placement.projectId));
+ const spends = await Promise.all(productions.map(({ productionId }) => readStudioProductionSpend(db, { accountId, productionId })));
+ const ledgerAddress = { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID };
+ const [entries, ledger] = await Promise.all([readOperationLedger(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID), readStudioLedger(db, ledgerAddress)]);
+ const feeIds = new Set(entries.filter((entry) => entry.scope?.kind === "project" && ids.has(entry.scope.id)).map((entry) => entry.operationId));
+ let spentMicros = 0, reservedMicros = 0;
+ for (const spend of spends) { spentMicros += spend.spentMicros; reservedMicros += spend.reservedMicros; }
+ for (const row of ledger.rows) if (feeIds.has(row.operationId)) { spentMicros += row.spentMicros; reservedMicros += row.reservedMicros; }
+ if (!Number.isSafeInteger(spentMicros) || !Number.isSafeInteger(reservedMicros)) throw new StateConflict("project spend overflow");
+ const reserved = reservedMicros > 0 ? ` · ${studioMoney(reservedMicros)} reserved for work in progress` : "";
+ return { spentMicros, reservedMicros, line: `${studioMoney(spentMicros)} spent${reserved}` };
+}
+
+function assetParts(snapshot: StudioArtifactSnapshot, projectId: string): StudioAssetRef[] {
+ const { type, artifactId, content } = snapshot;
+ if (!object(content)) return [];
+ if (type === "series-state") return artifactId === "series-state" && content.intro !== undefined ? [{ projectId, type, key: "intro" }] : [];
+ const def = sharedAssetDefinitionOf(type);
+ if (def === undefined) return [];
+ if (def.assets === "entry") {
+  const entries = def.collection === undefined ? null : content[def.collection.slice(1)];
+  return Array.isArray(entries) ? entries.filter(object).flatMap((entry) => typeof entry[def.key!] === "string" ? [{ projectId, type: type as StudioAssetRef["type"], key: entry[def.key!] as string }] : []) : [];
+ }
+ if (def.assets === "domain") {
+  const entries = def.collection === undefined ? null : content[def.collection.slice(1)];
+  const domains = Array.isArray(entries) ? entries.filter(object).flatMap((entry) => typeof entry.domain === "string" && def.domains?.[entry.domain] !== undefined ? [entry.domain] : []) : [];
+  return [...new Set(domains)].map((key) => ({ projectId, type: type as StudioAssetRef["type"], key }));
+ }
+ if (type === "product" || type === "ident") return typeof content.id === "string" ? [{ projectId, type, key: content.id }] : [];
+ return [{ projectId, type: type as StudioAssetRef["type"], key: type }];
+}
+
+/** Select only the named part of a shared document; the path cannot name a different item. */
+export function studioAssetContent(asset: StudioAssetRef, content: Json | null): Json | null {
+ if (!object(content)) return null;
+ if (asset.type === "series-state") return asset.key === "intro" && content.scope === "series" && object(content.intro) ? content.intro : null;
+ if (asset.type === "rights") return content;
+ const def = sharedAssetDefinitionOf(asset.type);
+ if (def === undefined) return null;
+ if (asset.type === "product" || asset.type === "ident") return content.id === asset.key ? content : null;
+ if (def.assets === "entry") {
+  const entries = def.collection === undefined ? null : content[def.collection.slice(1)];
+  return Array.isArray(entries) ? entries.find((entry) => object(entry) && entry[def.key!] === asset.key) ?? null : null;
+ }
+ if (def.assets === "domain") {
+  if (def.domains?.[asset.key] === undefined || def.collection === undefined) return null;
+  const entries = content[def.collection.slice(1)];
+  if (!Array.isArray(entries)) return null;
+  const selected = entries.filter((entry) => object(entry) && entry.domain === asset.key);
+  return selected.length === 0 ? null : selected;
+ }
+ return asset.key === asset.type ? content : null;
+}
+function assetName(asset: StudioAssetRef, selected: Json): string {
+ if (asset.type === "canon") return STUDIO_SHARED_ASSETS.types.canon.domains[asset.key as keyof typeof STUDIO_SHARED_ASSETS.types.canon.domains]?.name ?? asset.key;
+ if (asset.type === "series-state") return "Intro";
+ if (object(selected)) return text(selected.name) ?? (asset.type === "rights" ? text(selected.subject) : null) ?? sharedAssetDefinitionOf(asset.type)?.name ?? asset.key;
+ return sharedAssetDefinitionOf(asset.type)?.name ?? asset.key;
+}
+function assetKind(asset: StudioAssetRef): string {
+ if (asset.type === "rights") return STUDIO_SHARED_ASSETS.rights.kind;
+ if (asset.type === "series-state") return STUDIO_SHARED_ASSETS.intro.kind;
+ const def = sharedAssetDefinitionOf(asset.type);
+ return asset.type === "canon" ? def?.domains?.[asset.key]?.kind ?? "looks-rules" : def?.kind ?? "looks-rules";
+}
+function assetSummary(asset: StudioAssetRef, selected: Json, holder: StudioProjectNode): string {
+ if (asset.type === "canon" && Array.isArray(selected)) {
+  const noun: Record<string, string> = { style: "motif", environment: "place", prop: "thing", character: "character" };
+  if (asset.key === "rule") return "The rules every production keeps.";
+  if (asset.key === "music") return text(object(selected[0]) && object(selected[0].body) ? selected[0].body.description : null) ?? "The music theme.";
+  return `${count(selected.length, noun[asset.key] ?? "entry")}${asset.key === "style" ? ` the ${holder.title} returns to` : ""}.`;
+ }
+ if (object(selected)) {
+  if (asset.type === "cast") {
+   if (selected.role === "narrator") return `One voice: ${text(selected.provider) ? `${text(selected.provider)}, ` : ""}voice ${text(selected.voiceId) ?? "not chosen"}.`;
+   return text(selected.visualIdentity) ?? `${text(selected.name) ?? asset.key}.`;
+  }
+  if (asset.type === "direction-book") return text(selected.look) ?? "The look.";
+  if (asset.type === "product") return `The client's ${text(selected.name) ?? asset.key}, with its true shape and size.`;
+  if (asset.type === "brand") return `${count(Array.isArray(selected.marks) ? selected.marks.length : 0, "mark")}, ${count(Array.isArray(selected.palette) ? selected.palette.length : 0, "colour")} and the rules from the client's guide.`;
+  if (asset.type === "rights") return `${text(selected.kind) ?? "Rights"} for ${text(selected.subject) ?? asset.key}.`;
+ }
+ if (asset.type === "references") return `The ${holder.kind === "campaign" ? "campaign's" : "series'"} source ledger: every claim and the passage it rests on.`;
+ if (asset.type === "series-state") return "The opening every episode shares.";
+ return "";
+}
+async function summaryOf(rt: StudioRuntime, accountId: string, project: StudioProjectNode, asset: StudioAssetRef, content: Json, version: number): Promise<StudioSharedAssetSummary> {
+ const state = await readStudioAssetState(rt.db, accountId, asset);
+ const kindId = assetKind(asset), pending = state.pending !== null;
+ const withdrawn = asset.type === "rights" && object(content) && content.status === "withdrawn";
+ const stamp: StageStamp = pending ? "waiting_human" : withdrawn ? "failed" : state.decision?.outcome === "sent_back" ? "held" : "passed";
+ const word = pending ? "Waiting for you" : withdrawn ? "Withdrawn" : state.decision?.outcome === "sent_back" ? "Sent back" : "Accepted";
+ const line = pending ? `Version ${version + 1}: ${state.pending!.summary}` : `Version ${version}`;
+ return { asset, href: studioAssetPath(asset), name: assetName(asset, content), kind: kindLabel(kindId), kindId, summary: assetSummary(asset, content, project), version, stamp, word, line };
+}
+async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioProjectNode): Promise<StudioSharedAssetSummary[]> {
+ const layer = { kind: "project" as const, projectId: project.projectId };
+ const [snapshots, rights] = await Promise.all([loadStudioLayerArtifacts(rt.db, accountId, layer, sharedLayerTypes(project.kind)), listStudioRights(rt.db, accountId, [layer])]);
+ const assets: StudioSharedAssetSummary[] = [];
+ for (const snapshot of snapshots) for (const asset of assetParts(snapshot, project.projectId)) {
+  const selected = studioAssetContent(asset, snapshot.content);
+  if (selected !== null) assets.push(await summaryOf(rt, accountId, project, asset, selected, snapshot.revision));
+ }
+ for (const right of rights) if (right.cites === null) {
+  const asset: StudioAssetRef = { projectId: project.projectId, type: "rights", key: right.useId };
+  assets.push(await summaryOf(rt, accountId, project, asset, right as unknown as Json, 1));
+ }
+ return assets;
+}
+
+export async function readStudioProjectView(rt: StudioRuntime, accountId: string, person: StudioPerson, projectId: string, home: StudioHomeView): Promise<StudioProjectView> {
+ owner(accountId, person);
+ const projects = await readStudioProjects(rt.db, accountId), { project, chain } = projectOf(projects, projectId);
+ const users = new Set(studioProjectUsers(projects, projectId).map((entry) => entry.productionId));
+ const nearest = [...chain].reverse().find((entry) => entry.kind === "series" || entry.kind === "campaign");
+ const [spend, shared, above] = await Promise.all([
+  readStudioProjectSpend(rt.db, accountId, projects, projectId), assetsAt(rt, accountId, project),
+  Promise.all(chain.slice(0, -1).map((node) => assetsAt(rt, accountId, node))),
+ ]);
+ const lead = project.projectId === "own" ? "Your own series, films and podcasts." : project.kind === "client" ? `Everything made for ${project.title} uses its marks, colours and products.` : "";
+ const children = projects.projects.filter((entry) => entry.parentId === projectId).map((entry) => projectRow(entry, [...chain, entry], projects));
+ const direct = new Set(projects.placements.filter((entry) => entry.projectId === projectId).map((entry) => entry.productionId));
+ const productions = home.items.filter((item) => direct.has(item.productionId));
+ return {
+  project: projectRow(project, chain, projects), ancestors: chain.slice(0, -1).map((entry, index) => projectRow(entry, chain.slice(0, index + 1), projects)), clientId: chain[0]!.projectId,
+  lead, spend, children, productions, shared, inherited: above.flat(), plannedEpisodes: project.plannedEpisodes,
+  nextEpisode: nearest?.kind === "series" ? users.size + 1 : null, continuity: nearest?.kind === "series" || nearest?.kind === "campaign" ? nearest.kind : null
+ };
+}
+export async function readStudioSharedLibrary(rt: StudioRuntime, accountId: string, person: StudioPerson, projectId: string, kind = "All", where = "All"): Promise<StudioSharedLibraryView> {
+ owner(accountId, person);
+ const projects = await readStudioProjects(rt.db, accountId), { project, chain } = projectOf(projects, projectId);
+ const client = chain[0]!, nodes = studioProjectSubtree(projects, client.projectId);
+ if (where !== "All" && !nodes.some((node) => node.projectId === where)) throw new StudioSharedRefused("not_found", "Project not found.");
+ if (kind !== "All" && !STUDIO_SHARED_ASSETS.kinds.some((entry) => entry.id === kind)) throw new StudioSharedRefused("not_found", "Kind not found.");
+ const groups = await Promise.all(nodes.filter((node) => where === "All" || where === node.projectId).map(async (node) => ({
+  project: projectRow(node, studioProjectChain(projects, node.projectId), projects),
+  assets: (await assetsAt(rt, accountId, node)).filter((asset) => kind === "All" || asset.kindId === kind),
+ })));
+ return { client: projectRow(client, [client], projects), kinds: STUDIO_SHARED_ASSETS.kinds, places: nodes.map((node) => projectRow(node, studioProjectChain(projects, node.projectId), projects)), kind, where, groups: groups.filter((group) => group.assets.length > 0 || group.project.projectId === client.projectId) };
+}
+
+function blocksOf(asset: StudioAssetRef, selected: Json | null): StudioBlock[] {
+ if (selected === null) return [];
+ if (asset.type === "canon" && Array.isArray(selected)) return [{ type: "rows", rows: selected.filter(object).map((entry) => [String(entry.key ?? "").replace(/^[^:]+:/, "").replaceAll("-", " "), object(entry.body) ? text(entry.body.description) ?? "" : ""] as const) }];
+ if (asset.type === "references" && object(selected) && Array.isArray(selected.entries)) return [{ type: "source", entries: selected.entries.filter(object).map((entry) => ({ id: text(entry.id), claim: text(entry.claim) ?? "", supportingPassage: text(entry.supportingPassage), useLimit: text(entry.useLimit), published: text(entry.published), note: text(entry.note) })) }];
+ if (!object(selected)) return [];
+ const rows: [string, string][] = [];
+ const add = (label: string, value: unknown): void => { const line = text(value); if (line !== null) rows.push([label, line]); };
+ if (asset.type === "cast") { add("Looks", selected.visualIdentity); add("Voice", selected.voiceId); }
+ else if (asset.type === "direction-book") { add("Style", selected.look); add("Camera", selected.cameraLanguage); add("Grade", selected.grade); }
+ else if (asset.type === "series-state") { add("The frame", selected.fixedDescription); add("Each episode adds", selected.progressionDescription); if (object(selected.music)) add("Music", selected.music.brief); }
+ else if (asset.type === "rights") { add("Subject", selected.subject); add("Kind", selected.kind); }
+ else { add("Name", selected.name); if (object(selected.size)) rows.push(["Size", `${selected.size.widthMm} × ${selected.size.heightMm} × ${selected.size.depthMm} mm`]); }
+ const blocks: StudioBlock[] = rows.length === 0 ? [] : [{ type: "rows", rows }];
+ if (asset.type === "direction-book") for (const [heading, key] of [["Rules", "rules"], ["Shot defaults", "shotDefaults"]] as const) {
+  const value = selected[key]; if (Array.isArray(value) && value.every((item) => typeof item === "string") && value.length) blocks.push({ type: "heading", text: heading }, { type: "list", items: value as string[] });
+ }
+ return blocks;
+}
+
+async function inheritedUses(rt: StudioRuntime, accountId: string, projects: StudioProjects, asset: StudioAssetRef): Promise<StudioAssetUse[]> {
+ const def = asset.type === "series-state" ? STUDIO_SHARED_ASSETS.intro : asset.type === "rights" ? STUDIO_SHARED_ASSETS.rights : sharedAssetDefinitionOf(asset.type);
+ const registry = loadStudioStageRegistry();
+ const uses: StudioAssetUse[] = [];
+ for (const placement of studioProjectUsers(projects, asset.projectId)) {
+  const address = { accountId, productionId: placement.productionId };
+  const production = await rt.db.get<Production>(hostedProductionPath(accountId, placement.productionId));
+  if (production === null) continue;
+  const [own, layers, title] = await Promise.all([loadStudioArtifacts(rt.db, address), loadStudioLayers(rt.db, address), readStudioTitle(rt.db, address)]);
+  const effective = effectiveStudioArtifacts(own, layers);
+  const ref = effective.artifacts.flatMap((artifact) => (effective.sources.get(artifact.artifactId) ?? []).flatMap((source) => studioAssetVersionRefs(source, artifact.type))).find((entry) => entry.projectId === asset.projectId && entry.type === asset.type && entry.key === asset.key);
+  if (ref === undefined) continue;
+  const stages = (def?.stages ?? []).flatMap((id) => {
+   const stage = registry.byId[id];
+   return stage === undefined ? [] : [{ id, label: stage.label, href: `/studio/${encodeURIComponent(placement.productionId)}/${encodeURIComponent(id)}` }];
+  });
+  uses.push({ productionId: placement.productionId, title: title ?? placement.productionId, version: ref.version, href: `/studio/${encodeURIComponent(placement.productionId)}`, stages });
+ }
+ return uses;
+}
+
+/** Positive citation history only. An uncited or unavailable history never becomes a claimed use. */
+async function verifiedUses(rt: StudioRuntime, accountId: string, projects: StudioProjects, asset: StudioAssetRef): Promise<Map<number, Set<string>>> {
+ const uses = new Map<number, Set<string>>(), layer = { kind: "project" as const, projectId: asset.projectId };
+ for (const placement of projects.placements) {
+  const address = { accountId, productionId: placement.productionId };
+  if (await rt.db.get(hostedProductionPath(accountId, placement.productionId)) === null) continue;
+  const snapshots = await loadStudioArtifacts(rt.db, address);
+  for (const snapshot of snapshots) for (let version = 1; version <= snapshot.revision; version++) {
+   const raw = await rt.db.get<unknown>(studioArtifactRevisionPath(accountId, placement.productionId, snapshot.artifactId, version));
+   const checked = validateStudioRevision(raw);
+   if (!checked.valid || checked.value.artifactId !== snapshot.artifactId || checked.value.revision !== version) throw new StateValueIntegrityError("invalid artifact history");
+   for (const consumed of checked.value.consumedSharedAssets ?? []) {
+    const ref = consumed.ref;
+    if (ref.projectId !== asset.projectId || ref.type !== asset.type || ref.key !== asset.key) continue;
+    if (ref.type === "rights") {
+     const grant = await readStudioRightsRecord(rt.db, accountId, layer, ref.key);
+     if (grant === null || grant.status !== "active") continue;
+     if (studioDigest(grant) !== consumed.digest) continue;
+    } else {
+     const source = await readStudioLayerArtifact(rt.db, accountId, layer, assetId(asset), ref.version);
+     if (source === null || source.revision.digest !== consumed.digest || studioAssetContent(asset, source.content) === null) continue;
+    }
+    const set = uses.get(ref.version) ?? new Set<string>();
+    set.add(placement.productionId); uses.set(ref.version, set);
+   }
+  }
+ }
+ return uses;
+}
+
+async function assetValue(rt: StudioRuntime, accountId: string, projects: StudioProjects, asset: StudioAssetRef): Promise<StudioAssetValue> {
+ const [uses, ledger] = await Promise.all([verifiedUses(rt, accountId, projects, asset), readStudioLedger(rt.db, { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID })]);
+ const byVersion = new Map<number, { actual: number; known: boolean }>();
+ for (const row of ledger.rows) {
+  const operation = ledger.operations.get(row.operationId)?.op;
+  if (operation === undefined) continue;
+  const fee = await readStudioAssetFee(rt.db, accountId, operation.parentActionId);
+  const ref = fee?.identity.assetRef;
+  if (fee === null || ref === undefined || ref.projectId !== asset.projectId || ref.type !== asset.type || ref.key !== asset.key || !fee.historyOperationIds.includes(row.operationId)) continue;
+  const current = byVersion.get(ref.version) ?? { actual: 0, known: true };
+  if (row.basis !== "actual" || row.settledMicros === null) current.known = false;
+  else current.actual += row.settledMicros;
+  if (!Number.isSafeInteger(current.actual)) throw new StateConflict("asset value overflow");
+  byVersion.set(ref.version, current);
+ }
+ const versions = [...new Set([...uses.keys(), ...byVersion.keys()])].sort((a, b) => a - b).map((version) => ({ version, verifiedProductions: uses.get(version)?.size ?? 0, actualCostMicros: byVersion.get(version)?.known ? byVersion.get(version)!.actual : null }));
+ const unique = new Set([...uses.values()].flatMap((set) => [...set]));
+ const costsKnown = versions.length > 0 && versions.every((version) => version.actualCostMicros !== null);
+ const actualCostMicros = costsKnown ? versions.reduce((sum, version) => sum + version.actualCostMicros!, 0) : null;
+ const avoidedMicros = costsKnown ? versions.reduce((sum, version) => sum + Math.max(version.verifiedProductions - 1, 0) * version.actualCostMicros!, 0) : null;
+ if ((actualCostMicros !== null && !Number.isSafeInteger(actualCostMicros)) || (avoidedMicros !== null && !Number.isSafeInteger(avoidedMicros))) throw new StateConflict("asset value overflow");
+ return { verifiedProductions: unique.size, actualCostMicros, costPerUseMicros: actualCostMicros !== null && unique.size > 0 ? Math.round(actualCostMicros / unique.size) : null, avoidedMicros, versions };
+}
+
+export async function readStudioAssetView(rt: StudioRuntime, accountId: string, person: StudioPerson, asset: StudioAssetRef): Promise<StudioAssetView> {
+ owner(accountId, person);
+ if (!studioAssetRefSchema.safeParse(asset).success) throw new StudioSharedRefused("not_found", "Asset not found.");
+ const projects = await readStudioProjects(rt.db, accountId), { project, chain } = projectOf(projects, asset.projectId);
+ const layer = { kind: "project" as const, projectId: asset.projectId };
+ const state = await readStudioAssetState(rt.db, accountId, asset);
+ const current = asset.type === "rights" ? null : await readStudioLayerArtifact(rt.db, accountId, layer, assetId(asset));
+ const right = asset.type === "rights" ? await readStudioRightsRecord(rt.db, accountId, layer, asset.key) : null;
+ let document: Json | null = asset.type === "rights" ? right as unknown as Json | null : current?.content ?? null;
+ let selected = studioAssetContent(asset, document);
+ if (selected === null && state.pending !== null) {
+  const write = state.pending.writes.find((item) => item.layer.kind === "project" && item.layer.projectId === asset.projectId && item.artifactId === assetId(asset) && !("remove" in item));
+  if (write !== undefined && !("remove" in write)) {
+   document = await loadJsonValueByDigest(rt.db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
+   selected = studioAssetContent(asset, document);
+  }
+ }
+ if (selected === null) throw new StudioSharedRefused("not_found", "Asset not found.");
+ const version = current?.revision.revision ?? (right === null ? 0 : 1);
+ const summary = await summaryOf(rt, accountId, project, asset, selected, version);
+ const preview = state.pending === null ? null : await studioSharedPreview(rt, accountId, asset, state.pending.proposalId);
+ const open = state.notes.some((note) => note.state === "open" || note.state === "sent");
+ const why = preview?.blocked.length ? preview.lines.at(-1) ?? "This change is blocked." : open ? "Each open note needs an answer, or withdraw it, before you accept." : null;
+ const versions = current === null ? [] : (await Promise.all(Array.from({ length: current.revision.revision }, (_, index) => readStudioLayerArtifact(rt.db, accountId, layer, current.revision.artifactId, current.revision.revision - index)))).flatMap((item) => item === null ? [] : [{ version: item.revision.revision, createdAt: item.revision.createdAt, summary: item.revision.summary, origin: item.revision.origin }]);
+ const [uses, value] = await Promise.all([inheritedUses(rt, accountId, projects, asset), assetValue(rt, accountId, projects, asset)]);
+ const def = asset.type === "rights" || asset.type === "series-state" ? undefined : sharedAssetDefinitionOf(asset.type);
+ const noun = project.kind === "series" ? "episode" : project.kind === "campaign" ? "piece" : "production";
+ return {
+  asset, project: projectRow(project, chain, projects), name: summary.name, kind: summary.kind, kicker: `${summary.kind} · ${project.title}`, craft: def?.craft ?? null,
+  purpose: asset.type === "canon" && asset.key === "style" ? `The images ${project.title} returns to, so the ${noun}s rhyme.` : summary.summary,
+  status: { stamp: summary.stamp, word: summary.word, line: summary.line }, version, document, blocks: blocksOf(asset, selected),
+  pending: state.pending === null || preview === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question: `Should every ${noun} use this version?`, accept: { enabled: why === null, why }, ifYouAccept: preview.lines },
+  notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state, answer: item.answer?.body ?? null, mayWithdraw: item.state === "open" && item.note.author.accountId === accountId })),
+  versions, uses, value, viewDigest: state.viewDigest
+ };
+}
+
+export async function readStudioProductionShared(rt: StudioRuntime, address: { readonly accountId: string; readonly productionId: string }, person: StudioPerson): Promise<StudioProductionSharedView> {
+ owner(address.accountId, person);
+ const projects = await readStudioProjects(rt.db, address.accountId), placement = projects.placements.find((item) => item.productionId === address.productionId);
+ if (placement === undefined) throw new StudioSharedRefused("not_found", "This production is not placed.");
+ const chain = studioProjectChain(projects, placement.projectId), layers = await loadStudioLayers(rt.db, address);
+ const own = await loadStudioArtifacts(rt.db, address), effective = effectiveStudioArtifacts(own, layers);
+ const groups: StudioProductionSharedView["groups"][number][] = [];
+ for (const project of chain) {
+  const available = await assetsAt(rt, address.accountId, project);
+  const refs = effective.artifacts.flatMap((artifact) => (effective.sources.get(artifact.artifactId) ?? []).flatMap((source) => studioAssetVersionRefs(source, artifact.type)));
+  const assets = available.flatMap((item) => {
+   const ref = refs.find((entry) => entry.projectId === item.asset.projectId && entry.type === item.asset.type && entry.key === item.asset.key);
+   if (ref === undefined) return [];
+   const def = sharedAssetDefinitionOf(item.asset.type);
+   const stages = (def?.stages ?? []).flatMap((id) => { const stage = loadStudioStageRegistry().byId[id]; return stage === undefined ? [] : [{ id, label: stage.label, href: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(id)}` }]; });
+   return [{ ...item, version: ref.version, stages }];
+  });
+  if (assets.length) groups.push({ project: projectRow(project, studioProjectChain(projects, project.projectId), projects), assets });
+ }
+ const adds = own.flatMap((snapshot) => {
+  const def = sharedAssetDefinitionOf(snapshot.type);
+  if (def === undefined || snapshot.content === null) return [];
+  return assetParts(snapshot, placement.projectId).map((asset) => assetName(asset, studioAssetContent(asset, snapshot.content)!));
+ });
+ return { productionId: address.productionId, groups, adds };
+}
