@@ -6,6 +6,7 @@
  * the credential revision, the cap and the admitted step inside their transactions, so a moved state stops the spend (L18).
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { knownValue, type CatalogEntry, type ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { resolveRoutingRule, validateRoutingRecord, type RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationCap, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
@@ -37,6 +38,7 @@ export interface StudioAdmissionContext {
  readonly state: StudioBindingState;
  readonly run: StudioRunValue;
  readonly review: StudioReviewState;
+ readonly applied?: readonly StudioEscalationApplied[];
 }
 
 /** A selection that spends nothing: the cap, the route, the credential, the quote or the budget held it. */
@@ -365,7 +367,7 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, accountId: string,
  * resumed operation rebuilds its request from the same reads, so the request is the one the preparation made.
  */
 export function studioStepInputs(context: StudioAdmissionContext, payload: StudioGenerateActionPayload): { readonly startFrame: StudioStartFrame | null; readonly steering: readonly string[] } {
- const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId });
+ const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
  const shot = shotOf(planOf(context.state), payload.shotId);
  let startFrame: StudioStartFrame | null = null;
@@ -584,7 +586,7 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
 
  const fence = await fenceOf(db, accountId, productionId);
  const context = await input.context(productionId);
- const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId });
+ const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
  if (counted.inputDigest === null) throw new StudioControllerRefused(`the ${payload.artifact} input digest is unavailable`, counted.reasons);
  if (counted.inputDigest !== payload.inputDigest) throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);

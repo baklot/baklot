@@ -1,19 +1,25 @@
 import { describe, expect, test } from "bun:test";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
+import type { StudioEscalationApplied } from "../../../core/src/studio/escalation-applied.ts";
 import { grantTestSpend, withSpendGrant } from "../../../core/src/spend-authority.ts";
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioDigest, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewVersionStatePath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactIndexPath, studioDigest, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewVersionStatePath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { loadStudioAppliedEscalations, readStudioEscalationApplied, studioEscalationAppliedPath } from "../../src/hosted/studio/applied-escalations.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
-import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, readStudioEscalationApplied, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
-import { loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewVersionState } from "../../src/hosted/studio/review.ts";
+import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
+import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
+import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
+import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
+import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
+import { loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState, type StudioReviewVersionState } from "../../src/hosted/studio/review.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
-import { ACCOUNT, ADDRESS, CLOCK_MS, OPTIONS, OWNER, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, CLOCK_MS, OPTIONS, OWNER, claimAction, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
 
 const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 const choice = (id: string, enabled = true, maximumMicros: number | null = null): StudioEscalationChoice => ({ id, enabled, maximumMicros, label: id, line: "line", why: enabled ? null : "unavailable", link: null });
@@ -53,7 +59,7 @@ async function exhaustedWorld(): Promise<EscalationWorld> {
 
 async function modelChoice(world: EscalationWorld) {
  const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
- const candidate = choices.find((item) => item.id.startsWith("model:") && item.enabled);
+ const candidate = choices.find((item) => item.id === "model:atlasCloud/atlas:black-forest-labs/flux-dev" && item.enabled);
  if (!candidate) throw new Error("fixture needs an eligible alternate still model");
  const digest = studioEscalationChoicesDigest(choices);
  const selected = await prepareStudioEscalationChoice(world.rt, ADDRESS, "SH03", candidate.id, world.reads, digest);
@@ -164,6 +170,8 @@ describe("escalation application", () => {
   });
   await expect(applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads })).rejects.toMatchObject({ code: "choice_unavailable" });
   expect(await readStudioEscalationApplied(world.db, ADDRESS, decisionId)).toBeNull();
+  expect(await loadStudioAppliedEscalations(world.db, ADDRESS, await loadStudioReviewState(world.db, ADDRESS))).toEqual([]);
+  await expect(enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("an escalation is required");
   const consentPath = `${studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, challengeId)}/escalationChoice/current`;
   await world.db.transaction(async (tx) => {
    tx.create(consentPath, { challengeId, shotId: "SH03", choiceId: selected.choice.id, maximumMicros: selected.choice.maximumMicros });
@@ -180,11 +188,108 @@ describe("escalation application", () => {
   if (marker === null || routing === null) throw new Error("model substitution did not persist its marker and routing");
   expect(marker.routing).toEqual({ artifactId: "routing/shot/SH03", revision: routing.pointer.revision, digest: routing.pointer.digest });
   expect(routing.content).toMatchObject({ rules: { "shot-still": { mode: "pinned", fallback: false, permitted: [outcome.model], pin: outcome.model } } });
+  const context = await loadStudioGenerationContext(world.db, ADDRESS, world.release);
+  const attempts = studioShotAttempts({ ...context, policy: context.state.policy, shotId: "SH03" });
+  expect(attempts.still.used).toBe(0);
+  expect(attempts.still.rejects.map((item) => item.reason)).toEqual(["The hand is wrong.", "The light is wrong."]);
+  const projected = await readStudioProductionRead(world.rt, ADDRESS, world.reads);
+  expect(projected.shots.find((shot) => shot.shot.id === "SH03")?.attempts?.still.used).toBe(0);
+  await expect(studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads)).rejects.toMatchObject({ code: "choice_unavailable" });
+
+  // The route can move after the read but before the enqueue transaction. Inject that move only in its fence read.
+  let enqueueStarted = false;
+  const routingIndex = studioArtifactIndexPath(ACCOUNT, ADDRESS.productionId, "routing");
+  const racing: StateDatabase = {
+   get: world.db.get.bind(world.db),
+   listActions: async (account, productionId) => {
+    const actions = await world.db.listActions(account, productionId);
+    enqueueStarted = true;
+    return actions;
+   },
+   transaction: (body) => world.db.transaction((tx) => body({
+    create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+    get: async <T>(path: string): Promise<T | null> => {
+     const value = await tx.get<T>(path);
+     if (!enqueueStarted || path !== routingIndex || value === null) return value;
+     const index = value as unknown as { entries: Record<string, { revision: number; digest: string }> };
+     const entry = index.entries["routing/shot/SH03"];
+     if (entry === undefined) throw new Error("missing route index");
+     return { ...index, entries: { ...index.entries, "routing/shot/SH03": { ...entry, revision: entry.revision + 1 } } } as T;
+    },
+   })),
+  };
+  await expect(enqueueStudioGeneration(racing, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("generation input moved");
+
+  const enqueued = await enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock });
+  expect(enqueued.payload.attempt).toBe(3);
+  const lease = await claimAction(world.db, enqueued.actionId, enqueued.production.revision);
+  const runtime = runtimeOf(world.release, spend);
+  const admission = {
+   db: world.db, accountId: ACCOUNT, productionId: ADDRESS.productionId, actionId: enqueued.actionId, lease, clock,
+   context: async (productionId: string) => {
+    const current = await loadStudioGenerationContext(world.db, { accountId: ACCOUNT, productionId }, world.release);
+    return { state: current.state, run: current.run, review: current.review, applied: current.applied };
+   },
+   transport: runtime.transport, quotes: runtime.quotes,
+  };
+  const prepared = await prepareStudioAdmission(admission);
+  expect({ provider: prepared.chosen.provider, model: prepared.chosen.model }).toEqual(outcome.model);
+  expect(prepared.request.steering).toEqual(["The hand is wrong.", "The light is wrong."]);
+
+  const oldModel = { provider: "fal", model: "fal-ai/flux/dev" };
+  await writeStudioArtifact(world.db, {
+   ...ADDRESS, artifactId: "routing/shot/SH03", type: "routing", baseRevision: routing.pointer.revision,
+   content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH03" }, rules: { "shot-still": { permitted: [oldModel], mode: "pinned", pin: oldModel, fallback: false, estimates: false } } },
+   author: OWNER, origin: "human_edit", summary: "Change the shot route",
+  }, { clock });
+  const choices = await studioEscalationChoices(world.rt, ADDRESS, "SH03", world.reads);
+  expect(choices.some((item) => item.id.startsWith("model:") && item.enabled)).toBe(true);
+  await expect(prepareStudioAdmission(admission)).rejects.toThrow("attempt budget is used");
  });
  test("an invalid applied marker is refused rather than treated as missing", async () => {
   const db: StateDatabase = (await seedWorld()).db;
   const path = `${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/decision-test`;
   await db.transaction(async (tx) => { tx.create(path, { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId: "another" }); });
   await expect(readStudioEscalationApplied(db, ADDRESS, "decision-test")).rejects.toThrow();
+ });
+});
+
+describe("applied escalation loader", () => {
+ test("only validated model applications matching their decisions are loaded", async () => {
+  const outcome = { kind: "execute_substitution", substitution: "alternate_model", model: { provider: "atlasCloud", model: "alternate" } } as const;
+  const decision = { id: "decision-one", stage: "escalation", subject: { kind: "shot", shotId: "SH03" }, outcome };
+  const second = { ...decision, id: "decision-two" };
+  const ignored = { ...decision, id: "decision-stop", outcome: { kind: "stop_shot" } };
+  const review = { head: null, versions: [{ decisions: [decision, ignored, second] }] } as unknown as StudioReviewState;
+  const marker: StudioEscalationApplied = {
+   schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId: decision.id, shotId: "SH03",
+   outcome, context: "still", afterAttempt: 2, appliedAt: new Date(CLOCK_MS).toISOString(),
+   routing: { artifactId: "routing/shot/SH03", revision: 1, digest: studioDigest("route one") },
+  };
+  const values = new Map<string, unknown>();
+  const reads: string[] = [];
+  const reader = {
+   async get<T>(path: string): Promise<T | null> {
+    reads.push(path);
+    return (values.get(path) as T | undefined) ?? null;
+   },
+  };
+  const firstPath = studioEscalationAppliedPath(ADDRESS, decision.id);
+  const secondPath = studioEscalationAppliedPath(ADDRESS, second.id);
+  values.set(studioEscalationAppliedPath(ADDRESS, ignored.id), { malformed: true });
+  expect(await loadStudioAppliedEscalations(reader, ADDRESS, review)).toEqual([]);
+  expect(reads).not.toContain(studioEscalationAppliedPath(ADDRESS, ignored.id));
+
+  values.set(firstPath, marker);
+  const later = { ...marker, decisionId: second.id, afterAttempt: 4, routing: { ...marker.routing!, revision: 2, digest: studioDigest("route two") } };
+  values.set(secondPath, later);
+  expect(await loadStudioAppliedEscalations(reader, ADDRESS, review)).toEqual([marker, later]);
+
+  const wrongShot = { ...marker, shotId: "SH04", routing: { ...marker.routing!, artifactId: "routing/shot/SH04" } };
+  const wrongOutcome = { ...marker, outcome: { ...outcome, model: { provider: "fal", model: "another" } } };
+  for (const invalid of [wrongShot, wrongOutcome, { ...marker, routing: undefined }, { ...marker, decisionId: "decision-other" }]) {
+   values.set(firstPath, invalid);
+   await expect(loadStudioAppliedEscalations(reader, ADDRESS, review)).rejects.toThrow();
+  }
  });
 });

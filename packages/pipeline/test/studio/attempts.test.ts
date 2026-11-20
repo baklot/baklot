@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import type { ArtifactType } from "../../../core/src/studio/common.ts";
+import type { StudioEscalationApplied } from "../../../core/src/studio/escalation-applied.ts";
 import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { validateProductionPlanV3, type ProductionPlanV3 } from "../../../core/src/production-plan-v3.ts";
 import {
@@ -162,6 +163,32 @@ function rejectReview(stillDigest: string, reason = "the hand is wrong", candida
   return { head, versions: [{ version, state, decisions: [decision] }] } as unknown as StudioReviewState;
 }
 
+function modelApplication(route: StudioArtifactSnapshot, context: "still" | "take", afterAttempt: number, decisionId = "decision-model"): StudioEscalationApplied {
+  return {
+    schemaVersion: 1,
+    format: "studio-escalation-applied-v1",
+    decisionId,
+    shotId: "s01",
+    context,
+    afterAttempt,
+    outcome: { kind: "execute_substitution", substitution: "alternate_model", model: { provider: "fal", model: "alternate" } },
+    routing: { artifactId: route.artifactId, revision: route.revision, digest: route.digest },
+    appliedAt: CREATED,
+  };
+}
+
+function combinedReviews(...reviews: StudioReviewState[]): StudioReviewState {
+  return {
+    head: reviews[0]?.head ?? null,
+    versions: reviews.flatMap((review, index) => review.versions.map((record) => ({
+      ...record,
+      version: { ...record.version, version: index + 1 },
+      state: { ...record.state, version: index + 1 },
+      decisions: record.decisions.map((decision) => ({ ...decision, id: `decision-${index + 1}`, version: index + 1, committedSequence: index + 1 })),
+    }))),
+  };
+}
+
 describe("studioShotAttempts: the still context", () => {
   test("results and failures under the context count, not_submitted does not, and another context does not", () => {
     const state = stateOf({ artifacts: standardArtifacts() });
@@ -292,5 +319,109 @@ describe("studioShotAttempts: the take context", () => {
     expect(fresh.take.used).toBe(0);
     expect(fresh.take.exhausted).toBe(false);
     expect(fresh.escalation.required).toBe(false);
+  });
+});
+
+describe("applied model escalation boundaries", () => {
+  test("a matching application opens a budget and counts the first retry at the same clock", () => {
+    const route = snapshot("routing/shot/s01", "routing", null);
+    const state = stateOf({ artifacts: [...standardArtifacts(), route] });
+    const digest = digestOf(state, "shot-still/s01/1");
+    const previous = [attempt("still", digest, "failed", 1), attempt("still", digest, "failed", 2), attempt("still", digest, "result", 3)];
+    const marker = modelApplication(route, "still", 3);
+    const before = studioShotAttempts({ state, run: runOf(previous), review: NO_REVIEW, policy: POLICY, shotId: "s01" });
+    expect(before.still.used).toBe(3);
+    expect(before.still.applied).toBeNull();
+    expect(before.escalation.required).toBe(true);
+
+    const applied = studioShotAttempts({ state, run: runOf(previous), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(applied.still.applied).toEqual({ decisionId: marker.decisionId, afterAttempt: 3 });
+    expect(applied.still.used).toBe(0);
+    expect(applied.still.attempts).toEqual(previous);
+    expect(applied.escalation.required).toBe(false);
+
+    const retry = attempt("still", digest, "failed", 4);
+    expect(retry.at).toBe(marker.appliedAt);
+    const next = studioShotAttempts({ state, run: runOf([...previous, retry]), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(next.still.used).toBe(1);
+    expect(next.still.attempts).toEqual([...previous, retry]);
+  });
+
+  test("both route revision and digest must match; missing routing and other shots do not reset a budget", () => {
+    const route = snapshot("routing/shot/s01", "routing", null);
+    const state = stateOf({ artifacts: [...standardArtifacts(), route] });
+    const digest = digestOf(state, "shot-still/s01/1");
+    const run = runOf([attempt("still", digest, "failed", 1), attempt("still", digest, "failed", 2), attempt("still", digest, "failed", 3)]);
+    const marker = modelApplication(route, "still", 3);
+    const check = (current: StudioBindingState, applied: readonly StudioEscalationApplied[]) =>
+      studioShotAttempts({ state: current, run, review: NO_REVIEW, policy: POLICY, shotId: "s01", applied });
+    expect(check(state, [marker]).still.used).toBe(0);
+    const changedRevision = stateOf({ artifacts: [...standardArtifacts(), { ...route, revision: 2 }] });
+    const changedDigest = stateOf({ artifacts: [...standardArtifacts(), { ...route, digest: studioDigest("changed") }] });
+    const noRoute = stateOf({ artifacts: standardArtifacts() });
+    const noMarkerRoute = { ...marker, routing: undefined } as unknown as StudioEscalationApplied;
+    for (const result of [check(changedRevision, [marker]), check(changedDigest, [marker]), check(noRoute, [marker]), check(state, [noMarkerRoute]), check(state, [{ ...marker, shotId: "s02" }])]) {
+      expect(result.still.used).toBe(3);
+      expect(result.still.applied).toBeNull();
+      expect(result.escalation.required).toBe(true);
+    }
+  });
+
+  test("prior rejected stills stay available for steering, and unknown judged numbers count conservatively", () => {
+    const route = snapshot("routing/shot/s01", "routing", null);
+    const digest = digestOf(stateOf({ artifacts: [...standardArtifacts(), route] }), "shot-still/s01/1");
+    const oldStill = snapshot("shot-still/s01/1", "shot-still", null, { digest: studioDigest("old still"), inputDigest: digest });
+    const newStill = snapshot("shot-still/s01/3", "shot-still", null, { digest: studioDigest("new still"), inputDigest: digest });
+    const state = stateOf({ artifacts: [...standardArtifacts(), route, oldStill, newStill] });
+    const previous = { ...attempt("still", digest, "result", 1), artifactId: oldStill.artifactId };
+    const retry = { ...attempt("still", digest, "result", 3), artifactId: newStill.artifactId };
+    const review = combinedReviews(
+      rejectReview(oldStill.digest, "old candidate", { s01: oldStill.artifactId }),
+      rejectReview(newStill.digest, "new candidate", { s01: newStill.artifactId }),
+      rejectReview(studioDigest("unknown"), "unknown candidate", {}),
+      rejectReview(oldStill.digest, "old ledger"),
+    );
+    const result = studioShotAttempts({ state, run: runOf([previous, retry]), review, policy: POLICY, shotId: "s01", applied: [modelApplication(route, "still", 1)] });
+    expect(result.still.used).toBe(3);
+    expect(result.still.rejects.map((reject) => reject.reason)).toEqual(["old candidate", "new candidate", "unknown candidate", "old ledger"]);
+    expect(result.still.attempts).toEqual([previous, retry]);
+  });
+
+  test("take and still boundaries stay separate and a changed input context keeps its own attempts", () => {
+    const route = snapshot("routing/shot/s01", "routing", null);
+    const qualified = qualifiedOf("approved", "shot-still/s01/1", "sha256:approved");
+    const state = stateOf({ artifacts: [...standardArtifacts(), route], qualified });
+    const stillDigest = digestOf(state, "shot-still/s01/1");
+    const takeDigest = digestOf(state, "take/s01/1");
+    const run = runOf([attempt("still", stillDigest, "failed", 1), attempt("still", stillDigest, "failed", 2), attempt("still", stillDigest, "failed", 3), attempt("take", takeDigest, "failed", 1), attempt("take", takeDigest, "failed", 2)]);
+    const marker = modelApplication(route, "take", 2);
+    const result = studioShotAttempts({ state, run, review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(result.still.used).toBe(3);
+    expect(result.still.applied).toBeNull();
+    expect(result.take.used).toBe(0);
+    expect(result.take.applied?.decisionId).toBe(marker.decisionId);
+    expect(result.escalation.required).toBe(false);
+    const next = studioShotAttempts({ state, run: runOf([...run.attempts!, attempt("take", takeDigest, "failed", 3)]), review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(next.take.used).toBe(1);
+
+    const changed = stateOf({ artifacts: [...standardArtifacts(), route], qualified: qualifiedOf("approved", "shot-still/s01/2", "sha256:another") });
+    const fresh = studioShotAttempts({ state: changed, run, review: NO_REVIEW, policy: POLICY, shotId: "s01", applied: [marker] });
+    expect(fresh.take.inputDigest).not.toBe(takeDigest);
+    expect(fresh.take.used).toBe(0);
+  });
+
+  test("only the application matching the current route survives multiple substitutions", () => {
+    const firstRoute = snapshot("routing/shot/s01", "routing", null);
+    const secondRoute = { ...firstRoute, revision: 2, digest: studioDigest("second route") };
+    const state = stateOf({ artifacts: [...standardArtifacts(), secondRoute] });
+    const digest = digestOf(state, "shot-still/s01/1");
+    const run = runOf([attempt("still", digest, "failed", 1), attempt("still", digest, "failed", 2), attempt("still", digest, "failed", 3)]);
+    const first = modelApplication(firstRoute, "still", 1, "decision-first");
+    const second = modelApplication(secondRoute, "still", 2, "decision-second");
+    const input = { state, run, review: NO_REVIEW, policy: POLICY, shotId: "s01" };
+    const result = studioShotAttempts({ ...input, applied: [first, second] });
+    expect(result.still.applied).toEqual({ decisionId: "decision-second", afterAttempt: 2 });
+    expect(result.still.used).toBe(1);
+    expect(() => studioShotAttempts({ ...input, applied: [second, { ...second, decisionId: "decision-duplicate" }] })).toThrow("multiple escalation applications");
   });
 });
