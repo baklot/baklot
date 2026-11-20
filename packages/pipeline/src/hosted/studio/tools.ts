@@ -34,11 +34,54 @@ function freeze<T>(value: T): T {
 
 const STILL_MEDIA = ["image/png", "image/jpeg", "image/webp"] as const;
 const AUDIO_MEDIA = ["audio/mp4", "audio/wav", "audio/x-wav", "audio/mpeg", "audio/flac", "audio/x-flac"] as const;
+const REVIEW_MEDIA_TYPES = [...AUDIO_MEDIA, "video/mp4"] as const;
+const REVIEW_VIDEO = ["video/mp4"] as const;
+const param = (name: string) => ({ param: name });
+const REVIEW_BASE = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-xerror"] as const;
+const REVIEW_PICTURE = [
+  "-map", "0:v:0", "-map", "0:a:0?", "-vf", param("picture-filter"), "-fps_mode", "cfr",
+  "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-profile:v", "high",
+  "-g", param("keyframes"), "-keyint_min", param("keyframes"), "-sc_threshold", "0", "-bf", "0",
+  "-x264-params", "open-gop=0", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", param("sound-filter"),
+] as const;
+const REVIEW_OUTPUT = ["-flush_packets", "1", "-fs", param("limit"), param("output")] as const;
+const REVIEW_TAIL = ["-avoid_negative_ts", "disabled", "-movflags", "+faststart", "-use_editlist", "0", "-f", "mp4", ...REVIEW_OUTPUT] as const;
+const REVIEW_IMAGE = [...REVIEW_BASE, "-i", param("input"), "-map", "0:v:0", "-an", "-vf", param("filter"),
+  "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "6", "-update", "1", "-f", "image2", ...REVIEW_OUTPUT] as const;
+const REVIEW_KEYFRAME_FIELDS = "stream=codec_type,avg_frame_rate,nb_read_frames,duration,width,height,has_b_frames:format=duration";
+const REVIEW_COMMANDS: Readonly<Record<string, { readonly argv: readonly (string | { readonly param: string })[]; readonly mediaTypes: readonly string[] }>> = {
+  "ffprobe/review-probe": { argv: ["ffprobe", "-v", "error", "-show_entries", REVIEW_KEYFRAME_FIELDS, "-of", "json", param("input")], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffprobe/review-count": { argv: ["ffprobe", "-v", "error", "-count_frames", "-show_entries", REVIEW_KEYFRAME_FIELDS, "-of", "json", param("input")], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffprobe/review-keyframes": { argv: ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames", "-show_entries", "frame=key_frame,best_effort_timestamp_time", "-of", "json", param("input")], mediaTypes: REVIEW_VIDEO },
+  "ffprobe/review-duration": { argv: ["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", param("input")], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffmpeg/review-loudness": { argv: ["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "info", "-i", param("input"), "-map", "0:a:0", "-vn", "-af", "ebur128=peak=true:framelog=quiet", "-f", "null", "-"], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffmpeg/review-picture": { argv: [...REVIEW_BASE, "-i", param("input"), ...REVIEW_PICTURE, ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
+  "ffmpeg/review-picture-short": { argv: [...REVIEW_BASE, "-i", param("input"), "-t", param("duration"), ...REVIEW_PICTURE, "-bsf:a", param("bitstream-filter"), ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
+  "ffmpeg/review-window": { argv: [...REVIEW_BASE, "-ss", param("start"), "-i", param("input"), "-t", param("duration"), "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", param("frames"), ...REVIEW_PICTURE.slice(4), ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
+  "ffmpeg/review-window-short": { argv: [...REVIEW_BASE, "-ss", param("start"), "-i", param("input"), "-t", param("duration"), "-map", "0:v:0", "-map", "0:a:0?", "-frames:v", param("frames"), ...REVIEW_PICTURE.slice(4), "-bsf:a", param("bitstream-filter"), ...REVIEW_TAIL], mediaTypes: REVIEW_VIDEO },
+  "ffmpeg/review-audio": { argv: [...REVIEW_BASE, "-i", param("input"), "-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-af", "aresample=async=1:first_pts=0", "-movflags", "+faststart", "-f", "mp4", ...REVIEW_OUTPUT], mediaTypes: REVIEW_MEDIA_TYPES },
+  "ffmpeg/review-preview": { argv: REVIEW_IMAGE, mediaTypes: REVIEW_VIDEO },
+  "ffmpeg/review-strip": { argv: REVIEW_IMAGE, mediaTypes: REVIEW_VIDEO },
+};
+const REVIEW_PARAMETERS: Readonly<Record<string, { readonly kind: "input" | "output" | "number" | "filter" | "time"; readonly pattern: string | null; readonly min: number | null; readonly max: number | null }>> = {
+  input: { kind: "input", pattern: null, min: null, max: null },
+  output: { kind: "output", pattern: null, min: null, max: null },
+  limit: { kind: "number", pattern: "^[1-9][0-9]*$", min: 1, max: 2147483648 },
+  keyframes: { kind: "number", pattern: "^[1-9][0-9]*$", min: 1, max: 60 },
+  frames: { kind: "number", pattern: "^[1-9][0-9]*$", min: 1, max: 150 },
+  start: { kind: "time", pattern: "^[0-9]+\\.[0-9]{6}$", min: null, max: null },
+  duration: { kind: "time", pattern: "^[0-9]+\\.[0-9]{6}$", min: null, max: null },
+  "picture-filter": { kind: "filter", pattern: ".+", min: null, max: null },
+  "sound-filter": { kind: "filter", pattern: ".+", min: null, max: null },
+  "bitstream-filter": { kind: "filter", pattern: ".+", min: null, max: null },
+  filter: { kind: "filter", pattern: ".+", min: null, max: null },
+};
 const MEDIA_INPUTS: Readonly<Record<string, {
   readonly argv: readonly (string | { readonly param: string })[];
   readonly mediaTypes: readonly string[];
   readonly filter?: string;
 }>> = {
+  ...REVIEW_COMMANDS,
   "ffprobe/streams": {
     argv: ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", { param: "input" }],
     mediaTypes: [...STILL_MEDIA, ...AUDIO_MEDIA, "video/mp4"],
@@ -158,6 +201,14 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
       throw new Error("mark rasterizer must use its fixed SVG and PNG grammar");
     }
   }
+  const review = REVIEW_COMMANDS[`${command.tool}/${command.id}`];
+  if (review && Object.entries(command.params).some(([name, rule]) => JSON.stringify(rule) !== JSON.stringify(REVIEW_PARAMETERS[name]))) {
+    throw new Error("review command parameters must use the fixed bounds");
+  }
+  if (command.tool === "ffmpeg" && command.id === "review-version" &&
+    (JSON.stringify(command.argv) !== JSON.stringify(["ffmpeg", "-version"]) || Object.keys(command.params).length !== 0)) {
+    throw new Error("review version must use its fixed grammar");
+  }
   const mediaProfile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
   if (mediaProfile) {
     const expectedParams = [...new Set(mediaProfile.argv.flatMap(part => typeof part === "string" ? [] : [part.param]))].sort();
@@ -192,8 +243,10 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
         break;
       case "text": safe = executable === "ffmpeg" && previous === "-f"; break;
       case "filter": safe = executable === "ffmpeg" && (previous === "-vf" || previous === "-filter_complex" ||
-        (command.id === "speed" && arg.param === "audio-filter" && previous === "-af")); break;
-      case "number": safe = executable === "ffmpeg" && (previous === "-framerate" || previous === "-frames:v"); break;
+        (command.id === "speed" && arg.param === "audio-filter" && previous === "-af") ||
+        (review !== undefined && ((arg.param === "sound-filter" && previous === "-af") || (arg.param === "bitstream-filter" && previous === "-bsf:a")))); break;
+      case "number": safe = executable === "ffmpeg" && (previous === "-framerate" || previous === "-frames:v" ||
+        (review !== undefined && ((arg.param === "keyframes" && (previous === "-g" || previous === "-keyint_min")) || (arg.param === "limit" && previous === "-fs")))); break;
       case "time": safe = executable === "ffmpeg" && (previous === "-ss" || previous === "-t" || previous === "-to"); break;
     }
     if (!safe) throw new Error(`${arg.param}: no safe argument grammar for this tool position`);
@@ -218,7 +271,7 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
   const profile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
   if (!profile || parameter !== "input") return null;
   if (!mediaType || !profile.mediaTypes.includes(mediaType)) throw new Error("unsupported media type");
-  const protocol = command.argv.includes("-protocol_whitelist") ? [] : ["-protocol_whitelist", "file,pipe"];
+  const protocol = command.argv.includes("-protocol_whitelist") ? [] : ["-protocol_whitelist", Object.hasOwn(REVIEW_COMMANDS, `${command.tool}/${command.id}`) ? "file" : "file,pipe"];
   if (mediaType.startsWith("image/")) {
     const codec = mediaType === "image/png" ? "png" : mediaType === "image/jpeg" ? "mjpeg" : "webp";
     if (command.tool === "ffmpeg" && ["contact-sheet", "image-to-video", "encode-turntable"].includes(command.id)) {

@@ -307,11 +307,15 @@ async function checkKeyboard(page: Page): Promise<string[]> {
     const expected = found.filter((element) => !(element instanceof HTMLInputElement && element.type === "radio" && element.name !== "") || stops.has(element));
     (document.activeElement as HTMLElement | null)?.blur();
     window.scrollTo(0, 0);
-    return expected.map((element) => element.getAttribute("data-measure-id") ?? "");
+    return {
+      ids: expected.map((element) => element.getAttribute("data-measure-id") ?? ""),
+      playerStops: document.querySelectorAll(".player-track, .player-panel:not([hidden])").length,
+    };
   });
+  const expected = new Set(controls.ids);
   const reached = new Set<string>();
   const failures: string[] = [];
-  for (let step = 0; step < controls.length + 4; step += 1) {
+  for (let step = 0; step < controls.ids.length + controls.playerStops + 4 && reached.size < controls.ids.length; step += 1) {
     await page.keyboard.press("Tab");
     const focus = await page.evaluate(() => {
       const active = document.activeElement;
@@ -325,10 +329,10 @@ async function checkKeyboard(page: Page): Promise<string[]> {
       };
     });
     if (focus === null || focus.id === null) continue;
-    reached.add(focus.id);
+    if (expected.has(focus.id)) reached.add(focus.id);
     if (!focus.outlined) failures.push(`Focus not visible on "${focus.label}"`);
   }
-  for (const id of controls) {
+  for (const id of controls.ids) {
     if (!reached.has(id)) failures.push(`Control ${id} not reached by Tab`);
   }
   return failures;
