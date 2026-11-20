@@ -26,6 +26,7 @@ const CHOICES: readonly { readonly value: ExecutorChoice; readonly label: string
  * the earlier scope asks to connect again. Both writes are CSRF-protected; nothing here asks for a passkey.
  */
 export function agentsScreen(view: StudioAgentsView, session: SessionView, refresh: (notice: string) => void, notice = ""): HTMLElement {
+  const address = `${location.origin}/mcp`;
   return h(
     "div",
     { class: "account agents" },
@@ -34,6 +35,8 @@ export function agentsScreen(view: StudioAgentsView, session: SessionView, refre
       { class: "screen-head glass-rail stacked" },
       h("div", { class: "head-line" }, h("h1", { id: "agents-title" }, "Connected agents"), h("a", { class: "button lit", href: "/studio", "data-primary": true }, "Back to the studio")),
       h("p", { class: "lead" }, "A connected agent makes and reads the work your stages give it. It cannot accept, send back, decide, change keys or limits."),
+      h("p", { class: "agent-address" }, "To connect an assistant, give it this address: ", h("code", null, address)),
+      h("p", { class: "agent-address" }, "In Claude Code, run: ", h("code", null, `claude mcp add --transport http baklot ${address}`)),
       h("p", { class: "status-line", role: "status" }, notice),
     ),
     executorPane(view, session, ""),
