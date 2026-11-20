@@ -2,18 +2,24 @@ import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/
 import { studioProjectChain, studioProjectSubtree, type StudioProjectNode, type StudioProjects } from "../../../../core/src/studio/projects.ts";
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { validateStudioRevision } from "../../../../core/src/studio/revision.ts";
+import { validateReservationBudgetKind } from "../budget-state.ts";
+import { validateAccountedOperation } from "../operation-accounting.ts";
 import { readOperationLedger } from "../operation-ledger.ts";
+import type { ProviderOperation } from "../operation-state.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase } from "../production-state.ts";
 import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values.ts";
-import { loadStudioArtifacts } from "./artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
+import type { StudioOperationExtras } from "./admission.ts";
 import { readStudioAssetFee } from "./asset-fee-record.ts";
 import { studioArtifactRevisionPath, studioDigest, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioProjects, studioProjectUsers } from "./projects.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { listStudioRights, readStudioRightsRecord } from "./rights-ledger.ts";
+import { listStudioRights, readStudioRightsRecord, studioRightsHistoryPath } from "./rights-ledger.ts";
 import { loadStudioLayerArtifacts, readStudioLayerArtifact, sharedLayerTypes, studioLayerStateScope } from "./scope-store.ts";
+import { readStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { readStudioAssetState, studioAssetPath, studioSharedPreview, StudioSharedRefused } from "./shared-change.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, type StageStamp, type StudioBlock, type StudioHomeView } from "./stage-view.ts";
@@ -117,6 +123,19 @@ export interface StudioProductionSharedView {
  readonly adds: readonly string[];
 }
 
+export interface StudioHomeGroups {
+ readonly showClients: boolean;
+ readonly clients: readonly {
+  readonly project: StudioProjectRow;
+  readonly sharedHref: string;
+  readonly spend: StudioProjectSpend;
+  readonly groups: readonly { readonly project: StudioProjectRow; readonly depth: number; readonly productionIds: readonly string[] }[];
+  readonly standalone: readonly string[];
+ }[];
+ readonly unplaced: readonly string[];
+ readonly sharedWithYou: readonly string[];
+}
+
 function projectRow(project: StudioProjectNode, chain: readonly StudioProjectNode[], projects: StudioProjects): StudioProjectRow {
  const users = studioProjectUsers(projects, project.projectId).length;
  const children = projects.projects.filter((item) => item.parentId === project.projectId).length;
@@ -128,6 +147,29 @@ function projectRow(project: StudioProjectNode, chain: readonly StudioProjectNod
  return { projectId: project.projectId, title: project.title, href: projectHref(project.projectId), kind: project.kind, kindWord: kind, meta };
 }
 
+/** Group only the owner's listed rows by the current project tree; invited rows stay outside it. */
+export async function readStudioHomeGroups(db: StateDatabase, accountId: string, person: StudioPerson, rows: readonly { readonly productionId: string }[]): Promise<StudioHomeGroups> {
+ owner(accountId, person);
+ const [projects, listed] = await Promise.all([readStudioProjects(db, accountId), readStudioListedProductions(db, accountId)]);
+ const owned = new Set(listed.map((item) => item.productionId)), visible = new Set(rows.map((item) => item.productionId));
+ const roots = [studioProjectChain(projects, "own")[0]!, ...projects.projects.filter((project) => project.parentId === null)];
+ const clients = await Promise.all(roots.map(async (root) => {
+  const nodes = studioProjectSubtree(projects, root.projectId), groups = nodes.slice(1).map((node) => ({
+   project: projectRow(node, studioProjectChain(projects, node.projectId), projects),
+   depth: studioProjectChain(projects, node.projectId).length - 1,
+   productionIds: projects.placements.filter((item) => item.projectId === node.projectId && visible.has(item.productionId) && owned.has(item.productionId)).map((item) => item.productionId),
+  }));
+  return {
+   project: projectRow(root, [root], projects), sharedHref: `${projectHref(root.projectId)}/shared`,
+   spend: await readStudioProjectSpend(db, accountId, projects, root.projectId),
+   groups, standalone: projects.placements.filter((item) => item.projectId === root.projectId && visible.has(item.productionId) && owned.has(item.productionId)).map((item) => item.productionId),
+  };
+ }));
+ const placed = new Set(projects.placements.map((item) => item.productionId));
+ return { showClients: clients.length > 1, clients, unplaced: rows.filter((item) => owned.has(item.productionId) && !placed.has(item.productionId)).map((item) => item.productionId),
+  sharedWithYou: rows.filter((item) => !owned.has(item.productionId)).map((item) => item.productionId) };
+}
+
 /** Sum each placed production once, including terminal and archived ones, and freeform fees at owned project layers. */
 export async function readStudioProjectSpend(db: StateDatabase, accountId: string, projects: StudioProjects, projectId: string): Promise<StudioProjectSpend> {
  const nodes = studioProjectSubtree(projects, projectId);
@@ -136,10 +178,19 @@ export async function readStudioProjectSpend(db: StateDatabase, accountId: strin
  const spends = await Promise.all(productions.map(({ productionId }) => readStudioProductionSpend(db, { accountId, productionId })));
  const ledgerAddress = { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID };
  const [entries, ledger] = await Promise.all([readOperationLedger(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID), readStudioLedger(db, ledgerAddress)]);
- const feeIds = new Set(entries.filter((entry) => entry.scope?.kind === "project" && ids.has(entry.scope.id)).map((entry) => entry.operationId));
+ const feeEntries = new Map(entries.filter((entry) => entry.scope?.kind === "project" && ids.has(entry.scope.id)).map((entry) => [entry.operationId, entry]));
  let spentMicros = 0, reservedMicros = 0;
  for (const spend of spends) { spentMicros += spend.spentMicros; reservedMicros += spend.reservedMicros; }
- for (const row of ledger.rows) if (feeIds.has(row.operationId)) { spentMicros += row.spentMicros; reservedMicros += row.reservedMicros; }
+ for (const row of ledger.rows) {
+  const entry = feeEntries.get(row.operationId);
+  if (entry === undefined) continue;
+  const record = ledger.operations.get(row.operationId);
+  const scope = (record?.op as (ProviderOperation & Partial<StudioOperationExtras>) | undefined)?.scope;
+  if (record === undefined || scope?.kind !== "project" || scope.id !== entry.scope?.id || record.reservation === null) throw new StateValueIntegrityError("project fee attribution is inconsistent");
+  validateReservationBudgetKind(record.reservation);
+  validateAccountedOperation(record.op, record.reservation);
+  spentMicros += row.spentMicros; reservedMicros += row.reservedMicros;
+ }
  if (!Number.isSafeInteger(spentMicros) || !Number.isSafeInteger(reservedMicros)) throw new StateConflict("project spend overflow");
  const reserved = reservedMicros > 0 ? ` · ${studioMoney(reservedMicros)} reserved for work in progress` : "";
  return { spentMicros, reservedMicros, line: `${studioMoney(spentMicros)} spent${reserved}` };
@@ -229,7 +280,7 @@ async function summaryOf(rt: StudioRuntime, accountId: string, project: StudioPr
 }
 async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioProjectNode): Promise<StudioSharedAssetSummary[]> {
  const layer = { kind: "project" as const, projectId: project.projectId };
- const [snapshots, rights] = await Promise.all([loadStudioLayerArtifacts(rt.db, accountId, layer, sharedLayerTypes(project.kind)), listStudioRights(rt.db, accountId, [layer])]);
+ const [snapshots, rights, indexed] = await Promise.all([loadStudioLayerArtifacts(rt.db, accountId, layer, sharedLayerTypes(project.kind)), listStudioRights(rt.db, accountId, [layer]), readStudioSharedAssetIndex(rt.db, accountId, project.projectId)]);
  const assets: StudioSharedAssetSummary[] = [];
  for (const snapshot of snapshots) for (const asset of assetParts(snapshot, project.projectId)) {
   const selected = studioAssetContent(asset, snapshot.content);
@@ -239,13 +290,21 @@ async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioPro
   const asset: StudioAssetRef = { projectId: project.projectId, type: "rights", key: right.useId };
   assets.push(await summaryOf(rt, accountId, project, asset, right as unknown as Json, 1));
  }
+ for (const asset of indexed) {
+  if (assets.some((item) => item.asset.type === asset.type && item.asset.key === asset.key)) continue;
+  const state = await readStudioAssetState(rt.db, accountId, asset);
+  const write = state.pending?.writes.find((item) => item.layer.kind === "project" && item.layer.projectId === project.projectId && item.artifactId === assetId(asset) && !("remove" in item));
+  if (write === undefined || "remove" in write) continue;
+  const content = await loadJsonValueByDigest(rt.db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
+  const selected = studioAssetContent(asset, content);
+  if (selected !== null) assets.push(await summaryOf(rt, accountId, project, asset, selected, write.baseRevision ?? 0));
+ }
  return assets;
 }
 
 export async function readStudioProjectView(rt: StudioRuntime, accountId: string, person: StudioPerson, projectId: string, home: StudioHomeView): Promise<StudioProjectView> {
  owner(accountId, person);
  const projects = await readStudioProjects(rt.db, accountId), { project, chain } = projectOf(projects, projectId);
- const users = new Set(studioProjectUsers(projects, projectId).map((entry) => entry.productionId));
  const nearest = [...chain].reverse().find((entry) => entry.kind === "series" || entry.kind === "campaign");
  const [spend, shared, above] = await Promise.all([
   readStudioProjectSpend(rt.db, accountId, projects, projectId), assetsAt(rt, accountId, project),
@@ -255,10 +314,19 @@ export async function readStudioProjectView(rt: StudioRuntime, accountId: string
  const children = projects.projects.filter((entry) => entry.parentId === projectId).map((entry) => projectRow(entry, [...chain, entry], projects));
  const direct = new Set(projects.placements.filter((entry) => entry.projectId === projectId).map((entry) => entry.productionId));
  const productions = home.items.filter((item) => direct.has(item.productionId));
+ const episodeNumbers = nearest?.kind !== "series" ? [] : (await Promise.all(studioProjectUsers(projects, nearest.projectId).map(async (entry) => {
+  const current = [...studioProjectChain(projects, entry.projectId)].reverse().find((node) => node.kind === "series" || node.kind === "campaign");
+  if (current?.projectId !== nearest.projectId) return null;
+  const address = { accountId, productionId: entry.productionId };
+  const [episode, arc] = await Promise.all([readStudioArtifact(rt.db, { ...address, artifactId: "series-state" }), readStudioArtifact(rt.db, { ...address, artifactId: "episode-arc" })]);
+  const state = episode?.content;
+  const content = object(state) && state.scope === "episode" && state.seriesId === nearest.projectId ? state : arc?.content;
+  return object(content) && typeof content.episodeNumber === "number" && Number.isSafeInteger(content.episodeNumber) && content.episodeNumber > 0 ? content.episodeNumber : null;
+ }))).filter((number): number is number => number !== null);
  return {
   project: projectRow(project, chain, projects), ancestors: chain.slice(0, -1).map((entry, index) => projectRow(entry, chain.slice(0, index + 1), projects)), clientId: chain[0]!.projectId,
   lead, spend, children, productions, shared, inherited: above.flat(), plannedEpisodes: project.plannedEpisodes,
-  nextEpisode: nearest?.kind === "series" ? users.size + 1 : null, continuity: nearest?.kind === "series" || nearest?.kind === "campaign" ? nearest.kind : null
+  nextEpisode: nearest?.kind === "series" ? Math.max(0, ...episodeNumbers) + 1 : null, continuity: nearest?.kind === "series" || nearest?.kind === "campaign" ? nearest.kind : null
  };
 }
 export async function readStudioSharedLibrary(rt: StudioRuntime, accountId: string, person: StudioPerson, projectId: string, kind = "All", where = "All"): Promise<StudioSharedLibraryView> {
@@ -330,8 +398,9 @@ async function verifiedUses(rt: StudioRuntime, accountId: string, projects: Stud
     if (ref.projectId !== asset.projectId || ref.type !== asset.type || ref.key !== asset.key) continue;
     if (ref.type === "rights") {
      const grant = await readStudioRightsRecord(rt.db, accountId, layer, ref.key);
-     if (grant === null || grant.status !== "active") continue;
-     if (studioDigest(grant) !== consumed.digest) continue;
+     if (grant === null || ref.version !== 1) continue;
+     const original = grant.status === "active" ? grant : await rt.db.get(studioRightsHistoryPath(accountId, layer, ref.key, 1));
+     if (original === null || studioDigest(original) !== consumed.digest) continue;
     } else {
      const source = await readStudioLayerArtifact(rt.db, accountId, layer, assetId(asset), ref.version);
      if (source === null || source.revision.digest !== consumed.digest || studioAssetContent(asset, source.content) === null) continue;
@@ -348,12 +417,15 @@ async function assetValue(rt: StudioRuntime, accountId: string, projects: Studio
  const [uses, ledger] = await Promise.all([verifiedUses(rt, accountId, projects, asset), readStudioLedger(rt.db, { accountId, productionId: STUDIO_LIBRARY_PRODUCTION_ID })]);
  const byVersion = new Map<number, { actual: number; known: boolean }>();
  for (const row of ledger.rows) {
-  const operation = ledger.operations.get(row.operationId)?.op;
-  if (operation === undefined) continue;
+  const record = ledger.operations.get(row.operationId), operation = record?.op;
+  if (operation === undefined || record === undefined) throw new StateValueIntegrityError("asset fee operation is missing");
   const fee = await readStudioAssetFee(rt.db, accountId, operation.parentActionId);
   const ref = fee?.identity.assetRef;
   if (fee === null || ref === undefined || ref.projectId !== asset.projectId || ref.type !== asset.type || ref.key !== asset.key || !fee.historyOperationIds.includes(row.operationId)) continue;
   const current = byVersion.get(ref.version) ?? { actual: 0, known: true };
+  if (record.reservation === null || record.reservation.feeApproval?.actionId !== fee.identity.actionId) throw new StateValueIntegrityError("asset fee reservation does not match its action");
+  validateReservationBudgetKind(record.reservation);
+  validateAccountedOperation(operation, record.reservation);
   if (row.basis !== "actual" || row.settledMicros === null) current.known = false;
   else current.actual += row.settledMicros;
   if (!Number.isSafeInteger(current.actual)) throw new StateConflict("asset value overflow");
