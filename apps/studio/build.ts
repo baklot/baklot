@@ -47,6 +47,7 @@ export const SHELL_HTML = `<!doctype html>
 <link rel="stylesheet" href="/identity.css">
 <link rel="stylesheet" href="/app.css">
 <script src="/identity.js" defer></script>
+<script src="/boot.js" defer></script>
 </head>
 <body>
 <header id="topbar" class="topbar glass-rail is-bar"></header>
@@ -79,6 +80,21 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   }
   if (built.metafile === undefined || Object.keys(built.metafile.inputs).length === 0) {
     throw new Error("studio client build did not report its inputs");
+  }
+
+  const boot = await Bun.build({
+    entrypoints: [path.join(here, "web/boot.ts")],
+    outdir: outDir,
+    target: "browser",
+    format: "iife",
+    minify: true,
+    sourcemap: "none",
+    metafile: true,
+    naming: "boot.js",
+  });
+  if (!boot.success) throw new Error(`studio boot build failed:\n${boot.logs.map((log) => log.message).join("\n")}`);
+  if (boot.metafile === undefined || Object.keys(boot.metafile.inputs).length === 0) {
+    throw new Error("studio boot build did not report its inputs");
   }
 
   const stylesDir = path.join(here, "web/styles");
@@ -122,6 +138,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     sourceTreeDigest: await sourceTreeDigest([
       fileURLToPath(import.meta.url),
       ...Object.keys(built.metafile.inputs).map((input) => path.resolve(input)),
+      ...Object.keys(boot.metafile.inputs).map((input) => path.resolve(input)),
       ...styleFiles,
       ...identityFiles.map((relative) => path.join(identityRoot, relative)),
     ]),

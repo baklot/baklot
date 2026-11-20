@@ -1,16 +1,16 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { Page } from "playwright";
 import type { StudioSpendView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { buildStudioBundle } from "../build.ts";
+import { buildStudioBundle, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
 import { createStudioServer } from "../server/app.ts";
 import type { StudioContext, StudioRouteModule } from "../server/http.ts";
-import { loadStudioBundle, studioStaticRoutes } from "../server/static.ts";
+import { loadStudioBundle, studioStaticRoutes, type StudioBundle } from "../server/static.ts";
 import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView } from "../web/api.ts";
 import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
@@ -28,6 +28,7 @@ const NOT_READY = "Archive is unavailable until this production's existing work 
 const NOT_YOURS = "This production is not in your studio.";
 const REFUSED = "The studio refused this change. Reload the page and try again.";
 const UNREACHABLE = "The studio could not be reached. Try again.";
+const UPDATED = "The studio was updated. Reload to continue.";
 /** When the stub archives a production it is sent: the page prints it as this day and time, in UTC. */
 const ARCHIVED_NOW = "2026-11-18T10:30:00.000Z";
 const NO_LIMIT: StudioSpendView = { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "No spending limit set. Nothing can be spent until you set one." };
@@ -189,15 +190,76 @@ function stub(): StudioRouteModule {
   ];
 }
 
-let bundleDir = "";
+/** A second, self-consistent module graph with different chunk names, as after a deploy. */
+async function nextRevision(source: string, target: string): Promise<void> {
+  await cp(source, target, { recursive: true });
+  const provenance = JSON.parse(await readFile(path.join(source, STUDIO_PROVENANCE_FILE), "utf8")) as StudioProvenance;
+  const renamed = new Map<string, string>();
+  for (const file of provenance.files) {
+    if (!/^[a-z]+-[0-9a-z]{8}\.js$/.test(file.path)) continue;
+    const bytes = await readFile(path.join(source, file.path));
+    const hash = new Bun.CryptoHasher("sha256").update(bytes).update("revision-b").digest("hex").slice(0, 8);
+    const next = `${file.path.split("-")[0]}-${hash}.js`;
+    expect(next).not.toBe(file.path);
+    renamed.set(file.path, next);
+    await rename(path.join(target, file.path), path.join(target, next));
+  }
+  expect([...renamed.keys()].map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
+  const files: { path: string; sha256: string }[] = [];
+  for (const file of provenance.files) {
+    const name = renamed.get(file.path) ?? file.path;
+    const targetFile = path.join(target, name);
+    if (name.endsWith(".js")) {
+      let code = await readFile(targetFile, "utf8");
+      for (const [oldName, newName] of renamed) code = code.replaceAll(oldName, newName);
+      if (renamed.has(file.path)) code += "\n;void 0;\n";
+      await writeFile(targetFile, code);
+    }
+    const bytes = await readFile(targetFile);
+    files.push({ path: name, sha256: `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}` });
+  }
+  files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  await writeFile(path.join(target, STUDIO_PROVENANCE_FILE), `${JSON.stringify({ ...provenance, files }, null, 2)}\n`);
+}
+
+let revision: "a" | "b" = "a";
+let switchAfterApp = false;
+
+/** Only the selected revision's assets are available. The app response can trigger a cutover before its imports. */
+function switchableStaticRoutes(a: StudioBundle, b: StudioBundle): StudioRouteModule {
+  const routesA = new Map(studioStaticRoutes(a).map((route) => [route.path, route]));
+  const routesB = new Map(studioStaticRoutes(b).map((route) => [route.path, route]));
+  return [...new Set([...routesA.keys(), ...routesB.keys()])].map((routePath) => ({
+    method: "GET",
+    path: routePath,
+    handle: (ctx: StudioContext) => {
+      const route = (revision === "a" ? routesA : routesB).get(routePath);
+      if (route === undefined) return ctx.json(404, { error: "not_found" });
+      if (routePath === "/app.js" && switchAfterApp) {
+        switchAfterApp = false;
+        revision = "b";
+      }
+      return route.handle(ctx);
+    },
+  }));
+}
+
+let work = "";
+let bundleA: StudioBundle;
+let bundleB: StudioBundle;
 let server: Server;
 let origin = "";
 let session: BrowserSession;
 
 beforeAll(async () => {
-  bundleDir = await mkdtemp(path.join(os.tmpdir(), "studio-archive-"));
-  await buildStudioBundle({ outDir: bundleDir });
-  server = createStudioServer(testDeps(), [studioStaticRoutes(await loadStudioBundle(bundleDir)), stub()]);
+  work = await mkdtemp(path.join(os.tmpdir(), "studio-archive-"));
+  const first = path.join(work, "a");
+  const second = path.join(work, "b");
+  await buildStudioBundle({ outDir: first });
+  await nextRevision(first, second);
+  bundleA = await loadStudioBundle(first);
+  bundleB = await loadStudioBundle(second);
+  server = createStudioServer(testDeps(), [switchableStaticRoutes(bundleA, bundleB), stub()]);
   origin = `http://127.0.0.1:${await listenLoopback(server)}`;
   session = await openBrowserSession({});
 }, TIMEOUT_MS);
@@ -207,11 +269,13 @@ afterAll(async () => {
     await session?.close();
   } finally {
     await closeServer(server);
-    await rm(bundleDir, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
   }
 });
 
 beforeEach(() => {
+  revision = "a";
+  switchAfterApp = false;
   state.standing = "owner";
   state.productions = freshProductions();
   state.refusals = [];
@@ -575,6 +639,114 @@ describe("Archive in the browser", () => {
     await open(page, "/studio/prod_harbor", "message");
     expect(await page.textContent("main")).toBe(NOT_YOURS);
   }, TIMEOUT_MS);
+
+  for (const [address, screen, restore] of [
+    ["/studio/archived", "archived", "#archived-0-restore"],
+    ["/studio/prod_night", "archived-production", 'main button[data-action="restore"]'],
+  ] as const) {
+    test(`a tab on revision A recovers the ${screen} lazy import after revision B deploys`, async () => {
+      const page = session.page;
+      production("prod_night").archivedAt = ARCHIVED_NOW;
+      const oldChunk = [...bundleA.files.keys()].find((name) => name.startsWith("archived-"))!;
+      const newChunk = [...bundleB.files.keys()].find((name) => name.startsWith("archived-"))!;
+      expect(oldChunk).not.toBe(newChunk);
+      expect(bundleB.files.has(oldChunk)).toBe(false);
+      await open(page, "/studio", "studio");
+      revision = "b";
+      const missing = page.waitForResponse((response) => response.url() === `${origin}/${oldChunk}`);
+      await page.evaluate((url) => {
+        history.pushState(null, "", url);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      }, address);
+      expect((await missing).status()).toBe(404);
+      await page.waitForSelector('main[data-screen="message"][data-ready="true"]');
+      expect(await page.textContent("main [role=alert]")).toBe(UPDATED);
+      expect(new URL(page.url()).pathname).toBe(address);
+
+      const replacement = page.waitForResponse((response) => response.url() === `${origin}/${newChunk}`);
+      await page.reload({ waitUntil: "load" });
+      expect((await replacement).status()).toBe(200);
+      await page.waitForSelector(`main[data-screen="${screen}"][data-ready="true"]`);
+      expect(await page.locator(restore).count()).toBe(1);
+    }, TIMEOUT_MS);
+  }
+
+  test("the boot fallback recovers when app.js belongs to A but its static shared chunk is missing on B", async () => {
+    const page = session.page;
+    const oldChunk = [...bundleA.files.keys()].find((name) => name.startsWith("main-"))!;
+    const newChunk = [...bundleB.files.keys()].find((name) => name.startsWith("main-"))!;
+    expect(oldChunk).not.toBe(newChunk);
+    expect(bundleB.files.has(oldChunk)).toBe(false);
+    const app = new TextDecoder().decode(bundleA.files.get("app.js")!.bytes);
+    expect(app).toMatch(new RegExp(`\\bfrom\\s*["']\\./${oldChunk.replace(".", "\\.")}["']`));
+    const missing = page.waitForResponse((response) => response.url() === `${origin}/${oldChunk}`);
+    switchAfterApp = true;
+    await page.goto(`${origin}/studio`, { waitUntil: "load" });
+    expect((await missing).status()).toBe(404);
+    await page.waitForSelector('main[data-screen="message"][data-ready="true"]');
+    expect(await page.textContent("main [role=alert]")).toBe(UPDATED);
+
+    const replacement = page.waitForResponse((response) => response.url() === `${origin}/${newChunk}`);
+    await page.reload({ waitUntil: "load" });
+    expect((await replacement).status()).toBe(200);
+    await page.waitForSelector('main[data-screen="studio"][data-ready="true"]');
+    expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+  }, TIMEOUT_MS);
+
+  for (const [address, screen] of [
+    ["/studio/archived", "archived list"],
+    ["/studio/prod_night", "archived production"],
+  ] as const) {
+    for (const outcome of ["resolve", "reject"] as const) {
+      test(`a late ${outcome} of the ${screen} import cannot overwrite a newer route`, async () => {
+        const page = session.page;
+        production("prod_night").archivedAt = ARCHIVED_NOW;
+        await open(page, "/studio", "studio");
+        const gate = Promise.withResolvers<void>();
+        const pattern = "**/archived-*.js";
+        await page.route(pattern, async (route) => {
+          await gate.promise;
+          if (outcome === "resolve") await route.continue();
+          else await route.fulfill({ status: 404, contentType: "application/json", body: '{"error":"not_found"}' });
+        });
+        try {
+          const pending = page.waitForRequest((request) => /\/archived-[0-9a-z]{8}\.js$/.test(request.url()));
+          await page.evaluate((url) => {
+            history.pushState(null, "", url);
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          }, address);
+          const request = await pending;
+          state.productions.delete("prod_lamp");
+          await page.evaluate(() => {
+            history.pushState(null, "", "/studio");
+            window.dispatchEvent(new PopStateEvent("popstate"));
+          });
+          await page.waitForFunction(() => {
+            const titles = Array.from(document.querySelectorAll("main .project-row h2"), (title) => title.textContent);
+            return document.querySelector('main[data-screen="studio"][data-ready="true"]') !== null
+              && titles.length === 1 && titles[0] === "Harbor at night";
+          });
+          const response = page.waitForResponse((candidate) => candidate.url() === request.url());
+          gate.resolve();
+          expect((await response).status()).toBe(outcome === "resolve" ? 200 : 404);
+          await page.evaluate(async (url) => {
+            // This is the runtime-selected chunk under test, including the browser's cached rejection.
+            await import(url).catch(() => undefined);
+            const frame = Promise.withResolvers<void>();
+            requestAnimationFrame(() => frame.resolve());
+            await frame.promise;
+          }, request.url());
+          expect(new URL(page.url()).pathname).toBe("/studio");
+          expect(await page.getAttribute("main", "data-screen")).toBe("studio");
+          expect(await rowTitles(page)).toEqual(["Harbor at night"]);
+          expect(await page.getByRole("button", { name: /^Restore/ }).count()).toBe(0);
+        } finally {
+          gate.resolve();
+          await page.unroute(pattern);
+        }
+      }, TIMEOUT_MS);
+    }
+  }
 
   test("at every studio viewport the home, the confirmation, Archived productions and an archived production measure clean, nothing overlapping", async () => {
     const page = session.page;

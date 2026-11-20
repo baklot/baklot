@@ -88,7 +88,7 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
-    expect(outputs.filter((name) => !chunks.includes(name))).toEqual([...identity, "app.css", "app.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    expect(outputs.filter((name) => !chunks.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
     for (const name of identity) {
       const source = await readFile(path.join(IDENTITY_ROOT, name));
@@ -109,14 +109,27 @@ describe("studio client build", () => {
     expect(loader).toContain(`import("./${lazy[0]}")`);
   }, BUILD_TIMEOUT_MS);
 
+  test("the boot fallback is a self-contained classic script", async () => {
+    const boot = await readFile(path.join(first, "boot.js"), "utf8");
+    expect(boot).toContain("The studio was updated. Reload to continue.");
+    expect(/\b(?:import|export)\b/.test(boot)).toBe(false);
+  }, BUILD_TIMEOUT_MS);
+
   test("the source digest includes the bundler inputs, copied identity files, styles and shell", async () => {
     const built = await Bun.build({ entrypoints: [path.join(STUDIO_APP_ROOT, STUDIO_ENTRY)], target: "browser", format: "esm", minify: true, sourcemap: "none", metafile: true });
     expect(built.success).toBe(true);
     expect(built.metafile).toBeDefined();
     const inputs = Object.keys(built.metafile!.inputs).map((file) => path.resolve(file));
     expect(inputs).toContain(path.join(REPO_ROOT, "packages/core/src/studio/change-refusals-data.ts"));
+    const boot = await Bun.build({ entrypoints: [path.join(WEB_ROOT, "boot.ts")], target: "browser", format: "iife", minify: true, sourcemap: "none", metafile: true });
+    expect(boot.success).toBe(true);
+    expect(boot.metafile).toBeDefined();
+    const bootInputs = Object.keys(boot.metafile!.inputs).map((file) => path.resolve(file));
+    expect(bootInputs).toContain(path.join(WEB_ROOT, "boot.ts"));
+    expect(bootInputs).toContain(path.join(WEB_ROOT, "update-notice.ts"));
     const files = new Set([
       ...inputs,
+      ...bootInputs,
       path.join(STUDIO_APP_ROOT, "build.ts"),
       ...(await identityInputs()).map((name) => path.join(IDENTITY_ROOT, name)),
       ...(await outputsOf(WEB_ROOT)).filter((name) => /^styles\/[^/]+\.css$/.test(name)).map((name) => path.join(WEB_ROOT, name)),
@@ -192,6 +205,7 @@ describe("studio client build", () => {
     expect(shell).toContain('<link rel="icon" href="/assets/gate.svg" type="image/svg+xml">');
     expect(shell).toContain('<link rel="stylesheet" href="/identity.css">');
     expect(shell).toContain('<script src="/identity.js" defer></script>');
+    expect(shell).toContain('<script src="/boot.js" defer></script>');
     expect(shell).toContain('<header id="topbar" class="topbar glass-rail is-bar"></header>');
     expect(shell).toContain('<dialog id="dialog" aria-labelledby="dialog-title"></dialog>');
     expect(/<script(?![^>]*\bsrc=)[^>]*>/i.test(shell)).toBe(false);

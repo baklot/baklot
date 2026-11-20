@@ -14,6 +14,7 @@ import { studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/h
 import { createStudioProduction, studioPinStageNote } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { writeStudioNoteAnswer, writeStudioNoteWithdrawal } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
@@ -383,6 +384,11 @@ describe("review routes", () => {
       await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
         const base = baseOf(w.productionId);
         const view = await readStudioStageView(rt, w.address, PERSON, "brief", options);
+        const full = Array.from({ length: STUDIO_REVIEW_WORK_MAX }, (_, i) => `rm_${(i + 1).toString(16).padStart(40, "0")}`);
+        await w.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, w.address, full); });
+        expectError(await request(port, "POST", `${base}/review-media`, w.owner, { viewDigest: view.viewDigest }), 409, "review_work_full");
+        expect(starts).toEqual([]);
+        await w.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, w.address, []); });
         const first = await request(port, "POST", `${base}/review-media`, w.owner, { viewDigest: view.viewDigest });
         expect(first.status).toBe(200);
         const opened = JSON.parse(first.body) as { ids: string[]; started: boolean };

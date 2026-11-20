@@ -39,6 +39,7 @@ import { runPlanPreflight } from "./instruments/plan-preflight.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import {
  INTENT_UNIT,
+ studioArtifactRevisionPath,
  studioDigest,
  studioProposalDecisionPath,
  studioProposalPath,
@@ -996,6 +997,13 @@ function quotedCandidatesOf(operation: ProviderOperation | undefined): number | 
  return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
 }
 
+/** A revision can commit before its decision; preview and retry must agree when it belongs to this proposal. */
+async function appliedProposalRevision(db: StateDatabase, address: StudioAddress, record: StudioProposalRecord) {
+ const target = record.request.target;
+ const revision = await readStudioArtifact(db, { ...address, artifactId: target.artifactId, revision: target.baseRevision + 1 });
+ return revision?.revision.proposalId === record.proposal.proposalId ? revision : null;
+}
+
 /**
  * The preview of a proposal (06 section 2.5). It reads the record, the current revisions and the operations, and writes
  * nothing. The release is the gate release the process runs; without one no gate binding is available and no gate is listed.
@@ -1011,7 +1019,9 @@ export async function studioProposalPreview(
  const decision = await readDecision(rt.db, address, input.proposalId);
  const target = record.request.target;
  const current = await currentOf(rt.db, address, target.artifactId);
- const expired = current !== null && current.revision !== target.baseRevision;
+ const applied = decision === null && current !== null && current.revision !== target.baseRevision
+  ? await appliedProposalRevision(rt.db, address, record) : null;
+ const expired = current !== null && current.revision !== target.baseRevision && applied === null;
  const base = await readStudioArtifact(rt.db, { accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId, revision: target.baseRevision });
  const baseContent = base?.content ?? null;
  const operations = record.validation.ok ? chosenOperations(record.proposal, input.readingId) : null;
@@ -1029,7 +1039,7 @@ export async function studioProposalPreview(
  let stale: StudioStaleItem[] = [];
  let preflight: StudioInstrumentResult | null = null;
  let compileFailures: StudioProposalPreview["compileFailures"] = [];
- if (operations !== null && baseContent !== null && !expired) {
+ if (operations !== null && baseContent !== null && !expired && applied === null) {
   const scope = base === null ? null : changeScopeOf(base.revision.type);
   const reads = await loadStudioChangeReads(rt.db, address);
   const check = scope === null ? null : refuseOperations(scope, operations, baseContent, reads);
@@ -1043,6 +1053,11 @@ export async function studioProposalPreview(
    if (after.plan.ok) preflight = runPlanPreflight(after.plan.plan, { isProven: rt.isProven });
    else compileFailures = after.plan.failures.map((failure) => ({ ...failure }));
   }
+ }
+ if (applied !== null) {
+  const currentState = await loadStudioBindingState(rt.db, address, input.release ?? rt.release ?? null);
+  if (currentState.plan.ok) preflight = runPlanPreflight(currentState.plan.plan, { isProven: rt.isProven });
+  else compileFailures = currentState.plan.failures.map((failure) => ({ ...failure }));
  }
  const inheritedItemsForTarget = base === null ? [] : await inheritedItems(rt.db, address, target.artifactId, base.revision.type);
  const inheritedOperations = record.proposal.status === "needs_clarification"
@@ -1110,8 +1125,12 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  }
  const target = record.request.target;
  const clock = clockOf(rt);
- const retried = await readStudioArtifact(rt.db, { accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId, revision: target.baseRevision + 1 });
- if (retried !== null && retried.revision.proposalId === input.proposalId) {
+ const retried = await appliedProposalRevision(rt.db, address, record);
+ if (retried !== null) {
+  const base = await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
+  if (base?.content == null || studioDigest(applyOperations(base.content, operations)) !== retried.revision.digest) {
+   throw new StudioChangeRefused("not_permitted", "this reading does not match the change already applied");
+  }
   await recompileStudioPlan(rt.db, address, clock);
   return { revision: await finishAccept(rt.db, address, input.proposalId, input.person, { artifactId: target.artifactId, revision: retried.revision.revision, digest: retried.revision.digest }, iso(nowOf(clock))) };
  }
@@ -1150,10 +1169,12 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
    clock,
    async (tx) => {
     if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
-    const [currentFence, currentCommission] = await Promise.all([
+    const [currentFence, currentCommission, currentDecision] = await Promise.all([
      studioArtifactFence(tx, address),
      tx.get<Json>(studioCommissionPath(address)),
+     tx.get<StudioProposalDecision>(studioProposalDecisionPath(address.accountId, address.productionId, input.proposalId)),
     ]);
+    if (currentDecision?.outcome === "rejected") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
     return currentFence === factsFence && canonicalStateJson(currentCommission) === canonicalStateJson(commission)
      ? null : refusal("expired", "the documents used to check this change have changed");
    },
@@ -1171,7 +1192,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
 export async function rejectStudioProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput & { readonly reason?: string }): Promise<void> {
  assertPerson(address, input.person);
  await studioProduction(rt.db, address);
- await requireProposal(rt.db, address, input.proposalId);
+ const record = await requireProposal(rt.db, address, input.proposalId);
  const path = studioProposalDecisionPath(address.accountId, address.productionId, input.proposalId);
  const decision: StudioProposalDecision = {
   format: STUDIO_PROPOSAL_DECISION_FORMAT,
@@ -1187,6 +1208,9 @@ export async function rejectStudioProposal(rt: StudioRuntime, address: StudioAdd
    return;
   }
   if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+  const target = record.request.target;
+  const applied = await tx.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, target.artifactId, target.baseRevision + 1));
+  if (applied?.proposalId === input.proposalId) throw new StudioChangeRefused("not_permitted", "the proposal was already applied");
   tx.create(path, decision as unknown as Json);
  });
 }

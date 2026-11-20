@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { acceptStudioProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
-import { quoteStudioChange, sendStudioChange } from "../../src/hosted/studio/change-quote.ts";
+import { quoteStudioChange, sendStudioChange, studioChangeRequestView, studioChangeSendSettled } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex } from "../../src/hosted/studio/change-send-index.ts";
-import { hostedOperationId, hostedOperationPath } from "../../src/hosted/operation-state.ts";
+import { BudgetRepository, productionBudgetPath } from "../../src/hosted/budget-state.ts";
+import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, type OperationAdmission, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { studioChangeSendPath, studioProposalPath, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -11,10 +15,10 @@ import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availabili
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
-import { ADDRESS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, PERSON, NOW_MS, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
 import { ADDRESS as CHANGE_ADDRESS, OWNER, STARTER_SCRIPT, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 import { answer, literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
-import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { SpendHoldReason } from "../../../core/src/provider-vocabulary.ts";
 import type { StudioLineLink } from "../../src/hosted/studio/stage-view.ts";
 
@@ -232,12 +236,85 @@ describe("interpretation quote and ceiling", () => {
   expect(calls).toBe(2);
  });
 
+ test("owner write-off closes the uncertain send for archive without allowing a second charge", async () => {
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith();
+  fakes.openai.inject("openai.responses", { kind: "network_after_accept" });
+  fakes.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
+  const interpreter = interpreterFor(db, fakes);
+  const rt = runtimeOver(db, interpreter, () => NOW_MS);
+  const owner = { kind: "person", accountId: ADDRESS.accountId } as const;
+  const productionId = await seedStarterFixture(rt, owner.accountId, "Write-off", "archive-written-off-send");
+  const address = { accountId: owner.accountId, productionId };
+  await new BudgetRepository(db, owner.accountId).createStationBudget(productionId, "pages", 1_000_000);
+  await db.transaction(async (tx) => {
+   tx.set(productionBudgetPath(owner.accountId, productionId), { limitMicros: 1_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
+   tx.set(studioChangeSendReadinessPath(address), {
+    format: "studio-change-send-readiness-v2", sourceRevision: "a".repeat(40),
+    verifiedAt: new Date(NOW_MS).toISOString(), coverage: { changeSends: true, reviewMedia: true },
+    evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+   });
+  });
+  const quoted = await quoteStudioChange(rt, address, {
+   person: owner, stageId: "pages", artifactId: "script", baseRevision: 1,
+   text: 'Replace "Energy storage" with "Battery storage"',
+  });
+  if (quoted.kind !== "quoted") throw new Error("expected a quote");
+  await expect(sendStudioChange(rt, address, { person: owner, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+  const operations = storedOperations(db).filter((operation) => operation.productionId === productionId);
+  expect(operations).toHaveLength(1);
+  const operation = operations[0]!;
+  expect(operation.state).toBe("unknown");
+  expect(requestCounts(fakes).paid).toBe(1);
+  expect(await db.transaction((tx) => studioChangeSendSettled(tx, address, quoted.requestId))).toBe(false);
+  await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
+  const options = { authority: personAccountAuthority, clock: () => NOW_MS };
+  const prepared = await prepareOwnerAct(db, owner.accountId, { actor: owner, act: { kind: "write_off", operationId: operation.id } }, options);
+  await recordOwnerAct(db, owner.accountId, { actor: owner, challengeId: prepared.challengeId, response: "passkey-ok" }, {
+   ...options, verifier: { verify: async () => ({ credentialId: "key" }) },
+  });
+  const settled = await db.get<ProviderOperation>(hostedOperationPath(owner.accountId, operation.id));
+  expect(settled).toMatchObject({ state: "settled", accounting: { basis: "owner_write_off" } });
+  if (settled === null) throw new Error("settled operation missing");
+  expect(await db.transaction((tx) => studioChangeSendSettled(tx, address, quoted.requestId))).toBe(true);
+  const actionPath = hostedActionPath(owner.accountId, operation.parentActionId);
+  const parent = await db.get<Action>(actionPath);
+  if (parent === null) throw new Error("parent action missing");
+  expect(parent.status).toBe("failed");
+  await db.transaction(async (tx) => { tx.set(actionPath, { ...parent, status: "running" }); });
+  expect(await db.transaction((tx) => studioChangeSendSettled(tx, address, quoted.requestId))).toBe(false);
+  await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
+  await db.transaction(async (tx) => { tx.set(actionPath, parent); });
+  // A later unknown submission still blocks, even if its reservation is zero.
+  const logicalStep = `interpret/${quoted.requestId}`;
+  const admissionPath = hostedOperationAdmissionPath(owner.accountId, productionId, logicalStep);
+  const admission = await db.get<OperationAdmission>(admissionPath);
+  if (admission === null) throw new Error("operation admission missing");
+  const nextId = hostedOperationId(productionId, logicalStep, admission.ordinal + 1);
+  await db.transaction(async (tx) => {
+   tx.set(admissionPath, { ...admission, ordinal: admission.ordinal + 1, operationId: nextId });
+   tx.create(hostedOperationPath(owner.accountId, nextId), { ...settled, id: nextId, admissionOrdinal: admission.ordinal + 1, state: "unknown", maximumMicros: 0 });
+  });
+  expect(await db.transaction((tx) => studioChangeSendSettled(tx, address, quoted.requestId))).toBe(false);
+  await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
+  await db.transaction(async (tx) => {
+   tx.set(admissionPath, admission);
+   tx.delete(hostedOperationPath(owner.accountId, nextId));
+  });
+  expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
+  expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
+  expect(await db.get(studioChangeSendPath(owner.accountId, productionId, quoted.requestId))).toMatchObject({ state: "idle" });
+  expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
+  await expect(sendStudioChange(rt, address, { person: owner, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(requestCounts(fakes).paid).toBe(1);
+ });
+
  test("an unresolved submission keeps its sending reference until it is proven not submitted", async () => {
   const db = new MemoryStateDatabase();
   const productionId = await seedStarterFixture(runtimeOver(db, null), OWNER.accountId, "Quote", "send-unknown-reference");
   const address = { accountId: OWNER.accountId, productionId };
   const text = 'Replace "Energy storage" with "Battery storage"';
-  let now = Date.UTC(2026, 10, 12, 9);
+  const now = Date.UTC(2026, 10, 12, 9);
   let calls = 0;
   const interpreter = {
    ...scriptedInterpreter(async ({ request }) => {
@@ -251,21 +328,27 @@ describe("interpretation quote and ceiling", () => {
    }),
    quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
   };
-  const rt = runtimeOver(db, interpreter, () => now);
+  const rt = runtimeOver(db, interpreter, () => now + 1_000);
+  const slowReader = runtimeOver(db, interpreter, () => now - 1_000);
   const quoted = await quoteStudioChange(rt, address, { person: OWNER, stageId: "pages", artifactId: "script", baseRevision: 1, text });
   if (quoted.kind !== "quoted") throw new Error("expected a quote");
   await expect(sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).rejects.toThrow("test-only unknown submission");
   expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
   const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
   expect(await db.get(markerPath)).toMatchObject({ state: "sending" });
-  now += rt.leaseMs + rt.maxClockSkewMs + 1;
+  // Both readers are still inside the original lease, but the provider call has already ended.
+  expect((await studioChangeRequestView(rt, address, { person: OWNER, requestId: quoted.requestId })).inProgress).toBeNull();
+  expect((await studioChangeRequestView(slowReader, address, { person: OWNER, requestId: quoted.requestId })).inProgress).toBeNull();
   await expect(sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+  await expect(sendStudioChange(slowReader, address, { person: OWNER, requestId: quoted.requestId })).rejects.toMatchObject({ code: "submission_unknown" });
+  expect(calls).toBe(1);
   expect(await readStudioChangeSendIndex(db, address)).toEqual([quoted.requestId]);
   const id = hostedOperationId(productionId, `interpret/${quoted.requestId}`, 0);
   await db.transaction(async (tx) => { tx.set(hostedOperationPath(address.accountId, id), { state: "not_submitted" }); });
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
   expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
   expect(await db.get(markerPath)).toHaveProperty("result");
+  expect(calls).toBe(2);
  });
 
  test("a quoted change cannot shadow an inherited canon entry", async () => {

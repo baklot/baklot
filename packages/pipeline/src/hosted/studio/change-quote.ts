@@ -110,6 +110,14 @@ function presentHold(hold: Extract<StudioInterpretation, { readonly kind: "held"
 const IN_PROGRESS: StudioChangeInProgress = { kind: "in_progress", line: "This request is being interpreted.", links: [] };
 const RETRY_SEND: StudioChangeInProgress = { kind: "in_progress", line: "The production changed. Send again.", links: [] };
 
+/** A completed send claim has no lease, regardless of the clock on the host reading it. */
+const ENDED_SEND_LEASE = Number.MIN_SAFE_INTEGER;
+
+/** The sentinel is an explicitly ended claim, not a timestamp on the reader's clock. */
+export function studioChangeSendClaimLive(expiresAtMs: number, now: number, skew: number): boolean {
+ return expiresAtMs !== ENDED_SEND_LEASE && expiresAtMs > now - skew;
+}
+
 async function previousOperation(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeHeld | null> {
  const logicalStepId = `interpret/${requestId}`;
  const admission = await tx.get<OperationAdmission>(hostedOperationAdmissionPath(address.accountId, address.productionId, logicalStepId));
@@ -134,6 +142,39 @@ function isRequestAction(action: Action, address: StudioAddress, requestId: stri
   && payload["format"] === STUDIO_INTERPRET_ACTION_FORMAT && payload["requestId"] === requestId;
 }
 
+/** A settled submission can release the archive obligation, but its operation stays to fence every later replay. */
+export async function studioChangeSendSettled(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<boolean> {
+ const logicalStepId = `interpret/${requestId}`;
+ if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateValueIntegrityError("invalid change operation id");
+ const admission = await tx.get<OperationAdmission>(hostedOperationAdmissionPath(address.accountId, address.productionId, logicalStepId));
+ const ordinal = admission?.ordinal ?? 0;
+ if (!Number.isSafeInteger(ordinal) || ordinal < 0 || (admission !== null && (
+  admission.format !== "operation-admission-v1" || admission.productionId !== address.productionId
+  || admission.logicalStepId !== logicalStepId || admission.operationId !== hostedOperationId(address.productionId, logicalStepId, ordinal)
+ ))) throw new StateValueIntegrityError("invalid change operation admission");
+ let settled = false;
+ for (let index = 0; index <= ordinal; index += 1) {
+  const id = hostedOperationId(address.productionId, logicalStepId, index);
+  const operation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+  if (operation === null) {
+   if (admission !== null) throw new StateValueIntegrityError("change operation is missing");
+   continue;
+  }
+  if (operation.id !== id || operation.productionId !== address.productionId || operation.logicalStepId !== logicalStepId
+   || (operation.admissionOrdinal ?? 0) !== index || typeof operation.parentActionId !== "string") {
+   throw new StateValueIntegrityError("invalid change operation");
+  }
+  if (operation.state !== "settled" && operation.state !== "not_submitted") return false;
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  if (action === null || action.id !== operation.parentActionId || !isRequestAction(action, address, requestId) || action.paid !== false) {
+   throw new StateValueIntegrityError("invalid change operation action");
+  }
+  if (action.status !== "succeeded" && action.status !== "failed") return false;
+  if (operation.state === "settled") settled = true;
+ }
+ return settled;
+}
+
 /** One caller owns a request while it interprets. A stale claim may be replaced only before any submission. */
 async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string): Promise<StudioChangeSendResult | { readonly kind: "claimed"; readonly claimId: string }> {
  const claimId = randomBytes(16).toString("hex");
@@ -154,7 +195,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   if (indexed && (marker === null || marker.state !== "sending")) throw new StateValueIntegrityError("change send index disagrees with marker");
   if (marker !== null && marker.state === "sending") {
    if (!Number.isSafeInteger(marker.expiresAtMs) || typeof marker.claimId !== "string") throw new StateValueIntegrityError("invalid change send claim");
-   if (marker.expiresAtMs > now - rt.maxClockSkewMs) {
+   if (studioChangeSendClaimLive(marker.expiresAtMs, now, rt.maxClockSkewMs)) {
     if (!indexed) {
      assertStateMutationBudget([marker, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [...activeSends, requestId] }]);
      tx.set(path, marker);
@@ -200,7 +241,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
  });
 }
 
-async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId: string, claimId: string, now: number, maxClockSkewMs: number): Promise<void> {
+async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId: string, claimId: string): Promise<void> {
  const path = sentPath(address, requestId);
  await db.transaction(async (tx) => {
   if (await isStudioProductionArchived(tx, address)) return;
@@ -215,9 +256,8 @@ async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId
     uncertain = true;
    }
    if (uncertain) {
-    // The marker stays `sending` and listed, so archive keeps refusing as busy, but its lease ends here: a replay is then
-    // refused as an unknown submission instead of being told the request is still being interpreted.
-    const ended = { ...marker, expiresAtMs: Math.min(marker.expiresAtMs, now - maxClockSkewMs - 1) } satisfies StudioChangeSendMarker;
+    // Keep the uncertain operation indexed until it is settled, but mark the local send as ended on every reader.
+    const ended = { ...marker, expiresAtMs: ENDED_SEND_LEASE } satisfies StudioChangeSendMarker;
     const listed = activeSends.includes(requestId) ? activeSends : [...activeSends, requestId];
     assertStateMutationBudget([ended, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: listed }]);
     tx.set(path, ended);
@@ -290,7 +330,7 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
   && (!Number.isSafeInteger(sent.expiresAtMs) || typeof sent.claimId !== "string")) throw new StateValueIntegrityError("invalid change send claim");
  if (sent !== null && !("result" in sent) && sent.state !== "sending" && sent.state !== "idle") throw new StateValueIntegrityError("invalid change send marker");
  const inProgress = sent !== null && !("result" in sent) && sent.state === "sending"
-  && sent.expiresAtMs > (rt.clock ?? Date.now)() - rt.maxClockSkewMs ? IN_PROGRESS : null;
+  && studioChangeSendClaimLive(sent.expiresAtMs, (rt.clock ?? Date.now)(), rt.maxClockSkewMs) ? IN_PROGRESS : null;
  const provider = providerName(record.quote.provider);
  return {
   requestId: input.requestId, productionId: address.productionId, productionTitle: view.productionTitle,
@@ -318,7 +358,7 @@ export async function sendStudioChange(rt: StudioRuntime, address: StudioAddress
  try {
   return await sendClaimedChange(rt, address, input, record, claim.claimId);
  } finally {
-  await releaseClaim(rt.db, address, input.requestId, claim.claimId, (rt.clock ?? Date.now)(), rt.maxClockSkewMs);
+  await releaseClaim(rt.db, address, input.requestId, claim.claimId);
  }
 }
 

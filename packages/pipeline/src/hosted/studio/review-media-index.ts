@@ -76,3 +76,13 @@ export function releaseStudioReviewWork(ids: readonly string[], id: string): rea
   checkedId(id);
   return ids.filter((item) => item !== id);
 }
+
+/** Returns a changed index, or null when membership already matches the requested state. */
+export function syncStudioReviewWork(ids: readonly string[], id: string, active: boolean): readonly string[] | null {
+  if (active) {
+    const next = admitStudioReviewWork(ids, id);
+    return next === ids ? null : next;
+  }
+  const next = releaseStudioReviewWork(ids, id);
+  return next.length === ids.length ? null : next;
+}

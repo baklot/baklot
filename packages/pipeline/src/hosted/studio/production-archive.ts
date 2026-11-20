@@ -7,9 +7,10 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import { afterStudioAct } from "./after-act.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { readStudioChangeSendIndex, readStudioChangeSendReadiness } from "./change-send-index.ts";
+import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
+import { studioChangeSendClaimLive, studioChangeSendSettled } from "./change-quote.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { studioChangeSendPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
@@ -117,7 +118,7 @@ async function agentWorkEntryObligation(tx: StateTransaction, address: StudioAdd
 /** Active work or an unverifiable reference: busy only for a validated outstanding obligation. */
 type Obligation = "clear" | "busy" | "not_ready";
 
-function sendingMarker(value: unknown): boolean {
+function sendingMarker(value: unknown): value is Extract<StudioChangeSendMarker, { readonly state: "sending" }> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     && "format" in value && value.format === STUDIO_CHANGE_REQUEST_SENT_FORMAT
     && "state" in value && value.state === "sending"
@@ -125,19 +126,22 @@ function sendingMarker(value: unknown): boolean {
     && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
 }
 
-/** A sending claim stays busy after its lease lapses; a missing, idle or malformed reference is unverifiable. */
-async function changeSendObligation(tx: StateTransaction, address: StudioAddress): Promise<Obligation> {
-  let requestIds: readonly string[];
+/** A lapsed claim is clear only when its submitted operations and their actions are all terminal. */
+async function changeSendObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<{ state: Obligation; settled: readonly string[] }> {
   try {
-    requestIds = await readStudioChangeSendIndex(tx, address);
+    const requestIds = await readStudioChangeSendIndex(tx, address);
+    const markers = await Promise.all(requestIds.map((requestId) =>
+      tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
+    if (!markers.every(sendingMarker)) return { state: "not_ready", settled: [] };
+    const checks = await Promise.all(requestIds.map(async (requestId, index): Promise<Obligation> => {
+      if (studioChangeSendClaimLive(markers[index]!.expiresAtMs, now, skew)) return "busy";
+      return await studioChangeSendSettled(tx, address, requestId) ? "clear" : "busy";
+    }));
+    return checks.includes("busy") ? { state: "busy", settled: [] } : { state: "clear", settled: requestIds };
   } catch (error) {
-    if (error instanceof StateValueIntegrityError) return "not_ready";
+    if (error instanceof StateValueIntegrityError) return { state: "not_ready", settled: [] };
     throw error;
   }
-  const markers = await Promise.all(requestIds.map((requestId) =>
-    tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
-  if (markers.some((marker) => !sendingMarker(marker))) return "not_ready";
-  return requestIds.length > 0 ? "busy" : "clear";
 }
 
 /** A queued or running derivation is busy whatever its lease; a finished, failed, missing or malformed state is unverifiable. */
@@ -192,19 +196,24 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
-        changeSendObligation(tx, address),
+        changeSendObligation(tx, address, now, rt.maxClockSkewMs),
         reviewMediaObligation(tx, address),
         actPath(tx, address, now, "archive"),
       ]);
-      if (agentWork === "not_ready" || changeSends === "not_ready" || reviewMedia === "not_ready") throw new StudioArchiveRefused("not_ready");
-      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends === "busy" || reviewMedia === "busy"
+      if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia === "not_ready") throw new StudioArchiveRefused("not_ready");
+      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || reviewMedia === "busy"
         || freshActions.some((action, i) => busyAction(action, address, actions[i]!.id, now, rt.maxClockSkewMs))) throw new StudioArchiveRefused("busy");
       const at = new Date(now).toISOString();
       const next = new Map(archived);
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person } as const;
-      assertStateMutationBudget([document, event]);
+      const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
+      assertStateMutationBudget([document, event, ...(changeSends.settled.length === 0 ? [] : [
+        { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.settled.map(() => idle),
+      ])]);
+      for (const requestId of changeSends.settled) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
+      if (changeSends.settled.length > 0) writeStudioChangeSendIndex(tx, address, []);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);
       return "changed";

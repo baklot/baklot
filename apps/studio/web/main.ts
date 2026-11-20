@@ -31,6 +31,7 @@ import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { stagePath } from "./stage/head.ts";
+import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 
 const topbar = requireElement("topbar");
 const main = requireElement("main");
@@ -77,6 +78,7 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
 const router: Router = new Router(STUDIO_CLIENT_PATHS.map((pattern) => ({ pattern, handle: HANDLERS[pattern] })), renderNotFound);
 
 router.start();
+document.documentElement.dataset[STUDIO_BOOTED] = "true";
 
 function requireElement(id: string): HTMLElement {
   const element = document.getElementById(id);
@@ -110,7 +112,7 @@ async function guarded(context: RouteContext, render: (context: RouteContext, si
   try {
     await render(context, current);
   } catch (error) {
-    if (!context.signal.aborted) await failed(error);
+    if (!context.signal.aborted) await failed(error, context.signal);
   }
 }
 
@@ -119,10 +121,14 @@ function pathWithQuery(context: RouteContext): string {
   return query === "" ? context.path : `${context.path}?${query}`;
 }
 
-async function failed(error: unknown): Promise<void> {
+async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
   // An owner who opens a production they archived reads its archived page, with Restore: that answer is not a failure.
   const archived = archivedFrameOf(error);
-  if (archived !== null && session !== null && await showArchivedProduction(archived, session).then(() => true, () => false)) return;
+  if (archived !== null && session !== null) {
+    const shown = await showArchivedProduction(archived, session, signal).then(() => true, () => false);
+    if (signal?.aborted || shown) return;
+  }
   console.error("studio screen failed:", error);
   if (error instanceof ApiError && error.status === 401) {
     session = null;
@@ -250,7 +256,7 @@ async function renderProvider(context: RouteContext, signedIn: SessionView, noti
   const view = await accountView(signedIn, () => providersApi.provider(context.params.provider ?? ""));
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "providers" });
-  const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch(failed);
+  const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
   show("provider", view.name, [providerScreen(view, signedIn, reload, notice)], { keepScroll: reloaded });
   const category = context.query.get("category");
   if (!reloaded && category !== null) requestAnimationFrame(() => document.getElementById(`models-${category}-title`)?.scrollIntoView());
@@ -269,7 +275,7 @@ async function renderLimits(context: RouteContext, signedIn: SessionView, notice
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "limits" });
   show("limits", "Spending limits", [limitsScreen(view, signedIn, {
-    reload: (next) => renderLimits(context, signedIn, next, true).catch(failed),
+    reload: (next) => renderLimits(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal)),
     choose: (productionId) => router.navigate(`/account/limits?${new URLSearchParams({ productionId })}`),
   }, notice)], { keepScroll: reloaded });
 }
@@ -323,8 +329,8 @@ async function renderStudio(context: RouteContext, signedIn: SessionView, notice
   if (context.signal.aborted) return;
   drawChrome({ place: "studio" });
   show("studio", "Productions", [studioScreen(view, signedIn, {
-    refresh: (next) => void renderStudio(context, signedIn, next).catch(failed),
-    leave: (error) => void failed(error),
+    refresh: (next) => void renderStudio(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
+    leave: (error) => void failed(error, context.signal),
   }, notice)]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
 }
@@ -338,12 +344,13 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
   const view = await api.archived().catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return renderNotFound();
-  const { archivedScreen } = await archivedScreens();
+  const screens = await archivedScreens().catch(() => null);
   if (context.signal.aborted) return;
+  if (screens === null) return showMessage(STUDIO_UPDATED);
   drawChrome({ place: null });
-  show("archived", "Archived productions", [archivedScreen(view, signedIn, {
-    refresh: (next) => void renderArchived(context, signedIn, next).catch(failed),
-    leave: (error) => void failed(error),
+  show("archived", "Archived productions", [screens.archivedScreen(view, signedIn, {
+    refresh: (next) => void renderArchived(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
+    leave: (error) => void failed(error, context.signal),
   }, notice)]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
 }
@@ -352,15 +359,17 @@ async function renderArchived(context: RouteContext, signedIn: SessionView, noti
  * A production its owner archived, at any of its addresses (the frame route's 409 `archived`): its archived page, with
  * Restore. Restored, the same address opens again, so the page that was asked for opens on the production as it was.
  */
-async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView): Promise<void> {
-  const { archivedProductionScreen } = await archivedScreens();
+async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: SessionView, signal?: AbortSignal): Promise<void> {
   const here = `${location.pathname}${location.search}`;
+  const screens = await archivedScreens().catch(() => null);
+  if (signal?.aborted) return;
+  if (screens === null) return showMessage(STUDIO_UPDATED);
   drawChrome({ place: null });
-  show("archived-production", `${frame.title} · Archived productions`, [archivedProductionScreen(frame, signedIn, {
+  show("archived-production", `${frame.title} · Archived productions`, [screens.archivedProductionScreen(frame, signedIn, {
     restored: () => {
-      if (`${location.pathname}${location.search}` === here) router.navigate(here, { replace: true });
+      if (!signal?.aborted && `${location.pathname}${location.search}` === here) router.navigate(here, { replace: true });
     },
-    leave: (error) => void failed(error),
+    leave: (error) => void failed(error, signal),
   })]);
 }
 
@@ -413,7 +422,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   if (!known) return showStageNotFound(frame);
   const view = await api.stage(productionId, stageId);
   const stage = stageScreen(view, signedIn, {
-    reload: (message) => renderStage(context, signedIn, message ?? "", true).catch(failed),
+    reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),
   });
   const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
@@ -476,7 +485,7 @@ async function renderQuote(context: RouteContext, signedIn: SessionView): Promis
     return router.navigate(next, { replace: true });
   }
   drawChrome({ place: null, frame });
-  show("quote", `Proposal · ${frame.title}`, [frameShell(frame, null, quoteScreen(view, signedIn, (path) => router.navigate(path), context.signal, (error) => void failed(error)))]);
+  show("quote", `Proposal · ${frame.title}`, [frameShell(frame, null, quoteScreen(view, signedIn, (path) => router.navigate(path), context.signal, (error) => void failed(error, context.signal)))]);
 }
 
 /** A proposal, inside the production's frame, under the stage the change was asked on. Accepting it goes back to that stage. */
@@ -495,7 +504,7 @@ async function renderProposal(context: RouteContext, signedIn: SessionView): Pro
       null,
       proposalScreen(view, productionId, stage, signedIn, (outcome) => {
         if (outcome === "accepted") router.navigate(stagePath(productionId, stageId));
-        else void renderProposal(context, signedIn).catch(failed);
+        else void renderProposal(context, signedIn).catch((error: unknown) => failed(error, context.signal));
       }),
     ),
   ]);
@@ -538,7 +547,7 @@ async function renderSpend(context: RouteContext, signedIn: SessionView, notice 
   const view = await providersApi.spend(productionId).catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
-  const reload = (next: string) => renderSpend(context, signedIn, next, true).catch(failed);
+  const reload = (next: string) => renderSpend(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
   drawChrome({ place: null, frame });
   show("models-spend", `Keys & spend · ${frame.title}`, [frameShell(frame, null, spendScreen(frame, view, signedIn, reload, notice))], { keepScroll: reloaded });
 }

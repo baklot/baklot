@@ -12,6 +12,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { parseStudioReviewStagingName, studioMediaRef, studioReviewStagingObjectName } from "./media-store.ts";
 import type { StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioStagedReviewFile, StudioStagedReviewSource } from "./media-ports.ts";
+import { readStudioReviewWorkIndex, syncStudioReviewWork, writeStudioReviewWorkIndex } from "./review-media-index.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
 
@@ -256,20 +257,21 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
   const at = clock(rt);
   const path = recordPath(address, id), stateDoc = statePath(address, id), claimDoc = claimPath(address, id), index = indexPath(address, checked.value.stageId, checked.value.version);
   const result = await rt.db.transaction(async (tx) => {
-    const [production, existingRecord, existingState, existingIndex, existingClaim] = await Promise.all([
+    const [production, existingRecord, existingState, existingIndex, existingClaim, work] = await Promise.all([
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), tx.get<unknown>(path), tx.get<unknown>(stateDoc), tx.get<unknown>(index), tx.get<unknown>(claimDoc),
+      readStudioReviewWorkIndex(tx, address),
     ]);
     requireWritableProduction(production, address);
     if (await isStudioProductionArchived(tx, address)) throw new StudioReviewMediaRefused("not_found", "Production not found");
     if (authorize !== undefined) await authorize(tx);
     let state: StudioReviewMediaState;
     let start = false;
+    let recordToCreate: ReviewMediaRecord | null = null;
+    let updateState = false;
     if (existingRecord === null) {
       if (existingState !== null) throw new StateConflict("orphaned review media state");
-      const record: ReviewMediaRecord = { schemaVersion: 1, id, productionId: address.productionId, stageId: checked.value.stageId, version: checked.value.version, sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: new Date(at).toISOString(), requestedBy: by };
+      recordToCreate = { schemaVersion: 1, id, productionId: address.productionId, stageId: checked.value.stageId, version: checked.value.version, sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: new Date(at).toISOString(), requestedBy: by };
       state = { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(at).toISOString(), outputs: null, failure: null };
-      tx.create(path, record);
-      tx.create(stateDoc, state);
       start = true;
     } else {
       const record = checkedRecord(existingRecord, address, id);
@@ -277,18 +279,25 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       state = checkedState(existingState);
       if (state.state === "failed") {
         state = { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(at).toISOString(), outputs: null, failure: null };
-        tx.set(stateDoc, state);
+        updateState = true;
         start = true;
       } else if (state.state === "queued" && Date.parse(state.updatedAt) + RESTART_MS < at) {
         state = { ...state, updatedAt: new Date(at).toISOString() };
-        tx.set(stateDoc, state);
+        updateState = true;
         start = true;
       } else if (state.state === "running" && (state.leaseUntil === null || !(Date.parse(state.leaseUntil) > at))) {
         start = true;
       }
     }
+    const nextWork = syncStudioReviewWork(work, id, state.state === "queued" || state.state === "running");
+    const generation = start ? claimGeneration(existingClaim) : null;
+    if (recordToCreate !== null) {
+      tx.create(path, recordToCreate);
+      tx.create(stateDoc, state);
+    } else if (updateState) tx.set(stateDoc, state);
+    if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
     if (existingIndex === null || typeof existingIndex !== "object" || !("schemaVersion" in existingIndex) || existingIndex.schemaVersion !== 1 || !("id" in existingIndex) || existingIndex.id !== id) tx.set(index, { schemaVersion: 1, id });
-    return { state, start, generation: start ? claimGeneration(existingClaim) : null };
+    return { state, start, generation };
   });
   const stored = await rt.media.store.put(ownerOf(address, checked.value.stageId, id), content, "application/json");
   if (stored.digest !== digest || stored.bytes !== content.byteLength || stored.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
@@ -297,7 +306,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     try { started = await rt.media.jobs.start({ ...address, id }); } catch { /* A later request restarts a queued record. */ }
     if (!started && rt.media.tool === null) {
       const state = await rt.db.transaction(async (tx) => {
-        const [rawState, rawClaim] = await Promise.all([tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc)]);
+        const [rawState, rawClaim, work] = await Promise.all([tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc), readStudioReviewWorkIndex(tx, address)]);
         const current = checkedState(rawState), now = clock(rt);
         if (await isStudioProductionArchived(tx, address)) return current;
         if (checkedClaim(rawClaim)?.committed !== undefined) return current;
@@ -307,7 +316,9 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
           current.runner === result.state.runner && current.leaseUntil === result.state.leaseUntil && current.updatedAt === result.state.updatedAt;
         if (!unclaimed || !unchanged || claimGeneration(rawClaim) !== result.generation) return current;
         const failed: StudioReviewMediaState = { ...current, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), failure: { code: "worker_unavailable", detail: "Media tool unavailable" } };
+        const nextWork = syncStudioReviewWork(work, id, false);
         tx.set(stateDoc, failed);
+        if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
         return failed;
       });
       return { id, state, started };
@@ -333,9 +344,11 @@ export async function studioReviewMediaFor(db: StateDatabase, address: StudioAdd
 
 type Claim = { readonly runner: string; readonly attempt: number; readonly generation: number };
 async function readClaim(tx: StateTransaction, rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim): Promise<{ readonly state: StudioReviewMediaState; readonly now: number; readonly held: boolean }> {
-  const [rawState, rawGeneration] = await Promise.all([tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id))]);
+  const [rawState, rawGeneration, archived] = await Promise.all([
+    tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id)), isStudioProductionArchived(tx, address),
+  ]);
   const state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawGeneration);
-  const held = state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
+  const held = !archived && state.state === "running" && state.runner === claim.runner && state.attempt === claim.attempt &&
     state.leaseUntil !== null && Date.parse(state.leaseUntil) > now && document?.generation === claim.generation &&
     document.committed === undefined && document.reclaimed?.generation !== claim.generation;
   return { state, now, held };
@@ -345,10 +358,13 @@ async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, i
     const path = statePath(address, id);
     const { state, now, held } = await readClaim(tx, rt, address, id, claim);
     if (!held) return { held: false, state };
+    const work = change === "renew" ? null : await readStudioReviewWorkIndex(tx, address);
+    const nextWork = work === null ? null : syncStudioReviewWork(work, id, false);
     const updated: StudioReviewMediaState = change === "renew"
       ? { ...state, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString() }
       : { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: change.failure };
     tx.set(path, updated);
+    if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
     return { held: true, state: updated };
   });
 }
@@ -429,6 +445,7 @@ async function commitReviewOutputs(rt: StudioReviewJobRuntime, address: StudioAd
 async function finishCommittedReview(rt: StudioReviewJobRuntime, address: StudioAddress, record: ReviewMediaRecord, generation: number, committed: ReviewCommit, holder: Pick<Claim, "runner" | "attempt">, recovery: boolean): Promise<StudioReviewMediaState | "lost" | null> {
   const staging = rt.media.store.staging;
   if (!staging) return null;
+  if (await isStudioProductionArchived(rt.db, address)) return "lost";
   const owner = ownerOf(address, record.stageId, record.id, generation);
   const stateRaw = await rt.db.get<unknown>(statePath(address, record.id));
   const state = checkedState(stateRaw);
@@ -453,6 +470,7 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
       const rawClaim = await tx.get<unknown>(claimPath(address, record.id));
       const rawProof = await tx.get<unknown>(proofDoc);
       const current = checkedClaim(rawClaim), existing = checkedPromotion(rawProof, record.id, generation);
+      if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
       if (!current || current.generation !== generation || current.committed === undefined ||
         canonicalStateJson(current.committed) !== canonicalStateJson(committed)) throw new StateConflict("review commit moved");
       const prior = existing?.digests[digest];
@@ -475,10 +493,12 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     } else if (!(await staging.stored(file))) return null;
   }
   const finished = await rt.db.transaction<StudioReviewMediaState | "lost" | null>(async (tx) => {
-    const [rawClaim, rawState, rawProof] = await Promise.all([
+    const [rawClaim, rawState, rawProof, work, archived] = await Promise.all([
       tx.get<unknown>(claimPath(address, record.id)), tx.get<unknown>(statePath(address, record.id)), tx.get<unknown>(proofDoc),
+      readStudioReviewWorkIndex(tx, address), isStudioProductionArchived(tx, address),
     ]);
     const current = checkedClaim(rawClaim), currentState = checkedState(rawState), currentProof = checkedPromotion(rawProof, record.id, generation);
+    if (archived) return "lost";
     if (!current || current.generation !== generation || current.committed === undefined ||
       canonicalStateJson(current.committed) !== canonicalStateJson(committed)) return null;
     for (const [digest, source] of Object.entries(committed.sources)) {
@@ -488,8 +508,10 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
     if (currentState.state === "finished") return canonicalStateJson(currentState.outputs) === canonicalStateJson(committed.outputs) ? currentState : null;
     if (currentState.state !== "running") return null;
     if (currentState.runner !== holder.runner || currentState.attempt !== holder.attempt) return "lost";
+    const nextWork = syncStudioReviewWork(work, record.id, false);
     const next: StudioReviewMediaState = { ...currentState, state: "finished", leaseUntil: null, updatedAt: new Date(clock(rt)).toISOString(), outputs: committed.outputs, failure: null };
     tx.set(statePath(address, record.id), next);
+    if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
     return next;
   });
   return finished;
@@ -498,15 +520,19 @@ async function finishCommittedReview(rt: StudioReviewJobRuntime, address: Studio
 export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, options: StudioReviewJobOptions): Promise<StudioReviewMediaState> {
   if (!options.runner || [...options.runner].length > 500) throw new StudioReviewMediaRefused("invalid_source", "Invalid review runner");
   const claimed = await rt.db.transaction(async (tx) => {
-    const [rawRecord, rawState, rawClaim] = await Promise.all([
+    const [rawRecord, rawState, rawClaim, work, archived] = await Promise.all([
       tx.get<unknown>(recordPath(address, id)), tx.get<unknown>(statePath(address, id)), tx.get<unknown>(claimPath(address, id)),
+      readStudioReviewWorkIndex(tx, address), isStudioProductionArchived(tx, address),
     ]);
     const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawClaim);
     if (state.state === "finished") return { record, state, claim: null, disposition: "settled" as const };
+    if (archived) return { record, state, claim: null, disposition: "busy" as const };
     if (document?.committed !== undefined) {
       if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) {
         if (state.runner === null || state.attempt < 1) throw new StateConflict("invalid live review recovery identity");
         const claim = { runner: state.runner, attempt: state.attempt, generation: document.generation };
+        const nextWork = syncStudioReviewWork(work, id, true);
+        if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
         return { record, state, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
       }
       const attempt = state.attempt + 1;
@@ -516,23 +542,32 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
         ...state, state: "running", runner: claim.runner, attempt: claim.attempt,
         leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null
       };
+      const nextWork = syncStudioReviewWork(work, id, true);
       tx.set(statePath(address, id), running);
+      if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
       return { record, state: running, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
     }
-    if (await isStudioProductionArchived(tx, address)) return { record, state, claim: null, disposition: "busy" as const };
     if (state.state === "failed") return { record, state, claim: null, disposition: "settled" as const };
-    if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) return { record, state, claim: null, disposition: "busy" as const };
+    if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) {
+      const nextWork = syncStudioReviewWork(work, id, true);
+      if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
+      return { record, state, claim: null, disposition: "busy" as const };
+    }
     if (state.attempt >= 3) {
       const failed: StudioReviewMediaState = { ...state, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(), outputs: null, failure: { code: "worker_unavailable", detail: "Review media attempts were exhausted" } };
+      const nextWork = syncStudioReviewWork(work, id, false);
       tx.set(statePath(address, id), failed);
+      if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
       return { record, state: failed, claim: null, disposition: "exhausted" as const };
     }
     const generation = document?.generation ?? 0;
     if (generation === Number.MAX_SAFE_INTEGER) throw new StateConflict("review claim generation exhausted");
     const claim = { runner: options.runner, attempt: state.attempt + 1, generation: generation + 1 };
     const running: StudioReviewMediaState = { ...state, state: "running", attempt: claim.attempt, runner: claim.runner, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
+    const nextWork = syncStudioReviewWork(work, id, true);
     tx.set(claimPath(address, id), { schemaVersion: 1, generation: claim.generation });
     tx.set(statePath(address, id), running);
+    if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
     return { record, state: running, claim, disposition: "claimed" as const };
   });
   options.onDisposition?.(claimed.disposition);

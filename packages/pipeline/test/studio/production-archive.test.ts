@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
+import type { ReviewMediaOutcome } from "../../../bridge/src/inspection/review-media.ts";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -16,10 +20,12 @@ import { agentWorkIndexPath, agentWorkPath, emptyAgentWorkIndex, readAgentWorkIn
 import { claimAgentRunner, claimAgentWork, finishAgentWork, renewAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { quoteStudioChange, sendStudioChange, type StudioChangeSendResult } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex, studioChangeSendIndexPath, studioChangeSendReadinessPath, STUDIO_CHANGE_SEND_READINESS_FORMAT } from "../../src/hosted/studio/change-send-index.ts";
-import { studioReviewWorkIndexPath, studioReviewWorkStatePath } from "../../src/hosted/studio/review-media-index.ts";
+import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath } from "../../src/hosted/studio/review-media-index.ts";
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_ADMISSION, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
+import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
@@ -139,6 +145,39 @@ async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
   expect(watched.writes).toEqual([]);
   expect(await records(db)).toEqual(before);
   expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+}
+
+async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void>) {
+  const dir = await mkdtemp(join(tmpdir(), "archive-review-"));
+  const driver = new MemoryGcsStorageDriver();
+  const store = createStudioMediaStore({ db, driver, bucket: "archive-review", cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
+  const program = await store.put({ ...ADDRESS, unitId: "fixture", operation: "fixture" }, Buffer.from("archive test program"), "video/mp4");
+  const sourceValue: unknown = JSON.parse(readFileSync(new URL("../../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8"));
+  if (typeof sourceValue !== "object" || sourceValue === null) throw new Error("invalid review source fixture");
+  const parsed = validateReviewSource({ ...sourceValue, productionId: ADDRESS.productionId, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] });
+  if (!parsed.valid) throw new Error("invalid review source fixture");
+  const starts: string[] = [];
+  const tool: StudioReviewMediaTool = {
+    async derive(input): Promise<ReviewMediaOutcome> {
+      await onDerive();
+      const copy = await store.put(input.owner, Buffer.from("archive review copy"), "video/mp4", input.guard);
+      const windows = [];
+      for (const [index, window] of input.windows.entries()) {
+        const made = await store.put(input.owner, Buffer.from(`archive review window ${index}`), "video/mp4", input.guard);
+        windows.push({ digest: made.digest, bytes: made.bytes, start: window.start, duration: Math.min(window.duration, 180 - window.start) });
+      }
+      return {
+        kind: "review-media", sourceDigest: input.program.digest,
+        probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 },
+        copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true },
+        windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
+      };
+    },
+  };
+  const rt: StudioReviewRuntime = {
+    ...runtime(db), media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() { } },
+  };
+  return { dir, store, rt, starts, source: parsed.value };
 }
 
 describe("production archive", () => {
@@ -611,21 +650,141 @@ describe("production archive", () => {
     }
   });
 
-  test("a derivation queued after archive lists its work is busy and writes nothing", async () => {
-    const id = `rm_${"d".repeat(40)}`;
+  test("a real derivation queued after archive lists its work makes archive busy", async () => {
     const db = await fixture();
-    const race = raceAfterListing(db, async () => {
-      await db.transaction(async (tx) => {
-        tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
-        tx.set(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null });
+    const world = await reviewWorld(db, async () => { });
+    try {
+      const queued: string[] = [];
+      const race = raceAfterListing(db, async () => {
+        queued.push((await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null)).id);
       });
-    });
-    const watched = observed(race.db);
-    await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
-    expect(race.calls()).toBe(1);
-    expect(watched.writes).toEqual([]);
-    expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
-    expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({ state: "queued" });
+      const watched = observed(race.db);
+      await expect(archiveStudioProduction(runtime(watched.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+      expect(race.calls()).toBe(1);
+      expect(watched.writes).toEqual([]);
+      const id = queued[0]!;
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+      expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({ state: "queued" });
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([id]);
+    } finally {
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a real queued and running derivation blocks archive until its worker finishes", async () => {
+    const db = await fixture();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; });
+    let worker: Promise<StudioReviewMediaState> | null = null;
+    try {
+      const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
+      expect(world.starts).toEqual([requested.id]);
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([requested.id]);
+      await expectBusyWithoutWrites(db);
+      worker = runStudioReviewMedia(world.rt, ADDRESS, requested.id, { runner: "archive-test" });
+      await entered.promise;
+      expect(await db.get(studioReviewWorkStatePath(ADDRESS, requested.id))).toMatchObject({ state: "running" });
+      await expectBusyWithoutWrites(db);
+      release.resolve();
+      expect((await worker).state).toBe("finished");
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    } finally {
+      release.resolve();
+      if (worker !== null) await worker.catch(() => undefined);
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a real failed derivation releases its archive obligation", async () => {
+    const db = await fixture();
+    const world = await reviewWorld(db, async () => { throw new Error("derive failed"); });
+    try {
+      const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
+      await expectBusyWithoutWrites(db);
+      expect((await runStudioReviewMedia(world.rt, ADDRESS, requested.id, { runner: "failing" })).state).toBe("failed");
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    } finally {
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an archived production cannot accept a new review request", async () => {
+    const db = await fixture();
+    const world = await reviewWorld(db, async () => { });
+    try {
+      await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
+      await expect(requestStudioReviewMedia(world.rt, ADDRESS, world.source, null)).rejects.toMatchObject({ code: "not_found" });
+      expect(world.starts).toEqual([]);
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+    } finally {
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a legacy unindexed worker cannot write output after archive", async () => {
+    const db = await fixture();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; });
+    let worker: Promise<StudioReviewMediaState> | null = null;
+    try {
+      const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
+      worker = runStudioReviewMedia(world.rt, ADDRESS, requested.id, { runner: "legacy" });
+      await entered.promise;
+      // An older writer could have left this running job out of the active index.
+      await db.transaction(async (tx) => { tx.delete(studioReviewWorkIndexPath(ADDRESS)); });
+      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      release.resolve();
+      const stopped = await worker;
+      expect(stopped.state).toBe("running");
+      expect(stopped.outputs).toBeNull();
+      const digest = `sha256:${createHash("sha256").update("archive review copy").digest("hex")}`;
+      expect(await db.get(hostedArtifactPath(ACCOUNT, digest))).toBeNull();
+      expect(await db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId))).toBeNull();
+    } finally {
+      release.resolve();
+      if (worker !== null) await worker.catch(() => undefined);
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a legacy committed worker cannot finish after archive while promotion is pending", async () => {
+    const db = await fixture();
+    const world = await reviewWorld(db, async () => { });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const staging = world.store.staging!;
+    let paused = false;
+    const store: StudioMediaStore = {
+      ...world.store, staging: {
+        ...staging, async promote(...args) {
+          if (!paused) { paused = true; entered.resolve(); await release.promise; }
+          return staging.promote(...args);
+        },
+      },
+    };
+    const rt: StudioReviewRuntime = { ...world.rt, media: { ...world.rt.media, store } };
+    let worker: Promise<StudioReviewMediaState> | null = null;
+    try {
+      const requested = await requestStudioReviewMedia(rt, ADDRESS, world.source, null);
+      worker = runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "legacy" });
+      await entered.promise;
+      const root = `${productionPath}/reviewMedia/${requested.id}`;
+      expect(await db.get(`${root}/claim/current`)).toHaveProperty("committed");
+      await db.transaction(async (tx) => { tx.delete(studioReviewWorkIndexPath(ADDRESS)); });
+      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      release.resolve();
+      const stopped = await worker;
+      expect(stopped.state).toBe("running");
+      expect(stopped.outputs).toBeNull();
+      expect(await db.get(`${root}/promotion/${String(1).padStart(20, "0")}`)).toBeNull();
+      const replay = await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "after-archive" });
+      expect(replay).toEqual(stopped);
+    } finally {
+      release.resolve();
+      if (worker !== null) await worker.catch(() => undefined);
+      await rm(world.dir, { recursive: true, force: true });
+    }
   });
 
   test("reads the actual action again when a pending or expired gate is claimed after listing", async () => {
