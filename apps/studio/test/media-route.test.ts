@@ -381,10 +381,11 @@ describe("studio media route", () => {
       const layer = { kind: "project" as const, projectId: project.projectId };
       const bytes = Buffer.from("shared reference image");
       const shared = await w.store.putLayer({ accountId: OWNER, layer, requestId: "request-reference" }, bytes, "image/png");
+      const svg = await w.store.putLayer({ accountId: OWNER, layer, requestId: "request-mark" }, Buffer.from("<svg/>"), "image/svg+xml");
       const ordinary = await w.store.put(w.ownerOf("production-owned"), Buffer.from("production picture"), "image/png");
       const member = await w.screener();
       const other = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, ...commissionBody("Other layer", "other-layer") });
-      w.show("screening", [w.ref("screening", shared.digest), w.ref("screening", ordinary.digest)]);
+      w.show("screening", [w.ref("screening", shared.digest), w.ref("screening", ordinary.digest), w.ref("screening", svg.digest)]);
       const foreign = studioMediaRef({ productionId: other.productionId, stageId: "screening", artifactId: "fixture", revision: 1, digest: shared.digest, kind: "image" });
       w.show("screening", [foreign], other.productionId);
       await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
@@ -392,6 +393,7 @@ describe("studio media route", () => {
         expect(granted.status).toBe(206);
         expect(granted.body.toString()).toBe("shared");
         expectError(await request(port, w.path("screening", shared.digest, other.productionId), w.owner, { range: "bytes=0-5" }), 404, "not_found");
+        expectError(await request(port, w.path("screening", svg.digest), w.owner, { range: "bytes=0-5" }), 404, "not_found");
         expectError(await request(port, w.path("screening", shared.digest), member.session, { range: "bytes=0-5" }), 404, "not_found");
         await w.db.transaction(async (tx) => tx.create(hostedArtifactProductionGrantPath(OWNER, shared.digest, w.productionId),
           { digest: shared.digest, productionId: w.productionId }));
