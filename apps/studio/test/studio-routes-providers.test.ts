@@ -99,6 +99,9 @@ function fakeProviderMedia() {
  };
  const store: StudioMediaStore = {
   async put() { throw new Error("unexpected media put"); },
+  async putLayer() { throw new Error("unexpected layer media put"); },
+  async statLayer() { throw new Error("unexpected layer media stat"); },
+  async readRangeLayer() { throw new Error("unexpected layer media read"); },
   artifactStore: () => content,
   async stat(address, digest) {
    if (address.accountId !== ACCOUNT || address.productionId !== FILM || !readable) return null;

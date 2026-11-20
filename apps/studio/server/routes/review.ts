@@ -4,11 +4,11 @@ import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/p
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
-import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
-import { requestStudioReviewMedia, studioReviewMediaFor, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
+import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
@@ -85,9 +85,10 @@ function viewDigestOf(body: Record<string, unknown>): string {
 /** The source fence brackets the shared member projection before its digest is accepted. */
 async function fencedView(rt: StudioRuntime, access: StudioAccess, stageId: StageId, options: StudioStageViewOptions) {
   const owner = { kind: "person" as const, accountId: access.address.accountId };
-  const before = await readStudioStageCallView(rt, access.address, owner, stageId, options);
-  const view = await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
-  const after = await readStudioStageCallView(rt, access.address, owner, stageId, options);
+  const scoped = scopedStudioTimelineOptions(rt, access, options);
+  const before = await readStudioStageCallView(rt, access.address, owner, stageId, scoped);
+  const view = await readScopedStudioStageView(rt, access, stageId, scoped, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+  const after = await readStudioStageCallView(rt, access.address, owner, stageId, scoped);
   if (studioDigest(before.fence) !== studioDigest(after.fence) || before.viewDigest !== after.viewDigest) throw new StudioReviewRefused("view_changed");
   return { view, call: after };
 }
@@ -131,9 +132,17 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
           if (view.viewDigest !== digest) throw new StudioReviewRefused("view_changed");
-          const result = await rt.db.transaction((tx) => writeStudioNoteAnswer(tx, access, {
-            stageId, noteId, body: text, at: new Date((rt.clock ?? Date.now)()).toISOString(), view: call,
-          }));
+          const note = view.notes.find((item) => item.id === noteId);
+          if (access.viewer.kind === "member" && note === undefined) throw new HttpError(404, "not_found");
+          const result = await rt.db.transaction(async (tx) => {
+            if (access.viewer.kind === "member" && note !== undefined) {
+              await assertStudioMemberMediaNoteAccess(tx, access, note.anchor, note.madeOn,
+                view.made.kind === "player" ? view.made.player.stageId : null);
+            }
+            return writeStudioNoteAnswer(tx, access, {
+              stageId, noteId, body: text, at: new Date((rt.clock ?? Date.now)()).toISOString(), view: call,
+            });
+          });
           ctx.json(200, result);
         });
       },
@@ -148,11 +157,14 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
           if (view.viewDigest !== digest) throw new StudioReviewRefused("view_changed");
+          if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
           const hook = STUDIO_STAGE_MODULES[stageId].reviewSource;
           const currentVersion = view.made.kind === "player" ? view.made.player.current : view.version;
           if (hook === undefined || currentVersion === null || !("media" in rt)) throw new HttpError(409, "nothing_to_show");
-          if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
-          const versions = currentVersion > 1 ? [currentVersion - 1, currentVersion] : [currentVersion];
+          if (access.viewer.kind === "member" && (view.made.kind !== "player" || view.made.player.stageId !== stageId ||
+            !view.made.player.timelines.some((timeline) => timeline.version === currentVersion))) throw new HttpError(404, "not_found");
+          const versions = access.viewer.kind === "member" ? [currentVersion]
+            : currentVersion > 1 ? [currentVersion - 1, currentVersion] : [currentVersion];
           const candidates = await Promise.all(versions.map((version) => hook(rt, access.address, version, stageId)));
           for (const [index, source] of candidates.entries()) {
             if (source !== null && (source.productionId !== access.address.productionId || source.stageId !== stageId || source.version !== versions[index])) throw new HttpError(409, "nothing_to_show");
@@ -164,6 +176,14 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
             results.push(await requestStudioReviewMedia(rt as StudioReviewRuntime, access.address, source, access.person, async (tx) => {
               await assertStudioNoteStageAccess(tx, access, stageId);
               await assertStudioReviewFence(tx, access, call);
+              if (access.viewer.kind === "member") {
+                const [review, media] = await Promise.all([
+                  loadStudioReviewState(tx, access.address), studioReviewMediaFrom(tx, access.address, stageId, source.version),
+                ]);
+                if (media === null || !studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, studioViewingDigests(media))) {
+                  throw new StudioReviewRefused("not_found");
+                }
+              }
             }));
           }
           ctx.json(200, { ids: results.map((result) => result.id), started: results.some((result) => result.started) });

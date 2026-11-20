@@ -224,7 +224,11 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           objectBody(ctx, []);
-          ctx.json(200, await studioWithdrawStageNote(rt, access.address, { person: access.person, stageId, noteId, access }));
+          const options = await optionsOf(rt, access.address.accountId, "UTC", session.accountId);
+          ctx.json(200, await studioWithdrawStageNote(rt, access.address, {
+            person: access.person, stageId, noteId, access, options,
+            ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
+          }));
         });
       },
     },

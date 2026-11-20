@@ -7,14 +7,17 @@ import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import { GcsPreconditionError, type GcsObjectMetadata, type GcsStorageDriver } from "../../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
-import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
+import { hasArtifactLayerGrant, hasArtifactProductionGrant, hostedArtifactLayerGrantPath, hostedArtifactLayerSourceGrantPath, hostedArtifactPath, type ArtifactLayerGrant, type ArtifactLayerSourceGrant } from "../artifact-grants.ts";
 import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
-import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
 import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
+import { studioLayerSchema, type StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { readStudioPlacement, readStudioProjects } from "./projects.ts";
+import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
-import type { StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
+import type { StudioLayerMediaOwner, StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
 
 export const STUDIO_MEDIA_PREFIX = "store-v2";
 export const STUDIO_MEDIA_TYPES = ["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav", "image/png", "image/jpeg", "image/webp", "application/json"] as const;
@@ -181,6 +184,23 @@ function validOwnedMedia(record: OwnedMedia | null, digest: string): record is O
   return /^(audio|video)\//i.test(record.mediaType)
     ? typeof record.durationSeconds === "number" && Number.isFinite(record.durationSeconds) && record.durationSeconds > 0
     : record.durationSeconds === null;
+}
+
+/** Resolve metadata and its grant from the caller's state snapshot. */
+export async function studioGrantedMediaFrom(tx: StateTransaction, address: StudioAddress, digest: string, allowLayer: boolean): Promise<StudioStoredMedia | null> {
+  if (!DIGEST.test(digest)) return null;
+  const record = await tx.get<OwnedMedia>(hostedArtifactPath(address.accountId, digest));
+  if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId)) return null;
+  let granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
+  if (!granted && allowLayer && record.productionId === undefined) {
+    const placement = await readStudioPlacement(tx, address);
+    if (placement !== null) {
+      const layers = await Promise.all(placement.chain.map((project) =>
+        hasArtifactLayerGrant(tx, address.accountId, digest, { kind: "project", projectId: project.projectId })));
+      granted = layers.some(Boolean);
+    }
+  }
+  return granted ? { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null } : null;
 }
 
 /** Each subscriber can leave without canceling work still needed by another subscriber. */
@@ -525,12 +545,8 @@ export function createStudioMediaStore(input: {
     };
   }
 
-  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore {
-    if (owner.staging !== undefined) {
-      if (guard === undefined) throw new StateConflict("review staging requires a claim guard");
-      return stagedArtifactStore(owner, guard);
-    }
-    const checked: ArtifactStore = {
+  function checkedMediaStore(accountId: string, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore {
+    return {
       async put(source, mediaType) {
         const timed = /^(audio|video)\//i.test(mediaType);
         const sourceIsFile = typeof source === "string" && existsSync(source);
@@ -563,7 +579,7 @@ export function createStudioMediaStore(input: {
         }
         if (artifact.bytes !== size || artifact.bytes > STUDIO_MEDIA_MAX_BYTES) throw new StudioMediaInputError("Media size changed during storage");
         if (!(await storageCall(() => base.verify(artifact.digest)))) throw new StudioMediaRefused("storage_unavailable");
-        const recordPath = hostedArtifactPath(owner.accountId, artifact.digest);
+        const recordPath = hostedArtifactPath(accountId, artifact.digest);
         await db.transaction(async (tx) => {
           const current = await tx.get<OwnedMedia>(recordPath);
           if (guard) await guard(tx);
@@ -581,6 +597,14 @@ export function createStudioMediaStore(input: {
       get: (digest: ArtifactDigest) => storageCall(() => base.get(digest)),
       verify: (digest: ArtifactDigest) => storageCall(() => base.verify(digest)),
     };
+  }
+
+  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore {
+    if (owner.staging !== undefined) {
+      if (guard === undefined) throw new StateConflict("review staging requires a claim guard");
+      return stagedArtifactStore(owner, guard);
+    }
+    const checked = checkedMediaStore(owner.accountId, guard, options);
     const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked, ...(guard ? { guard } : {}) });
     return {
       put: (source, mediaType) => ownedCall(() => owned.put(source, mediaType)),
@@ -590,14 +614,75 @@ export function createStudioMediaStore(input: {
   }
 
   async function stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null> {
-    if (!DIGEST.test(digest)) return null;
-    const path = hostedArtifactPath(address.accountId, digest);
+    return storageCall(() => db.transaction((tx) => studioGrantedMediaFrom(tx, address, digest, true)));
+  }
+
+  async function statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null> {
+    if (!DIGEST.test(digest) || !studioLayerSchema.safeParse(layer).success) return null;
     return storageCall(() => db.transaction(async (tx) => {
-      const record = await tx.get<OwnedMedia>(path);
-      const granted = await hasArtifactProductionGrant(tx, address.accountId, digest, address.productionId);
-      if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId) || !granted) return null;
+      const record = await tx.get<OwnedMedia>(hostedArtifactPath(accountId, digest));
+      if (!validOwnedMedia(record, digest) || record.productionId !== undefined ||
+        !await hasArtifactLayerGrant(tx, accountId, digest, layer)) return null;
+      const projects = await readStudioProjects(tx, accountId);
+      try { studioProjectChain(projects, layer.projectId); } catch { return null; }
       return { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null };
     }));
+  }
+
+  async function putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia> {
+    if (!studioLayerSchema.safeParse(owner.layer).success || typeof owner.requestId !== "string" ||
+      !owner.requestId.trim() || Buffer.byteLength(owner.requestId, "utf8") > 500) throw new StateConflict("invalid layer media owner");
+    if (!(bytes instanceof Uint8Array) || typeof mediaType !== "string" || !mediaType.trim() ||
+      Buffer.byteLength(mediaType, "utf8") > 500) throw new StudioMediaInputError("Invalid layer media");
+    const projects = await readStudioProjects(db, owner.accountId);
+    try { studioProjectChain(projects, owner.layer.projectId); } catch { throw new StateConflict("layer not found"); }
+    const stored = await ownedCall(() => checkedMediaStore(owner.accountId).put(bytes, mediaType));
+    await db.transaction(async (tx) => {
+      const path = hostedArtifactPath(owner.accountId, stored.digest);
+      const grantPath = hostedArtifactLayerGrantPath(owner.accountId, stored.digest, owner.layer);
+      const sourcePath = hostedArtifactLayerSourceGrantPath(owner.accountId, stored.digest, owner.layer, owner.requestId);
+      const record = await tx.get<OwnedMedia>(path);
+      const grant = await tx.get<ArtifactLayerGrant>(grantPath);
+      const source = await tx.get<ArtifactLayerSourceGrant>(sourcePath);
+      const currentProjects = await readStudioProjects(tx, owner.accountId);
+      try { studioProjectChain(currentProjects, owner.layer.projectId); } catch { throw new StateConflict("layer not found"); }
+      if (!validOwnedMedia(record, stored.digest) || record.productionId !== undefined ||
+        record.bytes !== stored.bytes || record.mediaType !== stored.mediaType) throw new StateConflict("media information conflict");
+      if (grant && (grant.digest !== stored.digest || grant.layer?.kind !== owner.layer.kind || grant.layer.projectId !== owner.layer.projectId)) throw new StateConflict("media layer grant conflict");
+      if (source && (source.digest !== stored.digest || source.layer?.kind !== owner.layer.kind ||
+        source.layer.projectId !== owner.layer.projectId || source.requestId !== owner.requestId)) throw new StateConflict("media layer source conflict");
+      if (!grant) tx.create(grantPath, { digest: stored.digest, layer: owner.layer } satisfies ArtifactLayerGrant);
+      if (!source) tx.create(sourcePath, { digest: stored.digest, layer: owner.layer, requestId: owner.requestId } satisfies ArtifactLayerSourceGrant);
+    });
+    const media = await statLayer(owner.accountId, owner.layer, stored.digest);
+    if (!media) throw new StudioMediaRefused("storage_unavailable");
+    return media;
+  }
+
+  async function readAuthorizedRange(read: () => Promise<StudioStoredMedia | null>, digest: string,
+    range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null> {
+    if (signal?.aborted || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start) return null;
+    const record = await untilAborted(read(), signal);
+    if (record === ABORTED || !record || range.start >= record.bytes) return null;
+    const path = objectPath(digest);
+    const object = await untilAborted(storageCall(() => driver.stat(bucket, path)), signal);
+    if (object === ABORTED) return null;
+    if (!object || object.size !== record.bytes || !Number.isSafeInteger(object.generation) || object.generation < 1) {
+      forgetVerifiedObject(driver, bucket, digest);
+      return null;
+    }
+    const key = verificationKey(driver, bucket, digest, object.generation);
+    if (!await storageCall(() => verifyGeneration(driver, bucket, digest, record.bytes, object.generation, signal)) || signal?.aborted) return null;
+    const end = Math.min(range.end, record.bytes - 1);
+    const bytes = await untilAborted(storageCall(() => driver.downloadRange(bucket, path, { start: range.start, end }, object.generation, signal)), signal);
+    if (bytes === ABORTED || signal?.aborted) return null;
+    if (bytes === null || bytes.byteLength !== end - range.start + 1) {
+      verified.delete(key);
+      return null;
+    }
+    const current = await untilAborted(read(), signal);
+    if (current === ABORTED || current === null || current.bytes !== record.bytes || current.mediaType !== record.mediaType) return null;
+    return bytes;
   }
 
   return {
@@ -632,29 +717,13 @@ export function createStudioMediaStore(input: {
       if (!media) throw new StudioMediaRefused("storage_unavailable");
       return media;
     }),
+    putLayer: (owner, bytes, mediaType) => tracked(() => putLayer(owner, bytes, mediaType)),
+    statLayer: (accountId, layer, digest) => tracked(() => statLayer(accountId, layer, digest)),
+    readRangeLayer: (accountId, layer, digest, range, signal) => tracked(() =>
+      readAuthorizedRange(() => statLayer(accountId, layer, digest), digest, range, signal)),
     stat: (address, digest) => tracked(() => stat(address, digest)),
-    readRange: (address, digest, range, signal) => tracked(async () => {
-      if (signal?.aborted || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) || range.start < 0 || range.end < range.start) return null;
-      const record = await untilAborted(stat(address, digest), signal);
-      if (record === ABORTED || !record || range.start >= record.bytes) return null;
-      const path = objectPath(digest);
-      const object = await untilAborted(storageCall(() => driver.stat(bucket, path)), signal);
-      if (object === ABORTED) return null;
-      if (!object || object.size !== record.bytes || !Number.isSafeInteger(object.generation) || object.generation < 1) {
-        forgetVerifiedObject(driver, bucket, digest);
-        return null;
-      }
-      const key = verificationKey(driver, bucket, digest, object.generation);
-      if (!await storageCall(() => verifyGeneration(driver, bucket, digest, record.bytes, object.generation, signal)) || signal?.aborted) return null;
-      const end = Math.min(range.end, record.bytes - 1);
-      const bytes = await untilAborted(storageCall(() => driver.downloadRange(bucket, path, { start: range.start, end }, object.generation, signal)), signal);
-      if (bytes === ABORTED || signal?.aborted) return null;
-      if (bytes === null || bytes.byteLength !== end - range.start + 1) {
-        verified.delete(key);
-        return null;
-      }
-      return bytes;
-    }),
+    readRange: (address, digest, range, signal) => tracked(() =>
+      readAuthorizedRange(() => stat(address, digest), digest, range, signal)),
   };
 }
 

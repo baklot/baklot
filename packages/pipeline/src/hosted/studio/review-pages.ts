@@ -1,13 +1,15 @@
 import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
-import { validateStageNoteAnswer, validateStageNoteWithdrawal } from "../../../../core/src/studio/stage-note.ts";
+import { validateStageNoteAnswer, validateStageNoteWithdrawal, type StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
+import { isStudioMediaAnchor } from "./anchors.ts";
 import { readStageAgentState, studioCandidateTargetDigest } from "./agent-records.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioReader } from "./controller-core.ts";
+import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
-import { readScopedStudioStageView, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
+import { readScopedStudioStageView, studioReviewMediaEligible, studioReviewVersionEligible, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
 import {
   readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageSourceFence,
   stageCallFence, studioStageNoteAnswerPath, studioStageNotesHeadPath, studioStageNoteWithdrawalPath,
@@ -38,12 +40,14 @@ const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
 /** The only shown references are those on a current review the member's role can see. */
 function shownDocuments(access: StudioAccess, review: StudioReviewState): readonly ArtifactRef[] {
   if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return [];
+  const role = access.viewer.role;
   const registry = loadStudioStageRegistry();
   const direct = studioVisibleStages(registry, access.viewer, []);
   const humans = new Set(registry.inPhaseOrder.flatMap((stage) =>
     direct.has(stage.id) && stage.decision !== null ? [stage.decision.humanStage] : []));
   const current = new Set(Object.values(review.head?.current ?? {}));
-  return review.versions.filter((record) => current.has(record.version.version) && humans.has(record.version.stage))
+  return review.versions.filter((record) => current.has(record.version.version) && humans.has(record.version.stage)
+    && studioReviewVersionEligible(record.version, role, access.person.accountId))
     .flatMap((record) => record.version.workingDocumentsShown);
 }
 
@@ -66,6 +70,20 @@ export async function assertStudioReviewFence(reader: StudioReader, access: Stud
   ]);
   if (view.binding.digest !== studioDigest({ artifacts: view.binding.artifacts, evidence: view.binding.evidence })
     || studioDigest(stageCallFence(view.binding, calls, notes, source)) !== studioDigest(view.fence)) throw new StudioReviewRefused("view_changed");
+}
+
+/** Recheck a projected media note's eligibility against the transaction snapshot. */
+export async function assertStudioMemberMediaNoteAccess(reader: StudioReader, access: StudioAccess,
+  anchor: StageNoteAnchor | null, version: number | null, sourceStage: StageId | null): Promise<void> {
+  if (access.viewer.kind === "owner" || !isStudioMediaAnchor(anchor)) return;
+  if (version === null || sourceStage === null) throw new StudioReviewRefused("not_found");
+  const [review, media] = await Promise.all([
+    loadStudioReviewState(reader, access.address), studioReviewMediaFrom(reader, access.address, sourceStage, version),
+  ]);
+  if (media === null || media.state.state !== "finished"
+    || !studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, studioViewingDigests(media))) {
+    throw new StudioReviewRefused("not_found");
+  }
 }
 
 /** Must be called before any writes in the caller's transaction. */
@@ -103,6 +121,7 @@ export async function writeStudioNoteAnswer(tx: StateTransaction, access: Studio
 /** Withdrawal remains the author's act, including for the production owner. */
 export async function writeStudioNoteWithdrawal(tx: StateTransaction, access: StudioAccess, input: {
   readonly stageId: StageId; readonly noteId: string; readonly at: string;
+  readonly visibleMedia?: { readonly sourceStage: StageId; readonly version: number; readonly anchor: StageNoteAnchor };
 }): Promise<{ readonly noteId: string }> {
   if (!NOTE_ID.test(input.noteId)) throw new StudioReviewRefused("not_found");
   await assertStudioNoteStageAccess(tx, access, input.stageId);
@@ -111,6 +130,12 @@ export async function writeStudioNoteWithdrawal(tx: StateTransaction, access: St
   if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
   const record = (await readStageNotes(tx, access.address, input.stageId, head)).find((item) => item.note.id === input.noteId);
   if (record === undefined) throw new StudioReviewRefused("not_found");
+  if (access.viewer.kind === "member" && isStudioMediaAnchor(record.note.anchor)) {
+    const visible = input.visibleMedia;
+    if (visible === undefined || visible.version !== record.note.madeOn.version
+      || studioDigest(visible.anchor) !== studioDigest(record.note.anchor)) throw new StudioReviewRefused("not_found");
+    await assertStudioMemberMediaNoteAccess(tx, access, record.note.anchor, record.note.madeOn.version, visible.sourceStage);
+  }
   if (record.note.target !== undefined && access.viewer.kind !== "owner") throw new StudioReviewRefused("not_found");
   if (record.note.author.accountId !== access.person.accountId) throw new StudioReviewRefused("not_author");
   if (entry.answer || entry.withdrawal) throw new StudioReviewRefused("not_open");
@@ -151,15 +176,19 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   const items: StudioNotesCallsView["items"][number][] = [];
   for (const record of snapshot.records) {
     const stage = { id: record.stage.id, label: record.stage.label };
-    if (record.notes.length > 0) {
-      const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
+    const view = record.notes.length > 0 || (access.viewer.kind === "member" && record.calls.length > 0)
+      ? await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants) : null;
+    if (view !== null && record.notes.length > 0) {
       for (const note of view.notes) {
         if (!record.notes.some((stored) => stored.note.id === note.id && stored.note.createdAt === note.createdAt)) throw new StudioReviewRefused("view_changed");
         items.push({ kind: "note", at: note.createdAt, stage, note });
       }
-      if (view.notes.length !== record.notes.length) throw new StudioReviewRefused("view_changed");
+      if (access.viewer.kind === "owner" && view.notes.length !== record.notes.length) throw new StudioReviewRefused("view_changed");
     }
     for (const call of record.calls) {
+      if (access.viewer.kind === "member" && (view === null || (call.version === null
+        ? view.version === null || view.made.kind === "player"
+        : !view.versions.some((version) => version.version === call.version)))) continue;
       const day = studioDayMonth(call.createdAt, timeZone);
       const who = await actorWords(rt.db, access, call.actor);
       items.push({ kind: "call", at: call.createdAt, when: day, stage,
@@ -167,6 +196,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
     }
     if (record.stage.decision !== null) {
       for (const version of snapshot.review.versions) for (const decision of version.decisions) {
+        if (access.viewer.kind === "member" && !studioReviewVersionEligible(version.version, access.viewer.role, access.person.accountId)) continue;
         if (decision.stage !== record.stage.decision.humanStage || decision.decision === undefined) continue;
         const day = studioDayMonth(decision.createdAt, timeZone);
         const who = await actorWords(rt.db, access, decision.actor);

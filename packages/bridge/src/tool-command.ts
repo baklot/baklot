@@ -31,6 +31,33 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/;
 const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2(?:,tile=\d+x\d+)?$/;
 const SPEED_FACTOR = /^(?:0\.[5-9][0-9]{0,5}|1(?:\.[0-9]{1,6})?|2(?:\.0{1,6})?)$/;
 function safeFilter(command: string, name: string, value: string): boolean {
+  if (command === "review-picture" || command === "review-picture-short" || command === "review-window" || command === "review-window-short") {
+    if (name === "picture-filter") {
+      const match = /^fps=([1-9]\d{0,2}),scale=w='min\(1280,iw\)':h=-2:flags=bicubic,format=yuv420p$/.exec(value);
+      return match !== null && Number(match[1]) <= 120;
+    }
+    if (name === "sound-filter") {
+      const short = /^aresample=async=1:first_pts=0,atrim=end_sample=([1-9]\d*),volume=0,asetpts=PTS-STARTPTS,apad=whole_len=([1-9]\d*)$/.exec(value);
+      if (short) return command.endsWith("-short") && Number(short[1]) <= 1024 && short[1] === short[2];
+      const long = /^aresample=async=1:first_pts=0,atrim=end_sample=([1-9]\d*),atrim=start_sample=1024,asetpts=PTS-STARTPTS,apad=whole_len=([1-9]\d*)$/.exec(value);
+      return long !== null && !command.endsWith("-short") && Number(long[1]) > 1024 &&
+        Number(long[1]) <= 10368000000 && Number(long[2]) === Number(long[1]) - 1024;
+    }
+    if (name === "bitstream-filter") {
+      const match = /^noise=drop='gte\(n\\,1\)',setts=pts=0:dts=0:duration=([1-9]\d*)$/.exec(value);
+      return command.endsWith("-short") && match !== null && Number(match[1]) <= 1024;
+    }
+    return false;
+  }
+  if (command === "review-preview" || command === "review-strip") {
+    if (name !== "filter") return false;
+    const preview = /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=bicubic$/.exec(value);
+    if (preview) return command === "review-preview" && Number(preview[1]) <= 8192 && Number(preview[2]) <= 8192;
+    const strip = /^select='((?:eq\(n\\,\d+\))(?:\+eq\(n\\,\d+\))*)',scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=bicubic,tile=([1-6])x([1-4])$/.exec(value);
+    if (!strip || command !== "review-strip" || Number(strip[2]) > 8192 || Number(strip[3]) > 8192) return false;
+    const frames = [...strip[1]!.matchAll(/eq\(n\\,(\d+)\)/g)].map((match) => Number(match[1]));
+    return frames.length >= 1 && frames.length <= 24 && frames.every((frame) => frame < 216000);
+  }
   if (command === "speed") {
     const prefix = name === "video-filter" ? "setpts=PTS/" : name === "audio-filter" ? "atempo=" : null;
     return prefix !== null && value.startsWith(prefix) && SPEED_FACTOR.test(value.slice(prefix.length));
@@ -201,6 +228,10 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
       values[name] = text;
     }
   }
+  if ((commandId === "review-picture-short" || commandId === "review-window-short" || commandId === "review-window") &&
+    (typeof params.duration !== "string" || Number(params.duration) <= 0 || Number(params.duration) > 216000)) throw new Error("invalid review duration");
+  if ((commandId === "review-window-short" || commandId === "review-window") &&
+    (typeof params.start !== "string" || Number(params.start) > 216000)) throw new Error("invalid review start");
   if (toolId === "ffmpeg" && commandId === "speed") {
     const video = values["video-filter"], audio = values["audio-filter"];
     if (!video || !audio || !safeFilter(commandId, "video-filter", video) || !safeFilter(commandId, "audio-filter", audio) ||
@@ -218,7 +249,11 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
   const executable = built.argv[0]!;
   const child = spawn(executable, built.argv.slice(1), {
     cwd: workspace.directory, shell: false, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C" },
+    env: {
+      PATH: process.env.NODE_ENV !== "production" && process.env.BACKLOT_REVIEW_LOCAL_TOOLS === "1" && commandId.startsWith("review-")
+        ? (process.env.PATH ?? "") : "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+      HOME: workspace.directory, TMPDIR: workspace.directory, LANG: "C",
+    },
   });
   const stdout: Buffer[] = [], stderr: Buffer[] = [];
   let size = 0;
@@ -233,7 +268,7 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
   const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
   const collect = (target: Buffer[]) => (chunk: Buffer) => {
     size += chunk.length;
-    if (size > MAX_OUTPUT) stop(new Error("tool command output exceeded its limit"));
+    if (size > (toolId === "ffprobe" && commandId === "review-keyframes" ? 32 * 1024 * 1024 : MAX_OUTPUT)) stop(new Error("tool command output exceeded its limit"));
     else target.push(chunk);
   };
   child.stdout.on("data", collect(stdout));
