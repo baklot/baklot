@@ -67,6 +67,20 @@ describe("project-layer media grants", () => {
       expect(await w.store.readRange(ADDRESS, media.digest, RANGE)).toBeNull();
     } finally { await w.close(); }
   });
+  test("refuses a forged layer grant rather than repairing it or exposing the bytes", async () => {
+    const w = await world();
+    try {
+      const owner = { accountId: ACCOUNT, layer: w.layer, requestId: "request-forged" };
+      const media = await w.store.putLayer(owner, Buffer.from("private shared mark"), "image/png");
+      const path = hostedArtifactLayerGrantPath(ACCOUNT, media.digest, w.layer);
+      await w.db.transaction(async (tx) => tx.set(path, { digest: media.digest, layer: { kind: "project", projectId: "own" } }));
+      expect(await w.store.statLayer(ACCOUNT, w.layer, media.digest)).toBeNull();
+      expect(await w.store.stat(ADDRESS, media.digest)).toBeNull();
+      await expect(w.store.putLayer(owner, Buffer.from("private shared mark"), "image/png")).rejects.toThrow("media layer grant conflict");
+      expect(await w.db.get(path)).toEqual({ digest: media.digest, layer: { kind: "project", projectId: "own" } });
+    } finally { await w.close(); }
+  });
+
 
   test("rechecks a layer grant after a range download and rejects replaced object bytes", async () => {
     const w = await world();
