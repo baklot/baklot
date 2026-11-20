@@ -144,7 +144,7 @@ test("a connected agent's fence shares the transaction that creates its proposal
  const root = studioLayerRoot(accountId, layer);
  const transaction = transactions.find((entry) => entry.created.includes(`${root}/sharedProposals/${proposal.proposalId}`));
  expect(transaction).toBeDefined();
- expect(transaction?.tx).toBe(checked);
+ expect(checked).toBe(transaction?.tx);
  expect(transaction?.created).toContain(`${root}/assetNoteAnswers/${noteId}`);
  expect(await db.get(`${root}/sharedProposals/${proposal.proposalId}`)).toMatchObject({ proposalId: proposal.proposalId, maker });
  expect(await db.get(`${root}/assetNoteAnswers/${noteId}`)).toMatchObject({ proposalId: proposal.proposalId });

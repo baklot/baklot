@@ -183,7 +183,8 @@ export async function readStudioProductionLibraryMedia(
   if (record.revision.digest !== digest) return null;
   const index = await rt.db.get<StudioArtifactIndex>(studioArtifactIndexPath(accountId, productionId, pointer.type));
   if (index === null) return null;
-  if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== pointer.type) throw new StateValueIntegrityError("invalid artifact index");
+  if (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== pointer.type || typeof index.entries !== "object"
+    || index.entries === null || Array.isArray(index.entries)) throw new StateValueIntegrityError("invalid artifact index");
   if (!Object.hasOwn(index.entries, artifactId)) return null;
   const stored = await rt.media.store.stat(address, digest);
   return stored !== null && stored.digest === digest ? stored : null;
