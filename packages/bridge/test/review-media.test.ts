@@ -591,7 +591,7 @@ if (args.includes("ebur128=peak=true:framelog=quiet")) {
   const dir = await mkdtemp(join(tmpdir(), "review-budget-test-"));
   try {
    const baselineDir = join(dir, "baseline"), singleDir = join(dir, "single"), windowsDir = join(dir, "windows");
-   await Promise.all([mkdir(baselineDir), mkdir(singleDir), mkdir(windowsDir)]);
+   await Promise.all([mkdir(baselineDir, { mode: 0o700 }), mkdir(singleDir, { mode: 0o700 }), mkdir(windowsDir, { mode: 0o700 })]);
    const source = join(baselineDir, "source.mp4"); createVideo(source);
    const request = { sourceDigest: digest(await readFile(source)), programMediaType: "video/mp4", rate: 30, windows: [{ start: 0, duration: 90 }, { start: 60, duration: 90 }] };
    const baseline = await runReviewMedia(source, request);

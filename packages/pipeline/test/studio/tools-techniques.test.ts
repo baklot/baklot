@@ -82,7 +82,7 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      expect(tools.commands).toHaveLength(31);
+      expect(tools.commands).toHaveLength(44);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);
