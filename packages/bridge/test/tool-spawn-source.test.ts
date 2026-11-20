@@ -649,15 +649,19 @@ describe("worker process source boundary", () => {
     const commands = loadStudioToolRegistry().commandsById;
     const ids = ["ffmpeg/transcribe-audio", "whisper/version", "whisper/transcribe", "whisper/vad-speech-segments"];
     expect(sourceCalls).toHaveLength(ids.length);
+    // `model` and `vadModel` are the sandbox constants unless the host's own cache is asked for, which production refuses.
+    const flat = source.getText().replace(/\s+/g, "");
+    expect(flat).toContain('constmodel=modelSource==="local"?join(homedir(),".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin"):MODEL;');
+    expect(flat).toContain('constvadModel=modelSource==="local"?join(homedir(),".cache/whisper/ggml-silero-v5.1.2.bin"):VAD_MODEL;');
     for (let i = 0; i < ids.length; i++) {
       const call = sourceCalls[i]!, executable = call.arguments[0], args = call.arguments[1];
       if (!executable || !ts.isStringLiteral(executable) || !args || !ts.isArrayLiteralExpression(args)) throw new Error("transcription command is not a fixed argument array");
       const convert = (node: ts.Expression): string | { param: string } => {
         if (ts.isStringLiteral(node)) return node.text;
         const text = node.getText(source).replace(/\s+/g, "");
-        if (text === "String(MAX_WAV_BYTES)") return "536870912";
-        if (text === "MODEL") return "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
-        if (text === "VAD_MODEL") return "/opt/whisper/ggml-silero-v5.1.2.bin";
+        if (text === "String(TRANSCRIBE_MAX_WAV_BYTES)") return "536870912";
+        if (text === "MODEL" || text === "model") return "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
+        if (text === "VAD_MODEL" || text === "vadModel") return "/opt/whisper/ggml-silero-v5.1.2.bin";
         const symbols: Record<string, string> = { "AUDIO_FORMATS[request.mediaType]!": "format", path: "input", wav: i === 0 ? "output" : "input", native: "output" };
         if (!Object.hasOwn(symbols, text)) throw new Error(`unexpected transcription argument ${text}`);
         return { param: symbols[text]! };

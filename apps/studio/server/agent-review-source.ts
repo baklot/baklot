@@ -1,5 +1,6 @@
 import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema } from "../../../packages/core/src/studio/agent-work.ts";
-import { validateReviewSource, type StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import { isStudioReviewPermanentCode, studioReviewMediaId, validateReviewSource, type StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import { REVIEW_PROFILE_ID } from "../../../packages/bridge/src/review-profile.ts";
 import type { CreativeStation } from "../../../packages/core/src/studio/common.ts";
 import { StateConflict } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAgentStageScope } from "../../../packages/pipeline/src/hosted/studio/agent-context.ts";
@@ -84,7 +85,7 @@ export const studioAgentReviewSource: StudioAgentReviewSourcePort = async (rt, a
   const checked = validateReviewSource(hookSource);
   if (!checked.valid || checked.value.productionId !== address.productionId || checked.value.stageId !== input.stageId || checked.value.version !== version) return { kind: "waiting" };
   if (subject.kind === "revision" && subject.artifactId !== stage.artifacts.primary) {
-    if (!primary || !checked.value.programs.some((program) => program.digest === primary.digest)) return { kind: "waiting" };
+    if (!primary || checked.value.itemClips !== true || !checked.value.programs.some((program) => program.digest === primary.digest)) return { kind: "waiting" };
     let matches = 0;
     for (const track of checked.value.tracks) for (const item of track.items) {
       if (item.source !== null && item.source.artifactId === subject.artifactId && item.source.revision === subject.revision && item.source.digest === subject.digest) matches++;
@@ -95,7 +96,9 @@ export const studioAgentReviewSource: StudioAgentReviewSourcePort = async (rt, a
   } else if (!sourceNamesSubject(checked.value, stage.artifacts.primary, refs)) return { kind: "waiting" };
   const sourceDigest = studioDigest(hookSource);
   const record = await indexedReview(rt, address, input.stageId, version);
-  if (!record || record.state.state !== "finished" || !record.state.outputs || record.record.sourceDigest !== sourceDigest) return { kind: "waiting" };
+  if (!record || record.record.id !== studioReviewMediaId(REVIEW_PROFILE_ID, sourceDigest) || record.record.sourceDigest !== sourceDigest) return { kind: "waiting" };
+  const permanent = record.state.state === "failed" && record.state.failure && isStudioReviewPermanentCode(record.state.failure.code) ? record.state.failure.code : null;
+  if (permanent === null && (record.state.state !== "finished" || !record.state.outputs)) return { kind: "waiting" };
   if (!await stillCurrent()) return { kind: "waiting" };
   if (subject.kind === "candidate") {
     const [candidateAfter, headAfter] = await Promise.all([
@@ -105,5 +108,6 @@ export const studioAgentReviewSource: StudioAgentReviewSourcePort = async (rt, a
   }
   const afterRecord = await indexedReview(rt, address, input.stageId, version);
   if (!afterRecord || studioDigest(afterRecord) !== studioDigest(record)) return { kind: "waiting" };
+  if (permanent !== null) return { kind: "failed", version, reviewMediaId: record.record.id, code: permanent };
   return { kind: "ready", version, reviewMediaId: record.record.id, sourceDigest };
 };

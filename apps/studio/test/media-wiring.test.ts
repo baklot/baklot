@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -7,7 +7,6 @@ import { join } from "node:path";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
-import { IsolatedMediaClient } from "../../../packages/bridge/src/isolated-media.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
@@ -23,6 +22,7 @@ import type { StudioStageView } from "../../../packages/pipeline/src/hosted/stud
 import { makeReviewFixture } from "../proof/fixtures/review-media.ts";
 import { openBrowserSession } from "../proof/browser.ts";
 import { LISTED, createProduction, send, signIn, startChangeStack } from "./integration-change-support.ts";
+import { fakeSpeech } from "./fake-speech.ts";
 import { readDeployedConfig } from "../server/config.ts";
 import { startDeployedStudio } from "../server/main.ts";
 import { MASTER, deployedEnv } from "./deployed-env.ts";
@@ -33,26 +33,9 @@ const address = { accountId: "acct_completion", productionId: "studio-example" }
 const now = Date.UTC(2026, 10, 15, 12);
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+const speech = await fakeSpeech();
+afterAll(async () => { await speech.dispose(); });
 
-// Holds the copy of one program at its decoder call, which sits inside the claim and its lease renewal. A local job derives with
-// its own tool, so a gate on the stack's tool never reaches it. The hold is filtered by source digest and restores the saved method.
-function holdDecoder(sourceDigest: string) {
-  const decoder = IsolatedMediaClient.prototype;
-  const original = decoder.reviewMedia;
-  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
-    if (args[0].sourceDigest === sourceDigest) {
-      entered.resolve();
-      await release.promise;
-    }
-    return original.apply(this, args);
-  };
-  return {
-    entered: entered.promise,
-    release: () => release.resolve(),
-    restore: () => { decoder.reviewMedia = original; },
-  };
-}
 
 async function world() {
   const dir = await mkdtemp(join(tmpdir(), "studio-media-wiring-")); dirs.push(dir);
@@ -64,17 +47,20 @@ async function world() {
   let beforeDerive: (() => Promise<void>) | undefined;
   const rt: StudioReviewRuntime = {
     db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null,
-    media: { store, jobs: { async start() { return true; } }, async notify() {}, tool: {
-      async derive(input) {
-        await beforeDerive?.();
-        const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
-        const windows = await Promise.all(input.windows.map(async (window, index) => {
-          const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard);
-          return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
-        }));
-        return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 }, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
-      },
-    } },
+    media: {
+      store, jobs: { async start() { return true; } }, async notify() { }, tool: {
+        async derive(input) {
+          await beforeDerive?.();
+          const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
+          const windows = await Promise.all(input.windows.map(async (window, index) => {
+            const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard);
+            return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
+          }));
+          return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 }, sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
+        },
+        async transcribe() { throw new Error("No audio to transcribe"); },
+      }
+    },
   };
   const fixture = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
   const requested = await requestStudioReviewMedia(rt, address, { ...fixture, joins: null, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] }, null);
@@ -148,8 +134,10 @@ test("media settings are all present or all absent", () => {
 test("deployed startup constructs media without fetching credentials or calling the network", async () => {
   const listener = createServer(); const port = await listenLoopback(listener); await closeServer(listener);
   let tokens = 0, calls = 0;
-  const studio = await startDeployedStudio(deployedEnv({ PORT: String(port), STUDIO_BUNDLE_DIR: await testBundleDirectory(),
-    STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media" }), {
+  const studio = await startDeployedStudio(deployedEnv({
+    PORT: String(port), STUDIO_BUNDLE_DIR: await testBundleDirectory(),
+    STUDIO_MEDIA_BUCKET: "studio-media-test", STUDIO_INSPECTION_URL: "https://inspection.example.com", STUDIO_MEDIA_JOB: "us-central1/studio-media"
+  }), {
     openDatabase: () => new MemoryStateDatabase(), secrets: { async access(name) { if (name !== MASTER) throw new Error("unexpected secret"); return Buffer.alloc(32); } },
     mediaDriver: new MemoryGcsStorageDriver(), mediaToken: async () => { tokens++; return "fake-token"; }, vendorFetch: async () => { calls++; throw new Error("unexpected fetch"); },
   });
@@ -163,9 +151,9 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
   const dir = await mkdtemp(join(tmpdir(), "studio-media-e2e-")); dirs.push(dir);
   const fixture = await makeReviewFixture(dir);
   const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   const browser = await openBrowserSession();
-  const hold = holdDecoder(fixture.versions[0].digest);
+  const release = Promise.withResolvers<void>();
   try {
     const session = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, session, "media-wiring");
@@ -175,11 +163,13 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const store = media.store;
     const start = media.jobs.start.bind(media.jobs);
     let starts = 0;
-    Object.defineProperty(media.jobs, "start", { value: async (target: Parameters<typeof start>[0]) => {
-      starts++;
-      return start(target);
-    } });
-    // The bounded local cache refuses a write outside a scope; a request provides one, so this fixture publication does too.
+    Object.defineProperty(media.jobs, "start", {
+      value: async (target: Parameters<typeof start>[0]) => {
+        starts++;
+        return start(target);
+      }
+    });
+    // Fixture writes need the same bounded artifact scope as a request.
     const file = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => store.put({ ...target, unitId: "fixture", operation: "animatic" }, fixture.versions[0].bytes, "video/mp4"));
     await writeStudioArtifact(db, { ...target, artifactId: "animatic", type: "animatic", baseRevision: null, content: null, digest: file.digest, author: { kind: "person", accountId: session.accountId }, origin: "human_edit", summary: "Made." });
     const base = `/api/studio/productions/${productionId}/stages/animatic`;
@@ -190,13 +180,45 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     if (view.made.kind !== "player") throw new Error("animatic player missing");
     expect(view.made.player.state).toBe("missing");
     expect(view.made.player.line).toBe("Preparing this for review.");
+    const entered = Promise.withResolvers<string>();
     const settled = Promise.withResolvers<void>();
     const transact = db.transaction.bind(db);
-    let root = "";
+    const reviewPrefix = `${hostedProductionPath(target.accountId, target.productionId)}/reviewMedia/`;
+    let root = "", paused = false;
     db.transaction = async (body) => {
-      const result = await transact(body);
+      const claim: { path: string | null } = { path: null };
+      const result = await transact(async (tx) => body({
+        get: (path) => tx.get(path),
+        create: (path, value) => tx.create(path, value),
+        delete: (path) => tx.delete(path),
+        set(path, value) {
+          if (!paused && path.startsWith(reviewPrefix) && /^rm_[a-f0-9]{40}\/state\/current$/.test(path.slice(reviewPrefix.length)) &&
+            value !== null && typeof value === "object" && "state" in value && value.state === "running") claim.path = path;
+          tx.set(path, value);
+        },
+      }));
+      // Pause only after the winning claim has committed, not inside the database transaction.
+      if (claim.path && !paused) {
+        paused = true;
+        root = claim.path.slice(0, -"/state/current".length);
+        entered.resolve(root);
+        await release.promise;
+      }
       if (root && ["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) settled.resolve();
       return result;
+    };
+    const waitFor = async <T>(promise: Promise<T>, label: string, timeoutMs: number): Promise<T> => {
+      const timeout = Promise.withResolvers<never>();
+      // This real integration runs a browser and a worker, so a wall-clock timeout bounds a broken barrier.
+      const timer = setTimeout(() => timeout.reject(new Error(`${label} timed out; root=${root || "(unclaimed)"}`)), timeoutMs);
+      try {
+        return await Promise.race([promise, timeout.promise]);
+      } catch (error) {
+        const state = root ? await db.get<StudioReviewMediaState>(`${root}/state/current`) : null;
+        throw new Error(`${label} failed; state=${JSON.stringify(state)}; starts=${starts}`, { cause: error });
+      } finally {
+        clearTimeout(timer);
+      }
     };
     await browser.context.addCookies([{ name: "baklot-studio", value: session.cookie.slice("baklot-studio=".length), url: stack.origin }]);
     const browserErrors: string[] = [];
@@ -206,7 +228,9 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const requested = await firstRequest.catch(async (error: unknown) => { throw new Error(`No review request at ${browser.page.url()}: ${await browser.page.locator("body").innerText()}; browser errors: ${browserErrors.join("; ")}`, { cause: error }); });
     expect(requested.status()).toBe(200);
     const payload: { ids: string[] } = await requested.json();
-    await hold.entered;
+    const claimedRoot = await waitFor(entered.promise, "Review claim", 15_000);
+    const record = payload.ids[0]!;
+    expect(claimedRoot).toBe(`${reviewPrefix}${record}`);
     const preparing: StudioStageView = JSON.parse((await send(stack, "GET", base, session)).body);
     if (preparing.made.kind !== "player") throw new Error("preparing player missing");
     expect(preparing.made.player.state).toBe("preparing");
@@ -215,10 +239,8 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     await browser.page.reload({ waitUntil: "domcontentloaded" });
     expect((await secondRequest).status()).toBe(200);
     expect(starts).toBe(1);
-    hold.release();
-    const record = payload.ids[0]!;
-    root = `${hostedProductionPath(target.accountId, target.productionId)}/reviewMedia/${record}`;
-    if (!["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) await settled.promise;
+    release.resolve();
+    if (!["finished", "failed"].includes((await db.get<StudioReviewMediaState>(`${root}/state/current`))?.state ?? "")) await waitFor(settled.promise, "Review completion", 60_000);
     const status = await send(stack, "GET", `${base}/review-media/${record}`, session);
     const statusBody: { state: string } = JSON.parse(status.body);
     expect(statusBody.state).toBe("finished");
@@ -247,7 +269,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
     const range = await response.promise;
     expect(range.status).toBe(206);
     expect(range.bytes).toEqual(Buffer.from(bytes!));
-  } finally { hold.release(); hold.restore(); await browser.close(); await stack.close(); }
+  } finally { release.resolve(); await browser.close(); await stack.close(); }
 }, 120_000);
 
 test("the local launcher signals after the durable fence is recorded", async () => {
@@ -268,7 +290,7 @@ test("an after-act failure leaves a finished copy and replay cannot emit again",
   const w = await world();
   let calls = 0;
   const original = console.error;
-  console.error = () => {};
+  console.error = () => { };
   try {
     const failing = async () => { calls++; throw new Error("dispatch refused"); };
     expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", failing)).toBe(0);
@@ -280,7 +302,7 @@ test("an after-act failure leaves a finished copy and replay cannot emit again",
 });
 
 test("opening a review mails the invited approver and never the owner", async () => {
-  const stack = await startChangeStack({ accounts: [LISTED] });
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, session, "review-mail");

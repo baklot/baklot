@@ -10,6 +10,8 @@ import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.t
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
+import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
+import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
@@ -75,7 +77,7 @@ export class StudioMediaRefused extends Error {
   }
 }
 
-class StudioMediaInputError extends Error {}
+class StudioMediaInputError extends Error { }
 type OwnedMedia = OwnedArtifact & { readonly durationSeconds?: number | null; readonly productionId?: unknown };
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 
@@ -319,7 +321,7 @@ export function createStudioMediaStore(input: {
       if (!metadata || !(await verifyNamedGeneration(driver, bucket, name, file, metadata.generation))) return null;
       return { generation: metadata.generation, bytes: file.bytes, mediaType: file.mediaType };
     },
-    async promote(owner, digest, source, recovery) {
+    async promote(owner, digest, source, recovery, prepared) {
       const file: StudioStagedReviewFile = { digest, bytes: source.bytes, mediaType: source.mediaType };
       if (input.cache !== undefined || !validStagedFile(file) || !Number.isSafeInteger(source.generation) || source.generation < 1) return null;
       const name = studioReviewStagingObjectName(owner, digest);
@@ -331,7 +333,18 @@ export function createStudioMediaStore(input: {
         if (claim.schemaVersion !== 1 || claim.generation !== owner.staging!.generation ||
           typeof claim.committed !== "object" || claim.committed === null || Array.isArray(claim.committed)) return false;
         const committed = claim.committed as Record<string, unknown>;
-        if (typeof committed.sources !== "object" || committed.sources === null || Array.isArray(committed.sources)) return false;
+        if (committed.format === "studio-review-commit-v2") {
+          const ref = reviewMediaFilesRefSchema.safeParse(committed.files), outputRef = reviewMediaOutputsRefSchema.safeParse(committed.outputs);
+          if (!ref.success || !outputRef.success || !prepared) return false;
+          const outputs = reviewMediaOutputsSchema.safeParse(prepared.values.outputs);
+          if (!outputs.success) return false;
+          const refs = { outputs: outputRef.data, files: ref.data, ...(outputs.data.items ? { items: outputs.data.items } : {}) };
+          await verifyPreparedJsonValues(tx, { kind: "production", accountId: owner.accountId, productionId: owner.productionId }, prepared, refs);
+          const parsed = reviewMediaStagedFilesSchema.safeParse(prepared.values.files);
+          if (!parsed.success) return false;
+          return parsed.data.some((entry) => entry.digest === digest && entry.generation === source.generation && entry.bytes === source.bytes && entry.mediaType === source.mediaType);
+        }
+        if (prepared !== null || typeof committed.sources !== "object" || committed.sources === null || Array.isArray(committed.sources)) return false;
         const saved = (committed.sources as Record<string, unknown>)[digest];
         if (typeof saved !== "object" || saved === null || Array.isArray(saved)) return false;
         const entry = saved as Record<string, unknown>;
@@ -404,7 +417,7 @@ export function createStudioMediaStore(input: {
     stored: (file) => tracked(() => staging.stored(file)),
     storedMetadata: (digest) => tracked(() => staging.storedMetadata(digest)),
     source: (owner, file) => tracked(() => staging.source(owner, file)),
-    promote: (owner, digest, source, recovery) => tracked(() => staging.promote(owner, digest, source, recovery)),
+    promote: (owner, digest, source, recovery, prepared) => tracked(() => staging.promote(owner, digest, source, recovery, prepared)),
   };
 
   function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard): ArtifactStore {
