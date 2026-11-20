@@ -110,7 +110,7 @@ describe("studio review media engine", () => {
       strip: { digest: digest(i + 900), bytes: 1000, mediaType: "image/jpeg" as const, width: 1536, height: 1536, frames: Array.from({ length: 24 }, (_, j) => j * 9_000) },
     }));
     reviewMediaItemsSchema.parse(entries);
-    const scope = { kind: "production" as const, ...ADDRESS };
+    const scope = { kind: "production" as const, accountId: ADDRESS.accountId, productionId: ADDRESS.productionId };
     const itemRef = await publishJsonValue(w.db, scope, "review-media-items", entries);
     expect(await loadJsonValue(w.db, scope, itemRef)).toEqual(entries);
     const files = Array.from({ length: 926 }, (_, i) => ({ digest: digest(i + 2000), generation: Number.MAX_SAFE_INTEGER, bytes: 2 * 1024 * 1024 * 1024, mediaType: "video/mp4" }));
@@ -213,7 +213,7 @@ describe("studio review media engine", () => {
     expect((await runStudioReviewMedia(rt, ADDRESS, requested.id, { runner: "first" })).state).toBe("running");
     const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
     const claim = (await w.db.get<{ generation: number; committed: { outputs: JsonValueRef; files: JsonValueRef } }>(`${root}/claim/current`))!;
-    const scope = { kind: "production" as const, ...ADDRESS };
+    const scope = { kind: "production" as const, accountId: ADDRESS.accountId, productionId: ADDRESS.productionId };
     const outputs = await loadJsonValue(w.db, scope, claim.committed.outputs);
     const files = await loadJsonValue(w.db, scope, claim.committed.files) as { digest: string; generation: number; bytes: number; mediaType: string }[];
     const sources = Object.fromEntries(files.map(({ digest, ...source }) => [digest, source]));
@@ -293,7 +293,7 @@ describe("studio review media engine", () => {
     expect(dispositions).toContain("promotion_blocked");
     const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
     const claim = await w.db.get<{ generation: number; committed: { files: JsonValueRef } }>(`${root}/claim/current`);
-    const files = await loadJsonValue(w.db, { kind: "production", ...ADDRESS }, claim!.committed.files) as { digest: string; bytes: number; mediaType: string }[];
+    const files = await loadJsonValue(w.db, { kind: "production", accountId: ADDRESS.accountId, productionId: ADDRESS.productionId }, claim!.committed.files) as { digest: string; bytes: number; mediaType: string }[];
     expect(claim?.generation).toBe(1);
     expect(files.length).toBeGreaterThan(0);
     for (const { digest } of files) {
@@ -365,7 +365,7 @@ describe("studio review media engine", () => {
     expect(dispositions).toContain("promotion_blocked");
     const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
     const claim = await w.db.get<{ generation: number; committed: { files: JsonValueRef } }>(`${root}/claim/current`);
-    const files = await loadJsonValue(w.db, { kind: "production", ...ADDRESS }, claim!.committed.files) as { digest: string }[];
+    const files = await loadJsonValue(w.db, { kind: "production", accountId: ADDRESS.accountId, productionId: ADDRESS.productionId }, claim!.committed.files) as { digest: string }[];
     expect(claim?.generation).toBe(1);
     let incomplete = "";
     for (const { digest } of files) {
@@ -400,7 +400,7 @@ describe("studio review media engine", () => {
     });
     expect((await runStudioReviewMedia(w.rt, ADDRESS, requested.id, { runner: "first" })).state).toBe("running");
     const claim = await w.db.get<{ committed: { files: JsonValueRef } }>(`${root}/claim/current`);
-    const files = await loadJsonValue(w.db, { kind: "production", ...ADDRESS }, claim!.committed.files) as { digest: string }[];
+    const files = await loadJsonValue(w.db, { kind: "production", accountId: ADDRESS.accountId, productionId: ADDRESS.productionId }, claim!.committed.files) as { digest: string }[];
     expect(await w.db.get(`${root}/promotion/${String(1).padStart(20, "0")}/chunks/000000`)).not.toBeNull();
     expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 60_000 })).kept).toBeGreaterThan(0);
     const sourcePaths = new Set(files.map(({ digest }) => `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`));
@@ -481,7 +481,7 @@ describe("studio review media engine", () => {
       preview: { digest: itemPreview, bytes: 10, mediaType: "image/jpeg", width: 10, height: 10 },
       strip: { digest: itemStrip, bytes: 10, mediaType: "image/jpeg", width: 10, height: 10, frames: [0, 1, 2] }
     }];
-    const ref = await publishJsonValue(w.db, { kind: "production", ...ADDRESS }, "review-media-items", items);
+    const ref = await publishJsonValue(w.db, { kind: "production", accountId: ADDRESS.accountId, productionId: ADDRESS.productionId }, "review-media-items", items);
     const withItems = { ...finished, state: { ...finished.state, outputs: { ...outputs, items: ref as NonNullable<typeof outputs.items> } } };
     const files = await studioReviewRecordFiles(w.db, ADDRESS, withItems);
     for (const digest of [clip, source, itemPreview, itemStrip, outputs.sound!.digest]) {

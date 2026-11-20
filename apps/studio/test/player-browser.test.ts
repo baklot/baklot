@@ -20,6 +20,7 @@ import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../pro
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { fakeSpeech, type FakeSpeech } from "./fake-speech.ts";
 import { commissionBody, type LoopbackResponse } from "./support.ts";
 
 /**
@@ -266,17 +267,23 @@ async function commissionProduction(stack: StudioLocalStack, session: Session, t
   return textOf(created, "productionId");
 }
 
+let speech: FakeSpeech;
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "studio-player-browser-"));
   fixture = await makeReviewFixture(dir);
-  stack = await startChangeStack({ accounts: [LISTED] });
+  speech = await fakeSpeech();
+  stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   owner = await signIn(stack, LISTED);
   if (mediaOf(stack).tool === null) throw new Error("the local media tool is missing");
   const decoder = IsolatedMediaClient.prototype;
   const decodeOriginal = decoder.reviewMedia;
-  // The held production's copy waits at its decoder call until the test opens the gate; the real decoder then makes it.
+  // The held production's copy waits at its decoder call until the test opens the gate, then the worker does not answer: a
+  // failure the server restarts on Try again (a source the decoder refuses, such as a program that does not match its timeline, is not).
   decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
-    if (holding && args[0].sourceDigest === heldDigest) await gate.promise;
+    if (args[0].sourceDigest === heldDigest) {
+      if (holding) await gate.promise;
+      throw new Error("the review media worker did not answer");
+    }
     return decodeOriginal.apply(this, args);
   };
   restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
@@ -308,6 +315,7 @@ beforeAll(async () => {
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
+  await speech?.dispose();
   holding = false;
   gate.resolve();
   restoreDecoder?.();

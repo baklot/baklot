@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -22,6 +22,7 @@ import type { StudioStageView } from "../../../packages/pipeline/src/hosted/stud
 import { makeReviewFixture } from "../proof/fixtures/review-media.ts";
 import { openBrowserSession } from "../proof/browser.ts";
 import { LISTED, createProduction, send, signIn, startChangeStack } from "./integration-change-support.ts";
+import { fakeSpeech } from "./fake-speech.ts";
 import { readDeployedConfig } from "../server/config.ts";
 import { startDeployedStudio } from "../server/main.ts";
 import { MASTER, deployedEnv } from "./deployed-env.ts";
@@ -32,6 +33,8 @@ const address = { accountId: "acct_completion", productionId: "studio-example" }
 const now = Date.UTC(2026, 10, 15, 12);
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+const speech = await fakeSpeech();
+afterAll(async () => { await speech.dispose(); });
 
 
 async function world() {
@@ -148,7 +151,7 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
   const dir = await mkdtemp(join(tmpdir(), "studio-media-e2e-")); dirs.push(dir);
   const fixture = await makeReviewFixture(dir);
   const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   const browser = await openBrowserSession();
   const release = Promise.withResolvers<void>();
   try {
@@ -299,7 +302,7 @@ test("an after-act failure leaves a finished copy and replay cannot emit again",
 });
 
 test("opening a review mails the invited approver and never the owner", async () => {
-  const stack = await startChangeStack({ accounts: [LISTED] });
+  const stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   try {
     const session = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, session, "review-mail");

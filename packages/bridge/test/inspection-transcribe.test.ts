@@ -616,12 +616,17 @@ setInterval(() => {}, 60000);
    expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
    await realToolWrappers(dir);
    const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
-   command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
-   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
-   // A silent or truncated clip would make the transcript empty for a reason that is not the recognizer's; fail on that precondition with its measurement.
-   const heard = spawnSync("ffmpeg", ["-nostdin", "-i", wav, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr;
-   const meanVolume = Number(/mean_volume:\s*(-?[0-9.]+) dB/.exec(heard)?.[1] ?? "NaN");
-   expect(meanVolume, `say produced an inaudible clip (mean volume ${meanVolume} dB, ${(await readFile(wav)).length} bytes)`).toBeGreaterThan(-45);
+   // The macOS synthesizer sometimes returns a silent, header-only clip under load (seen on a runner: 250 bytes, -91 dB). That says
+   // nothing about the recognizer, so the clip is made again until it is audible and the test fails with its measurement if it never is.
+   let meanVolume = Number.NaN, attempts = 0;
+   while (!(meanVolume > -45) && attempts < 5) {
+    attempts++;
+    command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
+    command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+    const heard = spawnSync("ffmpeg", ["-nostdin", "-i", wav, "-af", "volumedetect", "-f", "null", "-"], { encoding: "utf8" }).stderr;
+    meanVolume = Number(/mean_volume:\s*(-?[0-9.]+) dB/.exec(heard)?.[1] ?? "NaN");
+   }
+   expect(meanVolume, `say produced an inaudible clip in ${attempts} attempts (mean volume ${meanVolume} dB, ${(await readFile(wav)).length} bytes)`).toBeGreaterThan(-45);
    const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
    const source = await input.put(await readFile(wav), "audio/wav");
    server = await decoderServer(dir);
