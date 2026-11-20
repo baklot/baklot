@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
+import { hostedArtifactLayerGrantPath, hostedArtifactProductionGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
@@ -14,6 +15,7 @@ import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtu
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { readStudioPlacement } from "../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { studioViewMediaDigests } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
@@ -114,7 +116,7 @@ interface MediaWorld {
   readonly driver: ReplacingDriver;
   readonly store: StudioMediaStore;
   readonly ownerOf: (operation: string) => StudioMediaOwner;
-  readonly show: (stage: "brief" | "audience" | "screening", refs: readonly StudioMediaRef[]) => void;
+  readonly show: (stage: "brief" | "audience" | "screening", refs: readonly StudioMediaRef[], productionId?: string) => void;
   readonly showMade: (stage: "brief" | "audience" | "screening", made: StudioStageMade) => void;
   readonly ref: (stage: StageId, digest: string, kind?: StudioMediaRef["kind"]) => StudioMediaRef;
   readonly path: (stage: string, digest: string, id?: string) => string;
@@ -170,8 +172,8 @@ async function makeWorld(): Promise<MediaWorld> {
       },
     });
   }
-  function show(stage: typeof stages[number], refs: readonly StudioMediaRef[]): void {
-    shown.set(`${productionId}:${stage}`, {
+  function show(stage: typeof stages[number], refs: readonly StudioMediaRef[], id = productionId): void {
+    shown.set(`${id}:${stage}`, {
       kind: "document", madeBy: MADE_BY, blocks: refs.map((media, index) =>
         ({ type: "sketch" as const, shotId: `shot_${index}`, media, caption: "Still" }))
     });
@@ -367,6 +369,63 @@ describe("studio media route", () => {
         const before = w.reads();
         expectError(await request(port, w.path("screening", media.digest), member.session), 404, "not_found");
         expect(w.reads()).toBe(before);
+      });
+    });
+  });
+
+  test("layer media is limited to its production chain and hidden from members without a production grant", async () => {
+    await withWorld(async (w) => {
+      const placement = await readStudioPlacement(w.db, w.address);
+      const project = placement?.chain.at(-1);
+      if (project === undefined || project.projectId === "own") throw new Error("starter series missing");
+      const layer = { kind: "project" as const, projectId: project.projectId };
+      const bytes = Buffer.from("shared reference image");
+      const shared = await w.store.putLayer({ accountId: OWNER, layer, requestId: "request-reference" }, bytes, "image/png");
+      const ordinary = await w.store.put(w.ownerOf("production-owned"), Buffer.from("production picture"), "image/png");
+      const member = await w.screener();
+      const other = await createStudioProduction(w.rt, { accountId: OWNER, person: PERSON, ...commissionBody("Other layer", "other-layer") });
+      w.show("screening", [w.ref("screening", shared.digest), w.ref("screening", ordinary.digest)]);
+      const foreign = studioMediaRef({ productionId: other.productionId, stageId: "screening", artifactId: "fixture", revision: 1, digest: shared.digest, kind: "image" });
+      w.show("screening", [foreign], other.productionId);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const granted = await request(port, w.path("screening", shared.digest), w.owner, { range: "bytes=0-5" });
+        expect(granted.status).toBe(206);
+        expect(granted.body.toString()).toBe("shared");
+        expectError(await request(port, w.path("screening", shared.digest, other.productionId), w.owner, { range: "bytes=0-5" }), 404, "not_found");
+        expectError(await request(port, w.path("screening", shared.digest), member.session, { range: "bytes=0-5" }), 404, "not_found");
+        await w.db.transaction(async (tx) => tx.create(hostedArtifactProductionGrantPath(OWNER, shared.digest, w.productionId),
+          { digest: shared.digest, productionId: w.productionId }));
+        const memberGranted = await request(port, w.path("screening", shared.digest), member.session, { range: "bytes=0-5" });
+        expect(memberGranted.status).toBe(206);
+        expect(memberGranted.body.toString()).toBe("shared");
+        await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(OWNER, shared.digest, w.productionId)));
+        const memberOwned = await request(port, w.path("screening", ordinary.digest), member.session, { range: "bytes=0-5" });
+        expect(memberOwned.status).toBe(206);
+        expect(memberOwned.body.toString()).toBe("produc");
+        w.afterRead(async () => {
+          await w.db.transaction(async (tx) => tx.delete(hostedArtifactLayerGrantPath(OWNER, shared.digest, layer)));
+        });
+        const revoked = await request(port, w.path("screening", shared.digest), w.owner, { range: "bytes=0-5" });
+        expectError(revoked, 404, "not_found");
+        expect(revoked.body.includes(bytes.subarray(0, 6))).toBe(false);
+      });
+    });
+  });
+
+  test("a member's production grant is checked again after the range read", async () => {
+    await withWorld(async (w) => {
+      const member = await w.screener();
+      const media = await w.store.put(w.ownerOf("revoke-grant"), Buffer.from("member production media"), "image/png");
+      w.show("screening", [w.ref("screening", media.digest)]);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        const initial = await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" });
+        expect(initial.status).toBe(206);
+        w.afterRead(async () => {
+          await w.db.transaction(async (tx) => tx.delete(hostedArtifactProductionGrantPath(OWNER, media.digest, w.productionId)));
+        });
+        const revoked = await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" });
+        expectError(revoked, 404, "not_found");
+        expect(revoked.body.includes(Buffer.from("member"))).toBe(false);
       });
     });
   });

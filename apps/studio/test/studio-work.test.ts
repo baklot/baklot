@@ -566,6 +566,9 @@ describe("studio work composition", () => {
   const store: StudioMediaStore = {
    async stat(target, value) { return target.productionId === address.productionId && value === digest ? { digest, bytes: 4, mediaType: "video/mp4", durationSeconds: duration } : null; },
    async put() { throw new Error("not used"); },
+   async putLayer() { throw new Error("not used"); },
+   async statLayer() { throw new Error("not used"); },
+   async readRangeLayer() { throw new Error("not used"); },
    async readRange() { return null; },
    artifactStore() { return content; },
   };

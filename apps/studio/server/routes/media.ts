@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
+import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_MEDIA_TYPES } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
@@ -96,18 +97,26 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           if (ctx.signal.aborted) return;
           const digest = `sha256:${hex}`;
           if (!digestsOf(access, stageId, view).has(digest)) return notFound();
+          const store = rt.media?.store;
+          if (store === undefined) return notFound();
+          const requireMemberGrant = async () => {
+            if (access.viewer.kind === "member" && !await rt.db.transaction((tx) =>
+              hasArtifactProductionGrant(tx, access.address.accountId, digest, access.address.productionId))) return notFound();
+          };
+          await requireMemberGrant();
+          const media = await store.stat(access.address, digest);
+          if (ctx.signal.aborted) return;
+          if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
           const assertCurrent = async () => {
             const current = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
             if (!digestsOf(access, stageId, current).has(digest)) return notFound();
             const currentSession = await requireBrowserSession(ctx, { members: true });
             if (currentSession.accountId !== session.accountId) throw new HttpError(401, "unauthenticated");
+            await requireMemberGrant();
+            const stored = await store.stat(access.address, digest);
+            if (stored === null || stored.bytes !== media.bytes || stored.mediaType !== media.mediaType) return notFound();
           };
           if (ctx.signal.aborted) return;
-          const store = rt.media?.store;
-          if (store === undefined) return notFound();
-          const media = await store.stat(access.address, digest);
-          if (ctx.signal.aborted) return;
-          if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
           const header = ctx.headers.range;
           const range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
           if (range === "invalid") {

@@ -345,8 +345,8 @@ describe("review staging and metadata-only reclamation", () => {
 
   test("a store with no list capability reports unavailable without touching state", async () => {
     const w = await world();
-    const { put, stat, readRange, artifactStore } = w.store;
-    const rt: StudioReviewReclaimRuntime = { ...w.rt, media: { ...w.rt.media, store: { put, stat, readRange, artifactStore } } };
+    const { put, stat, readRange, putLayer, statLayer, readRangeLayer, artifactStore } = w.store;
+    const rt: StudioReviewReclaimRuntime = { ...w.rt, media: { ...w.rt.media, store: { put, stat, readRange, putLayer, statLayer, readRangeLayer, artifactStore } } };
     expect(await reclaimStudioReviewStaging(rt, { untilMs: NOW + 60_000 })).toEqual({ state: "unavailable", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false });
     expect(await w.db.get("studioReviewStaging/cursor")).toBeNull();
   });
