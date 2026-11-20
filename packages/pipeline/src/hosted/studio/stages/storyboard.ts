@@ -8,6 +8,8 @@ import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { nowOf } from "../controller-core.ts";
 import type { StudioRuntime as StudioFacadeRuntime } from "../front-door.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight } from "../greenlight.ts";
+import { studioArtifactCurrency } from "../graph.ts";
+import { studioMediaRef } from "../media-store.ts";
 import { readStudioPolicy } from "../production.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioCurrentVersion, studioEligibility } from "../review.ts";
@@ -79,12 +81,13 @@ export const stage: StudioStageModule = {
   const constraints = constraintsArtifact?.content == null ? null : validateConstraints(constraintsArtifact.content);
   if (script !== null && !script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   if (constraints !== null && !constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+  const order = new Map((ctx.binding.plan.ok ? ctx.binding.plan.plan.shots : []).map((shot, index) => [shot.id, index]));
   const records = shots.map((item) => {
    if (item === null) throw new StateValueIntegrityError("a shot contract has no current revision");
    const checked = validateShotContract(item.content);
    if (!checked.valid) throw new StateValueIntegrityError("a shot contract does not match its document schema");
    return { shot: checked.value, revision: item.revision };
-  }).sort((a, b) => a.shot.ordinal - b.shot.ordinal || a.shot.id.localeCompare(b.shot.id));
+  }).sort((a, b) => (order.get(a.shot.id) ?? Number.MAX_SAFE_INTEGER) - (order.get(b.shot.id) ?? Number.MAX_SAFE_INTEGER) || a.shot.ordinal - b.shot.ordinal || a.shot.id.localeCompare(b.shot.id));
   let madeBy: StudioMadeBy | null = ctx.madeBy;
   if (madeBy === null) {
    const latest = records.reduce((a, b) => a.revision.createdAt >= b.revision.createdAt ? a : b).revision;
@@ -101,6 +104,15 @@ export const stage: StudioStageModule = {
   }
   const lines = script?.valid ? script.value.lines : [];
   const productionTextOnly = constraints?.valid === true && constraints.value.prohibitions.some((item) => item.kind === "generated_imagery");
+  const sketches = new Map(await Promise.all(records.map(async ({ shot }) => {
+   const artifactId = `board-study/${shot.id}`;
+   const snapshot = ctx.binding.artifacts.get(artifactId);
+   if (productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery") ||
+    snapshot === undefined || !studioArtifactCurrency(ctx.binding, artifactId).current || ctx.rt.media === undefined) return [shot.id, null] as const;
+   const media = await ctx.rt.media.store.stat(ctx.address, snapshot.digest);
+   if (media === null || !media.mediaType.startsWith("image/")) return [shot.id, null] as const;
+   return [shot.id, studioMediaRef({ productionId: ctx.address.productionId, stageId: "storyboard", artifactId, revision: snapshot.revision, digest: snapshot.digest, kind: "image" })] as const;
+  })));
   return {
    kind: "board", madeBy,
    board: {
@@ -112,7 +124,7 @@ export const stage: StudioStageModule = {
      const first = start === undefined || typeof start === "string" ? 0 : lines.findIndex((line) => line.beatId === start.beatId);
      const last = end === undefined || typeof end === "string" ? lines.length - 1 : lines.findLastIndex((line) => line.beatId === end.beatId);
      const line = shot.narration === undefined || first < 0 || last < first ? "" : lines.slice(first, last + 1).map((item) => item.text).join(" ");
-     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), clauses: shot.requiredVisible, line, sketch: null };
+     return { shotId: shot.id, label, frames: shot.targetFrames, textOnly: productionTextOnly || shot.prohibitions.some((item) => item.kind === "generated_imagery"), clauses: shot.requiredVisible, line, sketch: sketches.get(shot.id) ?? null };
     })
    },
   };
