@@ -2,10 +2,14 @@ import { randomBytes } from "node:crypto";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateChangeRequest, type ChangeRefusal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-data.ts";
-import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { reservationPath, type Reservation } from "../budget-state.ts";
+import { validateAccountedOperation } from "../operation-accounting.ts";
+import { ledgerAmounts } from "../operation-ledger.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
-import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, withInheritedRefusal } from "./change.ts";
+import { readStudioChangeAnswer, studioChangeAnswerProposal, type StudioChangeAnswer } from "./change-answer.ts";
 import { readStudioChangeSendIndex, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
 import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
@@ -54,6 +58,9 @@ export interface StudioChangeRequestView {
  readonly stageLink: { readonly text: string; readonly path: string };
  readonly sent: SentResult | null;
  readonly inProgress: StudioChangeInProgress | null;
+ readonly answerUnavailable: boolean;
+ readonly canCloseLoss: boolean;
+ readonly lossWarning: string | null;
  readonly readyLine: string;
 }
 
@@ -66,7 +73,7 @@ function sentPath(address: StudioAddress, requestId: string): string {
 function missingRequest(): never {
  throw new StudioChangeRefused("missing_requirements", "the change request does not exist in this production");
 }
-async function requireRequest(db: StateDatabase, address: StudioAddress, requestId: string): Promise<StudioChangeRequestRecord> {
+async function requireRequest(db: Pick<StateDatabase, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeRequestRecord> {
  const value = await db.get<StudioChangeRequestRecord>(requestPath(address, requestId));
  if (value === null) return missingRequest();
  const request = validateChangeRequest(value.request);
@@ -118,27 +125,15 @@ export function studioChangeSendClaimLive(expiresAtMs: number, now: number, skew
  return expiresAtMs !== ENDED_SEND_LEASE && expiresAtMs > now - skew;
 }
 
-/** Only releaseClaim writes this sentinel after the send has stopped without recording a result. */
-export function studioChangeSendClaimEnded(expiresAtMs: number): boolean {
- return expiresAtMs === ENDED_SEND_LEASE;
-}
+type SendHistory =
+ | { readonly kind: "unsent" }
+ | { readonly kind: "reserved" }
+ | { readonly kind: "unresolved"; readonly operationId: string | null }
+ | { readonly kind: "unanswerable"; readonly operationId: string }
+ | { readonly kind: "answered"; readonly operationIds: readonly string[]; readonly answer: StudioChangeAnswer }
+ | { readonly kind: "lost"; readonly operationIds: readonly string[]; readonly recordedMicros: number; readonly provisional: boolean; readonly writtenOff: boolean; readonly stageId: CreativeStation; readonly actionSucceeded: boolean; readonly requestRecordDigest: string; readonly historyDigest: string };
 
-async function previousOperation(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeHeld | null> {
- const logicalStepId = `interpret/${requestId}`;
- const admission = await tx.get<OperationAdmission>(hostedOperationAdmissionPath(address.accountId, address.productionId, logicalStepId));
- const ordinal = admission?.ordinal ?? 0;
- if (!Number.isSafeInteger(ordinal) || ordinal < 0 || (admission !== null && (admission.productionId !== address.productionId || admission.logicalStepId !== logicalStepId))) {
-  throw new StateValueIntegrityError("invalid change operation admission");
- }
- for (let index = 0; index <= ordinal; index += 1) {
-  const id = hostedOperationId(address.productionId, logicalStepId, index);
-  const operation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
-  if (operation === null || operation.state === "not_submitted") continue;
-  if (operation.state === "reserved") return presentHold({ kind: "held", reason: "spend_refused", detail: "the request already has a reserved operation" });
-  throw new StudioChangeRefused("submission_unknown", "the request has an earlier submission without a recorded proposal", operation.id);
- }
- return null;
-}
+type ClaimedSend = { readonly kind: "claimed"; readonly claimId: string; readonly history: Extract<SendHistory, { kind: "unsent" | "answered" }> };
 
 function isRequestAction(action: Action, address: StudioAddress, requestId: string): boolean {
  const payload = action.payload;
@@ -147,8 +142,8 @@ function isRequestAction(action: Action, address: StudioAddress, requestId: stri
   && payload["format"] === STUDIO_INTERPRET_ACTION_FORMAT && payload["requestId"] === requestId;
 }
 
-/** A settled submission can release the archive obligation, but its operation stays to fence every later replay. */
-export async function studioChangeSendSettled(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<boolean> {
+/** The admission history, not the current marker, determines whether another paid send is allowed. */
+export async function readStudioChangeSendHistory(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<SendHistory> {
  const logicalStepId = `interpret/${requestId}`;
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateValueIntegrityError("invalid change operation id");
  const admission = await tx.get<OperationAdmission>(hostedOperationAdmissionPath(address.accountId, address.productionId, logicalStepId));
@@ -157,7 +152,9 @@ export async function studioChangeSendSettled(tx: Pick<StateTransaction, "get">,
   admission.format !== "operation-admission-v1" || admission.productionId !== address.productionId
   || admission.logicalStepId !== logicalStepId || admission.operationId !== hostedOperationId(address.productionId, logicalStepId, ordinal)
  ))) throw new StateValueIntegrityError("invalid change operation admission");
- let settled = false;
+ const submitted: { operation: ProviderOperation; action: Action; answer: StudioChangeAnswer | null }[] = [];
+ let reserved = false;
+ let running = false;
  for (let index = 0; index <= ordinal; index += 1) {
   const id = hostedOperationId(address.productionId, logicalStepId, index);
   const operation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
@@ -166,22 +163,187 @@ export async function studioChangeSendSettled(tx: Pick<StateTransaction, "get">,
    continue;
   }
   if (operation.id !== id || operation.productionId !== address.productionId || operation.logicalStepId !== logicalStepId
-   || (operation.admissionOrdinal ?? 0) !== index || typeof operation.parentActionId !== "string") {
+   || (operation.admissionOrdinal ?? 0) !== index || typeof operation.parentActionId !== "string"
+   || !["reserved", "dispatching", "acknowledged", "result_ready", "settled", "unknown", "not_submitted"].includes(operation.state)) {
    throw new StateValueIntegrityError("invalid change operation");
   }
-  if (operation.state !== "settled" && operation.state !== "not_submitted") return false;
   const action = await tx.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
-  if (action === null || action.id !== operation.parentActionId || !isRequestAction(action, address, requestId) || action.paid !== false) {
-   throw new StateValueIntegrityError("invalid change operation action");
+  if (action === null || action.id !== operation.parentActionId || !isRequestAction(action, address, requestId) || action.paid !== false
+   || !["pending", "running", "succeeded", "failed"].includes(action.status)) throw new StateValueIntegrityError("invalid change operation action");
+  const answer = await readStudioChangeAnswer(tx, address, id);
+  if (answer !== null) {
+   if (answer.requestId !== requestId || answer.nonce !== operation.dispatchNonce || operation.dispatchConsumed !== true
+    || answer.interpreter.provider !== operation.provider || answer.interpreter.model !== operation.model
+    || (operation.resultDigest != null && answer.resultDigest !== operation.resultDigest)
+    || operation.state === "reserved" || operation.state === "not_submitted") throw new StateValueIntegrityError("saved change answer does not match operation");
+   if (await tx.get(requestPath(address, requestId)) === null) throw new StateValueIntegrityError("saved change answer has no request");
+   const record = await requireRequest(tx, address, requestId);
+   const raw = studioChangeAnswerProposal(answer);
+   if ((answer.answer.ok && canonicalStateJson(raw.interpreter) !== canonicalStateJson(answer.interpreter))
+    || fillProposal(raw, { requestId, target: record.request.target, contextDigest: answer.context.digest }) === null) {
+    throw new StateValueIntegrityError("invalid saved change proposal");
+   }
   }
-  if (action.status !== "succeeded" && action.status !== "failed") return false;
-  if (operation.state === "settled") settled = true;
+  if (operation.state === "reserved" || (operation.state === "dispatching" && operation.dispatchConsumed === false)) {
+   reserved = true;
+   continue;
+  }
+  if (operation.state === "not_submitted") continue;
+  submitted.push({ operation, action, answer });
+  if (action.status === "pending" || action.status === "running") running = true;
  }
- return settled;
+ if (reserved) return { kind: "reserved" };
+ if (submitted.length === 0) return { kind: "unsent" };
+ const last = submitted[submitted.length - 1]!;
+ if (running || submitted.slice(0, -1).some(({ operation }) => operation.state !== "settled")) {
+  return { kind: "unresolved", operationId: last.operation.id };
+ }
+ if (last.answer !== null) return { kind: "answered", operationIds: submitted.map(({ operation }) => operation.id), answer: last.answer };
+ if (last.operation.state === "settled" && last.operation.accounting?.basis === "owner_write_off" && last.operation.resultDigest == null) {
+  const earlier = submitted.slice(0, -1).reverse().find(({ answer }) => answer !== null)?.answer;
+  if (earlier) return { kind: "answered", operationIds: submitted.map(({ operation }) => operation.id), answer: earlier };
+  return { kind: "unanswerable", operationId: last.operation.id };
+ }
+ if (last.operation.state === "settled" && last.operation.resultDigest != null) {
+  if (typeof last.operation.resultDigest !== "string" || !last.operation.resultDigest.trim()) throw new StateValueIntegrityError("invalid change result digest");
+  if (await tx.get(requestPath(address, requestId)) === null) throw new StateValueIntegrityError("lost change answer has no request");
+  const record = await requireRequest(tx, address, requestId);
+  let recordedMicros = 0, provisional = false, writtenOff = false;
+  const evidence: { operation: ProviderOperation; action: Action; reservation: Reservation }[] = [];
+  for (const { operation, action } of submitted) {
+   const reservation = await tx.get<Reservation>(reservationPath(address.accountId, operation.id));
+   if (reservation === null || reservation.actionId !== operation.id || reservation.productionId !== address.productionId) {
+    throw new StateValueIntegrityError("invalid change reservation");
+   }
+   try {
+    validateAccountedOperation(operation, reservation);
+    const amounts = ledgerAmounts(reservation);
+    if (amounts.reservedMicros !== 0) throw new StateValueIntegrityError("change reservation remains open");
+    recordedMicros += amounts.spentMicros;
+   } catch (error) {
+    if (error instanceof StateConflict) throw new StateValueIntegrityError("invalid change accounting");
+    throw error;
+   }
+   if (!Number.isSafeInteger(recordedMicros)) throw new StateValueIntegrityError("change cost overflow");
+   provisional ||= reservation.accounting?.basis === "metered_list_price";
+   writtenOff ||= reservation.accounting?.basis === "owner_write_off" || reservation.accounting?.basis === "owner_unverified";
+   evidence.push({ operation, action, reservation });
+  }
+  return { kind: "lost", operationIds: submitted.map(({ operation }) => operation.id), recordedMicros, provisional, writtenOff,
+   stageId: record.stageId, actionSucceeded: last.action.status === "succeeded", requestRecordDigest: studioDigest(record), historyDigest: studioDigest(evidence) };
+ }
+ return { kind: "unresolved", operationId: last.operation.id };
 }
 
-/** One caller owns a request while it interprets. A stale claim may be replaced only before any submission. */
-async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string): Promise<StudioChangeSendResult | { readonly kind: "claimed"; readonly claimId: string }> {
+export const STUDIO_CHANGE_ANSWER_LOSS_FORMAT = "studio-change-answer-loss-ack-v1";
+type LossHistory = Extract<SendHistory, { kind: "lost" }>;
+export interface StudioChangeLossAcknowledgement {
+ readonly format: typeof STUDIO_CHANGE_ANSWER_LOSS_FORMAT;
+ readonly requestId: string;
+ readonly operationIds: readonly string[];
+ readonly originalSend: "may_have_been_running" | "ended";
+ readonly acknowledgedBy: StudioPerson;
+ readonly acknowledgedAt: string;
+ readonly challengeId: string;
+}
+export interface StudioChangeLossBound {
+ readonly state: "ready" | "live" | "closed" | "recorded" | "not_lost" | "missing" | "archived";
+ readonly marker: StudioChangeSendMarker | null;
+ readonly indexed: boolean;
+ readonly history: LossHistory | null;
+ readonly acknowledgement: StudioChangeLossAcknowledgement | null;
+}
+
+function lossPath(address: StudioAddress, requestId: string): string {
+ return `${requestPath(address, requestId)}/answerLoss/current`;
+}
+
+async function readLossAcknowledgement(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string): Promise<StudioChangeLossAcknowledgement | null> {
+ const value = await tx.get<StudioChangeLossAcknowledgement>(lossPath(address, requestId));
+ if (value === null) return null;
+ if (typeof value !== "object" || Array.isArray(value) || value.format !== STUDIO_CHANGE_ANSWER_LOSS_FORMAT || value.requestId !== requestId
+  || !Array.isArray(value.operationIds) || value.operationIds.length === 0 || value.operationIds.some((id) => typeof id !== "string" || !id)
+  || new Set(value.operationIds).size !== value.operationIds.length || !["may_have_been_running", "ended"].includes(value.originalSend)
+  || value.acknowledgedBy?.kind !== "person" || value.acknowledgedBy.accountId !== address.accountId
+  || typeof value.acknowledgedAt !== "string" || !Number.isFinite(Date.parse(value.acknowledgedAt))
+  || new Date(value.acknowledgedAt).toISOString() !== value.acknowledgedAt || typeof value.challengeId !== "string" || !value.challengeId
+  || Object.keys(value).some((key) => !["format", "requestId", "operationIds", "originalSend", "acknowledgedBy", "acknowledgedAt", "challengeId"].includes(key))) {
+  throw new StateValueIntegrityError("invalid change answer loss acknowledgement");
+ }
+ return value;
+}
+
+/** Read-only snapshot used in the owner passkey challenge and re-read in its committing transaction. */
+export async function readStudioChangeLossBound(tx: Pick<StateTransaction, "get">, address: StudioAddress, requestId: string, now: number, skew: number): Promise<StudioChangeLossBound> {
+ if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(skew) || skew < 0 || !Number.isFinite(new Date(now).getTime())) {
+  throw new StateValueIntegrityError("invalid change loss clock");
+ }
+ const request = await tx.get(requestPath(address, requestId));
+ const marker = await tx.get<StudioChangeSendMarker>(sentPath(address, requestId));
+ const indexed = (await readStudioChangeSendIndex(tx, address)).includes(requestId);
+ const acknowledgement = await readLossAcknowledgement(tx, address, requestId);
+ const base = { marker, indexed, history: null, acknowledgement };
+ if (request === null) return { ...base, state: "missing" };
+ if (await isStudioProductionArchived(tx, address)) return { ...base, state: "archived" };
+ if (marker === null) {
+  if (indexed || acknowledgement !== null) throw new StateValueIntegrityError("missing change send marker");
+  const history = await readStudioChangeSendHistory(tx, address, requestId);
+  if (history.kind === "lost") throw new StateValueIntegrityError("missing change send marker");
+  return { ...base, state: "not_lost" };
+ }
+ if (marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
+ if ("result" in marker) {
+  const result = marker.result;
+  if (result === null || typeof result !== "object"
+   || !((result.kind === "proposal" && typeof result.proposalId === "string" && result.proposalId.length > 0)
+    || (result.kind === "requoted" && typeof result.requestId === "string" && result.requestId.length > 0))
+   || indexed || acknowledgement !== null) throw new StateValueIntegrityError("invalid change result or conflicting loss state");
+  return { ...base, state: "recorded" };
+ }
+ if (marker.state === "sending") {
+  if (!marker.claimId || !Number.isSafeInteger(marker.expiresAtMs)) throw new StateValueIntegrityError("invalid change send claim");
+ } else if (marker.state !== "idle" || indexed) throw new StateValueIntegrityError("change send index disagrees with marker");
+ if (acknowledgement !== null && (marker.state !== "idle" || indexed)) throw new StateValueIntegrityError("change loss acknowledgement conflicts with marker");
+ if (marker.state === "sending" && studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return { ...base, state: "live" };
+ const history = await readStudioChangeSendHistory(tx, address, requestId);
+ if (acknowledgement !== null) {
+  if (history.kind !== "lost" || canonicalStateJson(history.operationIds) !== canonicalStateJson(acknowledgement.operationIds)) {
+   throw new StateValueIntegrityError("change loss acknowledgement conflicts with history");
+  }
+  return { marker, indexed, history, acknowledgement, state: "closed" };
+ }
+ return { marker, indexed, history: history.kind === "lost" ? history : null, acknowledgement, state: history.kind === "lost" ? "ready" : "not_lost" };
+}
+
+/** Called only by a verified owner act, after its bound snapshot is rechecked, before any transaction write. */
+export async function commitStudioChangeLoss(tx: StateTransaction, address: StudioAddress, requestId: string, expected: StudioChangeLossBound,
+ actor: StudioPerson, at: number, skew: number, challengeId: string): Promise<StudioChangeLossAcknowledgement> {
+ const current = await readStudioChangeLossBound(tx, address, requestId, at, skew);
+ if (current.state !== "ready" || current.history === null || canonicalStateJson(current) !== canonicalStateJson(expected)) {
+  throw new StateConflict("change answer loss moved");
+ }
+ const active = await readStudioChangeSendIndex(tx, address);
+ const next = active.filter((id) => id !== requestId);
+ if (current.indexed !== active.includes(requestId) || !challengeId) throw new StateConflict("change answer loss moved");
+ const marker = current.marker;
+ if (marker === null || "result" in marker) throw new StateConflict("change answer loss moved");
+ const originalSend = marker.state === "sending" && marker.expiresAtMs !== ENDED_SEND_LEASE && current.history.actionSucceeded
+  ? "may_have_been_running" : "ended";
+ const acknowledgement: StudioChangeLossAcknowledgement = {
+  format: STUDIO_CHANGE_ANSWER_LOSS_FORMAT, requestId, operationIds: current.history.operationIds, originalSend,
+  acknowledgedBy: actor, acknowledgedAt: new Date(at).toISOString(), challengeId,
+ };
+ const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
+ assertStateMutationBudget([...(marker.state === "sending" ? [idle] : []),
+  ...(current.indexed ? [{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: next }] : []), acknowledgement, {}, {}]);
+ if (marker.state === "sending") tx.set(sentPath(address, requestId), idle);
+ if (current.indexed) writeStudioChangeSendIndex(tx, address, next);
+ tx.create(lossPath(address, requestId), acknowledgement);
+ return acknowledgement;
+}
+
+/** One caller owns a request while interpreting or recovering its already submitted answer. */
+async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string, intent: "send" | "recover"): Promise<StudioChangeSendResult | ClaimedSend> {
  const claimId = randomBytes(16).toString("hex");
  const now = (rt.clock ?? Date.now)();
  const expiresAtMs = now + rt.leaseMs;
@@ -200,20 +362,22 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   if (indexed && (marker === null || marker.state !== "sending")) throw new StateValueIntegrityError("change send index disagrees with marker");
   if (marker !== null && marker.state === "sending") {
    if (!Number.isSafeInteger(marker.expiresAtMs) || typeof marker.claimId !== "string") throw new StateValueIntegrityError("invalid change send claim");
-   if (studioChangeSendClaimLive(marker.expiresAtMs, now, rt.maxClockSkewMs)) {
-    if (!indexed) {
-     assertStateMutationBudget([marker, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [...activeSends, requestId] }]);
-     tx.set(path, marker);
-     writeStudioChangeSendIndex(tx, address, [...activeSends, requestId]);
-    }
-    return IN_PROGRESS;
-   }
+   if (studioChangeSendClaimLive(marker.expiresAtMs, now, rt.maxClockSkewMs)) return IN_PROGRESS;
   } else if (marker !== null && marker.state !== "idle") {
    throw new StateValueIntegrityError("invalid change send marker");
   }
   const currentProduction = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (currentProduction === null) throw new StateValueIntegrityError("the change production is missing");
   if (currentProduction.revision !== production.revision) return RETRY_SEND;
+  const history = await readStudioChangeSendHistory(tx, address, requestId);
+  if (intent === "recover" && history.kind !== "answered") return IN_PROGRESS;
+  if (history.kind === "lost") {
+   throw new StudioChangeRefused("submission_unknown", "the settled request has no saved answer; explicit recovery is required", history.operationIds[history.operationIds.length - 1]);
+  }
+  if (history.kind === "reserved") return presentHold({ kind: "held", reason: "spend_refused", detail: "the request already has a reserved operation" });
+  if (history.kind === "unresolved" || history.kind === "unanswerable") {
+   throw new StudioChangeRefused("submission_unknown", "the request has an earlier submission without a recorded proposal", history.operationId ?? undefined);
+  }
   const currentActions = await Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id))));
   const retired: Action[] = [];
   for (let index = 0; index < actions.length; index += 1) {
@@ -222,6 +386,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
     throw new StateValueIntegrityError("invalid change interpretation action");
    }
    if (action.status !== "pending" && action.status !== "running") continue;
+   if (history.kind === "answered") return IN_PROGRESS;
    const storedIndex = await tx.get<ActionOperationIndex>(hostedActionOperationIndexPath(address.accountId, action.id));
    if (storedIndex !== null) {
     const operations = await readActionOperationIndexInTransaction(tx, address.accountId, address.productionId, action.id);
@@ -233,8 +398,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
     updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" }
    });
   }
-  const held = await previousOperation(tx, address, requestId);
-  if (held !== null) return held;
+  if (history.kind !== "unsent" && history.kind !== "answered") return IN_PROGRESS;
   const next: StudioChangeSendMarker = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId, expiresAtMs };
   const nextSends = indexed ? activeSends : [...activeSends, requestId];
   assertStateMutationBudget([...retired, next, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
@@ -242,7 +406,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
   if (marker === null) tx.create(path, next as unknown as Json);
   else tx.set(path, next as unknown as Json);
   writeStudioChangeSendIndex(tx, address, nextSends);
-  return { kind: "claimed", claimId };
+  return { kind: "claimed", claimId, history };
  });
 }
 
@@ -253,14 +417,8 @@ async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId
   const marker = await tx.get<StudioChangeSendMarker>(path);
   if (marker !== null && !("result" in marker) && marker.state === "sending" && marker.claimId === claimId) {
    const activeSends = await readStudioChangeSendIndex(tx, address);
-   let uncertain = false;
-   try {
-    uncertain = await previousOperation(tx, address, requestId) !== null;
-   } catch (error) {
-    if (!(error instanceof StudioChangeRefused) || error.code !== "submission_unknown") throw error;
-    uncertain = true;
-   }
-   if (uncertain) {
+   const history = await readStudioChangeSendHistory(tx, address, requestId);
+   if (history.kind !== "unsent") {
     // Keep the uncertain operation indexed until it is settled, but mark the local send as ended on every reader.
     const ended = { ...marker, expiresAtMs: ENDED_SEND_LEASE } satisfies StudioChangeSendMarker;
     const listed = activeSends.includes(requestId) ? activeSends : [...activeSends, requestId];
@@ -279,10 +437,16 @@ async function releaseClaim(db: StateDatabase, address: StudioAddress, requestId
 }
 
 
-/** Prices without an action or reservation, then stores only a successfully quoted request. */
-export async function quoteStudioChange(rt: StudioRuntime, address: StudioAddress, input: {
+type QuoteInput = {
  readonly person: StudioPerson; readonly stageId: CreativeStation; readonly artifactId: string; readonly baseRevision: number; readonly text: string; readonly supersedes?: string;
-}): Promise<StudioChangeQuoteResult> {
+};
+
+/** Prices without an action or reservation, then stores only a successfully quoted request. */
+export async function quoteStudioChange(rt: StudioRuntime, address: StudioAddress, input: QuoteInput): Promise<StudioChangeQuoteResult> {
+ return quoteChange(rt, address, input);
+}
+
+async function quoteChange(rt: StudioRuntime, address: StudioAddress, input: QuoteInput, fence?: { readonly requestId: string; readonly claimId: string }): Promise<StudioChangeQuoteResult> {
  assertPerson(address, input.person);
  if (rt.interpreter === null) throw new StudioChangeRefused("no_interpreter", "No interpreter is available for this account yet.");
  await stageFor(rt, address, input.person, input.stageId, input.artifactId);
@@ -313,6 +477,11 @@ export async function quoteStudioChange(rt: StudioRuntime, address: StudioAddres
  const record: StudioChangeRequestRecord = { format: STUDIO_CHANGE_REQUEST_FORMAT, request: checked.value, stageId: input.stageId, quote, supersedes: input.supersedes ?? null };
  await rt.db.transaction(async (tx) => {
   if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+  if (fence !== undefined) {
+   const marker = await tx.get<StudioChangeSendMarker>(sentPath(address, fence.requestId));
+   if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker
+    || marker.state !== "sending" || marker.claimId !== fence.claimId) throw new StudioChangeRefused("not_permitted", "the send claim moved");
+  }
   const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, target.artifactId));
   if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) {
    throw new StudioChangeRefused("expired", "the target moved during the quote");
@@ -329,13 +498,47 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
  const view = await stageFor(rt, address, input.person, record.stageId, record.request.target.artifactId);
  const current = await currentOf(rt.db, address, record.request.target.artifactId);
  const expired = current === null || current.revision !== record.request.target.baseRevision;
- const sent = await rt.db.get<StudioChangeSendMarker>(sentPath(address, input.requestId));
- if (sent !== null && sent.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
- if (sent !== null && !("result" in sent) && sent.state === "sending"
-  && (!Number.isSafeInteger(sent.expiresAtMs) || typeof sent.claimId !== "string")) throw new StateValueIntegrityError("invalid change send claim");
- if (sent !== null && !("result" in sent) && sent.state !== "sending" && sent.state !== "idle") throw new StateValueIntegrityError("invalid change send marker");
- const inProgress = sent !== null && !("result" in sent) && sent.state === "sending"
-  && studioChangeSendClaimLive(sent.expiresAtMs, (rt.clock ?? Date.now)(), rt.maxClockSkewMs) ? IN_PROGRESS : null;
+ const { sent, inProgress, history, acknowledgement } = await rt.db.transaction(async (tx) => {
+  const sent = await tx.get<StudioChangeSendMarker>(sentPath(address, input.requestId));
+  if (sent !== null && sent.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT) throw new StateValueIntegrityError("invalid change send marker");
+  if (sent !== null && !("result" in sent) && sent.state === "sending"
+   && (!Number.isSafeInteger(sent.expiresAtMs) || typeof sent.claimId !== "string")) throw new StateValueIntegrityError("invalid change send claim");
+  if (sent !== null && !("result" in sent) && sent.state !== "sending" && sent.state !== "idle") throw new StateValueIntegrityError("invalid change send marker");
+  const inProgress = sent !== null && !("result" in sent) && sent.state === "sending"
+   && studioChangeSendClaimLive(sent.expiresAtMs, (rt.clock ?? Date.now)(), rt.maxClockSkewMs) ? IN_PROGRESS : null;
+  const history = inProgress !== null || (sent !== null && "result" in sent) ? null : await readStudioChangeSendHistory(tx, address, input.requestId);
+  const acknowledgement = await readLossAcknowledgement(tx, address, input.requestId);
+  if (acknowledgement !== null) {
+   const indexed = (await readStudioChangeSendIndex(tx, address)).includes(input.requestId);
+   if (sent === null || "result" in sent || sent.state !== "idle" || indexed || history?.kind !== "lost"
+    || canonicalStateJson(acknowledgement.operationIds) !== canonicalStateJson(history.operationIds)) {
+    throw new StateValueIntegrityError("change loss acknowledgement conflicts with request");
+   }
+  }
+  return { sent, inProgress, history, acknowledgement };
+ });
+ const answerUnavailable = history?.kind === "lost";
+ const canCloseLoss = answerUnavailable && acknowledgement === null && sent !== null && inProgress === null;
+ const mayRecord = history?.kind === "lost" && sent !== null && !("result" in sent) && sent.state === "sending"
+  && sent.expiresAtMs !== ENDED_SEND_LEASE && history.actionSucceeded;
+ const lossWarning = canCloseLoss && mayRecord
+  ? "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again."
+  : null;
+ const qualifier = history?.kind !== "lost" ? "" : [
+  history.provisional ? "includes a listed-rate estimate, not a final bill" : null,
+  history.writtenOff ? "includes a write-off" : null,
+ ].filter((part): part is string => part !== null).join("; ");
+ const amount = history?.kind === "lost" ? ` The recorded amount is ${studioMoney(history.recordedMicros)}${qualifier ? ` (${qualifier})` : ""}.` : "";
+ const readyLine = inProgress !== null ? IN_PROGRESS.line
+  : sent !== null && "result" in sent ? "This request was sent."
+  : history?.kind === "lost" && acknowledgement !== null ? `The response was not saved. You stopped waiting.${amount}`
+  : history?.kind === "lost" && mayRecord ? `The provider response was not saved. The original worker may still finish.${amount}`
+  : history?.kind === "lost" ? `The response was not saved and cannot be recovered.${amount}`
+  : history?.kind === "answered" ? "The response was saved. Send to recover it without another provider call."
+  : history?.kind === "reserved" ? "This request has an outstanding reservation."
+  : history?.kind === "unresolved" ? "This request may have been sent. Check its status and cost."
+  : history?.kind === "unanswerable" ? "This request may have been sent. It cannot be sent again."
+  : "The request was not sent. You can send it again.";
  const provider = providerName(record.quote.provider);
  return {
   requestId: input.requestId, productionId: address.productionId, productionTitle: view.productionTitle,
@@ -348,8 +551,7 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
   expiredLine: expired ? CHANGE_REFUSALS.expired.message : null,
   stageLink: { text: `${view.stage.label} revision ${current?.revision ?? record.request.target.baseRevision}`, path: `/studio/${address.productionId}/${record.stageId}` },
   sent: sent !== null && "result" in sent ? sent.result : null,
-  inProgress,
-  readyLine: "The request was not sent. You can send it again.",
+  inProgress, answerUnavailable, canCloseLoss, lossWarning, readyLine,
  };
 }
 
@@ -357,21 +559,67 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
 export async function sendStudioChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string }): Promise<StudioChangeSendResult> {
  assertPerson(address, input.person);
  const record = await requireRequest(rt.db, address, input.requestId);
- await stageFor(rt, address, input.person, record.stageId, record.request.target.artifactId);
- const claim = await claimSend(rt, address, input.requestId);
+ const claim = await claimSend(rt, address, input.requestId, "send");
  if (claim.kind !== "claimed") return claim;
  try {
+  if (claim.history.kind === "answered") return await recoverClaimedChange(rt, address, record, claim);
+  if (claim.history.kind !== "unsent") return IN_PROGRESS;
+  await stageFor(rt, address, input.person, record.stageId, record.request.target.artifactId);
   return await sendClaimedChange(rt, address, input, record, claim.claimId);
  } finally {
   await releaseClaim(rt.db, address, input.requestId, claim.claimId);
  }
 }
 
+
+/** Archive uses the same claim takeover as Send, but never starts an interpreter. */
+export async function recoverStudioChangeSend(rt: StudioRuntime, address: StudioAddress, requestId: string): Promise<"recorded" | "busy"> {
+ let claim: StudioChangeSendResult | ClaimedSend;
+ try {
+  claim = await claimSend(rt, address, requestId, "recover");
+ } catch (error) {
+  if (error instanceof StudioChangeRefused && error.code === "not_permitted") return "busy";
+  throw error;
+ }
+ if (claim.kind !== "claimed") return claim.kind === "proposal" || claim.kind === "requoted" ? "recorded" : "busy";
+ try {
+  if (claim.history.kind !== "answered") return "busy";
+  const record = await requireRequest(rt.db, address, requestId);
+  const result = await recoverClaimedChange(rt, address, record, claim);
+  return result.kind === "proposal" || result.kind === "requoted" ? "recorded" : "busy";
+ } finally {
+  await releaseClaim(rt.db, address, requestId, claim.claimId);
+ }
+}
+
+async function recoverClaimedChange(rt: StudioRuntime, address: StudioAddress, record: StudioChangeRequestRecord, claim: ClaimedSend): Promise<StudioChangeSendResult> {
+ if (claim.history.kind !== "answered") throw new StateValueIntegrityError("change answer missing during recovery");
+ const { answer, operationIds } = claim.history;
+ const requestId = record.request.requestId;
+ const target = await targetAt(rt.db, address, record.request.target.artifactId, record.request.target.baseRevision);
+ const current = await currentOf(rt.db, address, target.artifactId);
+ const context = answer.context;
+ let proposal: StudioProposalRecord["proposal"];
+ let validation: StudioProposalRecord["validation"];
+ if (target.currentRevision !== target.baseRevision || target.baseDigest !== record.request.target.baseDigest || current === null || current.revision !== target.baseRevision) {
+  const cause: ChangeRefusal = { code: "expired", detail: "the target moved after the quote" };
+  proposal = unanswered(record.request, "expired", context.digest, cause);
+  validation = { ok: false, refusal: cause };
+ } else {
+  const filled = fillProposal(studioChangeAnswerProposal(answer), { requestId, target: record.request.target, contextDigest: context.digest });
+  if (filled === null) throw new StateValueIntegrityError("saved change answer is not a typed proposal");
+  proposal = filled;
+  const reads = await loadStudioChangeReads(rt.db, address);
+  validation = await withInheritedRefusal(rt.db, address, target, proposal, current.content,
+   validateProposal(proposal, target.scope, current.content, reads));
+ }
+ return recordSentProposal(rt, address, record, claim.claimId, target, { proposal, context, validation, operationIds });
+}
+
 async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string }, record: StudioChangeRequestRecord, claimId: string): Promise<StudioChangeSendResult> {
  const markerPath = sentPath(address, input.requestId);
  if (rt.interpreter === null) throw new StudioChangeRefused("no_interpreter", "No interpreter is available for this account yet.");
  const target = await targetAt(rt.db, address, record.request.target.artifactId, record.request.target.baseRevision);
- const createdAt = new Date((rt.clock ?? Date.now)()).toISOString();
  let proposal: StudioProposalRecord["proposal"];
  let context: StudioProposalRecord["context"];
  let validation: StudioProposalRecord["validation"];
@@ -401,10 +649,10 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   } else if (interpreted.kind === "held") {
    return presentHold(interpreted);
   } else if (interpreted.kind === "over_quote") {
-   const quoted = await quoteStudioChange(rt, address, {
+   const quoted = await quoteChange(rt, address, {
     person: input.person, stageId: record.stageId,
     artifactId: target.artifactId, baseRevision: target.baseRevision, text: record.request.text, supersedes: input.requestId
-   }).catch((error: unknown) => {
+   }, { requestId: input.requestId, claimId }).catch((error: unknown) => {
     if (error instanceof StudioChangeRefused && error.code === "expired") return null;
     throw error;
    });
@@ -445,8 +693,20 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
    }
   }
  }
+ return recordSentProposal(rt, address, record, claimId, target, { proposal, context, validation, operationIds });
+}
+
+async function recordSentProposal(rt: StudioRuntime, address: StudioAddress, record: StudioChangeRequestRecord, claimId: string,
+ target: { readonly artifactId: string; readonly baseRevision: number; readonly baseDigest: string }, output: Pick<StudioProposalRecord, "proposal" | "context" | "validation" | "operationIds">): Promise<StudioChangeSendResult> {
+ const { proposal, context, validation, operationIds } = output;
+ const requestId = record.request.requestId;
+ const markerPath = sentPath(address, requestId);
+ const createdAt = new Date((rt.clock ?? Date.now)()).toISOString();
  return rt.db.transaction(async (tx) => {
   const existing = await tx.get<StudioChangeSendMarker>(markerPath);
+  if (existing !== null && "result" in existing) return existing.result;
+  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+  if (existing === null || existing.state !== "sending" || existing.claimId !== claimId) return IN_PROGRESS;
   const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, target.artifactId));
   let finalProposal = proposal;
   let finalValidation = validation;
@@ -458,11 +718,8 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   const result = { kind: "proposal" as const, proposalId: finalProposal.proposalId };
   const proposalPath = studioProposalPath(address.accountId, address.productionId, finalProposal.proposalId);
   const existingProposal = await tx.get<StudioProposalRecord>(proposalPath);
-  if (existing !== null && "result" in existing) return existing.result;
-  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
-  if (existing === null || existing.state !== "sending" || existing.claimId !== claimId) return IN_PROGRESS;
   const activeSends = await readStudioChangeSendIndex(tx, address);
-  const nextSends = activeSends.filter((id) => id !== input.requestId);
+  const nextSends = activeSends.filter((id) => id !== requestId);
   const proposalRecord: StudioProposalRecord = { format: STUDIO_PROPOSAL_FORMAT, request: record.request, proposal: finalProposal, context, validation: finalValidation, createdAt, operationIds };
   assertStateMutationBudget([proposalRecord, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, result }, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
   if (existingProposal === null) tx.create(proposalPath, proposalRecord as unknown as Json);

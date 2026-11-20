@@ -14,7 +14,7 @@ import { HttpError, type StudioContext, type StudioRouteModule } from "../http.t
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
 import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
-import { refusals } from "./browser-act.ts";
+import { ownerRefusals } from "./browser-act.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
@@ -48,14 +48,6 @@ function bodyOf(ctx: StudioContext): Record<string, unknown> {
  const value = ctx.readJson();
  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_payload");
  return value as Record<string, unknown>;
-}
-
-async function ownerRefusals<T>(action: () => Promise<T>): Promise<T> {
- try { return await refusals(action); }
- catch (error) {
-  if (error instanceof HttpError && error.code === "not_owner") throw new HttpError(404, "not_found");
-  throw error;
- }
 }
 
 /** The line a settle answer shows: the number of runs it settled. */

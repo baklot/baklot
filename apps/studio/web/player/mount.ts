@@ -4,7 +4,9 @@
  * least once a minute (a copy left queued is started again only when it is asked for) and polls the records it knows;
  * a finished or failed copy makes it read the stage again, and after 20 minutes it stops and says so. A request refused
  * because the production has no room for another copy, while waiting or from Try again, says so and is asked again on
- * the same schedule; once one is accepted, the page reads the stage again. Ready, it reads
+ * the same schedule; once one is accepted, the page reads the stage again. The wait outlives the stage drawn again (read
+ * again by the wait, after a note, or opened again soon after): it keeps its schedule, its 20 minutes and, for a copy not
+ * being made, a request still owed for room, so the stage drawn again neither asks at once nor drops it. Ready, it reads
  * each version's timeline from the media route and mounts the player with the media table the server sent: a file is
  * loaded only from this production's media route, never from an address a timeline names. The player's pins go to the
  * stage's note route; a refused pin opens the note form again with what was typed, and a pin made while the stage
@@ -122,67 +124,121 @@ async function askForCopy(view: StudioStageView, source: StudioPlayerSource): Pr
 }
 
 /**
- * The made region while the copy is made: the server's line, the request repeated while it waits, and the records polled.
- * A record that finished or failed reads the stage again; the page stops at 20 minutes, or when it is no longer shown. A
- * request refused for room (`noRoom` when Try again was) shows why and is asked again on the same schedule until the
- * studio answers otherwise, which reads the stage again.
+ * The page's wait for one review copy: the current version of the source stage, in one production. It outlives the made
+ * region that drew it, so the stage drawn again goes on from where it was: the 20 minutes count from `since`, the next
+ * request goes the usual interval after `askedAt`, and `full` says the last request for a copy not being made (failed, or
+ * never asked for) was refused for room, so the line still says so and the request is still owed. A wait no made region
+ * has held for the request interval is over.
  */
-function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions, noRoom = false): void {
-  let full = noRoom;
-  const line = h("p", { role: "status" }, full ? WAITING_FOR_ROOM : source.line);
+interface CopyWait {
+  readonly since: number;
+  askedAt: number;
+  full: boolean;
+  /** The made regions waiting on it now, and when the last of them stopped. */
+  holders: number;
+  releasedAt: number;
+}
+
+/** This page's waits, one for each copy, by production, source stage and current version. */
+const waits = new Map<string, CopyWait>();
+
+/** The wait still held for this copy, or null. Each wait no made region has held for the request interval is dropped. */
+function heldWait(copy: string, now: number): CopyWait | null {
+  for (const [key, wait] of waits) if (wait.holders <= 0 && now - wait.releasedAt > ASK_EVERY_MS) waits.delete(key);
+  return waits.get(copy) ?? null;
+}
+
+/** A wait for this copy that begins now, its last request at `askedAt` (negative infinity: none yet). */
+function beginWait(copy: string, now: number, askedAt: number): CopyWait {
+  const wait: CopyWait = { since: now, askedAt, full: false, holders: 0, releasedAt: now };
+  waits.set(copy, wait);
+  return wait;
+}
+
+/**
+ * The made region while the copy is made: the server's line, the request repeated while it waits, and the records polled.
+ * A record that finished or failed reads the stage again. The page stops 20 minutes after the wait began, or once the
+ * region is no longer shown; an answer that comes after that reads nothing again. A request refused for room shows why and
+ * is asked again on the same schedule until the studio answers otherwise, which reads the stage again.
+ */
+function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions, copy: string, wait: CopyWait): void {
+  // A copy being made is owed no request, so a refusal for room (its comparison's) does not outlast this region.
+  const owed = source.state !== "preparing";
+  if (!owed) wait.full = false;
+  let shown = wait.full;
+  const line = h("p", { role: "status" }, shown ? WAITING_FOR_ROOM : source.line);
   host.append(h("div", { class: "made-wait glass-pane" }, line));
+  // A copy the stage shows as made has nothing new to say: polling it would only read the stage again.
+  const made = new Set(source.timelines.map((timeline) => timeline.otio.artifactId));
   const records = new Set(source.records);
   let asking = true;
-  // A request just refused for room is asked again only after the usual interval.
-  let askedAt = full ? Date.now() : Number.NEGATIVE_INFINITY;
   let stopped = false;
   let next: number | null = null;
+  wait.holders++;
+  const live = (): boolean => !stopped && host.isConnected;
   const stop = (): void => {
-    stopped = true;
     if (next !== null) window.clearTimeout(next);
     window.clearTimeout(limit);
+    if (stopped) return;
+    stopped = true;
+    wait.holders--;
+    wait.releasedAt = Date.now();
+  };
+  const reload = (): Promise<void> => {
+    stop();
+    return actions.reload();
   };
   const limit = window.setTimeout(() => {
     stop();
+    if (waits.get(copy) === wait) waits.delete(copy);
     line.textContent = TAKING_LONGER;
-  }, WAIT_LIMIT_MS);
+  }, Math.max(0, wait.since + WAIT_LIMIT_MS - Date.now()));
   const tick = async (): Promise<void> => {
     next = null;
-    if (stopped) return;
-    if (!host.isConnected) return stop();
-    if (asking && Date.now() - askedAt >= ASK_EVERY_MS) {
-      askedAt = Date.now();
+    if (!live()) return stop();
+    if (owed && shown !== wait.full) {
+      // A request sent before the stage was drawn again was answered since: no room is said here, and any other answer
+      // reads the stage again, which says where the copy stands.
+      if (shown) return reload();
+      shown = true;
+      line.textContent = WAITING_FOR_ROOM;
+    }
+    const now = Date.now();
+    if (asking && now - wait.askedAt >= ASK_EVERY_MS) {
+      const before = wait.askedAt;
+      wait.askedAt = now;
       try {
         const ids = await askForCopy(view, source);
-        if (stopped) return;
+        wait.full = false;
+        if (!live()) return stop();
         // Room opened after a refusal: the stage read again shows the copy this request started.
-        if (full) {
-          stop();
-          return actions.reload();
-        }
-        for (const id of ids) records.add(id);
+        if (shown) return reload();
+        for (const id of ids) if (!made.has(id)) records.add(id);
       } catch (error) {
-        if (error instanceof ApiError && error.code === NO_ROOM) {
-          full = true;
+        const refusal = error instanceof ApiError ? error.code : null;
+        if (refusal === "view_changed") {
+          // Nothing was asked for: the stage read again asks at once, and still for room if it was waiting for it.
+          if (wait.askedAt === now) wait.askedAt = before;
+        } else if (refusal === NO_ROOM) {
+          if (owed) wait.full = true;
+        } else if (refusal !== null) wait.full = false;
+        if (!live()) return stop();
+        if (refusal === NO_ROOM) {
+          shown = true;
           line.textContent = WAITING_FOR_ROOM;
-        } else if (error instanceof ApiError && (full || (error.code === "view_changed" && source.stageId === view.stage.id))) {
+        } else if (refusal !== null && (shown || (refusal === "view_changed" && source.stageId === view.stage.id))) {
           // The stage changed, or the line about room no longer holds: the stage read again says where the copy stands.
-          stop();
-          return actions.reload();
-        } else if (error instanceof ApiError) {
+          return reload();
+        } else if (refusal !== null) {
           // A request the studio refuses for another reason is not asked again; one that did not arrive is.
           asking = false;
         }
       }
-      if (stopped) return;
     }
     for (const id of records) {
       const read = await api.reviewMedia(view.productionId, source.stageId, id).catch(() => null);
-      if (stopped) return;
-      if (read !== null && (read.state === "finished" || read.state === "failed")) {
-        stop();
-        return actions.reload();
-      }
+      if (!live()) return stop();
+      if (read !== null && (read.state === "finished" || read.state === "failed")) return reload();
     }
     next = window.setTimeout(() => void tick(), POLL_EVERY_MS);
   };
@@ -190,30 +246,38 @@ function waitForCopy(host: HTMLElement, view: StudioStageView, source: StudioPla
 }
 
 /**
- * The made region when the copy could not be made: the server's line and `Try again`, which asks for it again. Refused
- * for room, the page waits for room as above instead.
+ * The made region when the copy could not be made: the server's line and `Try again`, which asks for it again and begins
+ * a wait of its own. Refused for room, the page waits for room as above instead.
  */
-function showFailed(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions): void {
+function showFailed(host: HTMLElement, view: StudioStageView, source: StudioPlayerSource, actions: StageScreenActions, copy: string): void {
   const line = h("p", { role: "alert" }, source.line);
   const again = h("button", { type: "button", class: "quiet", "data-action": "review-again" }, TRY_AGAIN);
   const pane = h("div", { class: "made-error glass-pane" }, line, h("div", { class: "toolbar" }, again));
   again.addEventListener("click", async () => {
     again.disabled = true;
+    // The stage drawn after this request asks again only the usual interval after it.
+    const now = Date.now();
+    const wait = beginWait(copy, now, now);
     try {
       await askForCopy(view, source);
     } catch (error) {
-      if (error instanceof ApiError && error.code === NO_ROOM) {
+      const refusal = error instanceof ApiError ? error.code : null;
+      if (refusal === NO_ROOM) wait.full = true;
+      // Refused for a stage that changed, nothing was asked for.
+      else if (refusal === "view_changed") wait.askedAt = Number.NEGATIVE_INFINITY;
+      if (!host.isConnected) return;
+      if (refusal === NO_ROOM) {
         pane.remove();
-        return waitForCopy(host, view, source, actions, true);
+        return waitForCopy(host, view, source, actions, copy, wait);
       }
       // The stage read again says where the copy stands after any other refusal; only a request that did not arrive says so here.
-      if (!(error instanceof ApiError)) {
+      if (refusal === null) {
         line.textContent = stageRefusal(error);
         again.disabled = false;
         return;
       }
     }
-    await actions.reload();
+    if (host.isConnected) await actions.reload();
   });
   host.append(pane);
 }
@@ -310,8 +374,13 @@ export function mountStagePlayer(view: StudioStageView, actions: StageScreenActi
   };
 
   const ready: Promise<Player | null> = mounting ? mount() : Promise.resolve(null);
-  if (source.state === "failed") showFailed(host, view, source, actions);
-  else if (source.state !== "ready") waitForCopy(host, view, source, actions);
+  const copy = `${view.productionId}\n${source.stageId}\n${source.current}`;
+  const now = Date.now();
+  const held = heldWait(copy, now);
+  if (source.state === "ready") waits.delete(copy);
+  // A failed copy offers Try again, unless a request for it still waits for room.
+  else if (source.state === "failed" && held?.full !== true) showFailed(host, view, source, actions, copy);
+  else waitForCopy(host, view, source, actions, copy, held ?? beginWait(copy, now, Number.NEGATIVE_INFINITY));
 
   mounts.set(view, {
     get pinsFromPlayer() {

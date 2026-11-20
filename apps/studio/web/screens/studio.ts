@@ -1,7 +1,8 @@
 import { api, ApiError, type SessionView, type StudioHomeView, type StudioSpendView } from "../api.ts";
 import { h } from "../dom.ts";
 import { showDialog } from "../frame/dialogs.ts";
-import { archiveRefusal } from "../refusals.ts";
+import { archiveRefusal, archiveRefusalLinks } from "../refusals.ts";
+import { linkedLine } from "../stage/head.ts";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -136,9 +137,10 @@ function confirmArchive(productionId: string, title: string, invoker: HTMLButton
     keep.disabled = held;
     if (close !== null) close.disabled = held;
   };
+  // A refusal that names where to resolve it links those words; choosing the link closes the dialog and opens the page.
   const refuse = (error: unknown): void => {
     hold(false);
-    actions.after(h("p", { class: "call-alert", role: "alert" }, archiveRefusal(error)));
+    actions.after(h("p", { class: "call-alert", role: "alert" }, linkedLine(archiveRefusal(error), archiveRefusalLinks(error))));
   };
   confirm.addEventListener("click", () => {
     if (sending) return;

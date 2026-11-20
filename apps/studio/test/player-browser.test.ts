@@ -26,9 +26,11 @@ import { commissionBody, type LoopbackResponse } from "./support.ts";
 /**
  * The player on real stage pages (L-F 6, 7.2): the local stack with its media runtime, real stage views, the media route,
  * review copies made by the local media jobs from media stored through `deps.media`, and notes pinned and answered through
- * the stage's routes by the page. Nothing is stubbed. One production is held while its copy is made: the real media tool
- * waits at a gate until the test lets it run, so the waiting state can be looked at. Set STUDIO_SCREENS_DIR to keep, for
- * every state at the five viewports, a full-page screenshot, one of the window at What was made, and the measurement.
+ * the stage's routes by the page. Nothing is stubbed. Some copies are held while they are made: the real media tool waits
+ * at a gate for their pictures until the test lets it run, so the waiting states can be looked at, and one stage read is
+ * held back, never answered by the test, so a copy can fail before the page reads the stage again. Set STUDIO_SCREENS_DIR
+ * to keep, for every state at the five viewports, a full-page screenshot, one of the window at What was made, and the
+ * measurement.
  */
 
 const exec = promisify(execFile);
@@ -68,6 +70,18 @@ let crowded = "";
 /** The animatic at version 1, a second picture whose copy cannot be made, its copy failed: Try again is refused for room. */
 let crowdedFailed = "";
 let crowdedFailedRecord = "";
+/** Copies of a picture whose digest has a gate here wait at the media tool's decoder call until the gate opens. */
+const gates = new Map<string, { readonly promise: Promise<void>; readonly open: () => void }>();
+/**
+ * The animatic at versions 1 and 2, no copy asked for yet: version 1 the compared production's second picture, its copy
+ * held at its gate while Try again on version 2 waits for room; version 2 a picture whose copy cannot be made.
+ */
+let paired = "";
+let pairedSecond = "";
+/** The animatic at versions 1 and 2, no copy asked for yet: two pictures whose copies cannot be made, each held at its gate. */
+let opening = "";
+let openingFirst = "";
+let openingSecond = "";
 const measured: Record<string, unknown>[] = [];
 
 const apiRoot = (productionId: string): string => `/api/studio/productions/${encodeURIComponent(productionId)}`;
@@ -173,6 +187,21 @@ async function setReviewWork(productionId: string, ids: readonly string[]): Prom
   await stack.deps.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, { accountId: owner.accountId, productionId }, ids); });
 }
 
+function digestOf(bytes: Uint8Array): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+/** Holds every copy of the picture with this digest at the decoder's call until the function returned opens the gate. */
+function hold(digest: string): () => void {
+  const opened = Promise.withResolvers<void>();
+  const gated = { promise: opened.promise, open: () => opened.resolve() };
+  gates.set(digest, gated);
+  return () => {
+    if (gates.get(digest) === gated) gates.delete(digest);
+    gated.open();
+  };
+}
+
 async function visit(page: Page, productionId: string, stageId: string): Promise<void> {
   await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/${stageId}`, { waitUntil: "load" });
   await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`, { timeout: 30_000 });
@@ -273,6 +302,43 @@ async function until<T>(read: () => Promise<T>, ok: (value: T) => boolean, what:
   }
 }
 
+/** A page's requests to a production's animatic review media route, from now on: each named `POST`, or `GET <record>`. */
+function reviewRequests(page: Page, productionId: string): {
+  readonly posts: () => Request[];
+  readonly after: (request: Request | undefined) => string[];
+  readonly count: () => number;
+  readonly from: (index: number) => string[];
+} {
+  const root = `${apiRoot(productionId)}/stages/animatic/review-media`;
+  const seen = requestsTo(page, (request) => new URL(request.url()).pathname.startsWith(root));
+  const name = (request: Request): string => request.method() === "POST" ? "POST" : `GET ${new URL(request.url()).pathname.slice(root.length + 1)}`;
+  return {
+    posts: () => seen.filter((request) => request.method() === "POST"),
+    after: (request) => {
+      const at = request === undefined ? -1 : seen.indexOf(request);
+      if (at < 0) throw new Error("the request was not sent");
+      return seen.slice(at + 1).map(name);
+    },
+    count: () => seen.length,
+    from: (index) => seen.slice(index).map(name),
+  };
+}
+
+/** What each request was answered with: its status, or null for one that failed. */
+function statuses(requests: readonly Request[]): Promise<(number | null)[]> {
+  return Promise.all(requests.map(async (request) => (await request.response())?.status() ?? null));
+}
+
+/** The made region's line while the copy is made, or null when it shows none. */
+function waitingLine(page: Page): Promise<string | null> {
+  return page.locator('.made-player .made-wait p[role="status"]').textContent({ timeout: 1_000 }).catch(() => null);
+}
+
+/** The made region's line when the copy could not be made, or null when it shows none. */
+function failureLine(page: Page): Promise<string | null> {
+  return page.locator('.made-player .made-error p[role="alert"]').textContent({ timeout: 1_000 }).catch(() => null);
+}
+
 /** One seeded starter per account (createProduction); a production after it in the same account is a real commission. */
 async function commissionProduction(stack: StudioLocalStack, session: Session, title: string, createToken: string): Promise<string> {
   const created = await send(stack, "POST", "/api/studio/productions", { ...session, json: commissionBody(title, createToken) });
@@ -288,9 +354,11 @@ beforeAll(async () => {
   if (mediaOf(stack).tool === null) throw new Error("the local media tool is missing");
   const decoder = IsolatedMediaClient.prototype;
   const decodeOriginal = decoder.reviewMedia;
-  // The held production's copy waits at its decoder call until the test opens the gate; the real decoder then makes it.
+  // The held production's copy, and any copy of a picture with a gate, waits at its decoder call until the test opens the
+  // gate; the real decoder then makes it.
   decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
     if (holding && args[0].sourceDigest === heldDigest) await gate.promise;
+    await gates.get(args[0].sourceDigest)?.promise;
     return decodeOriginal.apply(this, args);
   };
   restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
@@ -299,6 +367,8 @@ beforeAll(async () => {
   held = await commissionProduction(stack, owner, "Player held", "player-held");
   crowded = await commissionProduction(stack, owner, "Player crowded", "player-crowded");
   crowdedFailed = await commissionProduction(stack, owner, "Player crowded and failed", "player-crowded-failed");
+  paired = await commissionProduction(stack, owner, "Player paired", "player-paired");
+  opening = await commissionProduction(stack, owner, "Player opening", "player-opening");
 
   browser = await openBrowserSession();
   await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
@@ -329,11 +399,21 @@ beforeAll(async () => {
   expect(refused).toHaveLength(1);
   crowdedFailedRecord = refused[0] ?? "";
   expect(await settled(crowdedFailed, "animatic", crowdedFailedRecord)).toBe("failed");
+
+  const pairedPicture = await ntscPicture(dir, "0x703050");
+  pairedSecond = digestOf(pairedPicture);
+  await seedAnimatic(paired, [fixture.versions[1].bytes, pairedPicture]);
+  const openingFirstPicture = await ntscPicture(dir, "0x507030");
+  const openingSecondPicture = await ntscPicture(dir, "0x705030");
+  openingFirst = digestOf(openingFirstPicture);
+  openingSecond = digestOf(openingSecondPicture);
+  await seedAnimatic(opening, [openingFirstPicture, openingSecondPicture]);
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
   holding = false;
   gate.resolve();
+  for (const gated of gates.values()) gated.open();
   restoreDecoder?.();
   try {
     if (SCREENS !== null) await writeFile(path.join(SCREENS, "measurements.json"), `${JSON.stringify(measured, null, 2)}\n`);
@@ -670,16 +750,21 @@ describe("the player on real stage pages", () => {
       misses.push(...await capture(page, "animatic-failed", viewport, "animatic"));
     }
 
-    // Try again asks for the copy again; the page then waits for it.
+    // Try again asks for the copy again; the page then waits for it, and the stage read again polls the copy before it
+    // asks again.
     holding = true;
     gate = Promise.withResolvers<void>();
     await page.setViewportSize(DESKTOP);
     await visit(page, held, "animatic");
+    const log = reviewRequests(page, held);
     const again = page.waitForResponse((response) => new URL(response.url()).pathname === `${apiRoot(held)}/stages/animatic/review-media` && response.request().method() === "POST");
     await page.click('.made-player [data-action="review-again"]');
     const reply = await again;
     expect({ status: reply.status(), body: await reply.json() }).toEqual({ status: 200, body: { ids: [record], started: true } });
     await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${PREPARING}`);
+    const tried = log.posts()[0];
+    await until(async () => log.after(tried), (names) => names.includes(`GET ${record}`), "the copy polled after Try again");
+    expect({ posts: log.posts().length, asked: log.after(tried).filter((name) => name === "POST") }).toEqual({ posts: 1, asked: [] });
     holding = false;
     gate.resolve();
     expect(await settled(held, "animatic", record)).toBe("failed");
@@ -747,6 +832,158 @@ describe("the player on real stage pages", () => {
       // The stage read again follows the copy this request started, which fails again for its picture's rate.
       await until(() => clocked.locator(failure).textContent({ timeout: 1_000 }).catch(() => null), (text) => text === failed.line, "the copy failing again");
     } finally {
+      await context.close();
+    }
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("on a two-version stage Try again refused for room keeps waiting when the comparison copy finishes and asks again on its own; Try again with room polls before it asks again", async () => {
+    // Version 1's copy runs, held at its gate; version 2's fails for its picture's rate.
+    const openFirst = hold(fixture.versions[1].digest);
+    const context = await browserOf(browser).newContext();
+    try {
+      const copies = await requestCopies(paired, "animatic");
+      expect(copies).toHaveLength(2);
+      const [previous = "", current = ""] = copies;
+      expect(await settled(paired, "animatic", current)).toBe("failed");
+      // As many copies in progress as the production may have, the comparison copy among them.
+      await setReviewWork(paired, [previous, ...FULL.slice(1)]);
+      const failed = playerOf(await stageView(paired, "animatic"));
+      expect({ state: failed.state, current: failed.current, records: failed.records }).toEqual({ state: "failed", current: 2, records: [previous] });
+
+      await context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+      const clocked = await context.newPage();
+      await clocked.clock.install();
+      const log = reviewRequests(clocked, paired);
+      await clocked.goto(`${stack.origin}/studio/${encodeURIComponent(paired)}/animatic`, { waitUntil: "load" });
+      await until(() => failureLine(clocked), (text) => text === failed.line, "the failed copy's line");
+      await clocked.click('.made-player [data-action="review-again"]');
+      await until(() => waitingLine(clocked), (text) => text === WAITING_FOR_ROOM, "the line about room after Try again");
+      expect(await statuses(log.posts())).toEqual([409]);
+
+      // The comparison copy finishes while the request waits for room, which leaves room. The page reads the stage again,
+      // where version 2's copy is still failed, and goes on waiting for room: no Try again, and no request before its
+      // interval. Then it asks with no click.
+      const region = await clocked.$(".made-player");
+      if (region === null) throw new Error("the made region is missing");
+      openFirst();
+      expect(await settled(paired, "animatic", previous)).toBe("finished");
+      await until(() => region.evaluate((node) => node.isConnected), (connected) => !connected, "the stage read again once the comparison copy finished");
+      await until(() => waitingLine(clocked), (text) => text === WAITING_FOR_ROOM, "the line about room on the stage read again");
+      expect({ failures: await clocked.locator(".made-player .made-error").count(), codes: [...new Set(await statuses(log.posts()))] }).toEqual({ failures: 0, codes: [409] });
+      await clocked.clock.fastForward("01:00");
+      await until(() => statuses(log.posts()), (codes) => codes.includes(200), "the request, with no click, once there is room");
+      const accepted = (await statuses(log.posts())).indexOf(200);
+      const reply = await log.posts()[accepted]?.response();
+      expect({ status: reply?.status(), body: await reply?.json() }).toEqual({ status: 200, body: { ids: [previous, current], started: true } });
+      // The stage read again follows the copy this request started, which fails again for its picture's rate.
+      await until(() => failureLine(clocked), (text) => text === failed.line, "the copy failing again");
+      expect(log.posts()).toHaveLength(accepted + 1);
+
+      // Try again with room: the stage read again polls the copy, held at its gate, and asks again only after its interval;
+      // that request names the comparison copy too, which the stage already shows as made, so only the new copy is polled.
+      const openSecond = hold(pairedSecond);
+      try {
+        const sent = log.posts().length;
+        await clocked.click('.made-player [data-action="review-again"]');
+        await until(() => statuses(log.posts()), (codes) => codes.length > sent, "Try again with room");
+        const tried = log.posts()[sent];
+        const triedReply = await tried?.response();
+        expect({ status: triedReply?.status(), body: await triedReply?.json() }).toEqual({ status: 200, body: { ids: [previous, current], started: true } });
+        await until(() => waitingLine(clocked), (text) => text === PREPARING, "the copy being made after Try again");
+        await until(async () => log.after(tried), (names) => names.includes(`GET ${current}`), "the copy polled after Try again");
+        expect(log.after(tried).filter((name) => name === "POST")).toEqual([]);
+        const shown = await clocked.$(".made-player");
+        await clocked.clock.fastForward("01:00");
+        await until(() => statuses(log.posts()), (codes) => codes.length > sent + 1, "the request after its interval");
+        const asked = log.posts()[sent + 1];
+        const askedReply = await asked?.response();
+        expect({ status: askedReply?.status(), body: await askedReply?.json() }).toEqual({ status: 200, body: { ids: [previous, current], started: false } });
+        await until(async () => log.after(asked).filter((name) => name === `GET ${current}`).length, (count) => count >= 2, "the copy polled after the request");
+        expect({ others: log.after(asked).filter((name) => name !== `GET ${current}`), shown: await shown?.evaluate((node) => node.isConnected) }).toEqual({ others: [], shown: true });
+      } finally {
+        openSecond();
+      }
+      await until(() => failureLine(clocked), (text) => text === failed.line, "the copy failing once its gate opens");
+    } finally {
+      openFirst();
+      await context.close();
+    }
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("on a two-version stage the request that finds room is followed: the copy it started is polled and the page asks again only after its interval, even when the comparison copy fails before the stage is read again, and it stops 20 minutes after it began", async () => {
+    const openFirst = hold(openingFirst);
+    const openSecond = hold(openingSecond);
+    const context = await browserOf(browser).newContext();
+    try {
+      await setReviewWork(opening, FULL);
+      expect(playerOf(await stageView(opening, "animatic"))).toMatchObject({ state: "missing", current: 2, records: [] });
+      await context.addCookies([{ name: "baklot-studio", value: owner.cookie.slice("baklot-studio=".length), url: stack.origin }]);
+      const clocked = await context.newPage();
+      await clocked.clock.install();
+      const log = reviewRequests(clocked, opening);
+
+      // No room: the page says why and asks again a minute later.
+      await clocked.goto(`${stack.origin}/studio/${encodeURIComponent(opening)}/animatic`, { waitUntil: "load" });
+      await until(() => waitingLine(clocked), (text) => text === WAITING_FOR_ROOM, "the line about room");
+      await clocked.clock.fastForward("01:00");
+      await until(() => statuses(log.posts()), (codes) => codes.length === 2, "the page asking again");
+      expect({ codes: await statuses(log.posts()), line: await waitingLine(clocked) }).toEqual({ codes: [409, 409], line: WAITING_FOR_ROOM });
+
+      // Room opens. The stage read that follows the request it lets through waits until the comparison copy that request
+      // started has failed.
+      await setReviewWork(opening, []);
+      const stage = `${apiRoot(opening)}/stages/animatic`;
+      const comparisonFailed = Promise.withResolvers<void>();
+      let reads = 0;
+      await clocked.route((url) => url.pathname === stage, async (route) => {
+        if (route.request().method() === "GET" && reads++ === 0) await comparisonFailed.promise;
+        await route.continue();
+      });
+      await clocked.clock.fastForward("01:00");
+      await until(() => statuses(log.posts()), (codes) => codes.length >= 3, "the request once there is room");
+      const accepted = log.posts()[2];
+      const body: unknown = await (await accepted?.response())?.json();
+      const ids: unknown = Reflect.get(Object(body), "ids");
+      if (!Array.isArray(ids) || ids.length !== 2 || !ids.every((id) => typeof id === "string")) throw new Error(`the request named no two copies: ${JSON.stringify(body)}`);
+      const [previous = "", current = ""] = ids as string[];
+      expect(body).toEqual({ ids: [previous, current], started: true });
+      openFirst();
+      expect(await settled(opening, "animatic", previous)).toBe("failed");
+      comparisonFailed.resolve();
+
+      // The stage read again shows version 2's copy being made: the page polls it and sends no request before its interval.
+      await until(async () => log.after(accepted).filter((name) => name === `GET ${current}`).length, (count) => count >= 2, "the copy polled after the stage was read again");
+      expect({ line: await waitingLine(clocked), others: log.after(accepted).filter((name) => name !== `GET ${current}`) }).toEqual({ line: PREPARING, others: [] });
+
+      // After its interval it asks again, which starts the failed comparison copy again. When that copy fails again the page
+      // reads the stage again, and still waits for its interval.
+      const region = await clocked.$(".made-player");
+      if (region === null) throw new Error("the made region is missing");
+      await clocked.clock.fastForward("01:00");
+      await until(() => statuses(log.posts()), (codes) => codes.length >= 4, "the request after its interval");
+      const again = await log.posts()[3]?.response();
+      expect({ status: again?.status(), body: await again?.json() }).toEqual({ status: 200, body: { ids: [previous, current], started: true } });
+      expect(await settled(opening, "animatic", previous)).toBe("failed");
+      await until(() => region.evaluate((node) => node.isConnected), (connected) => !connected, "the stage read again once the comparison copy failed again");
+      await until(() => waitingLine(clocked), (text) => text === PREPARING, "the line on the stage read again");
+      expect(await statuses(log.posts())).toEqual([409, 409, 200, 200]);
+
+      // Twenty minutes after the page began to wait, though it read the stage again twice since, it stops and says so.
+      await clocked.clock.fastForward("17:00");
+      await until(() => waitingLine(clocked), (text) => text === TAKING_LONGER, "the 20-minute line");
+      const atStop = log.count();
+      // Thirty more minutes on the page's clock: a page still waiting would send a request in each jump. Nothing signals a
+      // request not sent, and the browser reports one over its debugging connection, so each jump is given half a real second.
+      await clocked.clock.fastForward("10:00");
+      await Bun.sleep(500);
+      await clocked.clock.fastForward("20:00");
+      await Bun.sleep(500);
+      expect({ line: await waitingLine(clocked), afterStop: log.from(atStop) }).toEqual({ line: TAKING_LONGER, afterStop: [] });
+    } finally {
+      openFirst();
+      openSecond();
       await context.close();
     }
     expect(browser.nonLoopbackRequests()).toEqual([]);

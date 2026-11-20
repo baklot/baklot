@@ -1,9 +1,11 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { createHash, generateKeyPairSync, randomBytes, verify, type KeyObject } from "node:crypto";
 import { cp, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import type { Page } from "playwright";
+import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StudioSpendView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { buildStudioBundle, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
@@ -33,6 +35,13 @@ const UPDATED = "The studio was updated. Reload to continue.";
 const ARCHIVED_NOW = "2026-11-18T10:30:00.000Z";
 const NO_LIMIT: StudioSpendView = { spentMicros: 0, reservedMicros: 0, budgetMicros: null, leftMicros: null, line: "No spending limit set. Nothing can be spent until you set one." };
 const LIMITED: StudioSpendView = { spentMicros: 400_000, reservedMicros: 100_000, budgetMicros: 5_000_000, leftMicros: 4_500_000, line: "$0.40 spent and $0.10 reserved of a $5.00 limit." };
+/** A request whose paid answer was not saved, as the archive refusal names it and its page draws it (change-quote.ts). */
+const MISSING_ANSWER = "A request has a missing answer. Open the request to review it.";
+const LOST_REQUEST = "/studio/prod_night/pages/requests/req_lost";
+const LOSS_WARNING = "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again.";
+const LOST_LINE = "The provider response was not saved. The original worker may still finish. The recorded amount is $0.0012.";
+const LOSS_CLOSED_LINE = "The response was not saved. You stopped waiting. The recorded amount is $0.0012.";
+const CANCELLED = "No change was made. The passkey was cancelled.";
 const BRIEF = { id: "brief", label: "Brief", purpose: "What was asked for.", stamp: "waiting_human", word: "Waiting for you" } as const;
 
 interface Production {
@@ -67,6 +76,12 @@ const state = {
   notesAnswered: null as { readonly promise: Promise<void>; readonly resolve: () => void } | null,
   posts: [] as { readonly path: string; readonly body: unknown; readonly csrf: unknown }[],
   reads: { home: 0, archived: 0 },
+  /** Whether the lost request is closed: the owner stopped waiting on it. */
+  lostClosed: false,
+  /** The passkey the stub checks a Stop waiting against, and the challenge it last handed the page. */
+  passkey: null as { readonly credentialId: string; readonly publicKey: KeyObject } | null,
+  challenge: null as { readonly challengeId: string; readonly webAuthnChallenge: string } | null,
+  stopPosts: [] as { readonly step: "options" | "record"; readonly body: unknown; readonly csrf: unknown; readonly verified?: string }[],
 };
 
 function production(productionId: string): Production {
@@ -119,6 +134,43 @@ function briefView(entry: Production): StudioStageView {
     inputs: [], feeds: [], spend: entry.spend, costNote: null, costEmpty: "No generation at this stage.", cost: [], files: [], detailsNote: [], next: null,
     viewDigest: "sha256:brief",
   };
+}
+
+/** The request whose paid answer was not saved: waiting on the owner, or closed once they stopped waiting. */
+function lostRequestView(): StudioChangeRequestView {
+  const closed = state.lostClosed;
+  return {
+    requestId: "req_lost", productionId: "prod_night", productionTitle: "Overnight, Episode 2", stageId: "pages", stageLabel: "Script",
+    target: { artifactId: "script", baseRevision: 1, baseDigest: `sha256:${"a".repeat(64)}` }, text: 'Replace "dusk" with "night"',
+    quote: { kind: "quoted", provider: "openai", model: "gpt-4o-mini", maximumMicros: 3100, capMicros: 50_000, quotedCandidates: 2, quoteDigest: `sha256:${"b".repeat(64)}` },
+    expired: false, metaLine: "script revision 1", interpreterLine: "Hosted · OpenAI · gpt-4o-mini", selectionLine: "Chosen as the cheapest eligible model",
+    maximumLine: "At most $0.0031", maximumAmount: "$0.0031", providerLine: "On your OpenAI key", capLine: "Under the change-interpretation cap of $0.05",
+    requoteLine: null, expiredLine: null, stageLink: { text: "Script revision 1", path: "/studio/prod_night/pages" }, sent: null, inProgress: null,
+    answerUnavailable: true, canCloseLoss: !closed, lossWarning: closed ? null : LOSS_WARNING, readyLine: closed ? LOSS_CLOSED_LINE : LOST_LINE,
+  };
+}
+
+/**
+ * What the stub makes of a signed Stop waiting, as a WebAuthn verifier would: the challenge it handed out, signed by the
+ * enrolled passkey on this page's origin with the person verified. "verified", or the first thing that does not hold.
+ */
+function checkedAssertion(body: unknown, pageOrigin: string): string {
+  const object = (value: unknown): Record<string, unknown> => (typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {});
+  const step = object(body);
+  const response = object(step["response"]);
+  const signed = object(response["response"]);
+  if (state.challenge === null || state.passkey === null) return "no challenge was handed out";
+  if (Object.keys(step).sort().join() !== "challengeId,response" || step["challengeId"] !== state.challenge.challengeId) return "another challenge";
+  if (response["id"] !== state.passkey.credentialId) return "another credential";
+  const bytes = (value: unknown): Buffer => Buffer.from(typeof value === "string" ? value : "", "base64url");
+  const clientDataJSON = bytes(signed["clientDataJSON"]);
+  const authenticatorData = bytes(signed["authenticatorData"]);
+  const clientData = object(JSON.parse(clientDataJSON.toString("utf8") || "{}"));
+  if (clientData["type"] !== "webauthn.get" || clientData["challenge"] !== state.challenge.webAuthnChallenge || clientData["origin"] !== pageOrigin) return "another ceremony";
+  if (!authenticatorData.subarray(0, 32).equals(createHash("sha256").update("localhost").digest())) return "another relying party";
+  if (((authenticatorData[32] ?? 0) & 0x04) === 0) return "the person was not verified";
+  const data = Buffer.concat([authenticatorData, createHash("sha256").update(clientDataJSON).digest()]);
+  return verify("sha256", data, state.passkey.publicKey, bytes(signed["signature"])) ? "verified" : "a bad signature";
 }
 
 /** An archive or a restore: recorded, held while the test holds it, then refused as queued, or done. */
@@ -185,6 +237,37 @@ function stub(): StudioRouteModule {
       handle: (ctx: StudioContext) => {
         ctx.json(404, { error: "not_found" });
         state.notesAnswered?.resolve();
+      },
+    },
+    {
+      method: "GET",
+      path: "/api/studio/productions/:id/requests/:requestId",
+      handle: (ctx: StudioContext) => {
+        if (ctx.params["id"] !== "prod_night" || ctx.params["requestId"] !== "req_lost") return ctx.json(404, { error: "not_found" });
+        ctx.json(200, lostRequestView());
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/studio/productions/:id/requests/:requestId/stop-waiting/options",
+      handle: (ctx: StudioContext) => {
+        state.stopPosts.push({ step: "options", body: ctx.readJson(), csrf: ctx.headers["x-csrf-token"] });
+        if (state.lostClosed) return ctx.json(409, { error: "moved" });
+        state.challenge = { challengeId: `challenge_${randomBytes(6).toString("hex")}`, webAuthnChallenge: randomBytes(32).toString("base64url") };
+        ctx.json(200, { ...state.challenge, expiresAt: Date.now() + 300_000 });
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/studio/productions/:id/requests/:requestId/stop-waiting",
+      handle: (ctx: StudioContext) => {
+        const body = ctx.readJson();
+        const verified = checkedAssertion(body, origin.replace("127.0.0.1", "localhost"));
+        state.stopPosts.push({ step: "record", body, csrf: ctx.headers["x-csrf-token"], verified });
+        if (verified !== "verified") return ctx.json(403, { error: "verifier_refused" });
+        state.lostClosed = true;
+        state.challenge = null;
+        ctx.json(200, { kind: "closed" });
       },
     },
   ];
@@ -282,6 +365,10 @@ beforeEach(() => {
   state.gate = null;
   state.notesAnswered = null;
   state.posts = [];
+  state.lostClosed = false;
+  state.passkey = null;
+  state.challenge = null;
+  state.stopPosts = [];
 });
 
 async function open(page: Page, address: string, screen: string): Promise<void> {
@@ -490,6 +577,105 @@ describe("Archive in the browser", () => {
     await page.click('dialog[open] button[data-action="archive-confirm"]');
     await page.waitForURL(`${origin}/signin`);
     expect(await dialogOpen(page)).toBe(false);
+  }, TIMEOUT_MS);
+
+  test("a busy archive that names a request links its words to that request; a link that leaves the studio stays words", async () => {
+    const page = session.page;
+    await open(page, "/studio", "studio");
+    const named = (path: string) => ({ status: 409, body: { error: "busy", message: MISSING_ANSWER, links: [{ text: "Open the request", path }] } });
+    state.refusals = [
+      named("https://elsewhere.example/studio/prod_night"), named("//elsewhere.example/studio/prod_night"),
+      named(`${LOST_REQUEST}?next=x`), named(`${LOST_REQUEST}#answer`), named("/studio\\elsewhere"), named("/account/keys"),
+      { status: 409, body: { error: "busy", message: MISSING_ANSWER, links: [{ text: "", path: LOST_REQUEST }] } },
+      named(LOST_REQUEST),
+    ];
+    await page.click("#production-0-archive");
+    const answers = state.refusals.length;
+    for (let answered = 1; answered <= answers; answered += 1) {
+      await page.click('dialog[open] button[data-action="archive-confirm"]');
+      await page.waitForFunction((text) => document.querySelector("dialog .call-alert")?.textContent === text, MISSING_ANSWER);
+      expect(state.posts.length).toBe(answered);
+      const links = await page.$$eval("dialog .call-alert a", (found) => found.map((link) => [link.textContent, link.getAttribute("href")]));
+      expect({ answered, links }).toEqual({ answered, links: answered === answers ? [["Open the request", LOST_REQUEST]] : [] });
+    }
+    // The link is a whole target, and choosing it closes the dialog and opens the request with nothing archived.
+    const box = await page.locator("dialog .call-alert a").boundingBox();
+    expect(box !== null && box.width >= 44 && box.height >= 44).toBe(true);
+    await page.click("dialog .call-alert a");
+    await page.waitForURL(`${origin}${LOST_REQUEST}`);
+    await page.waitForSelector('main[data-screen="quote"][data-ready="true"]');
+    expect(await dialogOpen(page)).toBe(false);
+    expect(await page.textContent(".memo-head .verdict")).toBe("Answer not saved");
+    expect(await page.textContent(".price .loss-line")).toBe(LOST_LINE);
+    expect(production("prod_night").archivedAt).toBeNull();
+    expect(state.posts.map((post) => post.path)).toEqual(Array.from({ length: 8 }, () => "/api/studio/productions/prod_night/archive"));
+  }, TIMEOUT_MS);
+
+  test("Stop waiting on the request the archive named is confirmed by a real passkey ceremony; a passkey that does not verify the person records nothing", async () => {
+    const page = session.page;
+    // WebAuthn needs a domain, not an IP address: this test runs on localhost, the same server.
+    const local = origin.replace("127.0.0.1", "localhost");
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const credentialId = randomBytes(16);
+    state.passkey = { credentialId: credentialId.toString("base64url"), publicKey };
+    await session.cdp.send("WebAuthn.addCredential", {
+      authenticatorId: session.authenticator.authenticatorId,
+      credential: {
+        credentialId: credentialId.toString("base64"), isResidentCredential: true, rpId: "localhost",
+        privateKey: privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"), userHandle: randomBytes(16).toString("base64"), signCount: 0,
+      },
+    });
+    try {
+      await page.goto(`${local}/studio`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="studio"][data-ready="true"]', { timeout: 10_000 });
+      state.refusals = [{ status: 409, body: { error: "busy", message: MISSING_ANSWER, links: [{ text: "Open the request", path: LOST_REQUEST }] } }];
+      await page.click("#production-0-archive");
+      await page.click('dialog[open] button[data-action="archive-confirm"]');
+      await page.click("dialog .call-alert a");
+      await page.waitForURL(`${local}${LOST_REQUEST}`);
+      await page.waitForSelector("main[data-screen='quote'][data-ready='true'] form[data-action='stop-waiting']", { timeout: 10_000 });
+      expect(await page.textContent(".price .loss-warning")).toBe(LOSS_WARNING);
+      await session.setUserVerified(false);
+      await page.click("form[data-action='stop-waiting'] button");
+      await page.waitForFunction((line) => document.querySelector("#send-status")?.textContent === line, CANCELLED, { timeout: 30_000 });
+      expect(await page.isDisabled("form[data-action='stop-waiting'] button")).toBe(false);
+      expect({ steps: state.stopPosts.map((post) => post.step), closed: state.lostClosed }).toEqual({ steps: ["options"], closed: false });
+      await session.setUserVerified(true);
+      await page.click("form[data-action='stop-waiting'] button");
+      await page.waitForFunction((line) => document.querySelector(".price .loss-line")?.textContent === line, LOSS_CLOSED_LINE, { timeout: 30_000 });
+      expect(state.stopPosts.map((post) => ({ step: post.step, body: post.step === "options" ? post.body : null, csrf: post.csrf, verified: post.verified ?? null }))).toEqual([
+        { step: "options", body: { acknowledgeLostAnswer: true }, csrf: CSRF, verified: null },
+        { step: "options", body: { acknowledgeLostAnswer: true }, csrf: CSRF, verified: null },
+        { step: "record", body: null, csrf: CSRF, verified: "verified" },
+      ]);
+      expect(state.lostClosed).toBe(true);
+      expect(await page.evaluate(() => ({
+        verdict: document.querySelector(".memo-head .verdict")?.textContent ?? null,
+        stop: document.querySelectorAll("form[data-action='stop-waiting']").length,
+        send: document.querySelectorAll("form[data-action='send']").length,
+      }))).toEqual({ verdict: "Answer not saved", stop: 0, send: 0 });
+    } finally {
+      await session.setUserVerified(true);
+      await session.cdp.send("WebAuthn.clearCredentials", { authenticatorId: session.authenticator.authenticatorId });
+    }
+  }, TIMEOUT_MS);
+
+  test("at every studio viewport the refusal that names a request, its link in the dialog, measures clean with nothing overlapping", async () => {
+    const page = session.page;
+    try {
+      for (const viewport of STUDIO_VIEWPORTS) {
+        await page.setViewportSize(viewport);
+        await open(page, "/studio", "studio");
+        state.refusals = [{ status: 409, body: { error: "busy", message: MISSING_ANSWER, links: [{ text: "Open the request", path: LOST_REQUEST }] } }];
+        await page.click("#production-0-archive");
+        await page.click('dialog[open] button[data-action="archive-confirm"]');
+        await page.waitForSelector("dialog .call-alert a");
+        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        await page.click('dialog[open] button[data-action="keep"]');
+      }
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
   }, TIMEOUT_MS);
 
   test("Archived productions lists what was archived, newest first, with what each spent; Restore brings one back from the server's answer", async () => {

@@ -3,8 +3,10 @@ import { studioRouteFor } from "../../../../packages/core/src/provider-endpoints
 import { briefSchema } from "../../../../packages/core/src/studio/documents/brief.ts";
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "../../web/commission-contract.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord, type OwnerActOptions } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { isStudioProductionArchived, readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
@@ -24,8 +26,11 @@ import {
 import { StudioViewRefused, studioProductionOf, studioProposalPageView, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { keyStatuses } from "../keys.ts";
-import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
+import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
+import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
+import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
+import { ownerRefusals } from "./browser-act.ts";
 /** A production id is `studio-` and base32 (front-door.ts). Anything else is not an id and never reaches a store path. */
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 /** A proposal id is `prop_` and hex (change.ts). The same bound keeps a path segment from reaching a store path. */
@@ -161,6 +166,45 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    },
   },
   {
+   method: "POST",
+   path: "/api/studio/productions/:id/requests/:requestId/stop-waiting/options",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    const address = await studioAddressOf(rt, ctx, session.accountId);
+    const requestId = requestIdOf(ctx);
+    const body = objectBodyOf(ctx);
+    if (Object.keys(body).length !== 1 || Reflect.get(body, "acknowledgeLostAnswer") !== true) throw new HttpError(400, "invalid_body");
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    const prepared = await ownerRefusals(() => prepareOwnerAct(rt.db, session.accountId, {
+     actor: person, act: { kind: "stop_waiting_change", productionId: address.productionId, requestId, acknowledgeLostAnswer: true },
+    }, stopWaitingOptions(rt, ctx, address)));
+    ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
+   },
+  },
+  {
+   method: "POST",
+   path: "/api/studio/productions/:id/requests/:requestId/stop-waiting",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    const address = await studioAddressOf(rt, ctx, session.accountId);
+    const requestId = requestIdOf(ctx);
+    const body = objectBodyOf(ctx);
+    const challengeId: unknown = Reflect.get(body, "challengeId");
+    const response: unknown = Reflect.get(body, "response");
+    if (Object.keys(body).some((key) => key !== "challengeId" && key !== "response") || typeof challengeId !== "string" || challengeId.length === 0
+     || Buffer.byteLength(challengeId, "utf8") > 500 || response === undefined) throw new HttpError(400, "invalid_body");
+    // A challenge prepared for another act, production or request is not this one's: it answers as a miss.
+    const challenge = await rt.db.get<OwnerActChallengeRecord>(ownerActChallengePath(session.accountId, challengeId));
+    if (challenge === null || challenge.act.kind !== "stop_waiting_change" || challenge.act.productionId !== address.productionId
+     || challenge.act.requestId !== requestId) throw new HttpError(404, "not_found");
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    await ownerRefusals(() => recordOwnerAct(rt.db, session.accountId, { challengeId, actor: person, response: response as Json }, {
+     ...stopWaitingOptions(rt, ctx, address), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person }),
+    }));
+    ctx.json(200, { kind: "closed" });
+   },
+  },
+  {
    method: "GET",
    path: "/api/studio/productions/:id/proposals/:proposalId",
    handle: async (ctx) => {
@@ -238,6 +282,17 @@ function requestIdOf(ctx: StudioContext): string {
  const requestId = ctx.params["requestId"] ?? "";
  if (!PROPOSAL_ID.test(requestId)) throw new HttpError(404, "not_found");
  return requestId;
+}
+
+/**
+ * The owner-act options Stop waiting is prepared and recorded under: the owner's live session and standing, the production
+ * it names (an archived one refuses), and the skew the send claims use, so a live original send is never closed.
+ */
+function stopWaitingOptions(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress): OwnerActOptions {
+ return {
+  ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)), { productionId: address.productionId }),
+  maxClockSkewMs: rt.maxClockSkewMs,
+ };
 }
 
 async function requestCall<T>(action: () => Promise<T>): Promise<T> {

@@ -13,10 +13,11 @@ import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSo
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS } from "../../src/hosted/state-values.ts";
-import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, studioReviewSourceFencePath, studioReviewSourcePath } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, writeStudioReviewWorkIndex } from "../../src/hosted/studio/review-media-index.ts";
-import { reclaimStudioReviewStaging, requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioReviewRecordDigests, studioViewMediaDigests, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewJobRuntime, type StudioReviewMediaState, type StudioReviewRequestAuthorization, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
+import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, reclaimStudioReviewStaging, recoverStudioReviewWork, requestStudioReviewMedia, runStudioReviewMedia, studioPlayerMade, studioReviewMediaFor, studioReviewRecordDigests, studioViewMediaDigests, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewJobRuntime, type StudioReviewMediaState, type StudioReviewRequestAuthorization, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
+import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import type { StudioMadeBy, StudioStageView } from "../../src/hosted/studio/stage-view.ts";
 
 const ADDRESS = { accountId: "acct_review", productionId: "studio-example" };
@@ -25,6 +26,8 @@ const OWNER: StudioMediaOwner = { ...ADDRESS, unitId: "fixture", operation: "fix
 const MADE_BY: StudioMadeBy = { maker: { kind: "system", label: "Studio" }, at: "2026-11-15T12:00:00.000Z" };
 const INITIAL_TIME = Date.UTC(2026, 10, 15, 12);
 const indexId = (n: number) => `rm_${n.toString(16).padStart(40, "0")}`;
+const sourceDigestOf = (source: StudioReviewSource) => `sha256:${createHash("sha256").update(canonicalStateJson(source)).digest("hex")}`;
+const storePath = (digest: string) => `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
 const authorizeOwner: StudioReviewRequestAuthorization = async (tx) => {
   if (PERSON.accountId !== ADDRESS.accountId || await tx.get(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)) === null) throw new StudioReviewMediaRefused("not_found", "Production not found");
 };
@@ -127,12 +130,13 @@ describe("studio review media engine", () => {
       };
       return { id, record };
     });
-    const batch = Math.floor(STATE_MUTATION_MAX_DOCUMENTS / 2);
+    const batch = Math.floor(STATE_MUTATION_MAX_DOCUMENTS / 3);
     for (let i = 0; i < entries.length; i += batch) {
       await db.transaction(async (tx) => {
         for (const { id, record } of entries.slice(i, i + batch)) {
           tx.set(`${root}/reviewMedia/${id}`, record);
           tx.set(`${root}/reviewMedia/${id}/state/current`, state);
+          tx.set(`${root}/reviewMedia/${id}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: id, phase: "uploading" });
         }
       });
     }
@@ -149,6 +153,14 @@ describe("studio review media engine", () => {
     expect(first.started).toBe(true);
     expect(replay.started).toBe(false);
     expect(w.starts).toEqual([first.id]);
+    const digest = sourceDigestOf(w.source);
+    expect(await w.db.get(studioReviewSourcePath(ADDRESS, first.id))).toMatchObject({ digest, state: "staged" });
+    expect(await w.db.get(hostedArtifactPath(ADDRESS.accountId, digest))).not.toBeNull();
+    expect(await w.db.get(hostedArtifactProductionGrantPath(ADDRESS.accountId, digest, ADDRESS.productionId))).not.toBeNull();
+    expect(await w.db.get(hostedArtifactSourceGrantPath(ADDRESS.accountId, digest, {
+      productionId: ADDRESS.productionId, unitId: "review-media/animatic", operation: first.id,
+    }))).not.toBeNull();
+    expect(await w.driver.stat("review-test", storePath(digest))).toBeNull();
     w.setHook(async () => { expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([first.id]); });
     await runStudioReviewMedia(w.rt, ADDRESS, first.id, { runner: "job" });
     expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
@@ -157,20 +169,21 @@ describe("studio review media engine", () => {
     expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
   });
 
-  test("refuses a distinct request at capacity before any write, source put or launch", async () => {
+  test("refuses a distinct request at capacity before any write, source upload or launch", async () => {
     const w = await world();
     const full = Array.from({ length: STUDIO_REVIEW_WORK_MAX }, (_, i) => indexId(i + 1));
     await w.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, ADDRESS, full); });
     const watched = watchWrites(w.db);
-    let puts = 0;
-    const store: StudioMediaStore = { ...w.store, async put(...args) { puts++; return w.store.put(...args); } };
+    let uploads = 0;
+    const staging = w.store.staging!;
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(...args) { uploads++; return staging.stageSource!(...args); } } };
     const rt: StudioReviewRuntime = { ...w.rt, db: watched.db, media: { ...w.rt.media, store } };
     const digest = `sha256:${createHash("sha256").update(canonicalStateJson(w.source)).digest("hex")}`;
     const id = `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
     const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
     await expect(requestStudioReviewMedia(rt, ADDRESS, w.source, null)).rejects.toBeInstanceOf(StudioReviewWorkFullError);
     expect(watched.writes).toEqual([]);
-    expect(puts).toBe(0);
+    expect(uploads).toBe(0);
     expect(w.starts).toEqual([]);
     expect(await w.db.get(root)).toBeNull();
     expect(await w.db.get(`${root}/state/current`)).toBeNull();
@@ -269,12 +282,13 @@ describe("studio review media engine", () => {
   test("capacity cleanup fences an abandoned source producer while preserving fresh jobs", async () => {
     const w = await world();
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const staging = w.store.staging!;
     const store: StudioMediaStore = {
-      ...w.store, async put(owner, bytes, mediaType, guard) {
+      ...w.store, staging: { ...staging, async stageSource(owner, bytes, mediaType) {
         entered.resolve();
         await release.promise;
-        return w.store.put(owner, bytes, mediaType, guard);
-      },
+        return staging.stageSource!(owner, bytes, mediaType);
+      } },
     };
     const old = requestStudioReviewMedia({ ...w.rt, media: { ...w.rt.media, store } }, ADDRESS, w.source, null);
     try {
@@ -301,10 +315,280 @@ describe("studio review media engine", () => {
       const oldDigest = `sha256:${createHash("sha256").update(canonicalStateJson(w.source)).digest("hex")}`;
       expect(await w.db.get(hostedArtifactPath(ADDRESS.accountId, oldDigest))).toBeNull();
       expect(await w.db.get(hostedArtifactProductionGrantPath(ADDRESS.accountId, oldDigest, ADDRESS.productionId))).toBeNull();
+      expect(await w.driver.stat("review-test", `store-v2/sha256/${oldDigest.slice(7, 9)}/${oldDigest.slice(7)}`)).toBeNull();
     } finally {
       release.resolve();
       await old.catch(() => undefined);
     }
+  });
+
+  test("a launch accepted hours ago remains queued at full capacity until its late worker runs", async () => {
+    const w = await world();
+    const queued = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    const root = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+    const others = await seedObsoleteReviews(w.db, STUDIO_REVIEW_WORK_MAX - 1, [queued.id]);
+    for (let i = 0; i < others.length; i += STATE_MUTATION_MAX_DOCUMENTS) {
+      await w.db.transaction(async (tx) => {
+        for (const id of others.slice(i, i + STATE_MUTATION_MAX_DOCUMENTS)) {
+          tx.set(`${root}/reviewMedia/${id}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: id });
+        }
+      });
+    }
+    w.setTime(INITIAL_TIME + 4 * 60 * 60_000);
+    await expect(requestStudioReviewMedia(w.rt, ADDRESS, { ...w.source, version: 400 }, null)).rejects.toBeInstanceOf(StudioReviewWorkFullError);
+    const inspection = await w.db.transaction((tx) => inspectStudioReviewArchive(tx, ADDRESS, INITIAL_TIME + 4 * 60 * 60_000, 1000));
+    expect(inspection.state).toBe("busy");
+    expect(inspection.stale).toEqual([]);
+    expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state.state).toBe("queued");
+    expect(await w.driver.stat("review-test", storePath(sourceDigestOf(w.source)))).toBeNull();
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, queued.id, { runner: "late-worker" })).state).toBe("finished");
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).not.toContain(queued.id);
+  });
+
+  test("capacity cleanup abandons only never-launched jobs: a launched copy as old as they are stays queued for its late worker", async () => {
+    const w = await world();
+    const launched = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
+    expect(w.starts).toEqual([launched.id]);
+    const root = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+    const seeded = await seedObsoleteReviews(w.db, STUDIO_REVIEW_WORK_MAX - 1, [launched.id]);
+    // Three of them never launched (their source attempt says so); the rest may have been dispatched by an older server.
+    const never = seeded.slice(0, 3), legacy = seeded.slice(3);
+    for (let i = 0; i < legacy.length; i += STATE_MUTATION_MAX_DOCUMENTS) {
+      await w.db.transaction(async (tx) => {
+        for (const id of legacy.slice(i, i + STATE_MUTATION_MAX_DOCUMENTS)) {
+          tx.set(`${root}/reviewMedia/${id}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: id });
+        }
+      });
+    }
+    // Every job is past the cutoff: only the launch marker tells the accepted execution from the jobs that never started.
+    w.setTime(INITIAL_TIME + 4 * 60 * 60_000);
+    const requested = await requestStudioReviewMedia(w.rt, ADDRESS, { ...w.source, version: 400 }, null);
+    expect(requested.started).toBe(true);
+    const stateOf = async (id: string) => (await w.db.get<StudioReviewMediaState>(`${root}/reviewMedia/${id}/state/current`))?.state;
+    expect(await Promise.all(never.map(stateOf))).toEqual(["failed", "failed", "failed"]);
+    expect(new Set(await Promise.all(legacy.map(stateOf)))).toEqual(new Set(["queued"]));
+    expect(await stateOf(launched.id)).toBe("queued");
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([...legacy, launched.id, requested.id].sort());
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, launched.id, { runner: "late-worker" })).state).toBe("finished");
+  });
+
+  test("a stalled unknown launch is redelivered with backoff and duplicate workers share one claim", async () => {
+    const w = await world();
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const launched: string[] = [];
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, jobs: {
+      async start(target) {
+        launched.push(target.id);
+        const marker = await w.db.get<{ attempts: number }>(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${target.id}/launch/current`);
+        expect(marker?.attempts).toBe(launched.length);
+        if (launched.length === 1) { entered.resolve(); await release.promise; return false; }
+        return true;
+      },
+    } } };
+    const first = requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    try {
+      await entered.promise;
+      const id = launched[0]!;
+      w.setTime(INITIAL_TIME + 62_001);
+      await reclaimStudioReviewStaging(rt, { untilMs: INITIAL_TIME + 63_000 });
+      expect(launched).toEqual([id, id]);
+      await reclaimStudioReviewStaging(rt, { untilMs: INITIAL_TIME + 63_000 });
+      expect(launched).toEqual([id, id]);
+      w.setTime(INITIAL_TIME + 182_002);
+      await reclaimStudioReviewStaging(rt, { untilMs: INITIAL_TIME + 183_000 });
+      expect(launched).toEqual([id, id, id]);
+      const working = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+      w.setHook(async () => { working.resolve(); await finish.promise; });
+      const winner = runStudioReviewMedia(rt, ADDRESS, id, { runner: "delivery-one" });
+      await working.promise;
+      const duplicate = await runStudioReviewMedia(rt, ADDRESS, id, { runner: "delivery-two" });
+      expect(duplicate.state).toBe("running");
+      expect(w.calls).toHaveLength(1);
+      finish.resolve();
+      expect((await winner).state).toBe("finished");
+      expect((await runStudioReviewMedia(rt, ADDRESS, id, { runner: "delivery-three" })).state).toBe("finished");
+      expect(w.calls).toHaveLength(1);
+    } finally {
+      release.resolve();
+      await first.catch(() => undefined);
+    }
+  });
+
+  test("a crash after recording a launch but before jobs.start is recovered from the source slot", async () => {
+    const w = await world();
+    let crash = true;
+    const db: StateDatabase = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        let wroteLaunch = false;
+        const value = await w.db.transaction((tx) => body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, data) => tx.create(path, data),
+          set: (path, data) => { if (path.endsWith("/launch/current")) wroteLaunch = true; tx.set(path, data); },
+          delete: (path) => tx.delete(path),
+        }));
+        if (crash && wroteLaunch) { crash = false; throw new Error("process died before launch"); }
+        return value;
+      },
+    };
+    await expect(requestStudioReviewMedia({ ...w.rt, db }, ADDRESS, w.source, null)).rejects.toThrow("process died before launch");
+    const [id] = await readStudioReviewWorkIndex(w.db, ADDRESS);
+    expect(id).toBeDefined();
+    expect(w.starts).toEqual([]);
+    const marker = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id!}/launch/current`;
+    expect(await w.db.get(marker)).toMatchObject({ format: "studio-review-launch-v1", attempts: 1 });
+    w.setTime(INITIAL_TIME + 62_001);
+    await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 });
+    expect(w.starts).toEqual([id!]);
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, id!, { runner: "recovered" })).state).toBe("finished");
+  });
+
+  test("a producer resumed after archive writes only reclaimable staging, not permanent bytes or grants", async () => {
+    const w = await world(), staging = w.store.staging!;
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(owner, bytes, mediaType) {
+      entered.resolve();
+      await release.promise;
+      return staging.stageSource!(owner, bytes, mediaType);
+    } } };
+    const request = requestStudioReviewMedia({ ...w.rt, media: { ...w.rt.media, store } }, ADDRESS, w.source, null);
+    try {
+      await entered.promise;
+      const [id] = await readStudioReviewWorkIndex(w.db, ADDRESS);
+      w.setTime(INITIAL_TIME + 62_001);
+      await w.db.transaction(async (tx) => {
+        const inspection = await inspectStudioReviewArchive(tx, ADDRESS, INITIAL_TIME + 62_001, 1000);
+        expect(inspection.state).toBe("clear");
+        expect(abandonStudioStaleReviewWork(tx, ADDRESS, inspection, INITIAL_TIME + 62_001, 63)).toBe(1);
+        tx.set(studioArchivedPath(ADDRESS.accountId), { format: "studio-archived-v1", productions: [
+          { productionId: ADDRESS.productionId, archivedAt: new Date(INITIAL_TIME + 62_001).toISOString(), archivedBy: PERSON },
+        ] });
+      });
+      release.resolve();
+      await expect(request).rejects.toThrow();
+      const digest = sourceDigestOf(w.source);
+      expect(await w.db.get(studioReviewSourcePath(ADDRESS, id!))).toBeNull();
+      expect(await w.db.get(hostedArtifactPath(ADDRESS.accountId, digest))).toBeNull();
+      expect(await w.db.get(hostedArtifactProductionGrantPath(ADDRESS.accountId, digest, ADDRESS.productionId))).toBeNull();
+      expect(await w.driver.stat("review-test", storePath(digest))).toBeNull();
+      expect((await w.driver.list("review-test", { prefix: "review-staging/", limit: 100 })).length).toBe(1);
+      expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 })).deleted).toBe(1);
+      expect(await w.driver.stat("review-test", storePath(digest))).toBeNull();
+    } finally {
+      release.resolve();
+      await request.catch(() => undefined);
+    }
+  });
+
+  test("a dead producer's uncommitted slot is fenced before removal and cannot overtake a new generation", async () => {
+    const w = await world(), staging = w.store.staging!;
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let commits = 0, firstGeneration = 0;
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async commitSource(owner, slot, guard) {
+      if (++commits === 1) {
+        firstGeneration = slot.generation;
+        entered.resolve();
+        await release.promise;
+      }
+      return staging.commitSource!(owner, slot, guard);
+    } } };
+    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    const old = requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+    try {
+      await entered.promise;
+      const [id] = await readStudioReviewWorkIndex(w.db, ADDRESS);
+      expect(await w.db.get(studioReviewSourcePath(ADDRESS, id!))).toBeNull();
+      expect(await w.driver.stat("review-test", storePath(sourceDigestOf(w.source)))).toBeNull();
+      w.setTime(INITIAL_TIME + 62_001);
+      const reclaimed = await reclaimStudioReviewStaging(rt, { untilMs: INITIAL_TIME + 63_000 });
+      expect(reclaimed.deleted).toBe(1);
+      expect(await w.db.get(studioReviewSourceFencePath(ADDRESS, id!, firstGeneration))).toMatchObject({ generation: firstGeneration });
+      expect(await w.db.get(studioReviewSourcePath(ADDRESS, id!))).toMatchObject({ state: "reclaimed", reclaimed: { generation: firstGeneration } });
+      const retry = await requestStudioReviewMedia(rt, ADDRESS, w.source, null);
+      expect(retry.id).toBe(id!);
+      expect(retry.started).toBe(true);
+      const staged = await w.db.get<{ state: string; staged: number }>(studioReviewSourcePath(ADDRESS, id!));
+      expect(staged?.state).toBe("staged");
+      expect(staged!.staged).not.toBe(firstGeneration);
+      release.resolve();
+      await expect(old).rejects.toThrow();
+      expect(await w.db.get(studioReviewSourcePath(ADDRESS, id!))).toEqual(staged);
+      expect(await w.db.get(studioReviewSourceFencePath(ADDRESS, id!, firstGeneration))).not.toBeNull();
+      expect((await runStudioReviewMedia(rt, ADDRESS, id!, { runner: "replacement" })).state).toBe("finished");
+    } finally {
+      release.resolve();
+      await old.catch(() => undefined);
+    }
+  });
+
+  test("indexed legacy queued jobs with permanent sources recover without a staging object", async () => {
+    const w = await world();
+    const bytes = Buffer.from(canonicalStateJson(w.source), "utf8");
+    const source = await w.store.put(OWNER, bytes, "application/json");
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${source.digest}`).digest("hex").slice(0, 40)}`;
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
+    await w.db.transaction(async (tx) => {
+      tx.set(root, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: w.source.stageId, version: w.source.version, sourceDigest: source.digest, profile: "review-h264-v1", requestedAt: new Date(INITIAL_TIME).toISOString(), requestedBy: null });
+      tx.set(`${root}/state/current`, { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(INITIAL_TIME).toISOString(), outputs: null, failure: null });
+      tx.set(`${root}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "legacy" });
+      writeStudioReviewWorkIndex(tx, ADDRESS, [id]);
+    });
+    w.setTime(INITIAL_TIME + 62_001);
+    expect((await w.db.transaction((tx) => inspectStudioReviewArchive(tx, ADDRESS, INITIAL_TIME + 62_001, 1000))).state).toBe("busy");
+    expect(await recoverStudioReviewWork(w.rt, ADDRESS)).toBe(1);
+    expect(w.starts).toEqual([id]);
+    expect(await recoverStudioReviewWork(w.rt, ADDRESS)).toBe(0);
+    expect((await runStudioReviewMedia(w.rt, ADDRESS, id, { runner: "legacy-recovery" })).state).toBe("finished");
+    // A producer can resume and upload after the legacy worker has already finished.
+    const slot = await w.store.staging!.stageSource!({ ...ADDRESS, unitId: "review-media/animatic", operation: id }, bytes, "application/json");
+    expect(await w.db.get(studioReviewSourcePath(ADDRESS, id))).toBeNull();
+    expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 })).deleted).toBe(1);
+    expect(await w.db.get(studioReviewSourceFencePath(ADDRESS, id, slot.generation))).not.toBeNull();
+  });
+
+  test("retrying a legacy unknown launch cannot reclassify it as never launched", async () => {
+    const w = await world(), staging = w.store.staging!;
+    const bytes = Buffer.from(canonicalStateJson(w.source), "utf8");
+    const source = await w.store.put(OWNER, bytes, "application/json");
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${source.digest}`).digest("hex").slice(0, 40)}`;
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
+    await w.db.transaction(async (tx) => {
+      tx.set(root, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: w.source.stageId, version: w.source.version, sourceDigest: source.digest, profile: "review-h264-v1", requestedAt: new Date(INITIAL_TIME).toISOString(), requestedBy: null });
+      tx.set(`${root}/state/current`, { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(INITIAL_TIME).toISOString(), outputs: null, failure: null });
+      tx.set(`${root}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "legacy" });
+      writeStudioReviewWorkIndex(tx, ADDRESS, [id]);
+    });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(owner, data, mediaType) {
+      entered.resolve();
+      await release.promise;
+      return staging.stageSource!(owner, data, mediaType);
+    } } };
+    w.setTime(INITIAL_TIME + 62_001);
+    const retry = requestStudioReviewMedia({ ...w.rt, media: { ...w.rt.media, store } }, ADDRESS, w.source, null);
+    try {
+      await entered.promise;
+      expect(await w.db.get(`${root}/launch/current`)).toMatchObject({ format: "studio-review-launch-v1", attempts: 1 });
+      w.setTime(INITIAL_TIME + 4 * 60 * 60_000);
+      expect((await w.db.transaction((tx) => inspectStudioReviewArchive(tx, ADDRESS, INITIAL_TIME + 4 * 60 * 60_000, 1000))).state).toBe("busy");
+    } finally {
+      release.resolve();
+      await retry.catch(() => undefined);
+    }
+  });
+
+  test("one staging sweep redelivers at most sixteen distinct reviews", async () => {
+    const w = await world();
+    const ids: string[] = [];
+    for (let version = 1; version <= 17; version++) {
+      ids.push((await requestStudioReviewMedia(w.rt, ADDRESS, { ...w.source, version }, null)).id);
+    }
+    w.starts.splice(0);
+    w.setTime(INITIAL_TIME + 62_001);
+    await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 });
+    expect(w.starts).toHaveLength(16);
+    expect(new Set(w.starts).size).toBe(16);
+    expect(w.starts.every((id) => ids.includes(id))).toBe(true);
   });
 
   test("capacity recovery refuses an unverifiable indexed record without changing any jobs", async () => {
@@ -348,15 +632,16 @@ describe("studio review media engine", () => {
       if (previous === "stale-queued") w.setTime(INITIAL_TIME + 61_000);
       const starts = [...w.starts];
       const watched = watchWrites(w.db);
-      let puts = 0;
-      const store: StudioMediaStore = { ...w.store, async put(...args) { puts++; return w.store.put(...args); } };
+      let uploads = 0;
+      const staging = w.store.staging!;
+      const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(...args) { uploads++; return staging.stageSource!(...args); } } };
       const rt: StudioReviewRuntime = { ...w.rt, db: watched.db, media: { ...w.rt.media, store } };
       await expect(requestStudioReviewMedia(rt, ADDRESS, w.source, null)).rejects.toBeInstanceOf(StudioReviewWorkFullError);
       expect(watched.writes).toEqual([]);
       expect(await w.db.get(path)).toEqual(previousState);
       expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual(full);
       expect(w.starts).toEqual(starts);
-      expect(puts).toBe(0);
+      expect(uploads).toBe(0);
     });
   }
 
@@ -476,9 +761,11 @@ describe("studio review media engine", () => {
     expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([requested.id]);
     expect(dispositions).toContain("promotion_blocked");
     const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${requested.id}`;
-    const claim = await w.db.get<{ generation: number; committed: { sources: Record<string, { generation: number; bytes: number; mediaType: string }> } }>(`${root}/claim/current`);
+    const claim = await w.db.get<{ generation: number; committed: { sources: Record<string, { generation: number; bytes: number; mediaType: string; slot?: "source" }> } }>(`${root}/claim/current`);
     expect(claim?.generation).toBe(1);
     expect(Object.keys(claim!.committed.sources).length).toBeGreaterThan(0);
+    expect(claim!.committed.sources[sourceDigestOf(w.source)]?.slot).toBe("source");
+    expect(await w.driver.stat("review-test", storePath(sourceDigestOf(w.source)))).toBeNull();
     for (const digest of Object.keys(claim!.committed.sources)) {
       expect(await w.driver.stat("review-test", `store-v2/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`)).toBeNull();
     }
@@ -714,12 +1001,13 @@ describe("studio review media engine", () => {
     expect(accepted.started).toBe(true);
     expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 1))?.record.requestedBy).toEqual(member);
     const startsBefore = w.starts.length;
-    let puts = 0;
-    const store: StudioMediaStore = { ...w.store, async put(owner, bytes, mediaType, guard) { puts++; return w.store.put(owner, bytes, mediaType, guard); } };
+    let uploads = 0;
+    const staging = w.store.staging!;
+    const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(...args) { uploads++; return staging.stageSource!(...args); } } };
     const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
     await w.db.transaction(async (tx) => { tx.set(path, { accountId: member.accountId, active: false }); });
     await expect(requestStudioReviewMedia(rt, ADDRESS, w.source, member, authorize)).rejects.toMatchObject({ code: "not_found" });
-    expect(puts).toBe(0);
+    expect(uploads).toBe(0);
     expect(w.starts).toHaveLength(startsBefore);
     expect(await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2)).toBeNull();
     const digest = `sha256:${createHash("sha256").update(canonicalStateJson(w.source), "utf8").digest("hex")}`;
@@ -760,17 +1048,22 @@ describe("studio review media engine", () => {
   });
 
   test("a source upload failure releases the work and allows an immediate retry", async () => {
-    const w = await world();
+    const w = await world(), staging = w.store.staging!;
     let fail = true;
     const store: StudioMediaStore = {
-      ...w.store, async put(owner, bytes, mediaType, guard) {
-        if (fail && mediaType === "application/json") { fail = false; throw new Error("source storage interrupted"); }
-        return w.store.put(owner, bytes, mediaType, guard);
-      }
+      ...w.store, staging: { ...staging, async stageSource(owner, bytes, mediaType) {
+        if (fail) { fail = false; throw new Error("source storage interrupted"); }
+        return staging.stageSource!(owner, bytes, mediaType);
+      } }
     };
     const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
     await expect(requestStudioReviewMedia(rt, ADDRESS, w.source, null)).rejects.toThrow("source storage interrupted");
     expect(w.starts).toEqual([]);
+    const failed = await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2);
+    const sourceDigest = sourceDigestOf(w.source);
+    expect(await w.db.get(studioReviewSourcePath(ADDRESS, failed!.record.id))).toBeNull();
+    expect(await w.db.get(hostedArtifactPath(ADDRESS.accountId, sourceDigest))).toBeNull();
+    expect(await w.driver.stat("review-test", storePath(sourceDigest))).toBeNull();
     expect((await studioReviewMediaFor(w.db, ADDRESS, "animatic", 2))?.state.state).toBe("failed");
     expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
     const view = await studioPlayerMade(rt, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [2] });
@@ -781,21 +1074,36 @@ describe("studio review media engine", () => {
     expect((await runStudioReviewMedia(w.rt, ADDRESS, replay.id, { runner: "recovery" })).state).toBe("finished");
   });
 
+  test("missing source staging fails closed instead of falling back to permanent upload", async () => {
+    const w = await world();
+    let permanentPuts = 0;
+    const { staging: _staging, ...withoutStaging } = w.store;
+    const store: StudioMediaStore = { ...withoutStaging, async put(...args) {
+      permanentPuts++;
+      return w.store.put(...args);
+    } };
+    await expect(requestStudioReviewMedia({ ...w.rt, media: { ...w.rt.media, store } }, ADDRESS, w.source, null))
+      .rejects.toThrow("review source staging unavailable");
+    expect(permanentPuts).toBe(0);
+    expect(w.starts).toEqual([]);
+    expect(await w.driver.stat("review-test", storePath(sourceDigestOf(w.source)))).toBeNull();
+  });
+
   for (const replacement of ["queued", "running"] as const) {
     test(`an old upload failure cannot fail a replacement ${replacement} attempt`, async () => {
-      const w = await world();
+      const w = await world(), staging = w.store.staging!;
       const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
       const workerEntered = Promise.withResolvers<void>(), workerRelease = Promise.withResolvers<void>();
       let uploads = 0;
       const store: StudioMediaStore = {
-        ...w.store, async put(owner, bytes, mediaType, guard) {
-          if (mediaType === "application/json" && uploads++ === 0) {
+        ...w.store, staging: { ...staging, async stageSource(owner, bytes, mediaType) {
+          if (uploads++ === 0) {
             entered.resolve();
             await release.promise;
             throw new Error("late source failure");
           }
-          return w.store.put(owner, bytes, mediaType, guard);
-        },
+          return staging.stageSource!(owner, bytes, mediaType);
+        } },
       };
       const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
       const old = requestStudioReviewMedia(rt, ADDRESS, w.source, null);
@@ -1206,36 +1514,30 @@ describe("studio review media engine", () => {
     expect(Object.values(player.player.timelines[0]!.media).map((ref) => ref.kind)).toEqual(["audio"]);
   });
 
-  test("a process without a tool or job reports failure rather than waiting forever", async () => {
+  test("an ambiguous false launch remains queued even without a local tool", async () => {
     const w = await world();
     const atLaunch: (readonly string[])[] = [];
     const unavailable: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() { atLaunch.push(await readStudioReviewWorkIndex(w.db, ADDRESS)); return false; } } } };
     const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);
     expect(atLaunch).toEqual([[requested.id]]);
-    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([]);
-    expect(requested.state.state).toBe("failed");
-    expect(requested.state.failure?.code).toBe("worker_unavailable");
-    const made = await studioPlayerMade(unavailable, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [2] });
-    expect(made.player.line).toBe("The review copy could not be made. The studio's media tool did not answer.");
+    expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([requested.id]);
+    expect(requested.state.state).toBe("queued");
+    expect(requested.started).toBe(false);
     expect(w.calls).toHaveLength(0);
   });
 
   for (const lease of ["expired", "missing"] as const) {
-    test(`an unavailable worker marks a running record with ${lease === "expired" ? "an expired lease" : "a missing lease"} failed`, async () => {
+    test(`an ambiguous launch preserves running work with ${lease === "expired" ? "an expired lease" : "a missing lease"}`, async () => {
       const w = await world();
       const previous = await persistedRunning(w, lease === "expired" ? new Date(INITIAL_TIME).toISOString() : null);
+      w.setTime(INITIAL_TIME + 61_000);
       let starts = 0;
       const unavailable: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, tool: null, jobs: { async start() { starts++; return false; } } } };
       const requested = await requestStudioReviewMedia(unavailable, ADDRESS, w.source, null);
       expect(starts).toBe(1);
-      expect(requested.state.state).toBe("failed");
-      expect(requested.state.failure?.code).toBe("worker_unavailable");
-      expect(requested.state.leaseUntil).toBeNull();
+      expect(requested.state).toEqual(previous.state);
+      expect(await readStudioReviewWorkIndex(w.db, ADDRESS)).toEqual([previous.id]);
       expect(await w.db.get(previous.claimDoc)).toEqual({ schemaVersion: 1, generation: 1 });
-      const made = await studioPlayerMade(unavailable, ADDRESS, { stageId: "animatic", madeBy: MADE_BY, title: "The cut", focus: "review", versions: [2] });
-      expect(made.player.line).toBe("The review copy could not be made. The studio's media tool did not answer.");
-      const retry = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
-      expect([retry.state.state, retry.state.attempt]).toEqual(["queued", 0]);
       expect((await runStudioReviewMedia(w.rt, ADDRESS, previous.id, { runner: "retry" })).state).toBe("finished");
     });
   }
@@ -1255,6 +1557,7 @@ describe("studio review media engine", () => {
   test("an unavailable launch cannot overwrite a replacement worker's live claim", async () => {
     const w = await world();
     const previous = await persistedRunning(w, new Date(INITIAL_TIME).toISOString());
+    w.setTime(INITIAL_TIME + 61_000);
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const completed = Promise.withResolvers<StudioReviewMediaState>();
     let started = false;

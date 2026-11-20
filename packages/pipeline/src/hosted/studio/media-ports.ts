@@ -26,7 +26,8 @@ export interface StudioStoredMedia {
 
 export type StudioMediaWriteGuard = ArtifactWriteGuard;
 export interface StudioStagedReviewFile { readonly digest: string; readonly bytes: number; readonly mediaType: string }
-export interface StudioStagedReviewSource { readonly generation: number; readonly bytes: number; readonly mediaType: string }
+export type StudioReviewSourceSlot = StudioStagedReviewFile & { readonly generation: number };
+export interface StudioStagedReviewSource { readonly generation: number; readonly bytes: number; readonly mediaType: string; readonly slot?: "source" }
 export interface StudioReviewPromotionProof { readonly storeGeneration: number; readonly bytes: number; readonly mediaType: string; readonly verifiedAtMs: number }
 export interface StudioReviewStagingStore {
   list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
@@ -34,6 +35,11 @@ export interface StudioReviewStagingStore {
   stored(file: StudioStagedReviewFile): Promise<boolean>;
   storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
+  stageSource?(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioReviewSourceSlot>;
+  commitSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot, guard: StudioMediaWriteGuard): Promise<void>;
+  readSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot): Promise<Uint8Array | null>;
+  sourceSlot?(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
+  sourceMetadata?(name: string): Promise<GcsObjectMetadata | null>;
   promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean): Promise<StudioReviewPromotionProof | null>;
 }
 export interface StudioMediaStore {

@@ -28,6 +28,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { assertStudioAssetGenerationRequestCurrent } from "./asset-generation-request.ts";
 import { readStudioAssetFee, type StudioAssetFee } from "./asset-fee-record.ts";
 import { prepareStudioAssetFeeApprovalInTransaction, prepareStudioAssetFeeDeclineInTransaction, verifyStudioFeeWriteOffInTransaction } from "./asset-fees.ts";
+import { commitStudioChangeLoss, readStudioChangeLossBound, type StudioChangeLossBound } from "./change-quote.ts";
 import { studioDigest, type StudioAccountAuthority, type StudioAssertionVerifier } from "./contract.ts";
 import { nowOf, type StudioClockOptions } from "./controller-core.ts";
 import { isStudioState, STUDIO_ADMISSION } from "./kind.ts";
@@ -85,6 +86,7 @@ export type OwnerLimitEntry = OwnerTargetLimit | OwnerClassCap;
 export type OwnerAct =
  | { readonly kind: "write_off"; readonly operationId: string }
  | { readonly kind: "write_off_many"; readonly operationIds: readonly string[]; readonly productionId?: string }
+ | { readonly kind: "stop_waiting_change"; readonly productionId: string; readonly requestId: string; readonly acknowledgeLostAnswer: true }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
  | { readonly kind: "withdraw_rights_grant"; readonly layer: StudioWriteLayer; readonly recordId: string }
  | { readonly kind: "approve_asset_fee" | "decline_asset_fee"; readonly actionId: string; readonly revision: number; readonly maximumMicros: number }
@@ -110,6 +112,7 @@ const rightsLayerSchema = z.union([
 const actSchema = z.union([
  z.object({ kind: z.literal("write_off"), operationId: nonEmpty }).strict(),
  z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50), productionId: nonEmpty.optional() }).strict(),
+ z.object({ kind: z.literal("stop_waiting_change"), productionId: budgetProductionId.refine((id) => Buffer.byteLength(id, "utf8") <= 500), requestId: recordIdSchema, acknowledgeLostAnswer: z.literal(true) }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
  z.object({ kind: z.literal("withdraw_rights_grant"), layer: rightsLayerSchema, recordId: recordIdSchema }).strict(),
  z.object({ kind: z.enum(["approve_asset_fee", "decline_asset_fee"]), actionId: nonEmpty, revision: z.number().int().positive().safe(), maximumMicros: z.number().int().positive().safe() }).strict(),
@@ -168,6 +171,7 @@ export type OwnerLimitBound =
 export type OwnerBound =
  | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly hold?: StudioSettlementHold | null; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly unknownHeldBack?: boolean }
  | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly unknownHeldBack?: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null } }[] }
+ | { readonly kind: "stop_waiting_change"; readonly loss: StudioChangeLossBound; readonly maxClockSkewMs: number }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
  | { readonly kind: "asset_fee"; readonly identity: StudioAssetFee["identity"]; readonly revision: number; readonly quote: StudioAssetFee["quote"]; readonly approval: Pick<NonNullable<StudioAssetFee["approval"]>, "revision" | "maximumMicros" | "actId" | "atMs"> | null; readonly declined: StudioAssetFee["declined"] }
@@ -275,7 +279,11 @@ async function unknownHeldBackInTransaction(tx: StateTransaction, accountId: str
  return parent === null || oxenWriteOffHeldBack(record, parent.updatedAtMs, nowMs);
 }
 
-async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map(), nowMs: number | null = null): Promise<OwnerBound> {
+async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct, previous?: OwnerBound, snapshots: FailureSnapshots = new Map(), feeMemberships: FeeMemberships = new Map(), nowMs: number | null = null, maxClockSkewMs: number | null = null): Promise<OwnerBound> {
+ if (act.kind === "stop_waiting_change") {
+  if (nowMs === null || maxClockSkewMs === null || !Number.isSafeInteger(maxClockSkewMs) || maxClockSkewMs < 0) refuse("invalid_payload", "the change send clock bound is unavailable");
+  return { kind: "stop_waiting_change", loss: await readStudioChangeLossBound(tx, { accountId, productionId: act.productionId }, act.requestId, nowMs, maxClockSkewMs), maxClockSkewMs };
+ }
  if (act.kind === "write_off") {
   const operation = await readOperation(tx, accountId, act.operationId);
   if (operation?.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
@@ -414,6 +422,11 @@ function inScope(operation: OwnerOperationState, target: BudgetTarget): boolean 
 
 /** Refuses an act the bound state cannot take: a missing subject, a limit below spent plus reserved, or evidence that does not hold. */
 async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
+ if (act.kind === "stop_waiting_change" && bound.kind === "stop_waiting_change") {
+  if (bound.loss.state === "missing") refuse("not_found", "the change request does not exist");
+  if (bound.loss.state !== "ready") refuse("moved", "the change request is no longer ready to stop waiting");
+  return;
+ }
  if (act.kind === "write_off" && bound.kind === "write_off") {
   if (bound.operation === null) refuse("not_found", "no operation has that id");
   if (!bound.studio) refuse("invalid_payload", "an outbox-v2 operation cannot be written off");
@@ -514,6 +527,16 @@ function mismatch(): never {
 
 /** Applies an act's writes from the bound reads confirmed current in this transaction. */
 async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: string, act: OwnerAct, bound: OwnerBound, actor: Principal, at: number, challengeId: string, feeMemberships: FeeMemberships): Promise<Effect> {
+ if (act.kind === "stop_waiting_change") {
+  if (bound.kind !== "stop_waiting_change" || actor.kind !== "person") mismatch();
+  const acknowledgement = await commitStudioChangeLoss(tx, { accountId, productionId: act.productionId }, act.requestId,
+   bound.loss, actor, at, bound.maxClockSkewMs, challengeId);
+  return {
+   subject: jsonOf({ productionId: act.productionId, requestId: act.requestId }),
+   after: jsonOf({ kind: "closed", originalSend: acknowledgement.originalSend }),
+   evidence: jsonOf({ acknowledgeLostAnswer: true, operationIds: acknowledgement.operationIds }),
+  };
+ }
  if (act.kind === "approve_asset_fee" || act.kind === "decline_asset_fee") {
   if (bound.kind !== "asset_fee" || actor.kind !== "person") mismatch();
   const input = { actionId: act.actionId, revision: act.revision, maximumMicros: act.maximumMicros, actId: ownerActId(challengeId), atMs: at, ...(feeMemberships.has(act.actionId) ? { membership: feeMemberships.get(act.actionId)! } : {}) };
@@ -607,6 +630,8 @@ async function requireOwner(tx: StateTransaction, options: OwnerActOptions, acco
 
 export interface OwnerActOptions extends StudioClockOptions {
  readonly authority: StudioAccountAuthority;
+ /** Required for stop_waiting_change; the same trusted skew bound used by send claims. */
+ readonly maxClockSkewMs?: number;
  /** Optional server-owned current-standing check, read inside the same transaction as the act. */
  readonly ownerFence?: (tx: StateTransaction, accountId: string, actor: Principal) => Promise<boolean>;
  /** Trusted server preparation of bounded, content-verified provider-failure evidence. */
@@ -693,7 +718,7 @@ export async function prepareOwnerAct(db: StateDatabase, accountId: string, inpu
  return db.transaction(async (tx) => {
   const now = nowOf(options);
   await requireOwner(tx, options, accountId, input.actor);
-  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships, now);
+  const bound = await readBound(tx, accountId, act, undefined, failures, feeMemberships, now, options.maxClockSkewMs ?? null);
   await validateAct(act, bound);
   const challenge: OwnerActChallengeRecord = {
    format: OWNER_ACT_CHALLENGE_FORMAT,
@@ -763,7 +788,7 @@ async function checkInTransaction(tx: StateTransaction, input: CommitInput): Pro
  const failureDigests = Object.fromEntries([...input.failures].map(([id, snapshot]) => [id, studioProviderFailureSnapshotDigest(snapshot)]));
  if (canonicalStateJson(jsonOf(failureDigests)) !== canonicalStateJson(jsonOf(challenge.providerFailureDigests ?? {}))) refuse("moved", "the provider failure evidence moved");
  let bound: OwnerBound;
- try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures, input.feeMemberships, at); }
+ try { bound = await readBound(tx, accountId, act, challenge.boundState, input.failures, input.feeMemberships, at, options.maxClockSkewMs ?? null); }
  catch (error) {
   if (error instanceof StateConflict && input.failures.size > 0) refuse("moved", "the provider failure evidence moved");
   throw error;

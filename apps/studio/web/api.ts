@@ -7,6 +7,7 @@ import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSend
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import type { OwnerActStep } from "./providers-api.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -179,6 +180,11 @@ export const api = {
     postJson<StudioChangeQuoteResult>(`${productionPath(productionId)}/changes`, change, csrfToken),
   changeRequest: (productionId: string, requestId: string) => getJson<StudioChangeRequestView>(changeRequestPath(productionId, requestId)),
   sendChange: (csrfToken: string, productionId: string, requestId: string) => postJson<StudioChangeSendResult>(`${changeRequestPath(productionId, requestId)}/send`, {}, csrfToken),
+  /** Stop waiting on a request whose paid answer was not saved: the owner's passkey step, then the step it signed. */
+  stopWaitingOptions: (csrfToken: string, productionId: string, requestId: string) =>
+    postJson<OwnerActStep>(`${changeRequestPath(productionId, requestId)}/stop-waiting/options`, { acknowledgeLostAnswer: true }, csrfToken),
+  stopWaiting: (csrfToken: string, productionId: string, requestId: string, challengeId: string, response: unknown) =>
+    postJson<{ readonly kind: "closed" }>(`${changeRequestPath(productionId, requestId)}/stop-waiting`, { challengeId, response }, csrfToken),
   proposal: (productionId: string, proposalId: string) => getJson<StudioProposalPageView>(proposalPath(productionId, proposalId)),
   acceptProposal: (csrfToken: string, productionId: string, proposalId: string, readingId: string | undefined) =>
     postJson<unknown>(`${proposalPath(productionId, proposalId)}/accept`, readingId === undefined ? {} : { readingId }, csrfToken),

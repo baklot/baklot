@@ -1,33 +1,36 @@
 import { randomBytes } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionOperationIndexPath, operationInputDigest, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../operation-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import { afterStudioAct } from "./after-act.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
-import { studioChangeSendClaimEnded, studioChangeSendSettled } from "./change-quote.ts";
+import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendClaimLive } from "./change-quote.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { abandonStudioStaleReviewWork, inspectStudioReviewArchive } from "./review-media.ts";
+import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
-import { readStudioProductionSpend, type StudioSpendView } from "./stage-view.ts";
+import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } from "./stage-view.ts";
 import { readStudioTitle } from "./views.ts";
 
 export const STUDIO_ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
 export const STUDIO_ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
 
 export class StudioArchiveRefused extends Error {
-  constructor(readonly code: "not_found" | "busy" | "not_ready") {
-    super(code === "busy" ? STUDIO_ARCHIVE_BUSY : code === "not_ready" ? STUDIO_ARCHIVE_NOT_READY : "studio production not found");
+  readonly links?: readonly StudioLineLink[];
+  constructor(readonly code: "not_found" | "busy" | "not_ready", details?: { readonly message: string; readonly links: readonly StudioLineLink[] }) {
+    super(details?.message ?? (code === "busy" ? STUDIO_ARCHIVE_BUSY : code === "not_ready" ? STUDIO_ARCHIVE_NOT_READY : "studio production not found"));
+    if (details !== undefined) this.links = details.links;
     this.name = "StudioArchiveRefused";
   }
 }
@@ -125,22 +128,57 @@ function sendingMarker(value: unknown): value is Extract<StudioChangeSendMarker,
     && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
 }
 
-/** A claim is clear only when its send explicitly ended and its operations and actions are terminal. */
-async function changeSendObligation(tx: StateTransaction, address: StudioAddress): Promise<{ state: Obligation; settled: readonly string[] }> {
+/** Expired claims can be cleared only after every submitted answer is recovered or resolved as unanswerable. */
+async function changeSendObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<{ state: Obligation; clear: readonly string[]; recover: readonly string[]; lost: readonly { requestId: string; stageId: string }[] }> {
   try {
     const requestIds = await readStudioChangeSendIndex(tx, address);
     const markers = await Promise.all(requestIds.map((requestId) =>
       tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
-    if (!markers.every(sendingMarker)) return { state: "not_ready", settled: [] };
-    const checks = await Promise.all(requestIds.map(async (requestId, index): Promise<Obligation> => {
-      if (!studioChangeSendClaimEnded(markers[index]!.expiresAtMs)) return "busy";
-      return await studioChangeSendSettled(tx, address, requestId) ? "clear" : "busy";
-    }));
-    return checks.includes("busy") ? { state: "busy", settled: [] } : { state: "clear", settled: requestIds };
+    if (!markers.every(sendingMarker)) return { state: "not_ready", clear: [], recover: [], lost: [] };
+    const clear: string[] = [], recover: string[] = [], lost: { requestId: string; stageId: string }[] = [];
+    let busy = false;
+    for (let i = 0; i < requestIds.length; i += 1) {
+      const requestId = requestIds[i]!;
+      if (studioChangeSendClaimLive(markers[i]!.expiresAtMs, now, skew)) { busy = true; continue; }
+      const history = await readStudioChangeSendHistory(tx, address, requestId);
+      if (history.kind === "unsent" || history.kind === "unanswerable") clear.push(requestId);
+      else if (history.kind === "answered") recover.push(requestId);
+      else if (history.kind === "lost") { busy = true; lost.push({ requestId, stageId: history.stageId }); }
+      else busy = true;
+    }
+    return { state: busy ? "busy" : "clear", clear, recover, lost };
   } catch (error) {
-    if (error instanceof StateValueIntegrityError) return { state: "not_ready", settled: [] };
+    if (error instanceof StateValueIntegrityError) return { state: "not_ready", clear: [], recover: [], lost: [] };
     throw error;
   }
+}
+
+/** Pending interpretation actions have no lease for the sweep to reclaim. Retire only a proven stale quoted send. */
+async function abandonedPendingChange(tx: StateTransaction, address: StudioAddress, action: Action | null, id: string, now: number, skew: number): Promise<Action | null> {
+  if (action === null || action.id !== id || action.productionId !== address.productionId || action.status !== "pending"
+    || action.kind !== STUDIO_INTERPRET_ACTION_KIND || action.paid !== false || !Number.isSafeInteger(action.updatedAtMs)) return null;
+  const payload = action.payload;
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload) || payload.format !== STUDIO_INTERPRET_ACTION_FORMAT
+    || typeof payload.requestId !== "string" || !payload.requestId || typeof payload.contextDigest !== "string"
+    || typeof payload.requestDigest !== "string" || typeof payload.target !== "object" || payload.target === null || Array.isArray(payload.target)) return null;
+  const requestId = payload.requestId;
+  const marker = await tx.get<StudioChangeSendMarker>(studioChangeSendPath(address.accountId, address.productionId, requestId));
+  if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker) return null;
+  const indexed = (await readStudioChangeSendIndex(tx, address)).includes(requestId);
+  if (marker.state === "sending") {
+    if (!sendingMarker(marker) || !indexed || studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return null;
+  } else if (marker.state !== "idle" || indexed) return null;
+  const claimId = typeof payload.sendClaimId === "string" ? payload.sendClaimId : marker.state === "sending" ? marker.claimId : null;
+  if (!claimId || (marker.state === "sending" && marker.claimId !== claimId)
+    || operationInputDigest({ requestId, contextDigest: payload.contextDigest, target: payload.target as Json, sendClaimId: claimId }) !== payload.requestDigest) return null;
+  if ((await readStudioChangeSendHistory(tx, address, requestId)).kind !== "unsent") return null;
+  const index = await tx.get<ActionOperationIndex>(hostedActionOperationIndexPath(address.accountId, action.id));
+  if (index !== null) {
+    const current = await readActionOperationIndexInTransaction(tx, address.accountId, address.productionId, action.id);
+    if (current.count !== current.stateCounts.not_submitted) return null;
+  }
+  return { ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
+    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" } };
 }
 
 async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
@@ -157,11 +195,12 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
   owner(address.accountId, person);
   const productionPath = hostedProductionPath(address.accountId, address.productionId);
   let movedAttempts = 0;
+  const attemptedRecoveries = new Set<string>();
   for (;;) {
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup"> => {
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | "review_busy" | { recover: readonly string[] }> => {
       const [index, archived, production, verifiedArchiveCoverage] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
         hasVerifiedArchiveCoverage(tx, address),
@@ -181,22 +220,48 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
-        changeSendObligation(tx, address),
+        changeSendObligation(tx, address, now, rt.maxClockSkewMs),
         inspectStudioReviewArchive(tx, address, now, rt.maxClockSkewMs),
         actPath(tx, address, now, "archive"),
       ]);
       if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia.state === "not_ready") throw new StudioArchiveRefused("not_ready");
-      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || reviewMedia.state === "busy"
-        || freshActions.some((action, i) => busyAction(action, address, actions[i]!.id, now, rt.maxClockSkewMs))) throw new StudioArchiveRefused("busy");
+      if (changeSends.lost.length > 0) {
+        const lost = [...changeSends.lost].sort((a, b) => a.requestId.localeCompare(b.requestId))[0]!;
+        const path = `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(lost.stageId)}/requests/${encodeURIComponent(lost.requestId)}`;
+        throw new StudioArchiveRefused("busy", { message: "A request has a missing answer. Open the request to review it.", links: [{ text: "Open the request", path }] });
+      }
+      const retired: Action[] = [];
+      let activeAction = false;
+      try {
+        for (let i = 0; i < freshActions.length; i += 1) {
+          const action = freshActions[i]!;
+          if (!busyAction(action, address, actions[i]!.id, now, rt.maxClockSkewMs)) continue;
+          const stopped = await abandonedPendingChange(tx, address, action, actions[i]!.id, now, rt.maxClockSkewMs);
+          if (stopped === null) activeAction = true;
+          else retired.push(stopped);
+        }
+      } catch (error) {
+        if (error instanceof StateValueIntegrityError || error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
+        throw error;
+      }
+      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || activeAction) throw new StudioArchiveRefused("busy");
+      if (reviewMedia.state === "busy") return "review_busy";
+      if (retired.length > 0) {
+        const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);
+        assertStateMutationBudget(batch);
+        for (const action of batch) tx.set(hostedActionPath(address.accountId, action.id), action);
+        return "cleanup";
+      }
       if (reviewMedia.stale.length > 0) {
         abandonStudioStaleReviewWork(tx, address, reviewMedia, now, STATE_MUTATION_MAX_DOCUMENTS - 1);
         return "cleanup";
       }
+      if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16) };
       const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
       // Leave room for the index, archived entry and act. Large sets are cleared in separate bounded transactions.
-      if (changeSends.settled.length > STATE_MUTATION_MAX_DOCUMENTS - 3) {
-        const batch = changeSends.settled.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
-        const remaining = changeSends.settled.slice(batch.length);
+      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 3) {
+        const batch = changeSends.clear.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
+        const remaining = changeSends.clear.slice(batch.length);
         assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
         for (const requestId of batch) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
         writeStudioChangeSendIndex(tx, address, remaining);
@@ -207,15 +272,43 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person });
       const document = archiveDocument(next);
       const event = { format: "studio-archive-act-v1", act: "archive", at, by: person } as const;
-      assertStateMutationBudget([document, event, ...(changeSends.settled.length === 0 ? [] : [
-        { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.settled.map(() => idle),
+      assertStateMutationBudget([document, event, ...(changeSends.clear.length === 0 ? [] : [
+        { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);
-      for (const requestId of changeSends.settled) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
-      if (changeSends.settled.length > 0) writeStudioChangeSendIndex(tx, address, []);
+      for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
+      if (changeSends.clear.length > 0) writeStudioChangeSendIndex(tx, address, []);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);
       return "changed";
     });
+    if (result === "review_busy") {
+      if (rt.media !== undefined) {
+        try {
+          await recoverStudioReviewWork({
+            db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), media: rt.media, maxClockSkewMs: rt.maxClockSkewMs,
+          }, address);
+        } catch (error) {
+          const refusal = new StudioArchiveRefused("busy");
+          refusal.cause = error;
+          throw refusal;
+        }
+      }
+      throw new StudioArchiveRefused("busy");
+    }
+    if (typeof result === "object") {
+      for (const requestId of result.recover) {
+        if (attemptedRecoveries.has(requestId)) throw new StudioArchiveRefused("busy");
+        attemptedRecoveries.add(requestId);
+        try {
+          if (await recoverStudioChangeSend(rt, address, requestId) !== "recorded") throw new StudioArchiveRefused("busy");
+        } catch (error) {
+          if (error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
+          throw error;
+        }
+      }
+      movedAttempts = 0;
+      continue;
+    }
     if (result === "cleanup") { movedAttempts = 0; continue; }
     if (result === "moved") {
       if (++movedAttempts >= 2) throw new StudioArchiveRefused("busy");

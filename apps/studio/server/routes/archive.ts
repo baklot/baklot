@@ -48,7 +48,8 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         } catch (error) {
           if (!(error instanceof StudioArchiveRefused)) throw error;
           if (error.code === "not_found") throw new HttpError(404, "not_found");
-          ctx.json(409, { error: error.code, message: error.message });
+          // A refusal that names where to resolve it (a request whose answer was not saved) carries its links.
+          ctx.json(409, { error: error.code, message: error.message, ...(error.links === undefined ? {} : { links: error.links }) });
         }
       },
     })),
