@@ -347,7 +347,7 @@ describe("declared tool command boundary", () => {
   test("renders two picture inputs and a planned gap through the command boundary", async () => {
     const directory = await mkdtemp(join(tmpdir(), "studio-reel-picture-"));
     try {
-      const files = [];
+      const files: { path: string; digest: string; mediaType: string }[] = [];
       for (let index = 0; index < 2; index++) {
         const path = join(directory, `take-${index}.mp4`);
         fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
@@ -381,7 +381,7 @@ describe("declared tool command boundary", () => {
         { mediaType: "audio/flac", muxer: "flac", codec: "flac" },
         { mediaType: "audio/mp4", muxer: "mp4", codec: "aac" },
       ] as const;
-      const files = [];
+      const files: { path: string; digest: string; mediaType: string }[] = [];
       for (const [index, format] of formats.entries()) {
         const path = join(directory, `clip-${index}.audio`);
         fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
