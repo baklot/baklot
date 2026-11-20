@@ -75,8 +75,14 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
    if (stage === undefined) throw new Error(`unknown start stage ${id}`);
    return stage.label;
   });
-  const ceilings = [...work.agentCeilings];
-  if (work.operations.length > 0) ceilings.push(await studioClassCeiling(rt, address, work.operations));
+  const groups = new Map<string, StudioCeilingItem[]>();
+  for (const item of work.operations) {
+   const key = `${item.stageId}\u0000${item.operationClass}`;
+   const group = groups.get(key) ?? [];
+   group.push(item);
+   groups.set(key, group);
+  }
+  const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
   return studioStartLine({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);

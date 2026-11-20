@@ -36,5 +36,14 @@ describe("call start ceilings", () => {
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(starts?.accept?.line).toBe("Accepting starts Takes: at most $16.00 on your keys.");
   expect(starts?.sendBack).toBeNull();
+  const mixed = await studioStageStarts(rt, address, {
+   accept: { stages: ["takes", "sources"], operations: [
+    { stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 },
+    { stageId: "sources", operationClass: "still-edit", quantity: 1, attempts: 1 },
+   ], agentCeilings: [] },
+   sendBack: { stages: [], operations: [], agentCeilings: [] },
+  }, { budgetMicros: 20_000_000, spentMicros: 0 });
+  expect(mixed?.accept?.line).toContain("at most $16.00 on your keys");
+  expect(mixed?.accept?.line).toContain("Some work cannot start yet");
  });
 });
