@@ -618,7 +618,8 @@ async function collectAgentReadSubjects(
   for (const item of refs) {
     const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: item.artifactId, revision: item.revision });
     if (!artifact || artifact.pointer.revision !== item.revision || artifact.pointer.digest !== item.digest) continue;
-    if (selection === undefined && artifact.revision.author.kind !== "person") continue;
+    if (selection === undefined && artifact.revision.author.kind !== "person" &&
+      !(stage.maker.kind === "generation" && stage.artifacts.primary === null)) continue;
     const startedBy: StudioAgentWorkRecord["startedBy"] | null = artifact.revision.author.kind === "person"
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;

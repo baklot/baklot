@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { syntheticPng } from "../../../packages/providers/test/wire-fakes/png.ts";
+import { hostedActionPath, hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { deriveStudioBoard } from "../../../packages/pipeline/src/hosted/studio/board.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -83,6 +84,33 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
       expect(contrast.focused).toBe(true);
       if (process.env.WS5_SCREENSHOT_DIR && (viewport.width === 1440 || viewport.width === 390)) await page.screenshot({ path: join(process.env.WS5_SCREENSHOT_DIR, `storyboard-${viewport.width}.png`), fullPage: true });
     }
+    await page.locator(".text-card .region-pick button[data-action=\"region-start\"]").first().click();
+    await page.locator(".region-surface").press("Enter");
+    const shotChoice = page.locator('select[name="pin"] option[value="still board-study/SH01"]');
+    expect(await shotChoice.count()).toBe(1);
+    await page.selectOption('select[name="pin"]', "still board-study/SH01");
+    await page.fill("[data-note-field]", "Move the camera lower.");
+    const pinned = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith("/stages/storyboard/notes") && response.request().method() === "POST");
+    await page.click('button[data-action="note-pin"]');
+    expect((await pinned).status()).toBe(200);
+    const noteView = await page.evaluate(async (url) => (await fetch(url)).json(), `/api/studio/productions/${encodeURIComponent(productionId)}/stages/storyboard`) as { notes: { body: string; anchor: unknown }[] };
+    expect(noteView.notes.find((note) => note.body === "Move the camera lower.")?.anchor).toEqual({ kind: "object", objectId: "SH01", digest: stored.digest });
+    const heldAction = { id: "held-study", productionId, kind: "studio.media", status: "succeeded", result: { outcome: "held", reason: "route_unavailable", detail: "The provider's result route is not yet verified. Nothing was sent or reserved." } };
+    const heldPath = hostedActionPath(session.accountId, heldAction.id);
+    await rt.db.transaction(async (tx) => {
+      tx.create(heldPath, heldAction);
+      tx.create(`${hostedProductionPath(session.accountId, productionId)}/studyRequests/storyboard`, { format: "studio-study-request-v1", stageId: "storyboard", trigger: "call:fixture", state: "held", lastActionId: heldAction.id });
+    });
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');
+    expect(await page.locator(".stage-head").getAttribute("data-status")).toBe("held");
+    expect(await page.locator(".stage-status").innerText()).toContain("The storyboard study waits for a verified image route.");
+    await rt.db.transaction(async (tx) => {
+      tx.set(heldPath, { ...heldAction, result: { outcome: "held", reason: "budget", detail: "The budget is too small." } });
+    });
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');
+    expect(await page.locator(".stage-status").innerText()).not.toContain("waits for a verified image route");
     await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/proof-of-concept`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="proof-of-concept"][data-ready="true"]');
     const darkButton = page.locator(".made-sketch .region-pick button").first();

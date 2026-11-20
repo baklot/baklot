@@ -9,13 +9,13 @@ import { StateValueIntegrityError } from "../state-values.ts";
 import { studioAnchorShot } from "./anchors.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
-import { studioDigest, type StudioMediaActionPayload, type StudioRuntime } from "./contract.ts";
+import { studioDigest, type StudioMediaActionPayload, type StudioRuntime, type StudioStudyAuthorization } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { readStageBinding, readStageCalls, readStageNotes, readStageNoteSends, stageCallState } from "./stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, stageCallState } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
 export type StudioStudyStage = "storyboard" | "proof-of-concept";
@@ -26,11 +26,13 @@ export type StudioStudyProgress =
 
 const SKETCH = "Rough pencil or marker storyboard sketch, a visual study rather than a finished plate. Do not render text, lettering, captions, labels, numbers or watermarks.";
 
-async function acceptedInput(rt: StudioRuntime, address: StudioAddress, stageId: "shot-plan" | "directions") {
+async function acceptedInput(rt: StudioRuntime, address: StudioAddress, stageId: "shot-plan" | "directions"): Promise<StudioStudyAuthorization | null> {
   const stage = loadStudioStageRegistry().byId[stageId];
-  const { binding } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
-  const call = stageCallState(await readStageCalls(rt.db, address, stageId), binding.digest);
-  return call?.call === "accept" ? { stageId, callId: call.id } : null;
+  const head = await readStageCallsHead(rt.db, address, stageId);
+  const { binding, source } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+  const call = stageCallState(await readStageCalls(rt.db, address, stageId, head), binding.digest);
+  if (call?.call !== "accept" || studioDigest(await readStageCallsHead(rt.db, address, stageId)) !== studioDigest(head)) return null;
+  return { stageId, callId: call.id, bindingDigest: binding.digest, callsHeadDigest: studioDigest(head), source };
 }
 
 /** The latest send-back affecting this shot; unanchored notes affect the whole board. */
@@ -73,8 +75,9 @@ function prompt(parts: readonly (string | undefined)[], feedback: readonly strin
 export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StudioStudyStage }): Promise<StudioStudyProgress> {
   if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
   const stageId = input.stageId;
-  const startedBy = await acceptedInput(rt, address, stageId === "storyboard" ? "shot-plan" : "directions");
-  if (startedBy === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
+  const initialAcceptance = await acceptedInput(rt, address, stageId === "storyboard" ? "shot-plan" : "directions");
+  if (initialAcceptance === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
+  const startedBy = { stageId: initialAcceptance.stageId, callId: initialAcceptance.callId };
   if ((await outstandingStudioActions(rt.db, address)).length > 0) return { kind: "waiting", reason: "Another action is running." };
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
   const rawConstraints = state.artifacts.get("constraints");
@@ -98,9 +101,11 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
       const binding = studioArtifactInputDigest(state, artifactId);
       if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
       const feedback = await sentFeedback(rt, address, stageId, shot.id);
-      const unitId = `study-${studioDigest({ artifactId, binding: binding.digest, feedback: feedback?.id ?? null }).slice(7, 47)}`;
+      const unitId = `study-${studioDigest({ artifactId, binding: binding.digest, feedback: feedback?.id ?? null, callId: startedBy.callId }).slice(7, 47)}`;
       const current = state.artifacts.get(artifactId);
-      if (current !== undefined && studioArtifactCurrency(state, artifactId).current && (feedback === null || await generatedFor(rt, address, artifactId, unitId))) continue;
+      const retired = current !== undefined && state.artifacts.get("board")?.boardIndex?.retiredStudies.some((item) =>
+        item.study.artifactId === artifactId && item.study.revision === current.revision && item.study.digest === current.digest) === true;
+      if (current !== undefined && !retired && studioArtifactCurrency(state, artifactId).current && (feedback === null || await generatedFor(rt, address, artifactId, unitId))) continue;
       const contract = checked.value;
       const text = prompt([
         `Shot: ${contract.prompt}`, `Purpose: ${contract.narrativePurpose}`,
@@ -112,10 +117,13 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
         ...contract.prohibitions.map((item) => `Prohibition: ${item.detail}`),
       ], feedback?.bodies ?? []);
       if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
+      const studyAuthorization = await acceptedInput(rt, address, startedBy.stageId);
+      if (studyAuthorization?.callId !== startedBy.callId) return { kind: "waiting", reason: "The preceding stage has changed." };
       const queued = await enqueueStudioMediaJob(rt.db, address, {
         operationClass: "board-study", unit: { kind: "storyboard", id: unitId }, stationId: "storyboard", scope: null,
         draft: { kind: "image", prompt: text, steering: [], width: picture.resolution.width, height: picture.resolution.height, aspect: picture.aspect },
         technique: null, pin: null, attempt: (current?.revision ?? 0) + 1,
+        studyAuthorization,
         result: { artifactId, type: "board-study", summary: `Storyboard study for ${shot.id}`, inputs: [] },
       }, rt.clock === undefined ? {} : { clock: rt.clock });
       return { kind: "queued", actionId: queued.actionId, startedBy, boardRevision };
@@ -134,7 +142,7 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
   const studies = [...state.artifacts.values()].filter((item) => /^poc-study\/[1-9][0-9]*$/.test(item.artifactId)).sort((a, b) => Number(b.artifactId.split("/")[1]) - Number(a.artifactId.split("/")[1]));
   const latest = studies[0];
   const feedback = await sentFeedback(rt, address, stageId, null);
-  const unitId = `study-${studioDigest({ inputs, feedback: feedback?.id ?? null }).slice(7, 47)}`;
+  const unitId = `study-${studioDigest({ inputs, feedback: feedback?.id ?? null, callId: startedBy.callId }).slice(7, 47)}`;
   if (latest !== undefined) {
     const revision = await readStudioArtifact(rt.db, { ...address, artifactId: latest.artifactId });
     if (studioDigest(revision?.revision.inputs ?? []) === studioDigest(inputs) && (feedback === null || await generatedFor(rt, address, latest.artifactId, unitId))) return { kind: "complete", startedBy, boardRevision: null };
@@ -143,10 +151,13 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
   if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
   const next = latest === undefined ? 1 : Number(latest.artifactId.split("/")[1]) + 1;
   if (!Number.isSafeInteger(next)) throw new StateConflict("study number exceeds the supported range");
+  const studyAuthorization = await acceptedInput(rt, address, startedBy.stageId);
+  if (studyAuthorization?.callId !== startedBy.callId) return { kind: "waiting", reason: "The preceding stage has changed." };
   const queued = await enqueueStudioMediaJob(rt.db, address, {
     operationClass: "poc-study", unit: { kind: "proof-of-concept", id: unitId }, stationId: "proof-of-concept", scope: null,
     draft: { kind: "image", prompt: text, steering: [], width: picture.resolution.width, height: picture.resolution.height, aspect: picture.aspect },
     technique: null, pin: null, attempt: next,
+    studyAuthorization,
     result: { artifactId: `poc-study/${next}`, type: "poc-study", summary: `Proof of concept study ${next}`, inputs },
   }, rt.clock === undefined ? {} : { clock: rt.clock });
   return { kind: "queued", actionId: queued.actionId, startedBy, boardRevision: null };

@@ -53,6 +53,7 @@ export interface ComposerDraft {
 const ARTIFACT_ID = /^[a-z][a-z0-9-]*(\/[A-Za-z0-9][A-Za-z0-9._~-]*)*$/;
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const STILL = /^shot-still\/([A-Za-z0-9][A-Za-z0-9._~-]*)\/[1-9][0-9]*$/;
+const BOARD_STUDY = /^board-study\/([A-Za-z0-9][A-Za-z0-9._-]*)$/;
 const LINE_PATH = /^\/lines\/(0|[1-9][0-9]*)\/text$/;
 /** How far one arrow press moves or resizes the box, as a share of the picture. */
 const STEP = 0.02;
@@ -92,7 +93,7 @@ function pictureOf(image: Element): Picture | null {
   const revision = revisionOf(image.getAttribute("data-anchor-revision"));
   const digest = image.getAttribute("data-anchor-digest") ?? "";
   if (!ARTIFACT_ID.test(artifactId) || revision === null || !DIGEST.test(digest)) return null;
-  return { artifact: { artifactId, revision, digest }, shot: STILL.exec(artifactId)?.[1] ?? null };
+  return { artifact: { artifactId, revision, digest }, shot: STILL.exec(artifactId)?.[1] ?? BOARD_STUDY.exec(artifactId)?.[1] ?? null };
 }
 
 function lineOf(element: Element): Line | null {
@@ -145,7 +146,8 @@ export function pinChoices(page: ParentNode, pending: PendingRegion | null): { r
     const picture = pictureOf(image);
     if (picture === null || picture.shot === null || stills.has(picture.artifact.artifactId)) continue;
     stills.add(picture.artifact.artifactId);
-    choices.push({ value: `still ${picture.artifact.artifactId}`, words: stillChoice(picture.shot), anchor: { kind: "object", objectId: picture.shot, digest: picture.artifact.digest } });
+    const words = BOARD_STUDY.test(picture.artifact.artifactId) ? `The sketch for ${picture.shot}` : stillChoice(picture.shot);
+    choices.push({ value: `still ${picture.artifact.artifactId}`, words, anchor: { kind: "object", objectId: picture.shot, digest: picture.artifact.digest } });
   }
   if (pending !== null) choices.push({ value: "region", words: pending.words, anchor: pending.anchor });
   return { choices, chosen: pending !== null ? "region" : selected !== null ? "words" : "none" };
