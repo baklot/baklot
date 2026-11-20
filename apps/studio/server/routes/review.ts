@@ -6,7 +6,7 @@ import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -135,15 +135,9 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const note = view.notes.find((item) => item.id === noteId);
           if (access.viewer.kind === "member" && note === undefined) throw new HttpError(404, "not_found");
           const result = await rt.db.transaction(async (tx) => {
-            if (access.viewer.kind === "member" && note?.anchor?.kind === "timeline") {
-              if (view.made.kind !== "player" || note.madeOn === null) throw new StudioReviewRefused("not_found");
-              const [review, media] = await Promise.all([
-                loadStudioReviewState(tx, access.address),
-                studioReviewMediaFrom(tx, access.address, view.made.player.stageId, note.madeOn),
-              ]);
-              if (media === null || !studioReviewMediaEligible(review, access.viewer.role, access.person.accountId, studioViewingDigests(media))) {
-                throw new StudioReviewRefused("not_found");
-              }
+            if (access.viewer.kind === "member" && note !== undefined) {
+              await assertStudioMemberMediaNoteAccess(tx, access, note.anchor, note.madeOn,
+                view.made.kind === "player" ? view.made.player.stageId : null);
             }
             return writeStudioNoteAnswer(tx, access, {
               stageId, noteId, body: text, at: new Date((rt.clock ?? Date.now)()).toISOString(), view: call,
