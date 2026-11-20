@@ -12,6 +12,7 @@ import { Readable } from "node:stream";
 import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
+import { localInspectionRunner } from "../src/local-inspection.ts";
 import { readTranscriptionResponse, runTranscribeTool, runTranscription, TRANSCRIBE_DURATION_TOLERANCE_MS, TRANSCRIBE_MAX_RESPONSE_BYTES, TRANSCRIBE_MAX_SOURCE_BYTES, type MeasuredTranscribeRequest } from "../src/inspection/transcribe.ts";
 import { probeMediaDuration } from "../src/inspection/review-media.ts";
 import { createInspectionServer, isServerHttp2Stream } from "../inspection-worker/server.ts";
@@ -55,7 +56,7 @@ writeFileSync(args[args.indexOf("-of") + 1] + ".json", ${JSON.stringify(JSON.str
  await executable(join(dir, "whisper-vad-speech-segments"), `
 const args = process.argv.slice(2);
 if (args[args.indexOf("-vm") + 1] !== "/opt/whisper/ggml-silero-v5.1.2.bin") process.exit(2);
-console.log("Detected 1 speech segments:\\nSpeech segment 0: start = 0.10, end = 0.95");
+console.log("Detected 1 speech segments:\\nSpeech segment 0: start = 10.00, end = 95.00");
 `);
 }
 async function realToolWrappers(dir: string): Promise<void> {
@@ -80,6 +81,7 @@ async function decoderServer(path: string): Promise<DecoderServer> {
  let metadata: unknown;
  let received = Buffer.alloc(0);
  server.on("stream", (stream, headers) => {
+  received = Buffer.alloc(0);
   if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
   const encoded = String(headers["x-backlot-inspection"] ?? "");
   metadata = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
@@ -129,6 +131,128 @@ describe("inspection transcription", () => {
    expect(server.metadata()).toEqual({ operation: "transcribe", sourceDigest: source.digest, mediaType: "audio/wav" });
    expect(server.received()).toEqual(wav);
    expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("transcribes the audio from the original owned MP4 bytes through the loopback decoder", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-video-loopback-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir);
+   const movie = join(dir, "source.mp4");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", movie]);
+   const original = await readFile(movie);
+   const info = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "json", movie]).toString("utf8"));
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(original, "video/mp4");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "video/mp4", measuredSourceDurationMs: Number(info.streams[0].duration) * 1000 }, output);
+   expect(result.outcome.sourceDigest).toBe(digest(original));
+   expect(result.transcription.text).toBe("Hello, world!");
+   expect(server.metadata()).toEqual({ operation: "transcribe", sourceDigest: source.digest, mediaType: "video/mp4" });
+   expect(server.received()).toEqual(original);
+   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("refuses an MP4 with a non-self-contained data reference before starting ffmpeg", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-video-reference-"));
+  let server: DecoderServer | undefined;
+  try {
+   const movie = join(dir, "source.mp4"), marker = join(dir, "ffmpeg-called");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=1",
+    "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx264", "-c:a", "aac", movie]);
+   const bytes = await readFile(movie), url = bytes.indexOf(Buffer.from("url "));
+   expect(url).toBeGreaterThan(0);
+   bytes.writeUInt32BE(0, url + 4);
+   await executable(join(dir, "ffmpeg"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(marker)}, "called"); process.exit(1);`);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(bytes, "video/mp4");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "video/mp4", measuredSourceDurationMs: 1000 }, output))
+    .rejects.toMatchObject({ code: "source_unreadable", detail: "External ISO-BMFF data references are not supported" });
+   expect(existsSync(marker)).toBe(false);
+   expect(existsSync(join(dir, "output"))).toBe(false);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("preserves recognizer words and VAD disagreement, and fails closed on invalid detection", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-no-speech-"));
+  let server: DecoderServer | undefined;
+  try {
+   const marker = join(dir, "recognizer-called");
+   await executable(join(dir, "whisper-cli"), `
+import { writeFileSync } from "node:fs";
+if (process.argv.includes("--version")) console.log("whisper.cpp version: 1.9.5");
+else {
+ writeFileSync(${JSON.stringify(marker)}, "called");
+ writeFileSync(process.argv[process.argv.indexOf("-of") + 1] + ".json", JSON.stringify({ transcription: [] }));
+}
+`);
+   await executable(join(dir, "whisper-vad-speech-segments"), `console.log("Detected 0 speech segments:");`);
+   const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-f", "wav", "pipe:1"]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(wav, "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const request = { sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 };
+   const result = await client.transcribe(request, output);
+   expect(result.transcription).toEqual({ text: "", words: [] });
+   expect(existsSync(marker)).toBe(true);
+   await fakeTools(dir);
+   await executable(join(dir, "whisper-vad-speech-segments"), `console.log("Detected 0 speech segments:");`);
+   const discordant = await client.transcribe(request, output);
+   expect(discordant.transcription.text).toBe("Hello, world!");
+   expect(discordant.transcription.words.length).toBe(2);
+   expect(discordant.transcription.words.every(word => !word.voiced)).toBe(true);
+   await executable(join(dir, "whisper-vad-speech-segments"), `console.log("invalid detector output");`);
+   await expect(client.transcribe(request, output)).rejects.toMatchObject({ code: "worker_unavailable", detail: "Voice detection returned an invalid result" });
+   expect(existsSync(marker)).toBe(true);
+   await executable(join(dir, "whisper-vad-speech-segments"), `console.log("Detected 0 speech segments:");`);
+   await executable(join(dir, "whisper-cli"), `if (process.argv.includes("--version")) console.log("whisper.cpp version: 1.9.5"); else process.exit(1);`);
+   await expect(client.transcribe(request, output)).rejects.toMatchObject({ code: "worker_unavailable", detail: "whisper-cli failed" });
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("compares VAD centiseconds to word milliseconds without inventing voiced words", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-vad-units-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir, [
+    { text: " before", offsets: { from: 100, to: 200 }, p: 0.9 },
+    { text: " inside", offsets: { from: 2450, to: 2550 }, p: 0.9 },
+    { text: " after", offsets: { from: 3900, to: 4000 }, p: 0.9 },
+   ]);
+   await executable(join(dir, "whisper-vad-speech-segments"), `console.log("Detected 1 speech segments:\\nSpeech segment 0: start = 200.00, end = 300.00");`);
+   const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "5", "-f", "wav", "pipe:1"]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(wav, "audio/wav");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 5000 }, output);
+   expect(result.transcription.text).toBe("before inside after");
+   expect(result.transcription.words.map(word => [word.text, word.voiced])).toEqual([["before", false], ["inside", true], ["after", false]]);
+  } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
+ }, 60_000);
+
+ it("refuses a video with no audio instead of fabricating a transcript", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-no-audio-"));
+  let server: DecoderServer | undefined;
+  try {
+   await fakeTools(dir);
+   const movie = join(dir, "silent-picture.mp4");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=25:duration=1",
+    "-an", "-c:v", "libx264", movie]);
+   const input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(await readFile(movie), "video/mp4");
+   server = await decoderServer(dir);
+   const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
+   await expect(client.transcribe({ sourceDigest: source.digest, mediaType: "video/mp4", measuredSourceDurationMs: 1000 }, output))
+    .rejects.toMatchObject({ code: "source_unreadable", detail: "ffmpeg failed" });
+   expect(existsSync(join(dir, "output"))).toBe(false);
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
  }, 60_000);
 
@@ -309,10 +433,13 @@ setInterval(() => {}, 60000);
  });
 
  it("refuses source bytes that do not match the requested digest", async () => {
-  const input = Buffer.from("wrong audio"), metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest: digest(Buffer.from("right audio")), mediaType: "audio/wav" })).toString("base64url");
-  const child = spawnSync(process.execPath, ["run", decoder, metadata], { input, maxBuffer: 1024 * 1024 });
-  expect(child.status).not.toBe(0);
-  expect(child.stdout.length).toBe(0);
+  const input = Buffer.from("wrong media");
+  for (const mediaType of ["audio/wav", "video/mp4"]) {
+   const metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest: digest(Buffer.from("right media")), mediaType })).toString("base64url");
+   const child = spawnSync(process.execPath, ["run", decoder, metadata], { input, maxBuffer: 1024 * 1024 });
+   expect(child.status).not.toBe(0);
+   expect(child.stdout.length).toBe(0);
+  }
  });
 
  it("refuses a corrupted response digest before storing the transcript", async () => {
@@ -440,7 +567,48 @@ setInterval(() => {}, 60000);
   await expect(readTranscriptionResponse(Readable.from([frame(source, payload(900, 911), 900)]), source, 1000)).rejects.toThrow("Invalid transcription contents");
  });
 
- it.skipIf(!hasRealSpeech)("recognizes a spoken clip over loopback with existing verified local models", async () => {
+ it("refuses the local model selector in the production decoder", async () => {
+  const bytes = Buffer.from("owned media"), sourceDigest = digest(bytes);
+  const metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest, mediaType: "audio/wav" })).toString("base64url");
+  const result = spawnSync(process.execPath, ["run", decoder, metadata, "--local-models"], {
+   input: bytes, env: { ...process.env, NODE_ENV: "production" }, maxBuffer: 1024 * 1024,
+  });
+  expect(result.status).not.toBe(0);
+  expect(result.stdout.length).toBe(0);
+  expect(result.stderr.toString("utf8")).toContain("isolated decoder operation failed");
+ });
+
+ it.skipIf(!hasRealSpeech)("transcribes source-bound local media with the installed models and no wrappers", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "transcribe-local-models-"));
+  try {
+   expect(await fileDigest(model)).toBe("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2");
+   expect(await fileDigest(vadModel)).toBe("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf");
+   const spoken = join(dir, "spoken.aiff"), wav = join(dir, "spoken.wav");
+   command("/usr/bin/say", ["-o", spoken, "Hello, this is a test."]);
+   command("ffmpeg", ["-nostdin", "-v", "error", "-i", spoken, "-ar", "16000", "-ac", "1", "-y", wav]);
+   const bytes = await readFile(wav), input = new FileSystemArtifactStore(join(dir, "input")), output = new FileSystemArtifactStore(join(dir, "output"));
+   const source = await input.put(bytes, "audio/wav");
+   const client = new IsolatedMediaClient(input, { localRunner: localInspectionRunner() });
+   const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: (await probeMediaDuration(wav, "audio/wav")) * 1000 }, output);
+   expect(result.outcome.sourceDigest).toBe(digest(bytes));
+   expect(result.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
+   expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ }, 180_000);
+
+ it.skipIf(!hasRealSpeech || existsSync("/opt/whisper/ggml-large-v3-turbo-q5_0.bin"))("keeps production decoder model selection independent of request metadata", async () => {
+  const wav = command("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono", "-t", "1", "-f", "wav", "pipe:1"]);
+  const metadata = Buffer.from(JSON.stringify({ operation: "transcribe", sourceDigest: digest(wav), mediaType: "audio/wav", modelSource: "local" })).toString("base64url");
+  const result = spawnSync(process.execPath, ["run", decoder, metadata], {
+   input: wav, env: { ...process.env, NODE_ENV: "production" }, maxBuffer: 1024 * 1024,
+  });
+  expect(result.status).toBe(0);
+  const length = result.stdout.readUInt32BE(0);
+  const outcome = JSON.parse(result.stdout.subarray(4, 4 + length).toString("utf8"));
+  expect(outcome).toMatchObject({ kind: "transcription-error", code: "worker_unavailable", detail: "whisper-cli failed" });
+ }, 60_000);
+
+ it.skipIf(!hasRealSpeech)("recognizes real speech in audio and MP4 and measures silence and tone without words", async () => {
   const dir = await mkdtemp(join(tmpdir(), "transcribe-real-"));
   let server: DecoderServer | undefined;
   try {
@@ -468,6 +636,30 @@ setInterval(() => {}, 60000);
    expect(result.transcription.words.length).toBeGreaterThan(0);
    expect(result.transcription.words.every(word => word.endMs >= word.startMs)).toBe(true);
    expect(await output.verify(result.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+   const movie = join(dir, "spoken.mp4");
+   command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=6",
+    "-i", spoken, "-map", "0:v:0", "-map", "1:a:0", "-shortest", "-c:v", "libx264", "-c:a", "aac", movie]);
+   for (const [path, audioInput] of [[join(dir, "silent.mp4"), "anullsrc=r=16000:cl=mono"],
+    [join(dir, "tone.mp4"), "sine=frequency=440:sample_rate=16000"]] as const) {
+    command("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=96x64:r=25:duration=2",
+     "-f", "lavfi", "-i", audioInput, "-t", "2", "-c:v", "libx264", "-c:a", "aac", path]);
+   }
+   for (const [path, spokenWords] of [[movie, true], [join(dir, "silent.mp4"), false], [join(dir, "tone.mp4"), false]] as const) {
+    const bytes = await readFile(path), owned = await input.put(bytes, "video/mp4");
+    const audio = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=duration", "-of", "json", path]).toString("utf8"));
+    const measured = Number(audio.streams[0].duration) * 1000;
+    const transcribed = await client.transcribe({ sourceDigest: owned.digest, mediaType: "video/mp4", measuredSourceDurationMs: measured }, output);
+    expect(transcribed.outcome.sourceDigest).toBe(digest(bytes));
+    expect(server.received()).toEqual(bytes);
+    if (spokenWords) {
+     expect(transcribed.transcription.text.toLowerCase()).toContain("hello");
+     expect(transcribed.transcription.words.length).toBeGreaterThan(0);
+     expect(transcribed.transcription.words.some(word => word.voiced && word.text.toLowerCase().includes("hello"))).toBe(true);
+    } else {
+     expect(transcribed.transcription.words.filter(word => word.voiced)).toEqual([]);
+    }
+    expect(await output.verify(transcribed.outcome.transcript.digest as ArtifactDigest)).toBe(true);
+   }
   } finally { server?.server.close(); await rm(dir, { recursive: true, force: true }); }
- }, 180_000);
+ }, 300_000);
 });

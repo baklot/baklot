@@ -36,7 +36,7 @@ describe("studio review timeline", () => {
     });
     const expected = {
       OTIO_SCHEMA: "Timeline.1", name: "The cut", global_start_time: null,
-      metadata: { backlot: { production: "studio-example", stage: "animatic", version: 2, label: "Version 2", sourceDigest: SOURCE_DIGEST, profile: "review-h264-v1" } },
+      metadata: { backlot: { production: "studio-example", stage: "animatic", version: 2, label: "Version 2", sourceDigest: SOURCE_DIGEST, profile: "review-h264-v2" } },
       tracks: {
         OTIO_SCHEMA: "Stack.1", name: "", source_range: range(0, 180), effects: [], enabled: true,
         markers: [

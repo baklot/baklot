@@ -10,6 +10,8 @@ import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.t
 import { hasArtifactProductionGrant, hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath, type ArtifactProductionGrant, type ArtifactSourceGrant } from "../artifact-grants.ts";
 import { createOwnedArtifactStore, type OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
+import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
@@ -144,7 +146,7 @@ export class StudioMediaRefused extends Error {
   }
 }
 
-class StudioMediaInputError extends Error {}
+class StudioMediaInputError extends Error { }
 type OwnedMedia = OwnedArtifact & { readonly durationSeconds?: number | null; readonly productionId?: unknown };
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 
@@ -532,7 +534,7 @@ export function createStudioMediaStore(input: {
       if (!metadata || !(await verifyNamedGeneration(driver, bucket, name, file, metadata.generation))) return null;
       return { generation: metadata.generation, bytes: file.bytes, mediaType: file.mediaType };
     },
-    async promote(owner, digest, source, recovery) {
+    async promote(owner, digest, source, recovery, prepared = null) {
       const file: StudioStagedReviewFile = { digest, bytes: source.bytes, mediaType: source.mediaType };
       if ((input.cache !== undefined && source.slot !== "source") ||
         (source.slot !== undefined && source.slot !== "source") || !owner.staging ||
@@ -547,12 +549,27 @@ export function createStudioMediaStore(input: {
         if (claim.schemaVersion !== 1 || claim.generation !== owner.staging!.generation ||
           typeof claim.committed !== "object" || claim.committed === null || Array.isArray(claim.committed)) return false;
         const committed = claim.committed as Record<string, unknown>;
-        if (typeof committed.sources !== "object" || committed.sources === null || Array.isArray(committed.sources)) return false;
-        const saved = (committed.sources as Record<string, unknown>)[digest];
-        if (typeof saved !== "object" || saved === null || Array.isArray(saved)) return false;
-        const entry = saved as Record<string, unknown>;
-        if (entry.generation !== source.generation || entry.bytes !== source.bytes ||
-          entry.mediaType !== source.mediaType || entry.slot !== source.slot) return false;
+        if (committed.format === "studio-review-commit-v2") {
+          const ref = reviewMediaFilesRefSchema.safeParse(committed.files), outputRef = reviewMediaOutputsRefSchema.safeParse(committed.outputs);
+          if (!ref.success || !outputRef.success || !prepared) return false;
+          const outputs = reviewMediaOutputsSchema.safeParse(prepared.values.outputs);
+          if (!outputs.success) return false;
+          const refs = { outputs: outputRef.data, files: ref.data, ...(outputs.data.items ? { items: outputs.data.items } : {}) };
+          await verifyPreparedJsonValues(tx, { kind: "production", accountId: owner.accountId, productionId: owner.productionId }, prepared, refs);
+          const parsed = reviewMediaStagedFilesSchema.safeParse(prepared.values.files);
+          if (!parsed.success || !parsed.data.some((entry) => entry.digest === digest && entry.generation === source.generation && entry.bytes === source.bytes && entry.mediaType === source.mediaType)) return false;
+          const record = await tx.get<unknown>(`${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.operation}`);
+          if (typeof record !== "object" || record === null || Array.isArray(record) ||
+            !("sourceDigest" in record) || typeof record.sourceDigest !== "string" ||
+            (record.sourceDigest === digest) !== (source.slot === "source")) return false;
+        } else {
+          if (prepared !== null || typeof committed.sources !== "object" || committed.sources === null || Array.isArray(committed.sources)) return false;
+          const saved = (committed.sources as Record<string, unknown>)[digest];
+          if (typeof saved !== "object" || saved === null || Array.isArray(saved)) return false;
+          const entry = saved as Record<string, unknown>;
+          if (entry.generation !== source.generation || entry.bytes !== source.bytes ||
+            entry.mediaType !== source.mediaType || entry.slot !== source.slot) return false;
+        }
         if (source.slot !== "source") return true;
         const [record, fence, rawState, archived] = await Promise.all([
           readStudioReviewSourceRecord(tx, owner, owner.operation),
@@ -640,7 +657,7 @@ export function createStudioMediaStore(input: {
     readSource: (owner, slot) => tracked(() => ownedCall(() => staging.readSource!(owner, slot))),
     sourceSlot: (owner, file) => tracked(() => ownedCall(() => staging.sourceSlot!(owner, file))),
     sourceMetadata: (name) => tracked(() => ownedCall(() => staging.sourceMetadata!(name))),
-    promote: (owner, digest, source, recovery) => tracked(() => staging.promote(owner, digest, source, recovery)),
+    promote: (owner, digest, source, recovery, prepared) => tracked(() => staging.promote(owner, digest, source, recovery, prepared)),
   };
 
   function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard): ArtifactStore {

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,11 @@ import { encodePng } from "../proof/fixtures/png.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { listAgentGrants } from "../server/oauth.ts";
 import { createProduction, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { fakeSpeech } from "./fake-speech.ts";
 import type { LoopbackResponse } from "./support.ts";
+
+const speech = await fakeSpeech();
+afterAll(async () => { await speech.dispose(); });
 
 const APPROVER = "notes-approver@example.test";
 const DELEGATE = "notes-delegate@example.test";
@@ -95,7 +99,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     }
   }
   const db = new HookedDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   try {
     const fixture = await makeReviewFixture(dir);
     const owner = await signIn(stack, LISTED);
@@ -388,7 +392,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
 
 test("a stored script line not rendered on the page is not an anchor target", async () => {
   const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   try {
     const owner = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, owner, "unshown-line");

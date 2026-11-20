@@ -21,6 +21,7 @@ import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../pro
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { fakeSpeech, type FakeSpeech } from "./fake-speech.ts";
 import { commissionBody, type LoopbackResponse } from "./support.ts";
 
 /**
@@ -72,6 +73,7 @@ let crowdedFailed = "";
 let crowdedFailedRecord = "";
 /** Copies of a picture whose digest has a gate here wait at the media tool's decoder call until the gate opens. */
 const gates = new Map<string, { readonly promise: Promise<void>; readonly open: () => void }>();
+const failedDigests = new Set<string>();
 /**
  * The animatic at versions 1 and 2, no copy asked for yet: version 1 the compared production's second picture, its copy
  * held at its gate while Try again on version 2 waits for room; version 2 a picture whose copy cannot be made.
@@ -346,19 +348,24 @@ async function commissionProduction(stack: StudioLocalStack, session: Session, t
   return textOf(created, "productionId");
 }
 
+let speech: FakeSpeech;
 beforeAll(async () => {
   dir = await mkdtemp(path.join(tmpdir(), "studio-player-browser-"));
   fixture = await makeReviewFixture(dir);
-  stack = await startChangeStack({ accounts: [LISTED] });
+  speech = await fakeSpeech();
+  stack = await startChangeStack({ accounts: [LISTED], inspectionSpawn: speech.spawn });
   owner = await signIn(stack, LISTED);
   if (mediaOf(stack).tool === null) throw new Error("the local media tool is missing");
   const decoder = IsolatedMediaClient.prototype;
   const decodeOriginal = decoder.reviewMedia;
-  // The held production's copy, and any copy of a picture with a gate, waits at its decoder call until the test opens the
-  // gate; the real decoder then makes it.
+  // Hold the selected copy, then fail it with a retryable worker error. Other copies may have their own gates.
   decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
-    if (holding && args[0].sourceDigest === heldDigest) await gate.promise;
+    if (args[0].sourceDigest === heldDigest) {
+      if (holding) await gate.promise;
+      throw new Error("the review media worker did not answer");
+    }
     await gates.get(args[0].sourceDigest)?.promise;
+    if (failedDigests.has(args[0].sourceDigest)) throw new Error("the review media worker did not answer");
     return decodeOriginal.apply(this, args);
   };
   restoreDecoder = () => { decoder.reviewMedia = decodeOriginal; };
@@ -393,8 +400,10 @@ beforeAll(async () => {
   await seedAnimatic(held, [heldPicture]);
 
   await seedAnimatic(crowded, [fixture.versions[0].bytes]);
-  // A picture of its own, so the held production's gate never holds this copy: it fails as soon as it runs.
-  await seedAnimatic(crowdedFailed, [await ntscPicture(dir, "0x606060")]);
+  // A picture of its own fails with a retryable worker error, without sharing the held production's gate.
+  const crowdedFailedPicture = await ntscPicture(dir, "0x606060");
+  failedDigests.add(digestOf(crowdedFailedPicture));
+  await seedAnimatic(crowdedFailed, [crowdedFailedPicture]);
   const refused = await requestCopies(crowdedFailed, "animatic");
   expect(refused).toHaveLength(1);
   crowdedFailedRecord = refused[0] ?? "";
@@ -407,10 +416,14 @@ beforeAll(async () => {
   const openingSecondPicture = await ntscPicture(dir, "0x705030");
   openingFirst = digestOf(openingFirstPicture);
   openingSecond = digestOf(openingSecondPicture);
+  failedDigests.add(pairedSecond);
+  failedDigests.add(openingFirst);
+  failedDigests.add(openingSecond);
   await seedAnimatic(opening, [openingFirstPicture, openingSecondPicture]);
 }, BROWSER_TIMEOUT_MS);
 
 afterAll(async () => {
+  await speech?.dispose();
   holding = false;
   gate.resolve();
   for (const gated of gates.values()) gated.open();
@@ -829,7 +842,7 @@ describe("the player on real stage pages", () => {
       await until(() => answers(tries), (codes) => codes.length >= 2, "the request once there is room after Try again");
       const reply = await tries[1]?.response();
       expect({ status: reply?.status(), body: await reply?.json() }).toEqual({ status: 200, body: { ids: [crowdedFailedRecord], started: true } });
-      // The stage read again follows the copy this request started, which fails again for its picture's rate.
+      // The stage read again follows the copy this request started, which meets the same worker failure.
       await until(() => clocked.locator(failure).textContent({ timeout: 1_000 }).catch(() => null), (text) => text === failed.line, "the copy failing again");
     } finally {
       await context.close();
@@ -838,7 +851,7 @@ describe("the player on real stage pages", () => {
   }, BROWSER_TIMEOUT_MS);
 
   test("on a two-version stage Try again refused for room keeps waiting when the comparison copy finishes and asks again on its own; Try again with room polls before it asks again", async () => {
-    // Version 1's copy runs, held at its gate; version 2's fails for its picture's rate.
+    // Version 1's copy runs, held at its gate; version 2's meets a retryable worker failure.
     const openFirst = hold(fixture.versions[1].digest);
     const context = await browserOf(browser).newContext();
     try {
@@ -876,7 +889,7 @@ describe("the player on real stage pages", () => {
       const accepted = (await statuses(log.posts())).indexOf(200);
       const reply = await log.posts()[accepted]?.response();
       expect({ status: reply?.status(), body: await reply?.json() }).toEqual({ status: 200, body: { ids: [previous, current], started: true } });
-      // The stage read again follows the copy this request started, which fails again for its picture's rate.
+      // The stage read again follows the copy this request started, which meets the same worker failure.
       await until(() => failureLine(clocked), (text) => text === failed.line, "the copy failing again");
       expect(log.posts()).toHaveLength(accepted + 1);
 

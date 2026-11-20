@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import type { ReviewMediaOutcome } from "../../../bridge/src/inspection/review-media.ts";
+import { REVIEW_PROFILE_ID } from "../../../bridge/src/review-profile.ts";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
@@ -171,7 +172,13 @@ async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void
         kind: "review-media", sourceDigest: input.program.digest,
         probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 },
         copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true },
-        windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
+        windows, sound: { durationUs: 6_000_000, loudness: null }, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
+      };
+    },
+    async transcribe({ source }) {
+      return {
+        outcome: { kind: "transcription", sourceDigest: source.digest, durationMs: 6000, transcript: { digest: `sha256:${"e".repeat(64)}`, bytes: 24, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "fixture" } },
+        transcription: { text: "hello", words: [{ text: "hello", startMs: 10, endMs: 500, probability: 0.9, voiced: true }] },
       };
     },
   };
@@ -778,7 +785,7 @@ describe("production archive", () => {
       const world = await reviewWorld(db, async () => { derives++; });
       const firstSource = { ...world.source, version: 1, label: "Version 1" };
       const digest = `sha256:${createHash("sha256").update(canonicalStateJson(firstSource)).digest("hex")}`;
-      const id = `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
+      const id = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${digest}`).digest("hex").slice(0, 40)}`;
       const staging = world.store.staging!;
       const store: StudioMediaStore = {
         ...world.store, staging: {

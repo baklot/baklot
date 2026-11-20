@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1, "state": "finished", "attempt": 1, "runner": "studio-media-x7k2p", "leaseUntil": null, "updatedAt": "2026-11-15T12:00:00Z",
+  "outputs": {
+    "rate": 30, "frames": 180,
+    "timeline": { "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bytes": 21544 },
+    "proxies": [{ "key": "DEFAULT_MEDIA", "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "mediaType": "video/mp4", "bytes": 182733, "frames": 180, "width": 320, "height": 180, "audio": true, "keyframeInterval": 15, "bFrames": 0, "moovFirst": true }],
+    "windows": [{ "at": 60, "start": 0, "duration": 120, "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", "bytes": 120044 }],
+    "tool": { "name": "ffmpeg", "version": "7.1.1" },
+    "preview": { "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "bytes": 2000, "mediaType": "image/jpeg", "width": 320, "height": 180 },
+    "strip": { "digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "bytes": 4000, "mediaType": "image/jpeg", "width": 320, "height": 180, "frames": [0, 60, 120] },
+    "items": { "format": "json-pages-v1", "kind": "review-media-items", "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "bytes": 65537, "pageCount": 2 },
+    "sound": { "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "bytes": 1024 }
+  }, "failure": null
+}

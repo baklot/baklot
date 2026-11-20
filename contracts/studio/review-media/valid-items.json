@@ -1,0 +1,12 @@
+[
+  {
+    "track": "V1", "id": "SH001", "source": { "artifactId": "take/SH001/1", "revision": 1, "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333" },
+    "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444", "bytes": 248833, "mediaType": "video/mp4", "frames": 184, "rate": 30,
+    "preview": { "digest": "sha256:5555555555555555555555555555555555555555555555555555555555555555", "bytes": 1000, "mediaType": "image/jpeg", "width": 320, "height": 180 },
+    "strip": { "digest": "sha256:6666666666666666666666666666666666666666666666666666666666666666", "bytes": 4000, "mediaType": "image/jpeg", "width": 320, "height": 180, "frames": [0, 60, 120, 180] }
+  },
+  {
+    "track": "A1", "id": "line-1", "source": { "artifactId": "voice-take/line-1/1", "revision": 1, "digest": "sha256:7777777777777777777777777777777777777777777777777777777777777777" },
+    "digest": "sha256:8888888888888888888888888888888888888888888888888888888888888888", "bytes": 3200000, "mediaType": "audio/mp4", "frames": 50, "rate": 25, "preview": null, "strip": null
+  }
+]

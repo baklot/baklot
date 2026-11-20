@@ -303,6 +303,22 @@
             },
             "detail": {
               "type": "string"
+            },
+            "media": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["stageId", "version", "failure"],
+              "properties": {
+                "stageId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" },
+                "version": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }, { "type": "null" }] },
+                "failure": { "anyOf": [
+                  { "type": "object", "additionalProperties": false, "required": ["scope", "code"], "properties": {
+                    "scope": { "enum": ["copy", "speech"] },
+                    "code": { "enum": ["too_long", "invalid_source", "source_unreadable"] }
+                  } },
+                  { "type": "null" }
+                ] }
+              }
             }
           }
         },

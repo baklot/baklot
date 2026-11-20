@@ -19,9 +19,11 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { listAgentGrants } from "../server/oauth.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { fakeSpeech, type FakeSpeech } from "./fake-speech.ts";
 
 let directory: string;
 let fixture: ReviewFixture;
+let speech: FakeSpeech;
 const CALL_LINE = "It is still being prepared. You can make the call when it plays.";
 
 interface World {
@@ -47,9 +49,11 @@ interface World {
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "studio-call-readiness-"));
   fixture = await makeReviewFixture(directory);
+  speech = await fakeSpeech();
 }, 300_000);
 
 afterAll(async () => {
+  await speech?.dispose();
   if (directory !== undefined) await rm(directory, { recursive: true, force: true });
 });
 
@@ -98,7 +102,7 @@ async function world(token: string): Promise<World> {
     }
   }
   const db: StateDatabase = new HookedDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   try {
     const owner = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, owner, token);
