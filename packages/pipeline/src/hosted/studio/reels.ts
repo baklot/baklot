@@ -1,27 +1,30 @@
-import { createHash } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
-import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ArtifactType } from "../../../../core/src/studio/common.ts";
 import { validateSoundEdit } from "../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../core/src/studio/documents/timeline.ts";
 import { validateStudioSourceLedger, type StudioSourceLedgerRecord, type StudioSourceLedgerWhat } from "../../../../core/src/studio/source-ledger.ts";
 import { validateReviewSource, type StudioReviewSource } from "../../../../core/src/studio/review-media.ts";
-import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
+import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { hostedProductionPath, StateConflict, type Production } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
+import type { StudioRenderJob, StudioRenderOutcome, StudioToolOutputOwner } from "./agent-ports.ts";
+import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "./artifact-store.ts";
 import { readStudioProductionView } from "./controller.ts";
-import type { StudioAddress } from "./controller-core.ts";
-import type { StudioArtifactSnapshot, StudioBindingState, StudioRuntime } from "./contract.ts";
+import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { studioArtifactPointerPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "./contract.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState } from "./kind.ts";
+import { STUDIO_REEL_SEGMENT_FILES, STUDIO_REEL_SEGMENTS, studioAudioJoinGraph, studioAudioSegmentGraph, studioPictureJoinGraph, studioPictureSegmentGraph, studioReelSampleOf } from "./l-prod-graphs.ts";
 import { studioProductionScorePlan, studioProductionSoundBeds, studioProductionVoiceLines, type StudioAnimaticHoldTiming } from "./production-audio.ts";
 import { ledgerRights } from "./production-rights.ts";
+import { runStudioRenderJob } from "./render-receipt.ts";
+import { requestStudioReviewMedia, type StudioReviewMediaRequestResult } from "./review-media.ts";
 import { studioRightsCover } from "./rights-ledger.ts";
-
-const LEDGER_CHUNK_BYTES = 1024 * 1024;
+import { studioRepeatedInputName } from "./tools.ts";
 const MEDIA_KIND: Readonly<Record<string, StudioSourceLedgerWhat>> = {
   "poc-study": "Sketches", "board-study": "Sketches", "shot-still": "Stills",
   take: "Takes", "bridge-take": "Takes", "voice-take": "Narration lines",
@@ -33,10 +36,11 @@ const KIND_ORDER: readonly StudioSourceLedgerWhat[] = [
 ];
 
 
-/** Hashes bounded ranges of each distinct file and records the result against every current revision. */
+/** Checks each distinct file once and records the result against every current revision. */
 export async function buildStudioSourceLedger(rt: StudioRuntime, address: StudioAddress): Promise<StudioSourceLedgerRecord> {
   if (!rt.media) throw new StateConflict("the media store is unavailable");
   const store = rt.media.store;
+  if (!store.checkIntegrity) throw new StateConflict("the media store cannot check file integrity");
   const fence = await studioArtifactFence(rt.db, address);
   const snapshots = await loadStudioArtifacts(rt.db, address);
   const media: { snapshot: StudioArtifactSnapshot; revision: StudioRevision }[] = [];
@@ -57,18 +61,11 @@ export async function buildStudioSourceLedger(rt: StudioRuntime, address: Studio
   for (const { snapshot, revision } of media) {
     let verified = checked.get(snapshot.digest);
     if (!verified) {
-      const metadata = await store.stat(address, snapshot.digest);
-      if (metadata === null || metadata.digest !== snapshot.digest || !Number.isSafeInteger(metadata.bytes) || metadata.bytes < 1) {
-        throw new StateConflict(`source ledger media is unavailable: ${snapshot.artifactId}`);
+      const integrity = await store.checkIntegrity(address, snapshot.digest);
+      if (integrity.kind === "unavailable") {
+        throw new StateConflict(`source ledger media is unavailable: ${snapshot.artifactId} (${integrity.reason})`);
       }
-      const hash = createHash("sha256");
-      for (let start = 0; start < metadata.bytes; start += LEDGER_CHUNK_BYTES) {
-        const end = Math.min(metadata.bytes, start + LEDGER_CHUNK_BYTES) - 1;
-        const bytes = await store.readRange(address, snapshot.digest, { start, end });
-        if (bytes === null || bytes.byteLength !== end - start + 1) throw new StateConflict(`source ledger media could not be read: ${snapshot.artifactId}`);
-        hash.update(bytes);
-      }
-      verified = { bytes: metadata.bytes, mediaType: metadata.mediaType, matched: `sha256:${hash.digest("hex")}` === snapshot.digest };
+      verified = { bytes: integrity.bytes, mediaType: integrity.mediaType, matched: integrity.kind === "matched" };
       checked.set(snapshot.digest, verified);
     }
     files.push({ artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest, ...verified, checkedAt: at });
@@ -147,6 +144,10 @@ export interface StudioReelSegment {
   readonly duration: number;
   readonly items: readonly StudioReelItem[];
 }
+export interface StudioReelUnplacedLine {
+  readonly id: string;
+  readonly reason: "dialogue has no authored timing";
+}
 export interface StudioReelPlan {
   readonly stage: StudioReelStage;
   readonly title: string;
@@ -158,9 +159,17 @@ export interface StudioReelPlan {
   readonly inputs: readonly ArtifactRef[];
   readonly inputDigest: string;
   readonly items: readonly StudioReelItem[];
+  readonly unplaced: readonly StudioReelUnplacedLine[];
   readonly markers: StudioReviewSource["markers"];
   readonly segments: readonly StudioReelSegment[];
 }
+export type StudioReelRender = {
+  readonly kind: "made" | "current";
+  readonly artifactId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly unplaced: readonly StudioReelUnplacedLine[];
+};
 export class StudioReelUnavailable extends Error {
   constructor(readonly reason: string) {
     super(reason);
@@ -168,9 +177,6 @@ export class StudioReelUnavailable extends Error {
   }
 }
 
-const REEL_TYPE: Readonly<Record<StudioReelStage, string>> = {
-  takes: "take", voice: "voice-take", score: "score-take", sound: "sound",
-};
 const REEL_TRACK: Readonly<Record<StudioReelStage, { readonly id: string; readonly kind: "Video" | "Audio"; readonly label: string }>> = {
   takes: { id: "V1", kind: "Video", label: "Picture" },
   voice: { id: "A1", kind: "Audio", label: "Narration" },
@@ -230,7 +236,7 @@ export function studioReelSegments(items: readonly StudioReelItem[], frames: num
   let count = 0;
   let start = 0;
   for (const item of complete) {
-    if (item.source !== null && count === 15) {
+    if (item.source !== null && count === STUDIO_REEL_SEGMENT_FILES) {
       segments.push({ start, duration: item.start - start, items: pending });
       pending = [];
       start = item.start;
@@ -240,7 +246,7 @@ export function studioReelSegments(items: readonly StudioReelItem[], frames: num
     if (item.source !== null) count++;
   }
   segments.push({ start, duration: frames - start, items: pending });
-  if (segments.length > 16) throw new StudioReelUnavailable("a reel has more than 240 media items");
+  if (segments.length > STUDIO_REEL_SEGMENTS) throw new StudioReelUnavailable(`a reel has more than ${STUDIO_REEL_SEGMENT_FILES * STUDIO_REEL_SEGMENTS} media items`);
   return segments;
 }
 
@@ -287,9 +293,11 @@ export async function studioReelPlan(rt: StudioRuntime, address: StudioAddress, 
   if (frames < 1) throw new StudioReelUnavailable("the production plan has no frames");
   const computed = studioArtifactInputDigest(graphStateOf(state), `reel/${stage}`);
   if (!computed.ok) throw new StudioReelUnavailable(computed.reasons.join("; "));
-  const inputs = [...state.artifacts.values()].filter((entry) => entry.type === REEL_TYPE[stage]).map(ref);
-  inputs.push(ref(planArtifact));
+  const inputs: ArtifactRef[] = [ref(planArtifact)];
   const lines = stage === "takes" || stage === "voice" ? studioProductionVoiceLines(plan) : [];
+  const unplaced: StudioReelUnplacedLine[] = stage === "voice"
+    ? lines.filter((line) => line.startFrame === null).map((line) => ({ id: line.id, reason: "dialogue has no authored timing" }))
+    : [];
   const narration = new Set(plan.narration.map((cue) => cue.id));
   const markers: StudioReviewSource["markers"] = lines.flatMap((line, index) => {
     if (!narration.has(line.id)) return [];
@@ -305,7 +313,7 @@ export async function studioReelPlan(rt: StudioRuntime, address: StudioAddress, 
     }
   } else if (stage === "voice") {
     for (const [index, line] of lines.entries()) {
-      if (line.startFrame === null) throw new StudioReelUnavailable("waits for the animatic's timing");
+      if (line.startFrame === null) continue;
       const artifact = currentNumbered(state, `voice-take/${line.id}/`);
       if (!artifact) continue;
       const source = await reelFile(rt, address, artifact, "audio/mp4", 0, frames - line.startFrame, plan.fps);
@@ -336,14 +344,169 @@ export async function studioReelPlan(rt: StudioRuntime, address: StudioAddress, 
       items.push({ id: bed.sceneId, label: bed.sceneId, description: bed.description, start: bed.startFrame, duration: source.duration, source });
     }
   }
-  const uniqueInputs = new Map(inputs.map((input) => [input.artifactId, input]));
-  if (uniqueInputs.size !== inputs.length) throw new StudioReelUnavailable("a reel input was named twice");
+  for (const item of items) {
+    if (item.source !== null) {
+      inputs.push({ artifactId: item.source.artifactId, revision: item.source.revision, digest: item.source.digest });
+    }
+  }
+  const uniqueInputs = new Map<string, ArtifactRef>();
+  for (const input of inputs) {
+    const prior = uniqueInputs.get(input.artifactId);
+    if (prior && (prior.revision !== input.revision || prior.digest !== input.digest)) throw new StudioReelUnavailable("a reel input names conflicting revisions");
+    uniqueInputs.set(input.artifactId, input);
+  }
   const segments = studioReelSegments(items, frames);
   return {
     stage, title: plan.title, fps: plan.fps, frames, width: plan.resolution.width, height: plan.resolution.height,
     plan: ref(planArtifact), inputs: [...uniqueInputs.values()].sort(sourceOrder), inputDigest: computed.digest,
-    items: segments.flatMap((segment) => segment.items), markers, segments,
+    items: segments.flatMap((segment) => segment.items), unplaced, markers, segments,
   };
+}
+
+const REEL_ARTIFACT_TYPE: Readonly<Record<StudioReelStage, ArtifactType>> = {
+  takes: "takes-reel", voice: "voice-reel", score: "score-reel", sound: "sound-reel",
+};
+
+function sameReelInputs(left: readonly ArtifactRef[], right: readonly ArtifactRef[]): boolean {
+  if (left.length !== right.length) return false;
+  const a = [...left].sort(sourceOrder);
+  const b = [...right].sort(sourceOrder);
+  return a.every((item, index) => {
+    const other = b[index]!;
+    return item.artifactId === other.artifactId && item.revision === other.revision && item.digest === other.digest;
+  });
+}
+
+type ReelOutput = { readonly digest: string; readonly bytes: number; readonly mediaType: "video/mp4" | "audio/mp4" };
+
+async function runReelJob(
+  rt: StudioRuntime, address: StudioAddress, owner: StudioToolOutputOwner, command: string, input: string,
+  output: string, graph: string, inputs: StudioRenderJob["inputs"], mediaType: ReelOutput["mediaType"],
+): Promise<ReelOutput> {
+  const job: StudioRenderJob = {
+    schemaVersion: 1, jobId: `reel_${randomBytes(16).toString("hex")}`, command,
+    params: { input, output, graph }, inputs, deadlineMs: 600000,
+  };
+  const outcome: StudioRenderOutcome = await runStudioRenderJob(rt, address, job, owner);
+  const file = outcome.outputs.find((entry) => entry.name === output);
+  if (!file || file.mediaType !== mediaType) throw new StudioReelUnavailable("the render did not produce the requested reel");
+  return { digest: file.digest, bytes: file.bytes, mediaType };
+}
+
+function segmentSamples(segment: StudioReelSegment, fps: number): number {
+  return studioReelSampleOf(segment.start + segment.duration, fps) - studioReelSampleOf(segment.start, fps);
+}
+
+async function renderReelSegment(
+  rt: StudioRuntime, address: StudioAddress, owner: StudioToolOutputOwner, plan: StudioReelPlan, segment: StudioReelSegment,
+): Promise<ReelOutput> {
+  const picture = plan.stage === "takes";
+  const items = segment.items.filter((item): item is StudioReelItem & { readonly source: StudioReelFile } => item.source !== null);
+  if (items.length === 0) throw new StudioReelUnavailable("the stage has nothing to show yet");
+  const input = picture ? "take-%d.mp4" : "clip-%d.audio";
+  const output = picture ? "segment.mp4" : "segment.m4a";
+  const inputs: StudioRenderJob["inputs"] = items.map(({ source }, index) => ({
+    name: studioRepeatedInputName(input, index), digest: source.digest, bytes: source.bytes, mediaType: source.mediaType,
+  }));
+  let graph: string;
+  if (picture) {
+    graph = studioPictureSegmentGraph({
+      width: plan.width, height: plan.height, fps: plan.fps,
+      clips: items.map((item, index) => ({
+        start: item.source.start, frames: item.source.duration,
+        before: index === 0 ? item.start - segment.start : 0,
+        after: (items[index + 1]?.start ?? segment.start + segment.duration) - item.start - item.duration,
+      })),
+    });
+  } else {
+    const samples = segmentSamples(segment, plan.fps);
+    graph = studioAudioSegmentGraph({
+      samples,
+      clips: items.map((item) => {
+        const startSample = studioReelSampleOf(item.source.start, plan.fps);
+        const delaySamples = studioReelSampleOf(item.start, plan.fps) - studioReelSampleOf(segment.start, plan.fps);
+        const sourceLength = studioReelSampleOf(item.source.start + item.source.duration, plan.fps) - startSample;
+        const timelineLength = studioReelSampleOf(item.start + item.duration, plan.fps) - studioReelSampleOf(item.start, plan.fps);
+        return { startSample, endSample: startSample + Math.min(sourceLength, timelineLength, samples - delaySamples), delaySamples };
+      }),
+    });
+  }
+  return runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-segment`, input, output, graph, inputs,
+    picture ? "video/mp4" : "audio/mp4");
+}
+
+/** Renders the planned sources and publishes only against the same artifact and review fence. */
+export async function renderStudioReel(
+  rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, timing: StudioReelTiming = { animatic: null },
+): Promise<StudioReelRender> {
+  const artifactId = `reel/${stage}`;
+  const fence = await studioCommitFence(rt.db, address);
+  const plan = await studioReelPlan(rt, address, stage, timing);
+  const current = await readStudioArtifact(rt.db, { ...address, artifactId });
+  if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StudioReelUnavailable("the artifacts or reviews moved while the reel was planned");
+  if (current && current.revision.inputDigest === plan.inputDigest && current.revision.inputs &&
+    sameReelInputs(current.revision.inputs, plan.inputs)) {
+    return { kind: "current", artifactId, revision: current.revision.revision, digest: current.revision.digest, unplaced: plan.unplaced };
+  }
+  if (!plan.items.some((item) => item.source !== null)) throw new StudioReelUnavailable("the stage has nothing to show yet");
+  const owner: StudioToolOutputOwner = { unitId: artifactId, operation: `reel_${randomBytes(16).toString("hex")}` };
+  const segments: ReelOutput[] = [];
+  for (const segment of plan.segments) segments.push(await renderReelSegment(rt, address, owner, plan, segment));
+  let output = segments[0]!;
+  if (segments.length > 1) {
+    const picture = stage === "takes";
+    const input = picture ? "segment-%d.mp4" : "segment-%d.m4a";
+    const name = picture ? "reel.mp4" : "reel.m4a";
+    const inputs: StudioRenderJob["inputs"] = segments.map((segment, index) => ({
+      name: studioRepeatedInputName(input, index), ...segment,
+    }));
+    const graph = picture
+      ? studioPictureJoinGraph(plan.segments.map((segment) => segment.duration))
+      : studioAudioJoinGraph(plan.segments.map((segment) => segmentSamples(segment, plan.fps)));
+    output = await runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-join`,
+      input, name, graph, inputs, picture ? "video/mp4" : "audio/mp4");
+  }
+  const revision = await writeStudioArtifact(rt.db, {
+    ...address, artifactId, type: REEL_ARTIFACT_TYPE[stage], baseRevision: current?.revision.revision ?? null,
+    content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest,
+    author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: `${stage} reel`,
+  }, rt.clock ? { clock: rt.clock } : {}, async (tx) => {
+    if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) {
+      throw new StudioReelUnavailable("the artifacts or reviews moved while the reel was rendered");
+    }
+    return null;
+  });
+  return { kind: "made", artifactId, revision: revision.revision, digest: revision.digest, unplaced: plan.unplaced };
+}
+
+/** Queues a review copy only while the planned reel and its inputs remain current. */
+export async function requestStudioReelReviewMedia(
+  rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, timing: StudioReelTiming = { animatic: null },
+): Promise<StudioReviewMediaRequestResult> {
+  if (!rt.media) throw new StudioReelUnavailable("the media store is unavailable");
+  const artifactId = `reel/${stage}`;
+  const fence = await studioCommitFence(rt.db, address);
+  const plan = await studioReelPlan(rt, address, stage, timing);
+  const current = await readStudioArtifact(rt.db, { ...address, artifactId });
+  if (!current || !current.revision.inputs || !current.revision.inputDigest) throw new StudioReelUnavailable("the current reel is unavailable");
+  const stored = await rt.media.store.stat(address, current.revision.digest);
+  const mediaType = stage === "takes" ? "video/mp4" : "audio/mp4";
+  if (!stored || stored.digest !== current.revision.digest || stored.mediaType !== mediaType) {
+    throw new StudioReelUnavailable("the current reel media is unavailable");
+  }
+  const source = studioReelReviewSource(plan, {
+    revision: current.revision.revision, digest: current.revision.digest, mediaType: stored.mediaType,
+    inputs: current.revision.inputs, inputDigest: current.revision.inputDigest,
+  }, address, stage);
+  if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StudioReelUnavailable("the artifacts or reviews moved while the review was planned");
+  return requestStudioReviewMedia(rt as StudioRuntime & { media: NonNullable<StudioRuntime["media"]> }, address, source, null, async (tx) => {
+    const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
+    if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address)) || !pointer ||
+      pointer.artifactId !== artifactId || pointer.type !== REEL_ARTIFACT_TYPE[stage] ||
+      pointer.revision !== current.revision.revision || pointer.digest !== current.revision.digest) {
+      throw new StudioReelUnavailable("the reel or its inputs moved while the review was requested");
+    }
+  });
 }
 
 /** A program may be shown only with the exact input revisions used to make it. */
@@ -354,7 +517,7 @@ export function studioReelReviewSource(
   stageId: StudioReelStage | "shot-review",
 ): StudioReviewSource {
   if (stageId !== plan.stage && !(stageId === "shot-review" && plan.stage === "takes")) throw new StudioReelUnavailable("the reel belongs to another stage");
-  if (reel.inputDigest !== plan.inputDigest || JSON.stringify([...reel.inputs].sort(sourceOrder)) !== JSON.stringify([...plan.inputs].sort(sourceOrder))) {
+  if (reel.inputDigest !== plan.inputDigest || !sameReelInputs(reel.inputs, plan.inputs)) {
     throw new StudioReelUnavailable("the reel no longer holds the current media revisions");
   }
   const track = REEL_TRACK[plan.stage];
