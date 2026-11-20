@@ -44,6 +44,8 @@ class ObservedDriver extends MemoryGcsStorageDriver {
   uploads = 0;
   replaceOnNextRead: string | null = null;
   sizeOverride: number | null = null;
+  generationOverride: number | null = null;
+  shortNextRange = false;
   failStat = false;
   failUpload = false;
   failReadAt: number | null = null;
@@ -75,7 +77,9 @@ class ObservedDriver extends MemoryGcsStorageDriver {
     if (this.watchStats && ++this.watchedStats === 2) this.twoStats.resolve();
     if (this.failStat) throw new Error(`stat failed for ${bucket}/${objectPath}`);
     const object = await super.stat(bucket, objectPath);
-    return object && this.sizeOverride !== null ? { ...object, size: this.sizeOverride } : object;
+    return object && (this.sizeOverride !== null || this.generationOverride !== null)
+      ? { ...object, size: this.sizeOverride ?? object.size, generation: this.generationOverride ?? object.generation }
+      : object;
   }
 
   override async downloadRange(bucket: string, objectPath: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
@@ -108,7 +112,12 @@ class ObservedDriver extends MemoryGcsStorageDriver {
       this.replaceOnNextRead = null;
       await super.upload(bucket, objectPath, replacement);
     }
-    return super.downloadRange(bucket, objectPath, range, generation);
+    const result = await super.downloadRange(bucket, objectPath, range, generation);
+    if (result !== null && this.shortNextRange) {
+      this.shortNextRange = false;
+      return result.subarray(0, Math.max(0, result.byteLength - 1));
+    }
+    return result;
   }
 }
 
@@ -203,6 +212,7 @@ describe("studio media store", () => {
     await expect(store.readRange(OWNER, digestOf("timed media"), { start: 0, end: 0 })).rejects.toMatchObject({ code: "storage_unavailable" });
     await expect(store.reserveCapacity!(1, Date.now() + 60_000)).rejects.toMatchObject({ code: "storage_unavailable" });
     await expect(store.stat(OWNER, digestOf("timed media"))).rejects.toMatchObject({ code: "storage_unavailable" });
+    await expect(store.checkIntegrity!(OWNER, digestOf("timed media"))).rejects.toMatchObject({ code: "storage_unavailable" });
     expect(() => store.artifactStore(OWNER)).toThrow(StudioMediaRefused);
     await expect(prior.put(Buffer.from("later"), "image/png")).rejects.toMatchObject({ code: "storage_unavailable" });
     await expect(store.staging!.stored({ digest: digestOf("later"), bytes: 5, mediaType: "image/png" })).rejects.toMatchObject({ code: "storage_unavailable" });
@@ -360,6 +370,189 @@ describe("studio media store", () => {
     await expectStorageFailure(store.artifactStore(OWNER).put(source, "image/png"));
     expect(await db.get(hostedArtifactPath(OWNER.accountId, digestOf(source)))).toBeNull();
     expect(await db.get(hostedArtifactProductionGrantPath(OWNER.accountId, digestOf(source), OWNER.productionId))).toBeNull();
+  });
+
+  test("integrity checks the production grant before storage and shares verified generations with range reads", async () => {
+    const { db, driver, store } = await setup();
+    const bytes = Buffer.from("integrity source");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    driver.beginSegment();
+
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(driver.ranges).toEqual([{ start: 0, end: bytes.length - 1, generation }]);
+    expect(text(await store.readRange(OWNER, media.digest, { start: 0, end: 2 }))).toBe("int");
+    expect(driver.ranges).toHaveLength(2);
+
+    await db.transaction(async (tx) => { tx.delete(hostedArtifactProductionGrantPath(OWNER.accountId, media.digest, OWNER.productionId)); });
+    driver.failStat = true;
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual({ kind: "unavailable", reason: "not_granted" });
+    expect(await store.checkIntegrity!(OTHER, media.digest)).toEqual({ kind: "unavailable", reason: "not_granted" });
+    expect(await store.checkIntegrity!(OWNER, "sha256:invalid")).toEqual({ kind: "unavailable", reason: "not_granted" });
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 2 })).toBeNull();
+    expect(driver.ranges).toHaveLength(2);
+  });
+
+  test("integrity reports same-size corruption without caching or serving it, then verifies repaired bytes", async () => {
+    const { driver, store } = await setup();
+    const bytes = Buffer.from("0123456789");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    const mismatch = { kind: "mismatch", bytes: bytes.length, mediaType: "image/png" };
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+
+    const oldGeneration = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    const replacement = await driver.upload(BUCKET, objectOf(media.digest), "abcdefghij");
+    expect(replacement.generation).not.toBe(oldGeneration);
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(mismatch);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(mismatch);
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+    expect(driver.ranges).toEqual([
+      { start: 0, end: bytes.length - 1, generation: replacement.generation },
+      { start: 0, end: bytes.length - 1, generation: replacement.generation },
+      { start: 0, end: bytes.length - 1, generation: replacement.generation },
+    ]);
+
+    const repaired = await driver.upload(BUCKET, objectOf(media.digest), bytes);
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(Buffer.from((await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
+    expect(driver.ranges).toEqual([
+      { start: 0, end: bytes.length - 1, generation: repaired.generation },
+      { start: 0, end: bytes.length - 1, generation: repaired.generation },
+    ]);
+  });
+
+  test("missing objects and invalid metadata clear earlier matching verifications", async () => {
+    const { driver, store } = await setup();
+    const bytes = Buffer.from("metadata source");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    const missing = { kind: "unavailable", reason: "object_missing" };
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+
+    driver.sizeOverride = bytes.length - 1;
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(missing);
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 1 })).toBeNull();
+    driver.sizeOverride = null;
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(driver.ranges).toHaveLength(1);
+
+    driver.generationOverride = 0;
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(missing);
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 1 })).toBeNull();
+    driver.generationOverride = null;
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(driver.ranges).toHaveLength(1);
+
+    await driver.delete(BUCKET, objectOf(media.digest));
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(missing);
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: 1 })).toBeNull();
+    await driver.upload(BUCKET, objectOf(media.digest), bytes);
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(driver.ranges).toHaveLength(1);
+  });
+
+  test("short and generation-raced reads are unavailable, never mismatches or served bytes", async () => {
+    const { driver, store } = await setup();
+    const bytes = Buffer.from("original");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const unreadable = { kind: "unavailable", reason: "unreadable" };
+    const matched = { kind: "matched", bytes: bytes.length, mediaType: "image/png" };
+    driver.beginSegment();
+    driver.shortNextRange = true;
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(unreadable);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+    expect(driver.ranges).toHaveLength(2);
+
+    await driver.upload(BUCKET, objectOf(media.digest), bytes);
+    driver.shortNextRange = true;
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+
+    await driver.upload(BUCKET, objectOf(media.digest), bytes);
+    driver.replaceOnNextRead = "replaced";
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(unreadable);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual({ kind: "mismatch", bytes: bytes.length, mediaType: "image/png" });
+    expect(await store.readRange(OWNER, media.digest, { start: 0, end: bytes.length - 1 })).toBeNull();
+    await driver.upload(BUCKET, objectOf(media.digest), bytes);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual(matched);
+  });
+
+  test("integrity driver failures propagate as storage errors instead of unavailable results", async () => {
+    const { driver, store } = await setup();
+    const media = await store.put(OWNER, Buffer.from("failure source"), "image/png");
+    driver.failStat = true;
+    await expectStorageFailure(store.checkIntegrity!(OWNER, media.digest));
+    driver.failStat = false;
+    driver.beginSegment();
+    driver.failReadAt = 1;
+    await expectStorageFailure(store.checkIntegrity!(OWNER, media.digest));
+    expect(driver.failedReads).toBe(1);
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual({ kind: "matched", bytes: media.bytes, mediaType: media.mediaType });
+  });
+
+  test("canceling an integrity check leaves a concurrent range verification running", async () => {
+    const { driver, store } = await setup();
+    const bytes = Buffer.from("concurrent integrity");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const generation = (await driver.stat(BUCKET, objectOf(media.digest)))!.generation;
+    driver.beginSegment();
+    driver.holdNextRange = true;
+    driver.watchStats = true;
+    const controller = new AbortController();
+    const first = store.checkIntegrity!(OWNER, media.digest, controller.signal);
+    await driver.entered.promise;
+    const second = store.readRange(OWNER, media.digest, { start: 0, end: 2 });
+    await driver.twoStats.promise;
+    const subscribed = Promise.withResolvers<void>();
+    setImmediate(() => subscribed.resolve());
+    await subscribed.promise;
+    controller.abort();
+    try {
+      expect(await first).toEqual({ kind: "unavailable", reason: "unreadable" });
+      expect(driver.abortedRanges).toBe(0);
+    } finally {
+      driver.release.resolve();
+    }
+    expect(text(await second)).toBe("con");
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual({ kind: "matched", bytes: bytes.length, mediaType: "image/png" });
+    expect(driver.ranges).toEqual([
+      { start: 0, end: bytes.length - 1, generation },
+      { start: 0, end: 2, generation },
+    ]);
+  });
+
+  test("an aborted integrity check cannot cache a partial verification", async () => {
+    const { driver, store } = await setup();
+    const bytes = Buffer.from("abort integrity");
+    const media = await store.put(OWNER, bytes, "image/png");
+    const aborted = new AbortController();
+    aborted.abort();
+    driver.beginSegment();
+    expect(await store.checkIntegrity!(OWNER, media.digest, aborted.signal)).toEqual({ kind: "unavailable", reason: "unreadable" });
+    expect(driver.ranges).toHaveLength(0);
+
+    driver.holdNextRange = true;
+    const controller = new AbortController();
+    const pending = store.checkIntegrity!(OWNER, media.digest, controller.signal);
+    await driver.entered.promise;
+    controller.abort();
+    try {
+      expect(await pending).toEqual({ kind: "unavailable", reason: "unreadable" });
+      expect(driver.abortedRanges).toBe(1);
+    } finally {
+      driver.release.resolve();
+    }
+    expect(await store.checkIntegrity!(OWNER, media.digest)).toEqual({ kind: "matched", bytes: bytes.length, mediaType: "image/png" });
+    expect(driver.ranges).toHaveLength(2);
   });
 
   test("verifies each generation once, clamps in the store, and refuses tampered bytes", async () => {
