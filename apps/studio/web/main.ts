@@ -492,14 +492,16 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   const read = await api.asset(address, signedIn.csrfToken).then((view) => ({ view }), (error: unknown) => {
     if (error instanceof ApiError) {
       if (error.status === 404) return { missing: sharedRefusal(error) };
-      if (error.status === 403 && error.code === "csrf_refused") return { sessionChanged: true };
+      if (error.status === 401 || (error.status === 403 && error.code === "csrf_refused")) return { sessionChanged: true };
     }
     throw error;
   });
   if (context.signal.aborted || session !== signedIn) return;
   if ("missing" in read) return showMessage(read.missing);
   if ("sessionChanged" in read || read.view.accountId !== signedIn.accountId) {
-    // A changed session invalidates the earlier response as well as its draft and write token.
+    // Retire the old controls and their draft before refreshing credentials.
+    delete main.dataset.ready;
+    replaceChildren(main);
     if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
     checked = false;
     return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false));
@@ -509,7 +511,6 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;
   drawChrome({ place: null });
-  // Typed words ride only this redraw of this page for the owner who typed them; a read for another account drops them.
   show("asset", `${view.name} · ${view.holder.placeName}`, [screens.assetScreen(view, {
     call: async (viewDigest, call) => {
       const shown = view.call;

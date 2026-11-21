@@ -85,16 +85,21 @@ async function libraryAccess(rt: StudioRuntime, ctx: StudioContext, session: Bro
  if (access.viewer.kind === "member" && access.viewer.role !== "delegate") throw new HttpError(404, "not_found");
  return access;
 }
-async function librarySnapshot<T>(rt: StudioRuntime, ctx: StudioContext, session: BrowserSession, access: StudioAccess, read: (tx: StateTransaction) => Promise<T>): Promise<T> {
+/** Match the live session to the request before returning the material read for it. */
+async function assertResponseSession(ctx: StudioContext, session: BrowserSession, tx: StateTransaction): Promise<void> {
  const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
  if (token === undefined) throw new HttpError(401, "unauthenticated");
+ const db: StateDatabase = {
+  get: tx.get.bind(tx), transaction: (body) => body(tx),
+  listActions: async () => { throw new Error("actions are not read by the session response fence"); },
+ };
+ const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
+ if (current === null || current.accountId !== session.accountId || current.email !== session.email || current.standing !== session.standing) throw new HttpError(401, "unauthenticated");
+}
+
+async function librarySnapshot<T>(rt: StudioRuntime, ctx: StudioContext, session: BrowserSession, access: StudioAccess, read: (tx: StateTransaction) => Promise<T>): Promise<T> {
  return rt.db.transaction(async (tx) => {
-  const db: StateDatabase = {
-   get: tx.get.bind(tx), transaction: (body) => body(tx),
-   listActions: async () => { throw new Error("actions are not read by the library response fence"); },
-  };
-  const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
-  if (current === null || current.accountId !== session.accountId || current.email !== session.email || current.standing !== session.standing) throw new HttpError(401, "unauthenticated");
+  await assertResponseSession(ctx, session, tx);
   await assertStudioAccessCurrent(tx, access);
   return read(tx);
  });
@@ -189,7 +194,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     await guarded(async () => {
      const view = await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx));
      const [hasPasskey, image] = await Promise.all([hasStudioPasskey(rt.db, session.accountId), sharedAssetImage(rt, session.accountId, view)]);
-     ctx.json(200, assetScreenView(view, hasPasskey !== false, image, session.accountId));
+     const reply = assetScreenView(view, hasPasskey !== false, image, session.accountId);
+     await rt.db.transaction((tx) => assertResponseSession(ctx, session, tx));
+     ctx.json(200, reply);
     });
    },
   },
