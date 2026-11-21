@@ -39,7 +39,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { seedStudioStarter } from "../../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { enqueueStudioGeneration, executeStudioGeneration, resumeStudioRendererWait } from "../../../../packages/pipeline/src/hosted/studio/generation.ts";
 import { readStudioRendererWait } from "../../../../packages/pipeline/src/hosted/studio/renderer-wait.ts";
-import { readStudioActJournal, studioActJournalPath } from "../../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import { readStudioActJournal, studioActJournalPath } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { readStudioResumeAct, readStudioResumeHold, studioResumeHoldPath, type StudioResumeView } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
@@ -719,7 +719,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const stalePage = await owner.context.newPage();
     await stalePage.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/resume`, { waitUntil: "load" });
     await stalePage.waitForSelector('main[data-screen="resume"][data-ready="true"]');
-    requireThat(await stalePage.locator('button[data-action="resume"]').count() === 1, "the initial preview has no Resume control");
+    requireThat(await stalePage.locator('button[data-action="resume"]').count() === 1,
+      `the initial preview has no Resume control: ${JSON.stringify({ holdId: first.holdId, refusal: first.refusal, items: first.items })}`);
 
     const settingMark = db.mark();
     await setExecutor(archivePage, local.origin, "studio");
