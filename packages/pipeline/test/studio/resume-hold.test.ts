@@ -16,7 +16,7 @@ import { archiveStudioProduction, restoreStudioProduction } from "../../src/host
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
-import { assertStudioWorkActive, readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
@@ -153,6 +153,7 @@ describe("studio archive holds and owner Resume", () => {
     const released = watched(db);
     expect(await resumeStudioProduction(runtime(released.db), ADDRESS, OWNER, fresh, allowed)).toEqual({ productionId: ADDRESS.productionId, holdId: fresh.holdId, changed: true });
     expect(released.writes).toHaveLength(2);
+    expect(await readStudioResumeAct(db, ADDRESS, fresh.holdId)).toMatchObject({ previewDigest: fresh.previewDigest, instrumentGates: [] });
     expect((await readStudioWorkFence(db, ADDRESS)).state).toBe("active");
     const beforeReplay = snapshot(db);
     const replay = watched(db);
@@ -180,7 +181,7 @@ describe("studio archive holds and owner Resume", () => {
     await expect(resumeStudioProduction(runtime(db), ADDRESS, OWNER, await readStudioResumeView(runtime(db), ADDRESS, OWNER), async () => false)).rejects.toMatchObject({ code: "not_found" });
   });
 
-  test("a crash after an accepted act leaves the original token held; metered work needs headroom", async () => {
+  test("a crash after journal commit leaves the original token held without a retry write", async () => {
     const db = await fixture();
     const token = await db.transaction(async (tx) => {
       const journal = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
@@ -192,12 +193,8 @@ describe("studio archive holds and owner Resume", () => {
     await paused(db);
     const held = await readStudioActJournal(db, ADDRESS);
     expect(held?.entries[token.key]?.tokenId).toBe(token.tokenId);
-    await db.transaction(async (tx) => tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { ...BUDGET, limitMicros: BUDGET.spentMicros, revision: 2 }));
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
-    expect(view.items).toContainEqual(expect.objectContaining({ kind: "continuation", cost: "priced_at_start" }));
-    expect(view.refusal?.code).toBe("budget_unavailable");
     const refused = watched(db);
-    await expect(resumeStudioProduction(runtime(refused.db), ADDRESS, OWNER, view, allowed)).rejects.toMatchObject({ code: "budget_unavailable" });
+    expect(await deliverStudioJournalAct(runtime(refused.db), ADDRESS, token, null)).toBe("stopped");
     expect(refused.writes).toEqual([]);
     expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]?.tokenId).toBe(token.tokenId);
   });

@@ -17,6 +17,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import type { StudioRendererWaitProjection } from "./generation.ts";
+import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioRendererWait } from "./renderer-wait.ts";
 import { readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeRefusalCode, type StudioResumeView } from "./resume-hold.ts";
@@ -94,6 +95,8 @@ interface PreparedResumeSnapshot {
   readonly gateProjection: StudioAgentContinuationPreview | null;
   readonly waitDigest: string;
   readonly rendererEffects: readonly { readonly key: string; readonly projection: StudioRendererWaitProjection }[];
+  readonly intentProjection: StudioIntentContinuationProjection | null;
+  readonly afterWorkDigest: string;
 }
 
 /** Outside listing detects newly enqueued actions through the production-revision fence. */
@@ -132,7 +135,19 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
       rendererEffects.push({ key: wait.logicalStepId, projection });
     }
   }
-  return { production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects };
+  const afterWork = await readStudioAfterWork(rt.db, address);
+  const needsIntent = Object.values(journal?.entries ?? {}).some((entry) => entry.act.kind !== "compile_only")
+    || Object.keys(afterWork?.obligations ?? {}).length > 0;
+  let intentProjection: StudioIntentContinuationProjection | null = null;
+  if (needsIntent) {
+    // Intent advancement imports the journal graph; defer its read-only selector to avoid an initialization cycle.
+    const { prepareStudioIntentContinuation } = await import("./loop.ts");
+    intentProjection = await prepareStudioIntentContinuation(rt, address);
+  }
+  return {
+    production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects,
+    intentProjection, afterWorkDigest: studioDigest(afterWork)
+  };
 }
 
 /** Reads all authoritative inputs in one transaction; never contacts a provider or writes. */
@@ -155,6 +170,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (prepared.gateProjection !== null && !await prepared.gateProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (studioDigest(waits) !== prepared.waitDigest) throw new StateConflict("resume snapshot moved");
   for (const item of prepared.rendererEffects) if (!await item.projection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
+  if (studioDigest(afterWork) !== prepared.afterWorkDigest) throw new StateConflict("resume snapshot moved");
+  if (prepared.intentProjection !== null && !await prepared.intentProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (!validBudget(budget)) throw refusal(address, "budget_unavailable");
   if (rawTitle === null) throw refusal(address, "unresolved_work");
   let title: string;
@@ -241,13 +258,17 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const hasAgentStep = entry.act.kind !== "compile_only" && entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed";
     if (hasAgentStep && projection === undefined) unresolved = true;
     const releasable = projection?.effects.filter((effect) => effect.state === "ready" || effect.state === "waiting") ?? [];
+    if (releasable.some((effect) => effect.executor === null)) unresolved = true;
     for (const effect of releasable) if (effect.executor === "studio") {
       if (effect.operationClass === null || effect.stationId === null) unresolved = true;
       else continuationScopes.push({ operationClass: effect.operationClass, stationId: effect.stationId });
     }
-    if (!compileOnly && rt.measure !== undefined) unresolved = true;
-    const paid = releasable.some((effect) => effect.executor === "studio");
-    const external = !paid && releasable.some((effect) => effect.executor === "assistant");
+    const intent = compileOnly ? null : prepared.intentProjection;
+    if (!compileOnly && (intent === null || intent.state === "unresolved")) unresolved = true;
+    const potentialGates = hasAgentStep && intent?.state === "possible" ? intent.gates : [];
+    if (executor.choice === "studio") for (const gate of potentialGates) continuationScopes.push({ operationClass: gate.operationClass, stationId: gate.stationId });
+    const paid = releasable.some((effect) => effect.executor === "studio") || (potentialGates.length > 0 && executor.choice === "studio");
+    const external = !paid && (releasable.some((effect) => effect.executor === "assistant") || (potentialGates.length > 0 && executor.choice === "assistant"));
     rows.push({
       stageId, operationClass: null, item: {
         id: `continuation:${entry.key}`, kind: "continuation",
@@ -260,7 +281,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   for (let i = 0; i < obligationIds.length; i++) {
     const id = obligationIds[i]!, action = obligationActions[i];
     if (!action || action.id !== id || action.productionId !== address.productionId) { unresolved = true; continue; }
-    if (rt.measure !== undefined) unresolved = true;
+    if (prepared.intentProjection === null || prepared.intentProjection.state === "unresolved") unresolved = true;
     rows.push({ stageId: null, operationClass: null, item: { id: `after-work:${id}`, kind: "continuation", label: "Continue finished work", availability: action.status === "succeeded" || action.status === "failed" ? "ready" : "waiting", cost: "no_studio_charge" } });
   }
   const instrumentGates: StudioResumeGate[] = [];
@@ -329,6 +350,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
+    intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
   })));
   return {
     hold, instrumentGates, view: {
