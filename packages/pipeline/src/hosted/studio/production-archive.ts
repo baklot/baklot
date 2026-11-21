@@ -4,7 +4,6 @@ import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedActionOperationIndexPath, operationInputDigest, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
-import { afterStudioAct } from "./after-act.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
@@ -318,7 +317,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
   }
 }
 
-/** Restoration only removes the marker; the normal after-act resumes the existing work. */
+/** Restoration removes the archive marker and records the act. */
 export async function restoreStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   const changed = await rt.db.transaction(async (tx) => {
@@ -339,8 +338,6 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
     tx.create(eventPath, event);
     return true;
   });
-  // A prior restore may have committed before advancement failed; a replay retries the normal after-act.
-  await afterStudioAct(rt, address, { kind: "restored" });
   return { changed };
 }
 
