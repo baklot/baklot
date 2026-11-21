@@ -27,7 +27,7 @@ export interface StudioWorkFence {
 
 export interface StudioResumeGate { readonly actionId: string; readonly fingerprint: string }
 export interface StudioResumeJournal { readonly key: string; readonly tokenId: string }
-export interface StudioResumeAfterWork { readonly actionId: string; readonly tokenId: string }
+export interface StudioResumeAfterWork { readonly actionId: string; readonly tokenId: string; readonly fingerprint: string }
 export interface StudioResumeRenderer { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }
 export interface StudioResumeAgent { readonly workId: string; readonly inputBindingDigest: string; readonly executor: "assistant" | "studio" }
 interface StudioResumeActBase {
@@ -141,8 +141,8 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
     || !Number.isSafeInteger(value.approvedHeadroomMicros) || (value.approvedHeadroomMicros as number) < 0
     || !orderedEntries(value.journal, 32, "key", (entry) => Object.keys(entry).sort().join(",") === "key,tokenId"
       && typeof entry.key === "string" && digest.test(entry.key) && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
-    || !orderedEntries(value.afterWork, 32, "actionId", (entry) => Object.keys(entry).sort().join(",") === "actionId,tokenId"
-      && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
+    || !orderedEntries(value.afterWork, 32, "actionId", (entry) => Object.keys(entry).sort().join(",") === "actionId,fingerprint,tokenId"
+      && boundedText(entry.fingerprint) && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
     || !orderedEntries(value.rendererWaits, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, "logicalStepId", (entry) => Object.keys(entry).sort().join(",") === "actionId,inputDigest,logicalStepId"
       && boundedText(entry.actionId) && typeof entry.inputDigest === "string" && digest.test(entry.inputDigest))
     || !orderedEntries(value.agentWork, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, "workId", (entry) => Object.keys(entry).sort().join(",") === "executor,inputBindingDigest,workId"
@@ -200,4 +200,33 @@ export async function assertStudioWorkActive(tx: Pick<StateTransaction, "get">, 
   const fence = await readStudioWorkFence(tx, address);
   if (fence.state !== "active" || (expectedEpoch !== undefined && fence.epoch !== expectedEpoch)) throw new StudioWorkStopped(fence);
   return fence;
+}
+
+/** A release is authority only when its immutable manifest matches the current active hold. */
+export async function readStudioReviewedRelease(reader: Pick<StateTransaction, "get">, address: StudioAddress, expectedEpoch: string | null): Promise<StudioReviewedResumeAct | null> {
+  await assertStudioWorkActive(reader, address, expectedEpoch);
+  if (expectedEpoch === null) return null;
+  const [hold, act] = await Promise.all([readStudioResumeHold(reader, address), readStudioResumeAct(reader, address, expectedEpoch)]);
+  if (hold?.state !== "released" || hold.holdId !== expectedEpoch || act?.format !== "studio-resume-act-v2"
+    || act.previewDigest !== hold.release.previewDigest || act.at !== hold.release.at
+    || act.by.kind !== hold.release.by.kind || act.by.accountId !== hold.release.by.accountId) {
+    throw new StateConflict("reviewed resume release unavailable");
+  }
+  return act;
+}
+
+/**
+ * Classify immutable creation provenance against the current active epoch.
+ * A later explicit release supersedes an earlier one, but only its manifest
+ * may authorize a retained record.
+ */
+export function studioReleaseScope(record: { readonly authorizedEpoch?: string | null; readonly releaseHoldId?: string }, epoch: string | null): string | null {
+  if (record.authorizedEpoch !== undefined && record.authorizedEpoch !== null && !uuid.test(record.authorizedEpoch)) throw new StateConflict("invalid work authorization epoch");
+  if (record.releaseHoldId !== undefined && (!uuid.test(record.releaseHoldId) || record.releaseHoldId !== record.authorizedEpoch)) throw new StateConflict("invalid work release provenance");
+  if (epoch === null) {
+    if (record.authorizedEpoch != null || record.releaseHoldId !== undefined) throw new StateConflict("invalid pre-hold work provenance");
+    return null;
+  }
+  if (!uuid.test(epoch)) throw new StateConflict("invalid work authorization epoch");
+  return record.authorizedEpoch === epoch && record.releaseHoldId === undefined ? null : epoch;
 }

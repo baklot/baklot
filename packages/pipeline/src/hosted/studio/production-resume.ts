@@ -298,9 +298,12 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       }
     });
   }
+  const approvedAfterWork: StudioResumeAfterWork[] = [];
   for (let i = 0; i < obligationIds.length; i++) {
     const id = obligationIds[i]!, action = obligationActions[i];
-    if (!action || action.id !== id || action.productionId !== address.productionId) { unresolved = true; continue; }
+    if (!action || action.id !== id || action.productionId !== address.productionId || typeof action.fingerprint !== "string"
+      || action.fingerprint.length === 0 || Buffer.byteLength(action.fingerprint, "utf8") > 500) { unresolved = true; continue; }
+    approvedAfterWork.push({ actionId: id, tokenId: afterWork!.obligations[id]!.tokenId, fingerprint: action.fingerprint });
     if (prepared.intentProjection === null || prepared.intentProjection.state === "unresolved") unresolved = true;
     rows.push({ stageId: null, operationClass: null, item: { id: `after-work:${id}`, kind: "continuation", label: "Continue finished work", availability: action.status === "succeeded" || action.status === "failed" ? "ready" : "waiting", cost: "no_studio_charge" } });
   }
@@ -366,7 +369,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (stageBudget !== undefined && stageBudget !== null && (!validBudget(stageBudget) || stageBudget.breached || room(stageBudget) <= 0)) unavailable = true;
   }
   const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-  const approvedAfterWork = Object.entries(afterWork?.obligations ?? {}).map(([actionId, obligation]) => ({ actionId, tokenId: obligation.tokenId })).sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
+  approvedAfterWork.sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
   const agentWork = [...approvedAgents.values()].sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
   rendererWaits.sort((a, b) => a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0);
   const estimatedManifest = {
