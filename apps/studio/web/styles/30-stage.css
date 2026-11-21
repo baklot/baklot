@@ -23,6 +23,8 @@
 .call-question { font-size: var(--size-h3); line-height: 1.4; font-weight: 650; max-width: 62ch; overflow-wrap: anywhere; }
 .call-then { margin-top: 4px; max-width: 64ch; color: var(--ink-2); }
 .stage-call .toolbar { margin-top: 14px; }
+.share-offer { padding: 20px 24px 24px 26px; }
+.share-offer > .toolbar { margin-top: 14px; }
 .stage-page .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
 .stage-page .call-alert[hidden] { display: none; }
 
@@ -152,6 +154,7 @@
 
 /* ---- Narrow widths: tabs choose the stage or its Details ----------------------------------------------------- */
 @media (max-width: 700px) {
+  .share-offer { padding: 18px 16px 20px 18px; }
   .stage-page, .stage-page .workgrid, .stage-page .canvas { gap: 14px; }
   .stage-head { padding: 18px 18px 20px 22px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "phase" "title" "craft" "purpose" "status" "call" "details"; }
   .stage-head h1 { font-size: 27px; }

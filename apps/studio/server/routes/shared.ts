@@ -1,13 +1,15 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
 import { studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
-import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
+import type { Json, StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioPerson, StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryKindRefused } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
-import { STUDIO_MEDIA_TYPES } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -19,8 +21,9 @@ import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
+import { serveSharedAssetImage, sharedAssetImage } from "../shared-image.ts";
 import { assetScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
-import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
+import { loadSession, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
@@ -64,6 +67,7 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
  const address = { accountId, productionId };
  await studioProductionOf(rt.db, address);
+ if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
  return address;
 }
 function owner(accountId: string): StudioPerson { return { kind: "person", accountId }; }
@@ -76,10 +80,19 @@ async function libraryAccess(rt: StudioRuntime, ctx: StudioContext, session: Bro
  if (access.viewer.kind === "member" && access.viewer.role !== "delegate") throw new HttpError(404, "not_found");
  return access;
 }
-async function checkLibraryAccess(rt: StudioRuntime, ctx: StudioContext, session: BrowserSession, access: StudioAccess): Promise<void> {
- const current = await requireBrowserSession(ctx, { members: true });
- if (current.accountId !== session.accountId || current.email !== session.email) throw new HttpError(401, "unauthenticated");
- await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+async function librarySnapshot<T>(rt: StudioRuntime, ctx: StudioContext, session: BrowserSession, access: StudioAccess, read: (tx: StateTransaction) => Promise<T>): Promise<T> {
+ const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+ if (token === undefined) throw new HttpError(401, "unauthenticated");
+ return rt.db.transaction(async (tx) => {
+  const db: StateDatabase = {
+   get: tx.get.bind(tx), transaction: (body) => body(tx),
+   listActions: async () => { throw new Error("actions are not read by the library response fence"); },
+  };
+  const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
+  if (current === null || current.accountId !== session.accountId || current.email !== session.email || current.standing !== session.standing) throw new HttpError(401, "unauthenticated");
+  await assertStudioAccessCurrent(tx, access);
+  return read(tx);
+ });
 }
 
 /** All project addresses belong to the session account. A member never gets an owner's project records. */
@@ -138,9 +151,20 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     const session = await requireBrowserSession(ctx);
     await guarded(async () => {
      const view = await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx));
-     const hasPasskey = await hasStudioPasskey(rt.db, session.accountId);
-     ctx.json(200, assetScreenView(view, hasPasskey !== false));
+     const [hasPasskey, image] = await Promise.all([hasStudioPasskey(rt.db, session.accountId), sharedAssetImage(rt, session.accountId, view)]);
+     ctx.json(200, assetScreenView(view, hasPasskey !== false, image));
     });
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/projects/:projectId/shared/:type/:key/media/:hex",
+   handle: async (ctx) => {
+    if (ctx.signal.aborted) return;
+    const session = await requireBrowserSession(ctx), asset = assetOf(ctx);
+    const hex = ctx.params.hex ?? "", productions = ctx.url.searchParams.getAll("production");
+    if (!MEDIA_HEX.test(hex) || productions.length !== 1 || !PRODUCTION_ID.test(productions[0]!)) throw new HttpError(404, "not_found");
+    const address = { accountId: session.accountId, productionId: productions[0]! };
+    await guarded(() => serveSharedAssetImage(rt, ctx, session, asset, address, `sha256:${hex}`));
    },
   },
   {
@@ -212,8 +236,21 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     await guarded(async () => {
      const access = await libraryAccess(rt, ctx, session);
      const view = await readStudioProductionLibrary(rt, access.address, ctx.url.searchParams.get("kind"));
-     await checkLibraryAccess(rt, ctx, session, access);
-     ctx.json(200, productionLibraryScreenView(view, access.viewer.kind === "owner"));
+     const isOwner = access.viewer.kind === "owner";
+     const items = await librarySnapshot(rt, ctx, session, access, async (tx) => {
+      if (isOwner) return view.items;
+      const grants = new Map<string, Promise<boolean>>();
+      return (await Promise.all(view.items.map(async (item) => {
+       const { digest } = item.media;
+       let grant = grants.get(digest);
+       if (grant === undefined) {
+        grant = hasArtifactProductionGrant(tx, access.address.accountId, digest, access.address.productionId);
+        grants.set(digest, grant);
+       }
+       return await grant ? item : null;
+      }))).filter((item) => item !== null);
+     });
+     ctx.json(200, productionLibraryScreenView({ ...view, items }, isOwner));
     });
    },
   },
@@ -232,10 +269,15 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      if (store === undefined) throw new HttpError(404, "not_found");
      const media = await readStudioProductionLibraryMedia(rt, access.address, descriptor);
      if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) throw new HttpError(404, "not_found");
+     // The store's stat/read permit the owner's F4 layer fallback. A delegate needs a production grant.
+     const assertMediaCurrent = () => librarySnapshot(rt, ctx, session, access, async (tx) => {
+      const current = await studioGrantedMediaFrom(tx, access.address, descriptor.digest, access.viewer.kind === "owner");
+      if (current === null || current.bytes !== media.bytes || current.mediaType !== media.mediaType) throw new HttpError(404, "not_found");
+     });
+     await assertMediaCurrent();
+     if (ctx.signal.aborted) return;
      const header = ctx.headers.range, range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
      if (range === "invalid" || (range === null && media.bytes > WHOLE_BODY_LIMIT)) {
-      await checkLibraryAccess(rt, ctx, session, access);
-      if (ctx.signal.aborted) return;
       ctx.send(416, { "content-range": `bytes */${media.bytes}`, "cache-control": "private, no-store" }, "");
       return;
      }
@@ -245,7 +287,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      if (bytes === null || bytes.byteLength !== selected.end - selected.start + 1) throw new HttpError(404, "not_found");
      const current = await readStudioProductionLibraryMedia(rt, access.address, descriptor);
      if (current === null || current.mediaType !== media.mediaType || current.bytes !== media.bytes) throw new HttpError(404, "not_found");
-     await checkLibraryAccess(rt, ctx, session, access);
+     await assertMediaCurrent();
      if (ctx.signal.aborted) return;
      ctx.send(range === null ? 200 : 206, {
       "content-type": media.mediaType, "content-length": String(bytes.byteLength), "accept-ranges": "bytes", "cache-control": "private, no-store",

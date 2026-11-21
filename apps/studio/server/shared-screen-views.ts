@@ -39,14 +39,14 @@ export function sharedLibraryScreenView(view: StudioSharedLibraryView): SharedLi
   places: view.places.map(place), parts: view.groups.map((group) => ({ place: place(group.project), assets: group.assets.map(sharedAsset) })) };
 }
 
-export function assetScreenView(view: StudioAssetView, hasPasskey: boolean): AssetScreenView {
+export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, image: AssetScreenView["image"]): AssetScreenView {
  const call: AssetScreenView["call"] = view.pending !== null ? { kind: "decide", question: view.pending.question, accept: view.pending.accept }
   : view.assetState.kind === "sent_back" ? { kind: "sent_back", line: view.callLine }
    : { kind: "made", line: view.callLine, mayAsk: view.asset.type !== "rights" && view.assetState.kind !== "withdrawn" };
  const money = (amount: number | null): string | null => amount === null ? null : studioMoney(amount);
  return {
   asset: view.asset, name: view.name, kindLabel: view.kind, holder: sharedProject(view.project), craft: view.craft, purpose: view.purpose,
-  state: view.assetState, call, madeBy: view.madeBy, blocks: view.blocks, image: view.image,
+  state: view.assetState, call, madeBy: view.madeBy, blocks: view.blocks, image,
   checked: { tools: [], reads: [], empty: view.checkedEmpty, toolsEmpty: "No tool measures this.", agentsEmpty: "No agent has read this yet." }, files: [],
   versions: view.versions.map((entry) => ({ version: entry.version, day: studioDayMonth(entry.createdAt, "UTC"), summary: entry.summary })),
   compare: view.compare, uses: view.value.links, ifYouAccept: view.pending?.ifYouAccept ?? [],

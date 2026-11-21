@@ -10,7 +10,7 @@ import { ApiError, type StageStamp, type StudioProjectKind } from "../api.ts";
 import {
   OWN_PROJECT_ID, assetPath, countOf, newProductionPath, projectPath, sharedLibraryPath, sharedRowWords, sharedStamp,
   sharedStatusLine, sharedVersionWords, usedByWords,
-  type NewProjectRequest, type ProjectScreenView, type SharedAsset, type SharedNotice, type SharedProductionRow,
+  type NewProjectRequest, type ProjectScreenView, type SharedAsset, type SharedNotice, type SharedProductionRow, type SharedProject,
 } from "../api-shared.ts";
 import type { StudioProjectRefusalCode } from "../commission-contract.ts";
 import { h, replaceChildren, type Child } from "../dom.ts";
@@ -210,8 +210,12 @@ function newProjectButton(view: ProjectScreenView, actions: ProjectScreenActions
   const usual = project.kind === "client" ? (project.projectId === OWN_PROJECT_ID ? "series" : "brand") : SUGGEST[project.kind];
   const suggested = usual !== undefined && kinds.includes(usual) ? usual : null;
   const button = h("button", { type: "button", class: "quiet" }, suggested === null ? "New project" : `New ${kindOption(suggested, project.kind).toLowerCase()}`);
-  button.addEventListener("click", () => openNewProject(view, actions, kinds, suggested ?? (kinds.includes("series") ? "series" : first)));
+  button.addEventListener("click", () => openNewProject(project, view.inside.map((entry) => entry.project.title), actions, kinds, suggested ?? (kinds.includes("series") ? "series" : first)));
   return button;
+}
+
+export function openNewClient(titles: readonly string[], actions: ProjectScreenActions): void {
+  openNewProject(null, titles, actions, ["client"], "client");
 }
 
 /**
@@ -219,13 +223,12 @@ function newProjectButton(view: ProjectScreenView, actions: ProjectScreenActions
  * word for a group of their own kind and a series' planned episodes. The title says what is being made and where. A
  * request carries one token per dialog, kept when the same request is sent again, so the project is made once.
  */
-function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, kinds: readonly StudioProjectKind[], start: StudioProjectKind): void {
+function openNewProject(parent: SharedProject | null, siblingTitles: readonly string[], actions: ProjectScreenActions, kinds: readonly StudioProjectKind[], start: StudioProjectKind): void {
   const dialog = document.getElementById("dialog");
   if (!(dialog instanceof HTMLDialogElement)) throw new Error("the page has no dialog#dialog");
-  const parent = view.project;
-  const siblings = view.inside.map((entry) => entry.project.title.toLowerCase());
+  const siblings = siblingTitles.map((title) => title.toLowerCase());
 
-  const kind = h("select", { id: "project-kind", name: "kind" }, kinds.map((option) => h("option", { value: option }, kindOption(option, parent.kind))));
+  const kind = h("select", { id: "project-kind", name: "kind" }, kinds.map((option) => h("option", { value: option }, kindOption(option, parent?.kind ?? "client"))));
   kind.value = start;
   const name = h("input", { id: "project-name", name: "title", type: "text", autocomplete: "off", maxlength: 120 });
   const word = h("input", { id: "project-word", name: "label", type: "text", autocomplete: "off", maxlength: 40, "aria-describedby": "project-word-hint" });
@@ -233,13 +236,12 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
   const wordFields = [h("label", { for: "project-word" }, "What kind of group is it?"), h("p", { class: "hint", id: "project-word-hint" }, "Your word for it, shown wherever a kind would be."), word];
   const plannedFields = [h("label", { for: "project-episodes" }, "Planned episodes"), h("p", { class: "hint", id: "project-episodes-hint" }, "Leave it empty if the number is not settled."), planned];
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  const create = h("button", { type: "submit", class: "lit" }, "Create project");
+  const create = h("button", { type: "submit", class: "lit" }, parent === null ? "Create client" : "Create project");
   const cancel = h("button", { type: "button", class: "quiet" }, "Cancel");
   const form = h(
     "form",
     { class: "new-project-form", novalidate: true },
-    h("label", { for: "project-kind" }, "Kind"),
-    kind,
+    parent === null ? null : [h("label", { for: "project-kind" }, "Kind"), kind],
     h("label", { for: "project-name" }, "Name"),
     name,
     wordFields,
@@ -255,7 +257,7 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
     const current = chosen();
     for (const field of wordFields) field.hidden = current !== "other";
     for (const field of plannedFields) field.hidden = current !== "series";
-    title.textContent = `A new ${current === "other" ? word.value.trim() || "group" : kindOption(current, parent.kind).toLowerCase()} in ${parent.title}`;
+    title.textContent = parent === null ? "New client" : `A new ${current === "other" ? word.value.trim() || "group" : kindOption(current, parent.kind).toLowerCase()} in ${parent.title}`;
   };
   const refuse = (words: string, field: HTMLElement | null): void => {
     alert.textContent = words;
@@ -268,13 +270,13 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
     const text = name.value.trim();
     if (text === "") return { refusal: "Give it a name.", field: name };
     if ([...text].length > 120) return { refusal: "A name is at most 120 characters.", field: name };
-    if (siblings.includes(text.toLowerCase())) return { refusal: `${parent.title} already holds something with this name.`, field: name };
+    if (siblings.includes(text.toLowerCase())) return { refusal: parent === null ? "A client with this name already exists." : `${parent.title} already holds something with this name.`, field: name };
     const label = word.value.trim();
     if (current === "other" && label === "") return { refusal: "Say what kind of group this is.", field: word };
     const count = planned.value.trim();
     if (current === "series" && count !== "" && !(/^\d{1,3}$/.test(count) && Number(count) >= 1)) return { refusal: "Planned episodes is a whole number from 1 to 999.", field: planned };
     return {
-      parent: parent.projectId,
+      parent: parent?.projectId ?? null,
       kind: current,
       title: text,
       ...(current === "other" ? { label } : {}),
@@ -304,7 +306,7 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
       (error: unknown) => {
         sending = false;
         create.disabled = false;
-        refuse(projectRefusal(error), null);
+        refuse(projectRefusal(error, parent === null), null);
       },
     );
   });
@@ -324,8 +326,9 @@ function openNewProject(view: ProjectScreenView, actions: ProjectScreenActions, 
 }
 
 /** What a refused new project says: known engine codes use studio words, not raw server messages. */
-function projectRefusal(error: unknown): string {
+function projectRefusal(error: unknown, client: boolean): string {
   if (error instanceof ApiError) {
+    if (client && error.code === "title_taken") return "A client with this name already exists.";
     if (Object.hasOwn(PROJECT_REFUSALS, error.code)) return PROJECT_REFUSALS[error.code as StudioProjectRefusalCode];
     if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this request. Reload the page and try again.";
   }

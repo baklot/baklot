@@ -3,10 +3,10 @@ import { h } from "../dom.ts";
 import { linkedLine } from "./head.ts";
 
 /** The word a measurement's stamp carries. */
-export const TOOL_WORD: Readonly<Record<StudioStageMeasurement["status"], string>> = { passed: "Passed", held: "Held", failed: "Failed", pending: "Not measured" };
+const TOOL_WORD: Readonly<Record<StudioStageMeasurement["status"], string>> = { passed: "Passed", held: "Held", failed: "Failed", pending: "Not measured" };
 
 /** A tool's measurement: what it measured, its stamp and value, and the tool when its name is not the lead. */
-export function toolFinding(tool: StudioStageMeasurement): HTMLElement {
+function toolFinding(tool: StudioStageMeasurement): HTMLElement {
   return h(
     "li",
     { class: "finding" },
@@ -17,7 +17,7 @@ export function toolFinding(tool: StudioStageMeasurement): HTMLElement {
 }
 
 /** An agent's read: waiting for its agent, or its read with its stamp and any answer. */
-export function agentRead(read: StudioStageRead): HTMLElement {
+function agentRead(read: StudioStageRead): HTMLElement {
   if (read.waiting !== null) {
     return h("li", { class: "agent-read", "data-read-state": read.waiting.state }, h("p", { class: "agent-role" }, read.role), h("p", null, linkedLine(read.waiting.text, read.waiting.links)));
   }
@@ -30,17 +30,22 @@ export function agentRead(read: StudioStageRead): HTMLElement {
   );
 }
 
+type EvidenceView = Pick<StudioStageView, "tools" | "agents"> & {
+  readonly empty: Pick<StudioStageView["empty"], "tools" | "agents">;
+};
+
 /** How it was checked: what tools measured and what agents read, in two lists that never mix. */
-export function stageEvidence(view: StudioStageView): HTMLElement {
+export function stageEvidence(view: EvidenceView, unchecked: string | null = null, details: HTMLElement | null = null): HTMLElement {
   return h(
     "section",
     { class: "stage-evidence glass-pane", "aria-labelledby": "ev-h" },
     h("h2", { id: "ev-h" }, "How it was checked"),
-    h(
+    unchecked !== null && view.tools.length === 0 && view.agents.length === 0 ? h("p", { class: "evidence-empty" }, unchecked) : h(
       "div",
       { class: "evidence-cols" },
       h("div", { class: "evidence-tools" }, h("h3", null, "Measured by tools"), view.tools.length === 0 ? h("p", { class: "evidence-empty" }, view.empty.tools) : h("ul", null, view.tools.map(toolFinding))),
       h("div", { class: "evidence-agents" }, h("h3", null, "Read by agents"), view.agents.length === 0 ? h("p", { class: "evidence-empty" }, view.empty.agents) : h("ul", null, view.agents.map(agentRead))),
     ),
+    details,
   );
 }

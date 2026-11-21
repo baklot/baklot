@@ -9,6 +9,7 @@ const WEB_ROOT = path.join(STUDIO_APP_ROOT, "web");
 const IDENTITY_ROOT = path.resolve(STUDIO_APP_ROOT, "../../packages/identity");
 const REPO_ROOT = path.resolve(STUDIO_APP_ROOT, "../..");
 
+const SHARED_STYLES = /^l-assets-[a-f0-9]{64}\.css$/;
 let work = "";
 let first = "";
 let second = "";
@@ -88,8 +89,11 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
-    expect(outputs.filter((name) => !chunks.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
-    expect(chunks.map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name));
+    expect(sheets).toHaveLength(1);
+    expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
+    expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
     for (const name of identity) {
       const source = await readFile(path.join(IDENTITY_ROOT, name));
       const output = await readFile(path.join(first, name));
@@ -107,6 +111,26 @@ describe("studio client build", () => {
     for (const name of eager) expect({ name, carriesArchivedScreens: (await readFile(path.join(first, name), "utf8")).includes(marker) }).toEqual({ name, carriesArchivedScreens: false });
     const loader = (await Promise.all(eager.map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(loader).toContain(`import("./${lazy[0]}")`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("shared screens load their own provenanced stylesheet and script on demand", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name));
+    const chunks = outputs.filter((name) => /^shared-[a-z0-9]{8}\.js$/.test(name));
+    expect(sheets).toHaveLength(1);
+    expect(chunks).toHaveLength(1);
+    const sheet = sheets[0]!, chunk = chunks[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-assets-${sha256(css).slice(7)}.css`);
+    expect(css.toString()).toContain(".asset-card");
+    expect(await readFile(path.join(first, "app.css"), "utf8")).not.toContain(".asset-card");
+    expect(SHELL_HTML).not.toContain(sheet);
+    const marker = "Everything this production has made, by kind.";
+    expect(await readFile(path.join(first, chunk), "utf8")).toContain(marker);
+    const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js") && name !== chunk).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
+    expect(scripts).not.toContain(marker);
+    expect(scripts).toContain(`import("./${chunk}")`);
+    expect(scripts).toContain(`/${sheet}`);
   }, BUILD_TIMEOUT_MS);
 
   test("the boot fallback is a self-contained classic script", async () => {
@@ -172,7 +196,7 @@ describe("studio client build", () => {
 
   test("every CSS URL resolves to a file in the bundle", async () => {
     const outputs = new Set(await outputsOf(first));
-    for (const stylesheet of ["identity.css", "app.css"]) {
+    for (const stylesheet of [...outputs].filter((name) => name.endsWith(".css"))) {
       const css = await readFile(path.join(first, stylesheet), "utf8");
       const references = [...css.matchAll(/\burl\(\s*(?:(["'])(.*?)\1|([^)]*?))\s*\)/gi)];
       if (stylesheet === "identity.css") expect(references.length).toBeGreaterThan(0);
@@ -194,8 +218,10 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    expect((await stat(path.join(first, "app.js"))).size).toBeLessThanOrEqual(250_000);
-    expect((await stat(path.join(first, "app.css"))).size).toBeLessThanOrEqual(80_000);
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name))) {
+      const size = (await stat(path.join(first, stylesheet))).size;
+      expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
+    }
     expect(total).toBeLessThanOrEqual(1_000_000);
   }, BUILD_TIMEOUT_MS);
 

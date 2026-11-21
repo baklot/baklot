@@ -9,15 +9,11 @@
 .assets-page .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 
 /* ---- Where a project sits: the projects above it, each a link, on one line that wraps ---------------------------- */
-.crumbs { display: flex; flex-wrap: wrap; align-items: center; column-gap: 2px; font-size: var(--size-meta); font-weight: 600; }
 .assets-page .sep { padding: 0 6px; color: var(--ink-2); }
 .part-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 20px; }
 :is(.part-head, .place-rows, .group-head) .meta { margin-top: 0; }
 
 /* ---- The productions home: a pane for each client, its projects as a tree ---------------------------------------- */
-/* With one client, its Shared library sits beside New production in the head, on one line with it. */
-.studio-head .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.studio-head .toolbar > * + * { margin-top: 0; }
 /* Every project heads its own group of rows, and the projects inside it hang below, indented, from a rule down the left. */
 .client-part { padding: 20px 0 8px; }
 .client-part > .part-head { padding: 0 26px 14px; }
@@ -30,10 +26,6 @@
 .group-head > :is(h2, h3, h4) { font-size: var(--size-h3); }
 /* A client's or a project's name is a target the size of a fingertip, centred on its word. */
 .client-part a:not(.button, .project-row) { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
-
-/* ---- The share offer, under What was made on the owner's stage: the stage's own panes' spacing --------------------- */
-.share-offer { padding: 20px 24px 24px 26px; }
-.share-offer > .toolbar { margin-top: 14px; }
 
 /* ---- A project's home: a pane for each part, its rows of productions edge to edge -------------------------------- */
 .home-part { padding: 20px 0 10px; }
@@ -72,7 +64,6 @@
   .project-row :is(h3, h4) { font-size: 19px; }
   .project-tree .project-tree { margin-left: 12px; }
   .client-part > .part-head, .group-head { padding-inline: 16px; }
-  .share-offer { padding: 18px 16px 20px 18px; }
   .episode-list > li { grid-template-columns: 1.5rem minmax(0, 1fr); }
   .assets-page .rule { grid-template-columns: minmax(0, 1fr); gap: 4px; }
 }

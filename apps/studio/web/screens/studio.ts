@@ -1,11 +1,25 @@
-import type { StudioHomeView, StudioSpendView } from "../api.ts";
+import { api, ApiError, type SessionView, type StudioHomeView, type StudioSpendView } from "../api.ts";
 import { h, type Child } from "../dom.ts";
+import { showDialog } from "../frame/dialogs.ts";
+import { archiveRefusal, archiveRefusalLinks } from "../refusals.ts";
+import { linkedLine } from "../stage/head.ts";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 type HomeItem = StudioHomeView["items"][number];
 type HomeGrouping = NonNullable<StudioHomeView["grouping"]>;
 type HomeClient = HomeGrouping["clients"][number];
+type DrawRow = (item: HomeItem, heading: "h2" | "h3" | "h4") => Child;
+
+/** What an archive or restore just did, said under the page's head. */
+export type StudioNotice =
+  | { readonly kind: "archived"; readonly title: string }
+  | { readonly kind: "restored"; readonly title: string; readonly productionId: string };
+
+export interface StudioArchiveHooks {
+  readonly refresh: (notice: StudioNotice) => void;
+  readonly leave: (error: unknown) => void;
+}
 
 /**
  * Productions: each production as one row to the stage that waits, with its form, its scope words and, on the person's
@@ -15,9 +29,14 @@ type HomeClient = HomeGrouping["clients"][number];
  * them, then the productions still being moved into their series and the ones shared with the person. With one client
  * there is no client heading, and its spend and Shared library sit in the head.
  */
-export function studioScreen(view: StudioHomeView): HTMLElement {
+export function studioScreen(view: StudioHomeView, session: SessionView, hooks: StudioArchiveHooks, notice: StudioNotice | null = null, openClient: (() => void) | null = null): HTMLElement {
   const grouping = view.grouping;
   const single = grouping !== undefined && !grouping.showClients ? grouping.clients[0] ?? null : null;
+  const archived = view.archived ?? 0;
+  const archivedLink = archived > 0 ? h("a", { class: "button quiet", href: "/studio/archived" }, `Archived productions (${archived})`) : null;
+  const libraryLink = single === null ? null : h("a", { class: "button quiet", href: single.sharedHref }, "Shared library");
+  const clientButton = openClient === null ? null : h("button", { type: "button", class: "quiet" }, "New client");
+  if (openClient !== null) clientButton?.addEventListener("click", openClient);
   const create = view.canCreate ? h("a", { class: "button lit", href: "/studio/new", "data-primary": true }, "New production") : null;
   const head = h(
     "header",
@@ -27,18 +46,26 @@ export function studioScreen(view: StudioHomeView): HTMLElement {
       null,
       h("h1", { tabindex: "-1" }, "Productions"),
       h("p", { class: "lead" }, "Films, episodes, commercials and podcasts, each through the same 44 stages."),
-      // With one client, what has been spent under it, archived productions included, sits under the lead.
       single === null ? null : h("div", { class: "spend" }, h("p", { class: "spend-line" }, single.spend.line)),
     ),
-    single === null ? create : h("div", { class: "toolbar" }, h("a", { class: "button quiet", href: single.sharedHref }, "Shared library"), create),
+    archivedLink === null && libraryLink === null && create === null ? null : h("div", { class: "toolbar" }, archivedLink, libraryLink, clientButton, create),
   );
-  // A home with projects shows their tree even before anything is placed in them.
-  if (grouping !== undefined && (view.items.length > 0 || grouping.clients.some((client) => client.groups.length > 0))) return groupedHome(view, grouping, head);
+  const said = notice === null ? null : pageNotice(notice);
+  let rowIndex = 0;
+  const drawRow: DrawRow = (item, heading) => {
+    const titleId = `production-${rowIndex++}`;
+    const archive = "spend" in item && view.canCreate ? archiveButton(item.productionId, item.title, titleId, session, hooks) : null;
+    return productionRow(item, heading, titleId, archive);
+  };
+  // Show projects before any productions have been placed in them.
+  if (grouping !== undefined && (grouping.showClients || view.items.length > 0 || grouping.clients.some((client) => client.groups.length > 0))) {
+    return groupedHome(view, grouping, head, said, drawRow);
+  }
   if (view.items.length === 0) {
     const empty = !view.canCreate ? "No productions have been shared with you yet." : archived > 0 ? "Every production is archived." : "No studio productions yet.";
     return h("div", { class: "studio" }, head, said, h("section", { class: "board glass-pane is-empty", "aria-label": "Productions" }, h("p", { class: "empty" }, empty)));
   }
-  return h("div", { class: "studio" }, head, h("section", { class: "project-list glass-pane", "aria-label": "Productions" }, view.items.map((item) => productionRow(item, "h2"))));
+  return h("div", { class: "studio" }, head, said, h("section", { class: "project-list glass-pane", "aria-label": "Productions" }, view.items.map((item) => drawRow(item, "h2"))));
 }
 
 /**
@@ -46,7 +73,7 @@ export function studioScreen(view: StudioHomeView): HTMLElement {
  * their series and those shared with the person, each under its own heading. Every row the home lists is drawn once: a
  * row the grouping does not place stays listed with the person's own productions being moved, or with those shared.
  */
-function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLElement): HTMLElement {
+function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLElement, notice: HTMLElement | null, drawRow: DrawRow): HTMLElement {
   const rows = new Map(view.items.map((item) => [item.productionId, item]));
   const drawn = new Set<string>();
   const take = (ids: readonly string[]): HomeItem[] => ids.flatMap((id) => {
@@ -55,7 +82,7 @@ function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLEle
     drawn.add(id);
     return [item];
   });
-  const clients = grouping.clients.map((client, index) => clientPart(client, index, grouping.showClients, take));
+  const clients = grouping.clients.map((client, index) => clientPart(client, index, grouping.showClients, take, drawRow));
   const moving = take(grouping.unplaced);
   const shared = take(grouping.sharedWithYou);
   for (const item of view.items) {
@@ -67,9 +94,10 @@ function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLEle
     "div",
     { class: "studio" },
     head,
+    notice,
     clients,
-    moving.length === 0 ? null : rowsPart("moving", "Being moved into its series", moving),
-    shared.length === 0 ? null : rowsPart("shared", "Shared with you", shared),
+    moving.length === 0 ? null : rowsPart("moving", "Being moved into its series", moving, drawRow),
+    shared.length === 0 ? null : rowsPart("shared", "Shared with you", shared, drawRow),
   );
 }
 
@@ -172,8 +200,8 @@ function confirmArchive(productionId: string, title: string, invoker: HTMLButton
  * more, its name links to its home, with what has been spent under it, archived productions included, and its Shared
  * library, over whatever its tree holds.
  */
-function clientPart(client: HomeClient, index: number, named: boolean, take: (ids: readonly string[]) => HomeItem[]): HTMLElement | null {
-  const tree = projectTree(client, client.project.projectId, 1, take);
+function clientPart(client: HomeClient, index: number, named: boolean, take: (ids: readonly string[]) => HomeItem[], drawRow: DrawRow): HTMLElement | null {
+  const tree = projectTree(client, client.project.projectId, 1, take, drawRow);
   if (!named) return tree === null ? null : h("section", { class: "glass-pane client-part", "aria-label": client.project.title }, tree);
   const id = `client-${index}`;
   return h(
@@ -194,42 +222,40 @@ function clientPart(client: HomeClient, index: number, named: boolean, take: (id
  * productions placed in it, the projects inside it hanging below. The productions placed in the client itself close the
  * tree, on their own. Headings stop at h4; the nesting says how deep a project sits.
  */
-function projectTree(client: HomeClient, parentId: string, depth: number, take: (ids: readonly string[]) => HomeItem[]): HTMLElement | null {
+function projectTree(client: HomeClient, parentId: string, depth: number, take: (ids: readonly string[]) => HomeItem[], drawRow: DrawRow): HTMLElement | null {
   const groups = client.groups.filter((group) => group.project.parentId === parentId).map((group) => {
     const placed = take(group.productionIds);
     return h(
       "li",
       { class: "project-group" },
       h("div", { class: "group-head" }, h(depth === 1 ? "h3" : "h4", null, h("a", { href: group.project.href }, group.project.title)), h("p", { class: "meta" }, group.project.meta)),
-      placed.length === 0 ? null : h("div", { class: "project-list" }, placed.map((item) => productionRow(item, "h4"))),
-      projectTree(client, group.project.projectId, depth + 1, take),
+      placed.length === 0 ? null : h("div", { class: "project-list" }, placed.map((item) => drawRow(item, "h4"))),
+      projectTree(client, group.project.projectId, depth + 1, take, drawRow),
     );
   });
   const alone = depth === 1 ? take(client.standalone) : [];
-  if (alone.length > 0) groups.push(h("li", { class: "project-group" }, h("div", { class: "group-head" }, h("h3", null, "On its own")), h("div", { class: "project-list" }, alone.map((item) => productionRow(item, "h4")))));
+  if (alone.length > 0) groups.push(h("li", { class: "project-group" }, h("div", { class: "group-head" }, h("h3", null, "On its own")), h("div", { class: "project-list" }, alone.map((item) => drawRow(item, "h4")))));
   return groups.length === 0 ? null : h("ul", { class: "project-tree" }, groups);
 }
 
 /** Rows under a heading of their own, outside any client's tree. */
-function rowsPart(name: string, title: string, items: readonly HomeItem[]): HTMLElement {
+function rowsPart(name: string, title: string, items: readonly HomeItem[], drawRow: DrawRow): HTMLElement {
   const id = `home-${name}`;
-  return h("section", { class: "glass-pane client-part", "aria-labelledby": id }, h("div", { class: "part-head" }, h("h2", { id }, title)), h("div", { class: "project-list" }, items.map((item) => productionRow(item, "h3"))));
+  return h("section", { class: "glass-pane client-part", "aria-labelledby": id }, h("div", { class: "part-head" }, h("h2", { id }, title)), h("div", { class: "project-list" }, items.map((item) => drawRow(item, "h3"))));
 }
 
 /** A production's row: one link to the stage that waits. A production shared with the person carries no spend. */
-function productionRow(item: HomeItem, heading: "h2" | "h3" | "h4"): Child {
+function productionRow(item: HomeItem, heading: "h2" | "h3" | "h4", titleId: string, archive: HTMLElement | null): Child {
   const spend = "spend" in item ? item.spend : null;
   const row = h(
     "a",
     { class: "project-row", href: `/studio/${encodeURIComponent(item.productionId)}/${encodeURIComponent(item.waiting.id)}` },
     h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.formWord)),
-    h("div", null, h(heading, null, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend)),
+    h("div", null, h(heading, { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend)),
     h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
   );
-  // A row is one link, so the way to set a limit sits just under it.
-  return spend !== null && (spend.budgetMicros === null || spend.budgetMicros === 0)
-    ? [row, h("p", { class: "row-limits" }, h("a", { href: "/account/limits" }, "Spending limits"))]
-    : row;
+  const limits = spend !== null && (spend.budgetMicros === null || spend.budgetMicros === 0) ? h("a", { href: "/account/limits" }, "Spending limits") : null;
+  return limits === null && archive === null ? row : [row, h("div", { class: "row-limits" }, limits, archive)];
 }
 
 /**

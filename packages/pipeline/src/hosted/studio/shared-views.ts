@@ -1,4 +1,5 @@
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
+import { brandSchema } from "../../../../core/src/studio/documents/brand.ts";
 import { studioProjectChain, studioProjectSubtree, type StudioProjectNode, type StudioProjects } from "../../../../core/src/studio/projects.ts";
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { validateStudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -20,7 +21,7 @@ import { readStudioLedger } from "./provider-views.ts";
 import { listStudioRights, readStudioRightsRecord, studioRightsHistoryPath } from "./rights-ledger.ts";
 import { loadStudioLayerArtifacts, readStudioLayerArtifact, sharedLayerTypes, studioLayerStateScope } from "./scope-store.ts";
 import { readStudioSharedAssetIndex } from "./shared-asset-index.ts";
-import { readStudioAssetState, studioAssetPath, studioSharedPreview, StudioSharedRefused } from "./shared-change.ts";
+import { readStudioAssetState, studioAssetPath, studioSharedPreview, StudioSharedRefused, type StudioAssetState } from "./shared-change.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioDayMonth, studioMoney, type StageLink, type StageStamp, type StudioBlock, type StudioHomeView } from "./stage-view.ts";
 import { readStudioTitle } from "./views.ts";
@@ -106,6 +107,11 @@ export interface StudioAssetValue {
  readonly versions: readonly { readonly version: number; readonly verifiedProductions: number; readonly actualCostMicros: number | null }[];
  readonly links: readonly { readonly productionId: string; readonly title: string; readonly version: number; readonly stage: StageLink }[];
 }
+/** A picture named by the selected asset document, before any authorization or URL is applied. */
+export type StudioAssetPicture =
+ | { readonly kind: "still"; readonly digest: string }
+ | { readonly kind: "mark"; readonly digest: string; readonly name: string; readonly background: string; readonly backgroundName: string };
+
 export interface StudioAssetView {
  readonly asset: StudioAssetRef;
  readonly project: StudioProjectRow;
@@ -120,7 +126,7 @@ export interface StudioAssetView {
  readonly madeBy: string | null;
  readonly document: Json | null;
  readonly blocks: readonly StudioBlock[];
- readonly image: { readonly state: "held"; readonly line: string } | null;
+ readonly pictures: readonly StudioAssetPicture[];
  readonly checkedEmpty: string;
  readonly compare: { readonly beforeVersion: number; readonly afterVersion: number; readonly before: readonly StudioBlock[]; readonly after: readonly StudioBlock[] } | null;
  readonly pending: { readonly proposalId: string; readonly summary: string; readonly question: string; readonly accept: { readonly enabled: boolean; readonly why: string | null }; readonly ifYouAccept: readonly string[] } | null;
@@ -449,10 +455,10 @@ function blocksOf(asset: StudioAssetRef, selected: Json | null): StudioBlock[] {
   const colours = selected.palette.filter(object).flatMap((entry) => typeof entry.name === "string" && typeof entry.hex === "string" && typeof entry.use === "string" ? [{ name: entry.name, hex: entry.hex, use: entry.use }] : []);
   if (colours.length) blocks.push({ type: "swatches", items: colours });
   if (Array.isArray(selected.marks)) for (const mark of selected.marks.filter(object)) {
-   const caption = mark.raster === undefined ? "No picture of this mark yet." : "The image is not available yet.";
+   if (mark.raster !== undefined) continue;
    const background = colours.find((colour) => Array.isArray(mark.backgrounds) && mark.backgrounds.includes(colour.name))?.hex;
    if (background === undefined) throw new StateValueIntegrityError("the mark has no allowed palette background");
-   blocks.push({ type: "mark", media: null, background, caption });
+   blocks.push({ type: "mark", media: null, background, caption: "No picture of this mark yet." });
   }
  }
  const lists: readonly (readonly [string, string])[] = asset.type === "direction-book" ? [["Rules", "rules"], ["Shot defaults", "shotDefaults"]] : asset.type === "brand" ? [["Rules", "rules"]] : [];
@@ -557,25 +563,57 @@ async function assetValue(rt: StudioRuntime, accountId: string, projects: Studio
  return { verifiedProductions: unique.size, actualCostMicros, costPerUseMicros: actualCostMicros !== null && unique.size > 0 ? Math.round(actualCostMicros / unique.size) : null, avoidedMicros, versions, links: provenance.links };
 }
 
+async function assetDocuments(db: StateDatabase, accountId: string, asset: StudioAssetRef, pending: StudioAssetState["pending"]) {
+ const layer = { kind: "project" as const, projectId: asset.projectId };
+ const current = asset.type === "rights" ? null : await readStudioLayerArtifact(db, accountId, layer, assetId(asset));
+ const right = asset.type === "rights" ? await readStudioRightsRecord(db, accountId, layer, asset.key) : null;
+ let document: Json | null = asset.type === "rights" ? right as unknown as Json | null : current?.content ?? null;
+ let selected = studioAssetContent(asset, document);
+ let proposed: Json | null = null;
+ const write = pending?.writes.find((item) => item.layer.kind === "project" && item.layer.projectId === asset.projectId && item.artifactId === assetId(asset) && !("remove" in item));
+ if (write !== undefined && !("remove" in write)) {
+  const after = await loadJsonValueByDigest(db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
+  proposed = studioAssetContent(asset, after);
+  if (selected === null) { document = after; selected = proposed; }
+ }
+ return { current, right, document, selected, proposed };
+}
+
+function picturesOf(asset: StudioAssetRef, selected: Json | null): StudioAssetPicture[] {
+ if (!object(selected)) return [];
+ if (asset.type === "brand") {
+  const brand = brandSchema.safeParse(selected);
+  if (!brand.success) throw new StateValueIntegrityError("the brand does not validate");
+  const pictures: StudioAssetPicture[] = [];
+  for (const mark of brand.data.marks) {
+   if (mark.raster === undefined) continue;
+   for (const background of brand.data.palette) {
+    if (mark.backgrounds.includes(background.name)) pictures.push({ kind: "mark", digest: mark.raster.digest, name: mark.name, background: background.hex, backgroundName: background.name });
+   }
+  }
+  return pictures;
+ }
+ const images = asset.type === "cast" ? selected.referenceImages : asset.type === "product" ? selected.photos : null;
+ if (!Array.isArray(images)) return [];
+ return images.flatMap<StudioAssetPicture>((image) => object(image) && typeof image.digest === "string" && /^sha256:[a-f0-9]{64}$/.test(image.digest)
+  ? [{ kind: "still", digest: image.digest }] : []);
+}
+
+/** Resolve only the named asset's current picture sources, without loading its spend, uses, or the library. */
+export async function readStudioAssetPictures(db: StateDatabase, accountId: string, asset: StudioAssetRef): Promise<readonly StudioAssetPicture[]> {
+ if (asset.type !== "brand" && asset.type !== "cast" && asset.type !== "product") return [];
+ const state = await readStudioAssetState(db, accountId, asset);
+ const { selected, proposed } = await assetDocuments(db, accountId, asset, state.pending);
+ return picturesOf(asset, proposed ?? selected);
+}
+
 export async function readStudioAssetView(rt: StudioRuntime, accountId: string, person: StudioPerson, asset: StudioAssetRef): Promise<StudioAssetView> {
  owner(accountId, person);
  if (!studioAssetRefSchema.safeParse(asset).success) throw new StudioSharedRefused("not_found", "Asset not found.");
  const projects = await readStudioProjects(rt.db, accountId), { project, chain } = projectOf(projects, asset.projectId);
  const layer = { kind: "project" as const, projectId: asset.projectId };
  const state = await readStudioAssetState(rt.db, accountId, asset);
- const current = asset.type === "rights" ? null : await readStudioLayerArtifact(rt.db, accountId, layer, assetId(asset));
- const right = asset.type === "rights" ? await readStudioRightsRecord(rt.db, accountId, layer, asset.key) : null;
- let document: Json | null = asset.type === "rights" ? right as unknown as Json | null : current?.content ?? null;
- let selected = studioAssetContent(asset, document);
- let proposed: Json | null = null;
- if (state.pending !== null) {
-  const write = state.pending.writes.find((item) => item.layer.kind === "project" && item.layer.projectId === asset.projectId && item.artifactId === assetId(asset) && !("remove" in item));
-  if (write !== undefined && !("remove" in write)) {
-   const after = await loadJsonValueByDigest(rt.db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
-   proposed = studioAssetContent(asset, after);
-   if (selected === null) { document = after; selected = proposed; }
-  }
- }
+ const { current, right, document, selected, proposed } = await assetDocuments(rt.db, accountId, asset, state.pending);
  if (selected === null) throw new StudioSharedRefused("not_found", "Asset not found.");
  const shown = proposed ?? selected;
  const version = current?.revision.revision ?? (right === null ? 0 : 1);
@@ -590,9 +628,6 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
  const compare = proposed !== null && current !== null
   ? { beforeVersion: current.revision.revision, afterVersion: current.revision.revision + 1, before: blocksOf(asset, selected), after: blocksOf(asset, proposed) }
   : before === null || current === null ? null : { beforeVersion: current.revision.revision - 1, afterVersion: current.revision.revision, before: blocksOf(asset, before), after: blocksOf(asset, selected) };
- const hasImage = object(shown) && ((asset.type === "cast" && Array.isArray(shown.referenceImages) && shown.referenceImages.length > 0)
-  || (asset.type === "product" && Array.isArray(shown.photos) && shown.photos.length > 0)
-  || (asset.type === "brand" && Array.isArray(shown.marks) && shown.marks.some((mark) => object(mark) && mark.raster !== undefined)));
  const def = asset.type === "rights" || asset.type === "series-state" ? undefined : sharedAssetDefinitionOf(asset.type);
  const noun = project.kind === "series" ? "episode" : project.kind === "campaign" ? "piece" : "production";
  const sharedFrom = current?.revision.copiedFrom === undefined ? null : await readStudioTitle(rt.db, { accountId, productionId: current.revision.copiedFrom.productionId });
@@ -607,7 +642,7 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   asset, project: projectRow(project, chain, projects), name: summary.name, kind: summary.kind, kicker: `${summary.kind} · ${project.title}`, craft: def?.craft ?? null,
   purpose: asset.type === "canon" && asset.key === "style" ? `The images the ${project.kind === "series" || project.kind === "campaign" ? project.kind : "project"} returns to, so the ${noun}s rhyme.` : summary.summary,
   status: { stamp: summary.stamp, word: summary.word, line: summary.line }, assetState: summary.state, version, document, madeBy, blocks: blocksOf(asset, shown),
-  image: hasImage ? { state: "held", line: "The image is not available yet." } : null, checkedEmpty: "Nothing to check yet.", compare,
+  pictures: picturesOf(asset, shown), checkedEmpty: "Nothing to check yet.", compare,
   pending: state.pending === null || preview === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question: `Should every ${noun} use this version?`, accept: { enabled: why === null, why }, ifYouAccept: preview.lines },
   notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state,
    answer: item.answer === null ? null : { author: item.answer.author.kind === "agent" ? "Agent" : item.answer.author.kind === "person" ? "You" : "Studio", body: item.answer.body, createdAt: item.answer.createdAt },

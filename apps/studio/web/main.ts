@@ -19,6 +19,7 @@ import { limitsScreen } from "./screens/limits.ts";
 import { modelScreen } from "./screens/model.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
+import type { ProjectScreenActions } from "./screens/project.ts";
 import { providerScreen, type KeyNotice } from "./screens/provider.ts";
 import { providersScreen } from "./screens/providers.ts";
 import { proposalScreen } from "./screens/proposal.ts";
@@ -31,7 +32,9 @@ import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
+import { loadSharedStyles } from "./shared-styles.ts";
 import { stagePath } from "./stage/head.ts";
+import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import { signWithPasskey } from "./webauthn.ts";
 
 const topbar = requireElement("topbar");
@@ -347,11 +350,22 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   const view = await api.studioHome();
   if (context.signal.aborted) return;
+  if (view.grouping !== undefined) {
+    const styled = await loadSharedStyles().then(() => true, () => false);
+    if (context.signal.aborted) return;
+    if (!styled) return showMessage(STUDIO_UPDATED);
+  }
+  const clients = view.grouping?.showClients === true ? view.grouping.clients : null;
+  const openClient = clients === null || !view.canCreate ? null : () => {
+    void sharedScreens(context).then((screens) => {
+      screens?.openNewClient(clients.map((client) => client.project.title), projectActions(context, signedIn));
+    }).catch((error: unknown) => failed(error, context.signal));
+  };
   drawChrome({ place: "studio" });
   show("studio", "Productions", [studioScreen(view, signedIn, {
     refresh: (next) => void renderStudio(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
     leave: (error) => void failed(error, context.signal),
-  }, notice)]);
+  }, notice, openClient)]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
 }
 
@@ -417,21 +431,35 @@ async function createProduction(body: StudioCommissionCreateBody): Promise<void>
   router.navigate(productionPath(created.productionId));
 }
 
+/** A deploy can remove either asset while this tab still runs the old entry. Wait for both before drawing. */
+async function sharedScreens(context: RouteContext) {
+  if (context.signal.aborted) return null;
+  const screens = await Promise.all([import("./screens/shared.ts"), loadSharedStyles()]).then(([module]) => module, () => null);
+  if (context.signal.aborted) return null;
+  if (screens === null) showMessage(STUDIO_UPDATED);
+  return screens;
+}
+
+function projectActions(context: RouteContext, signedIn: SessionView): ProjectScreenActions {
+  return {
+    go: (path) => { if (!context.signal.aborted) router.navigate(path); },
+    createProject: (request) => sent(api.createProject(signedIn.csrfToken, request)),
+  };
+}
+
 /**
  * A project's home, one page for every kind of project, from a client to a season. New project makes one inside it and
  * opens its home. Projects are the owner's: an invited member reads so, and an address the studio does not have is not found.
  */
 async function renderProject(context: RouteContext, signedIn: SessionView): Promise<void> {
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
-  // The project and shared-asset screens load on demand from their own files: a production's own pages never need them.
-  const [view, screens] = await Promise.all([api.project(context.params.projectId ?? "").catch(unlessNotFound), import("./screens/project.ts")]);
+  const view = await api.project(context.params.projectId ?? "").catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return renderNotFound();
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
   drawChrome({ place: null });
-  show("project", view.project.title, [screens.projectScreen(view, {
-    go: (path) => router.navigate(path),
-    createProject: (request) => sent(api.createProject(signedIn.csrfToken, request)),
-  })]);
+  show("project", view.project.title, [screens.projectScreen(view, projectActions(context, signedIn))]);
 }
 
 /**
@@ -441,16 +469,14 @@ async function renderProject(context: RouteContext, signedIn: SessionView): Prom
 async function renderSharedLibrary(context: RouteContext, signedIn: SessionView): Promise<void> {
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const projectId = context.params.projectId ?? "";
-  const [view, screens, paths] = await Promise.all([
-    api.sharedLibrary(projectId, { kind: context.query.get("kind"), where: context.query.get("where") }).catch(unlessNotFound),
-    import("./screens/shared-library.ts"),
-    import("./api-shared.ts"),
-  ]);
+  const view = await api.sharedLibrary(projectId, { kind: context.query.get("kind"), where: context.query.get("where") }).catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return renderNotFound();
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
   drawChrome({ place: null });
   show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
-    filter: (kind, where) => router.navigate(paths.sharedLibraryPath(projectId, { kind, where })),
+    filter: (kind, where) => router.navigate(screens.sharedLibraryPath(projectId, { kind, where })),
   })]);
 }
 
@@ -462,15 +488,14 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
 async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false): Promise<void> {
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
-  const [read, screens] = await Promise.all([
-    api.asset(address).then((view) => ({ view }), (error: unknown) => {
-      if (error instanceof ApiError && error.status === 404) return { missing: sharedRefusal(error) };
-      throw error;
-    }),
-    import("./screens/asset.ts"),
-  ]);
+  const read = await api.asset(address).then((view) => ({ view }), (error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return { missing: sharedRefusal(error) };
+    throw error;
+  });
   if (context.signal.aborted) return;
   if ("missing" in read) return showMessage(read.missing);
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
   const view = read.view;
   const asset = view.asset;
   drawChrome({ place: null });
@@ -489,7 +514,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
       const response = await signWithPasskey(step.webAuthnChallenge);
       await sent(api.withdrawGrant(signedIn.csrfToken, asset, step.challengeId, response));
     },
-    reload: () => renderAsset(context, signedIn, true).catch(failed),
+    reload: () => renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
   })], { keepScroll: reloaded });
 }
 
@@ -667,15 +692,17 @@ async function renderInvite(context: RouteContext): Promise<void> {
  */
 async function renderProductionShared(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  const [frame, read, screens] = await Promise.all([
-    api.productionFrame(productionId),
-    api.productionShared(productionId).then((view) => ({ view }), (error: unknown) => {
-      if (error instanceof ApiError && error.code === "unplaced") return { moving: sharedRefusal(error) };
-      throw error;
-    }),
-    import("./screens/production-shared.ts"),
-  ]);
+  // The frame's archived answer takes precedence over a workspace read, and members do not request owner-only data.
+  const frame = await api.productionFrame(productionId);
   if (context.signal.aborted) return;
+  if (frame.viewer.kind === "member") return showStageNotFound(frame);
+  const read = await api.productionShared(productionId).then((view) => ({ view }), (error: unknown) => {
+    if (error instanceof ApiError && error.code === "unplaced") return { moving: sharedRefusal(error) };
+    throw error;
+  });
+  if (context.signal.aborted) return;
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
   const page = "view" in read ? screens.productionSharedScreen(frame, read.view) : h("div", { class: "frame-content assets-page" }, workspaceHead(frame, "Shared", read.moving));
   drawChrome({ place: null, frame });
   show("shared", `Shared · ${frame.title}`, [frameShell(frame, null, page)]);
@@ -687,17 +714,16 @@ async function renderProductionShared(context: RouteContext): Promise<void> {
  */
 async function renderProductionLibrary(context: RouteContext): Promise<void> {
   const productionId = context.params.productionId ?? "";
-  const [frame, view, screens, paths] = await Promise.all([
-    api.productionFrame(productionId),
-    api.productionLibrary(productionId, context.query.get("kind")).catch(unlessNotFound),
-    import("./screens/production-library.ts"),
-    import("./api-shared.ts"),
-  ]);
+  const frame = await api.productionFrame(productionId);
+  if (context.signal.aborted) return;
+  const view = await api.productionLibrary(productionId, context.query.get("kind")).catch(unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
   drawChrome({ place: null, frame });
   show("library", `Library · ${frame.title}`, [frameShell(frame, null, screens.productionLibraryScreen(frame, view, {
-    chooseKind: (kind) => router.navigate(paths.productionLibraryPath(productionId, kind)),
+    chooseKind: (kind) => router.navigate(screens.productionLibraryPath(productionId, kind)),
   }))]);
 }
 

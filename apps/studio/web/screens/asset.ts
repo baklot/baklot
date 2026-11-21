@@ -8,14 +8,14 @@
 
 import { ApiError, type StudioBlock } from "../api.ts";
 import {
-  assetPath, capitalised, countOf, sharedStamp, sharedStatusLine, sharedWord,
-  type AssetScreenView, type SharedAssetNote, type SharedAssetValue, type SharedNotice,
+  assetPath, capitalised, countOf, localPath, sharedStamp, sharedStatusLine, sharedWord,
+  type AssetScreenView, type SharedAssetNote, type SharedAssetPicture, type SharedAssetValue, type SharedNotice,
 } from "../api-shared.ts";
 import { h, type Child } from "../dom.ts";
 import { NOTE_REQUIRED, passkeyRefusal } from "../refusals.ts";
 import { sharedRefusal } from "../shared-refusals.ts";
-import { genericBlock, ruleRow } from "../stage/blocks.ts";
-import { agentRead, toolFinding } from "../stage/evidence.ts";
+import { genericBlock, markFigure, ruleRow } from "../stage/blocks.ts";
+import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stagePath } from "../stage/head.ts";
 
 export interface AssetScreenActions {
@@ -38,6 +38,21 @@ interface Composer {
   /** The line that says why the composer opened, or null. */
   readonly why: string | null;
   readonly draft: string;
+}
+
+function imageHold(line: string): HTMLElement {
+  return h("p", { class: "image-hold" }, h("span", { class: "stamp", "data-status": "held" }, "Held"), h("span", null, line));
+}
+
+function assetPicture(picture: SharedAssetPicture, hold: string): HTMLElement {
+  const url = localPath(picture.url);
+  if (url === null) return imageHold(hold);
+  const image = h("img", { alt: picture.alt, decoding: "async" });
+  const figure = picture.kind === "mark" ? markFigure(image, picture.background, picture.caption)
+    : h("figure", { class: "viewer asset-picture" }, image);
+  image.addEventListener("error", () => figure.replaceWith(imageHold(hold)), { once: true });
+  image.src = url;
+  return figure;
 }
 
 export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null): HTMLElement {
@@ -88,6 +103,7 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
   const ifYouAccept = view.call.kind === "decide" && view.ifYouAccept.length > 0
     ? h("section", { class: "glass-pane page-list", "aria-labelledby": "accept-h" }, h("h2", { id: "accept-h" }, "If you accept"), h("ul", { class: "ruled text-rows" }, view.ifYouAccept.map((line) => h("li", null, line))))
     : null;
+  const image = view.image;
   const made = h(
     "section",
     { class: "stage-made", "aria-labelledby": "made-h" },
@@ -96,10 +112,10 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
       { class: "made-head glass-pane" },
       h("h2", { id: "made-h" }, "What it is"),
       view.madeBy === null ? null : h("p", { class: "made-by" }, view.madeBy),
-      view.blocks.length === 0 ? h("p", { class: "made-by" }, "Nothing to see yet.") : null,
-      // An image the asset refers to that cannot be shown yet is held, in the server's words, and no picture is drawn.
-      view.image === null ? null : h("p", { class: "image-hold" }, h("span", { class: "stamp", "data-status": "held" }, "Held"), h("span", null, view.image.line)),
+      view.blocks.length === 0 && image === null ? h("p", { class: "made-by" }, "Nothing to see yet.") : null,
+      image?.held === true ? imageHold(image.line) : null,
     ),
+    image === null || image.pictures.length === 0 ? null : h("div", { class: "asset-pictures" }, image.pictures.map((picture) => assetPicture(picture, image.line))),
     view.blocks.length === 0 ? null : h("div", { class: "made-doc glass-page" }, view.blocks.map(genericBlock)),
   );
   const used = h(
@@ -305,20 +321,7 @@ function checkedSection(view: AssetScreenView): HTMLElement {
       h("summary", null, "Details"),
       h("div", { class: "asset-details-body" }, h("h3", { class: "details-sub" }, "Files"), h("ul", { class: "file-list" }, view.files.map((file) => h("li", null, h("p", null, h("strong", null, file.name)), h("p", null, file.line))))),
     );
-  return h(
-    "section",
-    { class: "stage-evidence glass-pane", "aria-labelledby": "ev-h" },
-    h("h2", { id: "ev-h" }, "How it was checked"),
-    checked.tools.length === 0 && checked.reads.length === 0
-      ? h("p", { class: "evidence-empty" }, checked.empty)
-      : h(
-        "div",
-        { class: "evidence-cols" },
-        h("div", { class: "evidence-tools" }, h("h3", null, "Measured by tools"), checked.tools.length === 0 ? h("p", { class: "evidence-empty" }, checked.toolsEmpty) : h("ul", null, checked.tools.map(toolFinding))),
-        h("div", { class: "evidence-agents" }, h("h3", null, "Read by agents"), checked.reads.length === 0 ? h("p", { class: "evidence-empty" }, checked.agentsEmpty) : h("ul", null, checked.reads.map(agentRead))),
-      ),
-    files,
-  );
+  return stageEvidence({ tools: checked.tools, agents: checked.reads, empty: { tools: checked.toolsEmpty, agents: checked.agentsEmpty } }, checked.empty, files);
 }
 
 /** The newer version's blocks, with what it adds to the older one marked: new list items and changed rows. */
