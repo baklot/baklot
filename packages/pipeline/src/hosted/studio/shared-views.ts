@@ -304,8 +304,7 @@ function assetSummary(asset: StudioAssetRef, selected: Json, holder: StudioProje
  if (asset.type === "series-state") return "The opening every episode shares.";
  return "";
 }
-async function summaryOf(rt: StudioRuntime, accountId: string, project: StudioProjectNode, asset: StudioAssetRef, content: Json, version: number): Promise<StudioSharedAssetSummary> {
- const state = await readStudioAssetState(rt.db, accountId, asset);
+function summaryOf(project: StudioProjectNode, asset: StudioAssetRef, content: Json, version: number, state: StudioAssetState): StudioSharedAssetSummary {
  const kindId = assetKind(asset), pending = state.pending !== null;
  const withdrawn = asset.type === "rights" && object(content) && content.status === "withdrawn";
  const stamp: StageStamp = pending ? "waiting_human" : withdrawn ? "failed" : state.decision?.outcome === "sent_back" ? "held" : "passed";
@@ -323,11 +322,11 @@ async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioPro
  const assets: StudioSharedAssetSummary[] = [];
  for (const snapshot of snapshots) for (const asset of assetParts(snapshot, project.projectId)) {
   const selected = studioAssetContent(asset, snapshot.content);
-  if (selected !== null) assets.push(await summaryOf(rt, accountId, project, asset, selected, snapshot.revision));
+  if (selected !== null) assets.push(summaryOf(project, asset, selected, snapshot.revision, await readStudioAssetState(rt.db, accountId, asset)));
  }
  for (const right of rights) if (right.cites === null) {
   const asset: StudioAssetRef = { projectId: project.projectId, type: "rights", key: right.useId };
-  assets.push(await summaryOf(rt, accountId, project, asset, right as unknown as Json, 1));
+  assets.push(summaryOf(project, asset, right as unknown as Json, 1, await readStudioAssetState(rt.db, accountId, asset)));
  }
  for (const asset of indexed) {
   if (assets.some((item) => item.asset.type === asset.type && item.asset.key === asset.key)) continue;
@@ -336,7 +335,7 @@ async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioPro
   if (write === undefined || "remove" in write) continue;
   const content = await loadJsonValueByDigest(rt.db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
   const selected = studioAssetContent(asset, content);
-  if (selected !== null) assets.push(await summaryOf(rt, accountId, project, asset, selected, write.baseRevision ?? 0));
+  if (selected !== null) assets.push(summaryOf(project, asset, selected, write.baseRevision ?? 0, state));
  }
  return assets;
 }
@@ -607,6 +606,37 @@ export async function readStudioAssetPictures(db: StateDatabase, accountId: stri
  return picturesOf(asset, proposed ?? selected);
 }
 
+/** The asset's purpose states what this version governs, rather than repeating the library card's inventory. */
+function assetPurpose(asset: StudioAssetRef, shown: Json, project: StudioProjectNode, noun: string, summary: string): string {
+ if (asset.type === "canon") {
+  switch (asset.key) {
+   case "rule":
+    if (project.kind === "client") return `The rules every production keeps, so everything made for ${project.title} looks and sounds like one thing.`;
+    return `The rules every ${noun} keeps, so the ${project.kind === "series" || project.kind === "campaign" ? project.kind : "project"} looks and sounds like one thing.`;
+   case "style": return `The images the ${project.kind === "series" || project.kind === "campaign" ? project.kind : "project"} returns to, so the ${noun}s rhyme.`;
+   case "environment": return `The places every ${noun} returns to.`;
+   case "prop": return `The things every ${noun} shows the same way.`;
+   case "character": return `How each character looks in every ${noun}.`;
+   case "music": return `The sound every ${noun} is scored in.`;
+  }
+ }
+ if (asset.type === "cast" && object(shown)) {
+  if (shown.role === "narrator") return `The voice that narrates every ${noun}.`;
+  if (shown.role === "character") return `Who may appear in every ${noun}.`;
+  if (shown.role === "known_person") return "A real person who appears, with their rights on record.";
+ }
+ if (asset.type === "direction-book") return `How every ${noun} is drawn and shot: the style, the light and the camera rules.`;
+ if (asset.type === "brand") return `${project.title}${project.title.toLowerCase().endsWith("s") ? "'" : "'s"} marks, colours and type, used the same way in every piece.`;
+ if (asset.type === "product") return "The client's real product, so every shot shows its true shape and size.";
+ if (asset.type === "rights" && object(shown) && typeof shown.subject === "string") return `What ${shown.subject} agreed to, and for how long.`;
+ if (object(shown) && typeof shown.durationFrames === "number" && typeof shown.fps === "number" && shown.fps > 0) {
+  const seconds = shown.durationFrames / shown.fps;
+  if (asset.type === "series-state") return `The ${seconds} seconds that open every episode.`;
+  if (asset.type === "ident") return `The ${shown.placement === "open" ? "first" : "last"} ${seconds} seconds of every ${noun}.`;
+ }
+ return summary;
+}
+
 export async function readStudioAssetView(rt: StudioRuntime, accountId: string, person: StudioPerson, asset: StudioAssetRef): Promise<StudioAssetView> {
  owner(accountId, person);
  if (!studioAssetRefSchema.safeParse(asset).success) throw new StudioSharedRefused("not_found", "Asset not found.");
@@ -617,7 +647,7 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
  if (selected === null) throw new StudioSharedRefused("not_found", "Asset not found.");
  const shown = proposed ?? selected;
  const version = current?.revision.revision ?? (right === null ? 0 : 1);
- const summary = await summaryOf(rt, accountId, project, asset, selected, version);
+ const summary = summaryOf(project, asset, selected, version, state);
  const preview = state.pending === null ? null : await studioSharedPreview(rt, accountId, asset, state.pending.proposalId);
  const open = state.notes.some((note) => note.state === "open" || note.state === "sent");
  const why = preview?.blocked.length ? preview.lines.at(-1) ?? "This change is blocked." : open ? "Each open note needs an answer, or withdraw it, before you accept." : null;
@@ -630,6 +660,12 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   : before === null || current === null ? null : { beforeVersion: current.revision.revision - 1, afterVersion: current.revision.revision, before: blocksOf(asset, before), after: blocksOf(asset, selected) };
  const def = asset.type === "rights" || asset.type === "series-state" ? undefined : sharedAssetDefinitionOf(asset.type);
  const noun = project.kind === "series" ? "episode" : project.kind === "campaign" ? "piece" : "production";
+ const rules = asset.type === "canon" && asset.key === "rule";
+ const question = rules ? `Should every ${noun} keep these rules?`
+  : project.projectId === "own" ? "Should all your work use this version?"
+  : project.kind === "client" ? `Should everything made for ${project.title} use this version?`
+  : project.kind === "series" || project.kind === "campaign" ? `Should every ${noun} use this version?`
+  : `Should everything in ${project.title} use this version?`;
  const sharedFrom = current?.revision.copiedFrom === undefined ? null : await readStudioTitle(rt.db, { accountId, productionId: current.revision.copiedFrom.productionId });
  const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. Productions that relied on it are held until a new grant is recorded.`
   : summary.state.kind === "sent_back" ? "You sent this back. Nothing was shared."
@@ -639,11 +675,12 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
  const madeBy = revision?.generator !== undefined ? `Made by ${revision.generator.model} on ${revision.generator.provider}`
   : revision?.origin === "human_edit" && revision.author.kind === "person" && revision.author.accountId === accountId ? "Made by you" : null;
  return {
-  asset, project: projectRow(project, chain, projects), name: summary.name, kind: summary.kind, kicker: `${summary.kind} · ${project.title}`, craft: def?.craft ?? null,
-  purpose: asset.type === "canon" && asset.key === "style" ? `The images the ${project.kind === "series" || project.kind === "campaign" ? project.kind : "project"} returns to, so the ${noun}s rhyme.` : summary.summary,
+  asset, project: projectRow(project, chain, projects), name: summary.name, kind: summary.kind, kicker: `${summary.kind} · ${project.title}`,
+  craft: rules && project.kind === "series" ? "Also called the series bible" : def?.craft ?? null,
+  purpose: assetPurpose(asset, shown, project, noun, summary.summary),
   status: { stamp: summary.stamp, word: summary.word, line: summary.line }, assetState: summary.state, version, document, madeBy, blocks: blocksOf(asset, shown),
   pictures: picturesOf(asset, shown), checkedEmpty: "Nothing to check yet.", compare,
-  pending: state.pending === null || preview === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question: `Should every ${noun} use this version?`, accept: { enabled: why === null, why }, ifYouAccept: preview.lines },
+  pending: state.pending === null || preview === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question, accept: { enabled: why === null, why }, ifYouAccept: preview.lines },
   notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state,
    answer: item.answer === null ? null : { author: item.answer.author.kind === "agent" ? "Agent" : item.answer.author.kind === "person" ? "You" : "Studio", body: item.answer.body, createdAt: item.answer.createdAt },
    mayWithdraw: item.state === "open" && item.note.author.accountId === accountId })),
