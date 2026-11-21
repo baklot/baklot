@@ -19,6 +19,8 @@ export function bindLoopbackFetch(vendorOrigin: string, loopbackOrigin: URL | st
  return (input, init) => {
   const source = new URL(input instanceof Request ? input.url : String(input));
   if (source.origin !== allowedOrigin || source.username || source.password || source.hash) throw new Error("unexpected fake vendor origin");
+  // Bun's HTTP client collapses multiple leading slashes; never silently change a request target.
+  if (source.pathname.startsWith("//")) throw new Error("double-leading-slash request targets are unsupported");
   const target = new URL(localOrigin);
   target.pathname = source.pathname;
   target.search = source.search;

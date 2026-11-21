@@ -1,30 +1,49 @@
 import { describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { bindLoopbackFetch } from "./loopback-fetch.ts";
 
 describe("bound deterministic loopback transport", () => {
- test("forwards the exact request bytes, headers and query without changing the global guard", async () => {
-  const requests: { path: string; search: string; header: string | null; bytes: number[] }[] = [];
-  const server = Bun.serve({
-   hostname: "127.0.0.1", port: 0, async fetch(request) {
-    const url = new URL(request.url);
-    requests.push({ path: url.pathname, search: url.search, header: request.headers.get("x-proof"), bytes: [...new Uint8Array(await request.arrayBuffer())] });
-    return new Response("ok");
-   }
+ test("forwards exact provider request targets, body bytes and headers without changing the global guard", async () => {
+  const requests: { target: string | undefined; header: string | string[] | null; bytes: number[] }[] = [];
+  const server = createServer((request, response) => {
+   const chunks: Buffer[] = [];
+   request.on("data", (chunk: Buffer) => { chunks.push(chunk); });
+   request.on("end", () => {
+    requests.push({ target: request.url, header: request.headers["x-proof"] ?? null, bytes: [...Buffer.concat(chunks)] });
+    response.setHeader("connection", "close");
+    response.end("ok");
+   });
   });
+  server.listen(0, "127.0.0.1");
   try {
+   await once(server, "listening");
+   const address = server.address();
+   if (address === null || typeof address === "string") throw new Error("missing loopback listener");
+   const origin = `http://127.0.0.1:${address.port}`;
    const globalGuard = globalThis.fetch;
-   const bound = bindLoopbackFetch("https://api.openai.com", server.url);
+   const openai = bindLoopbackFetch("https://api.openai.com", origin);
+   const gemini = bindLoopbackFetch("https://generativelanguage.googleapis.com", origin);
    expect(globalThis.fetch).toBe(globalGuard);
    if ((globalThis as Record<string, unknown>)["__BACKLOT_DETERMINISTIC_FETCH_GUARD__"]) {
     expect(() => globalThis.fetch("https://example.invalid/")).toThrow("Network access prohibited");
    }
    const bytes = new Uint8Array([0, 1, 127, 128, 255]);
-   const request = new Request("https://api.openai.com//input_tokens?value=a%2Fb", { method: "POST", headers: { "x-proof": "exact" }, body: bytes });
-   const response = await bound(request, { proxy: "http://127.0.0.1:1" } as RequestInit & { proxy: string });
+   const request = new Request("https://api.openai.com/v1/responses/input_tokens", { method: "POST", headers: { "x-proof": "openai" }, body: bytes });
+   const response = await openai(request, { proxy: "http://127.0.0.1:1" } as RequestInit & { proxy: string });
    expect(await response.text()).toBe("ok");
-   expect(requests).toEqual([{ path: "//input_tokens", search: "?value=a%2Fb", header: "exact", bytes: [...bytes] }]);
+   const upload = await gemini("https://generativelanguage.googleapis.com/upload/v1beta/files?upload_id=test%2Ftoken%3D&upload_protocol=resumable", { method: "POST", headers: { "x-proof": "gemini" }, body: bytes });
+   expect(await upload.text()).toBe("ok");
+   expect(requests).toEqual([
+    { target: "/v1/responses/input_tokens", header: "openai", bytes: [...bytes] },
+    { target: "/upload/v1beta/files?upload_id=test%2Ftoken%3D&upload_protocol=resumable", header: "gemini", bytes: [...bytes] },
+   ]);
    expect(globalThis.fetch).toBe(globalGuard);
-  } finally { server.stop(true); }
+  } finally {
+   const closed = once(server, "close");
+   server.close();
+   await closed;
+  }
  });
 
  test("rejects other hosts and loopback origins and never follows a redirect", async () => {
@@ -48,6 +67,10 @@ describe("bound deterministic loopback transport", () => {
    expect(() => bound(server.url)).toThrow("unexpected fake vendor origin");
    expect(() => bound("https://generativelanguage.googleapis.com/v1beta/files")).toThrow("unexpected fake vendor origin");
    expect(() => bound("https://api.openai.com:444/v1/responses")).toThrow("unexpected fake vendor origin");
+   const doubleSlash = new Request("https://api.openai.com//input_tokens?value=a%2Fb");
+   expect(new URL(doubleSlash.url).pathname).toBe("//input_tokens");
+   expect(() => bound(doubleSlash)).toThrow("double-leading-slash request targets are unsupported");
+   expect(() => bound("https://api.openai.com//input_tokens")).toThrow("double-leading-slash request targets are unsupported");
    expect(requests).toEqual([]);
    await expect(bound("https://api.openai.com/redirect", { redirect: "follow" })).rejects.toThrow();
    expect(requests).toEqual(["/redirect"]);
