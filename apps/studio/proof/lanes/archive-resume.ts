@@ -705,9 +705,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await unchanged(db, async () => {
       await stalePage.goto(`${local!.origin}/studio/${F3_PRODUCTION_ID}/resume`, { waitUntil: "load" });
       await stalePage.waitForSelector('main[data-screen="resume"][data-ready="true"]');
-      requireThat((await stalePage.locator('p.call-alert[role="alert"]').innerText()).includes(noRoom.refusal!.message)
-        && await stalePage.getByRole("link", { name: "Spending limits" }).count() === 1
-        && await stalePage.locator('button[data-action="resume"]').count() === 0, "the browser did not show the budget refusal and correction path");
+      const alert = stalePage.locator('p.call-alert[role="alert"]');
+      const correction = alert.getByRole("link", { name: "Spending limits", exact: true });
+      const resumeButtons = await stalePage.locator('button[data-action="resume"]').count();
+      requireThat((await alert.innerText()).includes(noRoom.refusal!.message) && await correction.count() === 1
+        && await correction.getAttribute("href") === `/account/limits?${new URLSearchParams({ productionId: F3_PRODUCTION_ID })}`
+        && resumeButtons === 0, "the browser did not show the budget refusal and correction path");
       const denied = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: noRoom.holdId, previewDigest: noRoom.previewDigest });
       requireThat(denied.status === 409 && denied.body.error === "budget_unavailable", "Resume did not refuse the exhausted budget");
     }, "budget refusal");
@@ -741,6 +744,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       if (request.method() === "POST" && new URL(request.url()).pathname === `${root}/resume`) resumePosts++;
     };
     archivePage.on("request", observeResume);
+    const resumeUrl = `${local.origin}${root}/resume`;
+    await archivePage.route(resumeUrl, async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      // Let the real server commit, then drop its reply before the browser can receive it.
+      await route.fetch();
+      await route.abort("failed");
+    });
     const interrupted = archivePage.waitForEvent("requestfailed", {
       predicate: (request) => request.method() === "POST" && new URL(request.url()).pathname === `${root}/resume`,
       timeout: 20_000,
@@ -750,13 +760,14 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await within(releaseBarrier.reached, "the owner Resume commit");
     const released = await readStudioResumeHold(db, address);
     requireThat(released?.state === "released" && released.wake === "pending", "Resume did not leave a durable pending wake");
-    await archivePage.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
+    releaseBarrier.release();
     await within(interrupted, "the interrupted Resume request");
+    await archivePage.unroute(resumeUrl);
+    await archivePage.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
     await archivePage.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     requireThat(await archivePage.locator("[data-paused]").count() === 0, "the released production still shows a paused frame");
     requireThat(resumePosts === 1, `double-click sent ${resumePosts} Resume requests`);
     archivePage.off("request", observeResume);
-    releaseBarrier.release();
     await unchanged(db, async () => {
       const replay = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: current.holdId, previewDigest: current.previewDigest });
       requireThat(replay.status === 200 && replay.body.changed === false, "the exact Resume replay did not return changed:false");
@@ -766,9 +777,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       await runProductionWork(jobRuntime, address, jobOptions);
       requireThat(hostedExecutions === 0 && jobs === 0, "the old identity-less job reached its executor or successor launch");
     }, "old identity-less runner");
-    const noRendererWorker = studioWorkRuntime(local.deps, studio, { log: () => undefined });
-    await sweepStudioWork(noRendererWorker, { budgetMs: 10_000 });
-    requireThat((await readStudioActJournal(db, address))?.entries[backed.key] === undefined, "the durable wake did not deliver the original continuation");
+    const wakeLog: string[] = [];
+    const noRendererWorker = studioWorkRuntime(local.deps, studio, { log: (line) => wakeLog.push(line) });
+    const sweep = await sweepStudioWork(noRendererWorker, { budgetMs: 30_000 });
+    requireThat(sweep.productions > 0, "the worker sweep did not inspect any indexed production");
+    const pending = (await readStudioActJournal(db, address))?.entries[backed.key];
+    requireThat(pending === undefined, `the durable wake did not deliver the original continuation: ${JSON.stringify({ pending, sweep, wakeLog })}`);
     const handedOff = await readStudioResumeHold(db, address);
     requireThat(handedOff?.state === "released" && handedOff.wake === "done", "the sweep did not durably hand off the wake");
     const releaseActs = db.snapshot().match(new RegExp(`resume-${current.holdId}`, "g")) ?? [];
@@ -779,7 +793,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat(claimed.isError !== true && toolBody(claimed).workId === workId, "the connected work could not be claimed after Resume");
     const afterClaim = await readStudioActJournal(db, address);
     const repeatMark = db.mark();
-    await sweepStudioWork(noRendererWorker, { budgetMs: 10_000 });
+    await sweepStudioWork(noRendererWorker, { budgetMs: 30_000 });
     requireThat((await readStudioActJournal(db, address))?.entries[backed.key] === undefined && afterClaim?.entries[backed.key] === undefined
       && db.writesSince(repeatMark).every((write) => write.path !== journalPath), "a repeated sweep replayed the accepted act");
     requireThat(jobs === 0 && renders === 0 && local.vendor.served() === vendorStart, "the connected release made a provider, renderer or job call");
