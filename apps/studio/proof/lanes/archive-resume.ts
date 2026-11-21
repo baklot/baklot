@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { Page, Request as BrowserRequest } from "playwright";
+import type { Page, Request as BrowserRequest, Response as BrowserResponse } from "playwright";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { isLoopbackHost } from "../../server/config.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
@@ -325,10 +325,22 @@ async function setBudget(page: Page, origin: string, dollars: string, agentCap?:
   await page.fill("#limits-production-budget", dollars);
   await page.fill("#limits-cap-model-review", "1");
   if (agentCap !== undefined) await page.fill("#limits-cap-agent-authoring", agentCap);
-  const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/limits" && response.request().method() === "POST");
-  await page.click('form[data-action="save-limits"] button[type="submit"]');
-  requireThat((await saved).status() === 200, "the limits correction was refused");
-  await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  const answers: string[] = [];
+  const observe = (response: BrowserResponse): void => {
+    const path = new URL(response.url()).pathname;
+    if (path.startsWith("/account/limits")) answers.push(`${response.request().method()} ${path} ${response.status()}`);
+  };
+  page.on("response", observe);
+  try {
+    const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/limits" && response.request().method() === "POST", { timeout: 10_000 });
+    await page.click('form[data-action="save-limits"] button[type="submit"]');
+    requireThat((await saved).status() === 200, "the limits correction was refused");
+    await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
+  } catch (error) {
+    throw new Error(`limits save unavailable: ${await page.locator("#limits-status").innerText().catch(() => "no status")}; responses ${answers.join(", ")}`, { cause: error });
+  } finally {
+    page.off("response", observe);
+  }
 }
 
 async function setExecutor(page: Page, origin: string, choice: "assistant" | "studio"): Promise<void> {
@@ -683,11 +695,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const denied = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: needsAuthoring.holdId, previewDigest: needsAuthoring.previewDigest });
       requireThat(denied.status === 409 && denied.body.error === "budget_unavailable", "the missing authoring cap did not refuse Resume");
     }, "missing authoring cap");
-    await setBudget(archivePage, local.origin, "20", "1");
+    await setBudget(page, local.origin, "20", "1");
     const hasAuthoring = await preview(archivePage, root);
     requireThat((await capIn(db, F3_ACCOUNT_ID, "agent-authoring")).kind === "set" && hasAuthoring.refusal === null,
       "adding the authoring cap did not make the expired work releasable");
-    await setBudget(archivePage, local.origin, "0");
+    await setBudget(page, local.origin, "0");
     const noRoom = await preview(archivePage, root);
     requireThat(noRoom.refusal?.code === "budget_unavailable", "the paid preview did not refuse the exhausted budget");
     await unchanged(db, async () => {
@@ -699,7 +711,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const denied = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: noRoom.holdId, previewDigest: noRoom.previewDigest });
       requireThat(denied.status === 409 && denied.body.error === "budget_unavailable", "Resume did not refuse the exhausted budget");
     }, "budget refusal");
-    await setBudget(archivePage, local.origin, "20");
+    await setBudget(page, local.origin, "20");
     const priced = await preview(archivePage, root);
     requireThat(priced.items.some((item) => item.kind === "agent" && item.cost === "priced_at_start"), "hosted agent work was not priced at start");
     await archivePage.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/resume`, { waitUntil: "load" });
