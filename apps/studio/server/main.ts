@@ -129,7 +129,7 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     ...(providerIo === undefined ? {} : { providerIo }),
   };
   const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
-  const bound = await listen(server, environment.config.port, environment.bindHost);
+  const bound = await listen(server, environment.port, environment.bindHost);
   return {
     server,
     address: bound.address,

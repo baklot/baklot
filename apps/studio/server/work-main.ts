@@ -18,7 +18,7 @@ import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
-import { readDeployedConfig, type DeployedEnvironment } from "./config.ts";
+import { readDeployedJobConfig, type DeployedJobEnvironment } from "./config.ts";
 import type { StudioClock, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { deployedStudioMediaRuntime } from "./media-runtime.ts";
 import { studioModelPortOf } from "./model-port.ts";
@@ -230,7 +230,7 @@ export interface DeployedWorkInjection {
   readonly workToken?: () => Promise<string | null>;
   readonly workApiOrigin?: string;
   /** The wiring binds the hosted executor and the fenced result recorder here. */
-  readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
+  readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedJobEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
 }
 
 function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions } {
@@ -269,7 +269,7 @@ function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): 
 /** Validates the job configuration before opening the store or reading the vault key. */
 export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
-  const environment = readDeployedConfig(env);
+  const environment = readDeployedJobConfig(env);
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");

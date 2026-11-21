@@ -19,8 +19,6 @@ export interface StudioConfig {
    * Set only where every request arrives through it. Empty means the last X-Forwarded-For entry is the client,
    * as on a direct Cloud Run request. */
   readonly trustedProxies: readonly string[];
-  /** The port the entry listens on. */
-  readonly port: number;
   /** The commit this process serves (STUDIO_SOURCE_REVISION). Every response carries it (L101). */
   readonly sourceRevision: string;
 }
@@ -50,10 +48,12 @@ export interface StudioWorkEnvironment {
 }
 
 
-/** The deployed environment, validated. Built only by readDeployedConfig. */
-export interface DeployedEnvironment {
+/**
+ * The validated settings shared by deployed processes. The studio-work job listens on nothing, and Cloud Run
+ * refuses PORT overrides in a job definition. Built only by readDeployedJobConfig.
+ */
+export interface DeployedJobEnvironment {
   readonly config: StudioConfig;
-  readonly bindHost: typeof DEPLOYED_BIND_HOST;
   readonly gcpProject: string;
   readonly firestoreDatabase: string;
   /** The Secret Manager version of the 32-byte vault master (L68). */
@@ -65,6 +65,13 @@ export interface DeployedEnvironment {
   readonly sweeperEmail?: string;
   readonly pricing: StudioPricing;
   readonly mediaFetchUrl?: string;
+}
+
+/** The deployed service's validated settings, including the address it listens on. */
+export interface DeployedEnvironment extends DeployedJobEnvironment {
+  readonly bindHost: typeof DEPLOYED_BIND_HOST;
+  /** The port Cloud Run sets in PORT for the service. */
+  readonly port: number;
 }
 
 type Env = Readonly<Record<string, string | undefined>>;
@@ -91,7 +98,6 @@ export function readStudioConfig(env: Env): StudioConfig {
     https: origin.protocol === "https:",
     accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
     trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
-    port: parsePort(env["PORT"] ?? "8080"),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
   };
 }
@@ -102,6 +108,14 @@ export function readStudioConfig(env: Env): StudioConfig {
  */
 export function readDeployedConfig(env: Env): DeployedEnvironment {
   const port = parsePort(required(env, "PORT"));
+  return { ...readDeployedJobConfig(env), bindHost: DEPLOYED_BIND_HOST, port };
+}
+
+/**
+ * Validate the studio-work job settings without reading PORT. Cloud Run jobs have no listener, even though the
+ * shared image sets PORT for the service.
+ */
+export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
   const origin = parseOrigin(required(env, "STUDIO_PUBLIC_ORIGIN"));
   if (origin.protocol !== "https:") throw new Error("STUDIO_PUBLIC_ORIGIN must be https when deployed");
   const gcpProject = required(env, "STUDIO_GCP_PROJECT");
@@ -129,7 +143,7 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
   };
   const mediaNames = ["STUDIO_MEDIA_BUCKET", "STUDIO_INSPECTION_URL", "STUDIO_MEDIA_JOB"] as const;
   const mediaValues = mediaNames.map((name) => optional(env, name));
-  let media: DeployedEnvironment["media"];
+  let media: DeployedJobEnvironment["media"];
   if (mediaValues.some((value) => value !== undefined)) {
     for (let i = 0; i < mediaNames.length; i++) if (mediaValues[i] === undefined) throw new Error(`${mediaNames[i]} is required when media is configured`);
     const bucket = mediaValues[0]!;
@@ -179,10 +193,8 @@ export function readDeployedConfig(env: Env): DeployedEnvironment {
       https: true,
       accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
-      port,
       sourceRevision,
     },
-    bindHost: DEPLOYED_BIND_HOST,
     gcpProject,
     firestoreDatabase,
     vaultMasterSecret,
