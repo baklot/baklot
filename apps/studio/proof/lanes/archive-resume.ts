@@ -600,7 +600,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await activeClient.close(); activeClient = undefined;
 
     await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
-    await member.session.page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+    try {
+      await member.session.page.waitForSelector('main[data-screen="brief"][data-ready="true"]', { timeout: 10_000 });
+    } catch (error) {
+      const main = member.session.page.locator("main");
+      throw new Error(`member paused Brief unavailable at ${member.session.page.url()}: ${await main.innerText().catch(() => "no main")}`, { cause: error });
+    }
     requireThat((await member.session.page.locator("main").innerText()).includes("Production paused")
       && await member.session.page.getByRole("link", { name: "Review waiting work" }).count() === 0,
       "the member did not get status-only paused framing");
