@@ -8,6 +8,7 @@ import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "./wire-fakes/openai.t
 
 const schema = { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"], additionalProperties: false };
 const request = { instructions: "Read the data.", userMessage: "hello", schemaName: "answer", schema };
+const armFile = (authorize: () => Promise<void>) => async () => ({ authorize, signal: () => AbortSignal.timeout(30_000), complete: async () => { } });
 
 describe("language model media wires", () => {
  test("one builder keeps media in user data, sends the chosen cap, and refuses video and audio on OpenAI", () => {
@@ -37,7 +38,8 @@ describe("language model media wires", () => {
  test("Gemini's fake receives the documented upload fields and deletes the uploaded resource", async () => {
   const fake = createGeminiWireFake();
   let checks = 0;
-  const options = { apiKey: GEMINI_FAKE_API_KEY, fetchImpl: fake.fetch, authorize: async () => { checks++; } };
+  const authorize = async () => { checks++; };
+  const options = { apiKey: GEMINI_FAKE_API_KEY, fetchImpl: fake.fetch, authorize, arm: armFile(authorize) };
   const file = await withHostedExecution(() => uploadGeminiFile(new Uint8Array([1, 2, 3]), "video/mp4", options));
   expect(file).toEqual({ name: "files/fake-1", uri: "https://generativelanguage.googleapis.com/v1beta/files/fake-1", mediaType: "video/mp4" });
   expect(fake.files).toEqual([file.name]);
@@ -68,8 +70,9 @@ describe("language model media wires", () => {
   const fake = createGeminiWireFake();
   fake.inject("gemini.files.delete", { kind: "status", status: 500 });
   let checks = 0;
-  const options = { apiKey: GEMINI_FAKE_API_KEY, fetchImpl: fake.fetch, authorize: async () => { if (++checks === 5) throw new Error("lease moved"); } };
-  const warning = spyOn(console, "warn").mockImplementation(() => {});
+  const authorize = async () => { if (++checks === 5) throw new Error("lease moved"); };
+  const options = { apiKey: GEMINI_FAKE_API_KEY, fetchImpl: fake.fetch, authorize, arm: armFile(authorize) };
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
   try {
    await expect(withHostedExecution(() => uploadGeminiFile(new Uint8Array([1, 2, 3]), "video/mp4", options))).rejects.toThrow("lease moved");
    expect(fake.files).toEqual(["files/fake-1"]);

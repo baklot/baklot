@@ -157,7 +157,7 @@ export function providerPort(fakes: Fakes, log: CountLog): StudioTextPort {
     },
     async count(call, options): Promise<InterpretationCountOutcome> {
       const prepared = call.handle as PreparedTextRequest;
-      const result = await countTextInput(prepared, { resolveCredential: options.resolveCredential, authorize: options.authorize, fetchImpl: fetchOf(fakes, prepared.provider) });
+      const result = await countTextInput(prepared, { resolveCredential: options.resolveCredential, authorize: options.authorize, arm: options.arm, fetchImpl: fetchOf(fakes, prepared.provider) });
       if (!result.ok) return { ok: false, status: result.status };
       log.counts.push({ model: prepared.model, inputTokens: result.evidence.inputTokens });
       return { ok: true, inputTokens: result.evidence.inputTokens, evidenceDigest: result.evidence.evidenceDigest };

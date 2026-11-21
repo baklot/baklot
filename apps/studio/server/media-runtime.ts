@@ -10,6 +10,7 @@ import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/p
 import type { StudioMediaRuntime, StudioReviewOpened } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStudioTitle } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { studioRuntimeOf } from "./app.ts";
 import type { DeployedEnvironment } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -52,7 +53,7 @@ export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: Non
   const cacheDir = join(tmpdir(), "baklot-studio-media");
   const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
-  const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client) });
+  const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
   return { store, tool: null, jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event) };
 }
 
@@ -63,7 +64,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
   const bucket = "studio-local-media";
   const cacheDir = join(tmpdir(), `baklot-studio-local-media-${randomUUID()}`);
   const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
-  const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source) });
+  const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
   const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) }), store);
   const media: StudioMediaRuntime = {
     store, tool,
@@ -73,7 +74,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
         const jobSource = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: jobCacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
         let jobStore: ReturnType<typeof createStudioMediaStore> | undefined;
         try {
-          jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource) });
+          jobStore = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir: jobCacheDir, privateCacheRoot: true, probe: localStudioMediaProbe(jobSource), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
           const ownedStore = jobStore;
           const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner(runnerOptions) }), ownedStore);
           const jobMedia = { ...media, store: ownedStore, tool: jobTool };

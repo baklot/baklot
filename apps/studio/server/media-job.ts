@@ -8,6 +8,7 @@ import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/fi
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { runStudioReviewMedia, type StudioReviewJobDisposition, type StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
 
 export interface StudioMediaJobEnvironment {
@@ -81,9 +82,9 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
     // This store is independent of the measured store: probing a put must not recurse.
     const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true });
     const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
-    const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client) });
+    const store = createStudioMediaStore({ db, bucket: settings.bucket, driver, cacheDir, probe: isolatedStudioMediaProbe(client), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
     return await executeStudioMediaJob({
-      db, media: { store, tool: isolatedReviewMediaTool(client, store) },
+      db, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS, media: { store, tool: isolatedReviewMediaTool(client, store) },
     }, address, id, settings.runner, launch);
   } finally {
     await firestore.terminate();

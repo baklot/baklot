@@ -65,6 +65,7 @@ export function studioTextPortOf(deps: StudioServerDeps): StudioTextPort {
    const outcome = await countTextInput(preparedOf(call), {
     resolveCredential: options.resolveCredential,
     authorize: options.authorize,
+    arm: options.arm,
     fetchImpl: deps.vendorFetch,
    });
    if (!outcome.ok) return { ok: false, status: outcome.status };

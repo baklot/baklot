@@ -23,7 +23,7 @@ import { selectProvider, type SelectionQuote, type UnitRequirements } from "../.
 import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from "../../../../core/src/spend-authority.ts";
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
@@ -34,6 +34,7 @@ import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
 import { studioMoney } from "./stage-view.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
@@ -119,13 +120,13 @@ export type InterpretationSendOutcome =
 
 /**
  * The process's text port. `factsOf` answers from the sourced facts, or null when none are held. `prepare` builds the exact
- * request without a credential. `count` is the vendor's free count and must run inside a hosted execution scope with no
- * permit. `send` makes one metered request and must run only under the hosted permit the interpreter opens.
+ * request without a credential. `count` uses an Archive-visible bounded permit and no paid reservation.
+ * `send` makes one metered request and must run only under the hosted permit the interpreter opens.
  */
 export interface StudioTextPort {
  factsOf(provider: string, model: string): InterpretationFacts | null;
  prepare(model: ModelRef, request: InterpretationWireRequest): PreparedInterpretationCall;
- count(call: PreparedInterpretationCall, options: { resolveCredential(): Promise<string | null>; authorize(): Promise<void> }): Promise<InterpretationCountOutcome>;
+ count(call: PreparedInterpretationCall, options: { resolveCredential(): Promise<string | null>; authorize(): Promise<void>; arm: ArmFreeSend }): Promise<InterpretationCountOutcome>;
  send(call: PreparedInterpretationCall, options: { readonly apiKey: string }): Promise<InterpretationSendOutcome>;
 }
 
@@ -320,23 +321,43 @@ function steeringOf(detail: string): string {
  return `The previous answer did not validate (${detail}). Reply with one JSON object that matches the schema.`;
 }
 
-/** A count of one prepared request under the process's key, with no hosted permit. The count runs in a hosted execution scope. */
+/** Count one prepared request under a bounded, epoch-bound send permit. */
 async function countOf(
  resolved: Resolved,
- accountId: string,
- facts: StudioAdmissionFacts,
+ frame: Frame,
  model: ModelRef,
  wire: InterpretationWireRequest,
  authorize: () => Promise<void>,
+ expectedRevision: number,
+ lease: Lease | null,
 ): Promise<CountOutcome> {
+ const { input, facts, target0 } = frame;
+ const { address } = input;
  const credential = facts.credentials.get(model.provider);
  if (credential === undefined) return { ok: false, status: null };
  await authorize();
  const call = resolved.text.prepare(model, wire);
+ const guard = async (tx: StateTransaction) => {
+  await verifySendClaim(tx, input);
+  await verifyQuotedTarget(tx, input);
+  const [production, pointer, currentCredential] = await Promise.all([
+   tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
+   tx.get<TargetPointer>(studioArtifactPointerPath(address.accountId, address.productionId, input.request.target.artifactId)),
+   tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, model.provider)}`),
+  ]);
+  if (!production || production.status !== "active" || production.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
+  if (!sameTarget(target0, pointer)) throw new StateConflict("the change target moved during the count");
+  if (!currentCredential || currentCredential.schema !== 1 || currentCredential.state !== "active" || currentCredential.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
+  if (lease) assertStudioLease(await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId)), lease, address.productionId, resolved.clock(), resolved.maxClockSkewMs);
+ };
  const outcome = await withHostedExecution(() =>
   resolved.text.count(call, {
-   resolveCredential: () => resolved.keys(accountId, model.provider, credential.revision),
-   authorize,
+   resolveCredential: () => resolved.keys(address.accountId, model.provider, credential.revision),
+   authorize: async () => { await authorize(); await resolved.db.transaction(guard); },
+   arm: (wireSubject) => armStudioSendPermit(resolved, address, {
+    kind: "count", expectedEpoch: input.workEpoch, ttlMs: 30_000 + 2 * resolved.maxClockSkewMs, guard,
+    subject: { wire: wireSubject, requestDigest: studioDigest(wire), transportDigest: operationTransportDigest(call.transport), model, credentialRevision: credential.revision, expectedRevision, target: target0, sendClaimId: input.sendClaimId ?? null, lease: lease === null ? null : { actionId: lease.actionId, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs, workEpoch: lease.workEpoch ?? null } },
+   }),
   }),
  );
  await authorize();
@@ -347,7 +368,7 @@ async function countOf(
  * One pricing of the request: the eligible models are counted (each once, with the output-bound skip of L77), quoted, and
  * selected with the quotes. The selection is the routing rule's: the cheapest eligible model, or the pin when one is set.
  */
-async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly string[], authorize: () => Promise<void>): Promise<Pricing> {
+async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly string[], authorize: () => Promise<void>, expectedRevision: number, lease: Lease | null): Promise<Pricing> {
  const { input, facts, draft } = frame;
  const { address } = input;
  const wire = wireRequestOf(input.request, input.context, steering);
@@ -365,12 +386,12 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  const counted = new Map<string, CountOutcome>();
  const quoted = await quoteInterpretationCandidates(candidates, {
   today: frame.today,
-  // Every eligible model is counted once. The output-bound skip of L77 is optional and is not taken: counts consume no permit.
+  // Each eligible model's count uses a free bounded permit, not a paid reservation.
   skipCounts: false,
   countInput: async (candidate) => {
    const model = models.get(candidate.id);
    if (model === undefined) return null;
-   const outcome = await countOf(resolved, address.accountId, facts, model, wire, authorize);
+   const outcome = await countOf(resolved, frame, model, wire, authorize, expectedRevision, lease);
    counted.set(candidate.id, outcome);
    return outcome.ok ? outcome.inputTokens : null;
   },
@@ -832,7 +853,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
   if (now.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
  };
 
- const first = await priceAttempt(resolved, frame, [], authorizeUnchanged);
+ const first = await priceAttempt(resolved, frame, [], authorizeUnchanged, expectedRevision, null);
  await authorizeUnchanged();
  if (first.status === "held") return { kind: "held", reason: first.reason, detail: first.detail };
  const firstMaximum = first.priced.quote.maximumMicros;
@@ -913,7 +934,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
     else {
      frame = refreshed.frame;
      ctx = { ...ctx, frame };
-     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease, ctx.expectedRevision, ctx.lease);
      if (next.status === "held") run = { kind: "held", reason: next.reason, detail: next.detail };
      else {
       const remaining = await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds });
@@ -965,7 +986,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
    }
    lastAnswer = { interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer };
    steering = [steeringOf(run.answer.detail)];
-   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease, ctx.expectedRevision, ctx.lease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: studioChangeAnswerProposal({ interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer }), operationIds: [...operationIds] };

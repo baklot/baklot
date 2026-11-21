@@ -159,6 +159,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), access = await accessOf(rt, ctx, session.accountId);
+          const epoch = (await assertStudioWorkActive(rt.db, access.address)).epoch;
           const body = bodyOf(ctx, ["viewDigest"]), digest = viewDigestOf(body);
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
@@ -190,7 +191,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
                   throw new StudioReviewRefused("not_found");
                 }
               }
-            }));
+            }, epoch));
           }
           ctx.json(200, { ids: results.map((result) => result.id), started: results.some((result) => result.started) });
         });

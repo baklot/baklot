@@ -16,12 +16,13 @@ import { studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/h
 import { createStudioProduction, studioPinStageNote } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
+import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { openStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review.ts";
 import { studioReviewTargetUrl } from "../../../packages/pipeline/src/hosted/studio/review-timeline.ts";
 import { writeStudioNoteAnswer, writeStudioNoteWithdrawal } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStageNotesHead, studioStageNoteAnswerPath, studioStageNotePath, studioStageNotesHeadPath, type StageId } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, readStudioStageView, type StudioStageViewOptions } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -430,6 +431,61 @@ describe("review routes", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("a review source prepared before a hold cannot enqueue after Resume", async () => {
+    const w = await world(), dir = await mkdtemp(join(tmpdir(), "review-route-epoch-"));
+    const original = Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES.brief, "reviewSource");
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    try {
+      const fixture: unknown = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8"));
+      const parsed = validateReviewSource(fixture);
+      if (!parsed.valid) throw new Error("invalid review source fixture");
+      const source = { ...parsed.value, productionId: w.productionId, stageId: "brief" as const, version: 1 };
+      const driver = new MemoryGcsStorageDriver(), starts: string[] = [];
+      const media = {
+        store: createStudioMediaStore({ db: w.db, bucket: "route-fixture", driver, cacheDir: dir, clock: () => NOW, probe: async () => ({ durationSeconds: 6 }) }),
+        tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } }, async notify() { }
+      };
+      const rt = { ...w.rt, media };
+      const view = await readStudioStageView(rt, w.address, PERSON, "brief", options);
+      let blocked = true;
+      Object.defineProperty(STUDIO_STAGE_MODULES.brief, "reviewSource", {
+        configurable: true, value: async () => {
+          if (blocked) { entered.resolve(); await release.promise; }
+          return source;
+        }
+      });
+      await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
+        const url = `${baseOf(w.productionId)}/review-media`;
+        const old = request(port, "POST", url, w.owner, { viewDigest: view.viewDigest });
+        await entered.promise;
+        const holdId = "00000000-0000-4000-8000-000000000051";
+        await w.db.transaction(async (tx) => {
+          tx.set(studioResumeHoldPath(w.address), {
+            format: "studio-resume-hold-v1", holdId, archivedAt: new Date(NOW).toISOString(), archivedBy: PERSON,
+            source: { kind: "legacy_archive_entry" }, state: "released",
+            release: { previewDigest: `sha256:${"0".repeat(64)}`, at: new Date(NOW).toISOString(), by: PERSON }, wake: "pending",
+          });
+        });
+        blocked = false; release.resolve();
+        const refused = await old;
+        expect(refused.status).toBe(409);
+        expect(JSON.parse(refused.body).error).toBe("production_changed");
+        expect(starts).toEqual([]);
+        expect(await readStudioReviewWorkIndex(w.db, w.address)).toEqual([]);
+        expect(await driver.list("route-fixture", { prefix: "review-staging/", limit: 100 })).toEqual([]);
+        const fresh = await request(port, "POST", url, w.owner, { viewDigest: view.viewDigest });
+        expect(fresh.status).toBe(200);
+        expect(starts).toHaveLength(1);
+        expect(await readStudioReviewWorkIndex(w.db, w.address)).toHaveLength(1);
+      });
+    } finally {
+      release.resolve();
+      if (original === undefined) Reflect.deleteProperty(STUDIO_STAGE_MODULES.brief, "reviewSource");
+      else Object.defineProperty(STUDIO_STAGE_MODULES.brief, "reviewSource", original);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   test("a member requests only an eligible timeline and never starts a hidden previous version", async () => {
     const w = await world();
     const screener = await w.member(SCREENER, "screener");
@@ -447,9 +503,11 @@ describe("review routes", () => {
       const root = hostedProductionPath(OWNER, w.productionId);
       const state = {
         schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), failure: null,
-        outputs: { rate: 30, frames: 30, timeline: { digest: timelineDigest, bytes: 100 },
+        outputs: {
+          rate: 30, frames: 30, timeline: { digest: timelineDigest, bytes: 100 },
           proxies: [{ key: "DEFAULT_MEDIA", digest: videoDigest, bytes: 100, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }],
-          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null },
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null
+        },
       };
       await w.db.transaction(async (tx) => {
         tx.create(`${root}/reviewMedia/${id}`, { schemaVersion: 1, id, productionId: w.productionId, stageId: "screening", version: 2, sourceDigest, profile: REVIEW_PROFILE_ID, requestedAt: new Date(NOW).toISOString(), requestedBy: null });
@@ -467,20 +525,28 @@ describe("review routes", () => {
         tx.create(`${root}/reviewMediaIndex/screening/versions/${String(2).padStart(20, "0")}`, { schemaVersion: 1, id });
       });
       const binding = { artifactDigest: sourceDigest, inputDigest: sourceDigest, rubricDigest: sourceDigest, configDigest: sourceDigest, controlDigest: sourceDigest, implementationDigest: sourceDigest };
-      await openStudioReviewVersion(w.db, w.address, { stage: "screening", subject: { kind: "production" }, binding,
+      await openStudioReviewVersion(w.db, w.address, {
+        stage: "screening", subject: { kind: "production" }, binding,
         eligibleReviewersByRole: { screener: [{ kind: "person", accountId: SCREENER }] },
-        viewingDigests: [timelineDigest, videoDigest].sort(), workingDocumentsShown: [], openedAtProductionRevision: 0 }, { clock: () => NOW });
+        viewingDigests: [timelineDigest, videoDigest].sort(), workingDocumentsShown: [], openedAtProductionRevision: 0
+      }, { clock: () => NOW });
       const ref = (digest: string, kind: "timeline" | "video") => studioMediaRef({ productionId: w.productionId, stageId: "screening", artifactId: id, revision: 2, digest, kind });
       const target = studioReviewTargetUrl(videoDigest, "video/mp4");
-      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "made", { configurable: true, value: async () => ({
-        kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
-        player: { stageId: "screening", title: "Screening", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 2, focus: "screening", range: null,
-          timelines: [{ version: 2, label: "Current", otio: ref(timelineDigest, "timeline"), media: { [target]: ref(videoDigest, "video") } }] }, blocks: [],
-      }) });
+      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "made", {
+        configurable: true, value: async () => ({
+          kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
+          player: {
+            stageId: "screening", title: "Screening", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 2, focus: "screening", range: null,
+            timelines: [{ version: 2, label: "Current", otio: ref(timelineDigest, "timeline"), media: { [target]: ref(videoDigest, "video") } }]
+          }, blocks: [],
+        })
+      });
       const calls: number[] = [], starts: string[] = [];
-      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "reviewSource", { configurable: true, value: async (_rt: unknown, _address: unknown, version: number) => {
-        calls.push(version); return { ...source, version };
-      } });
+      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "reviewSource", {
+        configurable: true, value: async (_rt: unknown, _address: unknown, version: number) => {
+          calls.push(version); return { ...source, version };
+        }
+      });
       const store = createStudioMediaStore({ db: w.db, bucket: "member-review-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
       const rt = { ...w.rt, media: { store, tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } }, async notify() { } } };
       await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {

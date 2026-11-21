@@ -8,7 +8,7 @@ import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/ope
 import { selectProvider, type SelectionInput, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
-import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from "../../../../core/src/spend-authority.ts";
 import { responseContainsCredential } from "../../../../core/src/secret-scan.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -26,6 +26,7 @@ import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rat
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { isStudioState } from "./kind.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
 import type { StudioReviewHead } from "./review.ts";
 import { loadStudioReviewItems, studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioSettlementHold, studioModelUsageEvidencePath, type StudioModelUsageEvidence } from "./settlement.ts";
@@ -69,10 +70,10 @@ export interface StudioModelPort {
  factsOf(provider: string, model: string): InterpretationFacts | null;
  /** Builds exact bytes without a credential or a network request. */
  prepare(model: ModelRef, operationClass: OperationClass, input: { readonly instructions: string; readonly parts: readonly StudioModelWirePart[]; readonly schema: Json; readonly maxOutputTokens: number }): StudioPreparedTransport;
- count(call: StudioPreparedTransport, options: { readonly resolveCredential: () => Promise<string | null>; readonly authorize: () => Promise<void> }): Promise<{ readonly ok: true; readonly inputTokens: number; readonly evidenceDigest: string } | { readonly ok: false; readonly status: number | null }>;
+ count(call: StudioPreparedTransport, options: { readonly resolveCredential: () => Promise<string | null>; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<{ readonly ok: true; readonly inputTokens: number; readonly evidenceDigest: string } | { readonly ok: false; readonly status: number | null }>;
  send(call: StudioPreparedTransport, options: { readonly apiKey: string }): Promise<{ readonly ok: true; readonly providerResponseId: string | null; readonly answer: string | null; readonly receipt: Uint8Array; readonly model: string } | { readonly ok: false; readonly status: number }>;
- upload(bytes: Uint8Array, mediaType: string, options: { readonly apiKey: string; readonly authorize: () => Promise<void> }): Promise<{ readonly name: string; readonly uri: string }>;
- delete(name: string, apiKey: string): Promise<void>;
+ upload(bytes: Uint8Array, mediaType: string, options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<{ readonly name: string; readonly uri: string }>;
+ delete(name: string, options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend }): Promise<void>;
 }
 
 export interface StudioModelCallOptions {
@@ -397,8 +398,27 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  if (eligible.length === 0 && media.length > 0) throw new StudioAdmissionHeld("route_unavailable", readerDetail(request.parts));
  const currentFence = await fenceOf(db, address);
  if (currentFence.artifacts !== fence.artifacts || currentFence.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved during admission");
- const uploaded: { readonly name: string; readonly key: string }[] = [];
+ const uploaded: { readonly name: string; readonly options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend } }[] = [];
  let cleanupOperationId: string | undefined;
+ const freeGuard = (provider: string, credentialRevision: number) => async (tx: StateTransaction): Promise<void> => {
+  const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+  assertStudioLease(action, claim.lease, address.productionId, clock(), skew);
+  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production || production.status !== "active" || production.revision !== claim.expectedRevision) throw new StateConflict("production revision or status conflict");
+  if (isStudioState(production.state) && (action.workEpoch ?? null) !== (claim.lease.workEpoch ?? null)) throw new StateConflict("stale or expired lease");
+  await assertStudioWorkActive(tx, address, claim.lease.workEpoch ?? null);
+  const credential = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
+  if (!credential || credential.schema !== 1 || credential.state !== "active" || credential.revision !== credentialRevision) throw new StateConflict("provider credential unavailable or changed");
+  const current = await fenceOf(tx, address);
+  if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved during admission");
+  if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
+  if (options.callerGuard) await options.callerGuard(tx);
+ };
+ const armFree = (kind: "count" | "files", provider: string, credentialRevision: number, source: unknown): ArmFreeSend =>
+  (wire) => armStudioSendPermit({ db, clock, maxClockSkewMs: skew }, address, {
+   kind, expectedEpoch: claim.lease.workEpoch ?? null, ttlMs: 30_000 + 2 * skew, guard: freeGuard(provider, credentialRevision),
+   subject: { wire, provider, credentialRevision, source, requestDigest: studioDigest(JSON.parse(JSON.stringify(request))), logicalStepId: options.logicalStepId, actionId, claimId: claim.lease.claimId, leaseEpoch: claim.lease.epoch, expectedRevision: claim.expectedRevision },
+  });
  try {
   const bytes = new Map<StudioModelInput, Uint8Array>();
   if (eligible.length > 0 && renditions.length > 0) await db.transaction((tx) => assertRenditionsCurrent(tx, address, renditions, renditionItems));
@@ -423,15 +443,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    const key = await options.keys(address.accountId, provider, credential.revision);
    if (!key) continue;
    assertNoCredential(key);
-   const current = async () => {
-    await authorize();
-    if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
-     if (options.callerGuard) await options.callerGuard(tx);
-     if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
-    });
-    const record = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
-    if (!record || record.schema !== 1 || record.state !== "active" || record.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
-   };
+   const current = async () => db.transaction(freeGuard(provider, credential.revision));
    const converted: StudioModelWirePart[] = [];
    for (const part of request.parts) {
     if (part.kind === "text") { converted.push(part); continue; }
@@ -441,8 +453,15 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (part.kind === "image") { converted.push({ kind: "image", mediaType: input.mediaType, base64: Buffer.from(data).toString("base64") }); continue; }
     if (provider !== "gemini") throw new StateConflict("this provider cannot read video or audio");
     await current();
-    const file = await withHostedExecution(() => port.upload(data, input.mediaType, { apiKey: key, authorize: current }));
-    uploaded.push({ name: file.name, key });
+    const armFile = armFree("files", provider, credential.revision, JSON.parse(JSON.stringify(input)));
+    const fileOptions = {
+     apiKey: key, authorize: current, arm: async (subject: Parameters<ArmFreeSend>[0]) => {
+      if (subject.operation === "gemini.files.upload" && subject.bodyDigest !== input.digest) throw new StateConflict("the model input changed before upload");
+      return armFile(subject);
+     }
+    };
+    const file = await withHostedExecution(() => port.upload(data, input.mediaType, fileOptions));
+    uploaded.push({ name: file.name, options: fileOptions });
     converted.push({ kind: part.kind, mediaType: input.mediaType, fileUri: file.uri });
    }
    providerParts.set(provider, converted);
@@ -465,15 +484,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     const modelFacts = pricedFacts.get(modelKey(candidate));
     const credential = facts.credentials.get(candidate.provider);
     if (!modelFacts || !credential) return null;
-    const check = async () => {
-     await authorize();
-     if (options.callerGuard || renditions.length > 0) await db.transaction(async (tx) => {
-      if (options.callerGuard) await options.callerGuard(tx);
-      if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
-     });
-     const current = await db.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, candidate.provider)}`);
-     if (!current || current.schema !== 1 || current.state !== "active" || current.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
-    };
+    const check = async () => db.transaction(freeGuard(candidate.provider, credential.revision));
     await check();
     const count = await withHostedExecution(() => port.count(call, {
      resolveCredential: async () => {
@@ -481,7 +492,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
       const key = await options.keys(address.accountId, candidate.provider, credential.revision);
       if (key) assertNoCredential(key);
       return key;
-     }, authorize: check
+     }, authorize: check, arm: armFree("count", candidate.provider, credential.revision, { model: candidate.model, transport: call.transport })
     }));
     if (!count.ok) return null;
     const maximum = interpretationQuote(modelFacts, { countedInput: count.inputTokens, today: facts.nowDate, outputCap: request.maxOutputTokens, modalities });
@@ -665,11 +676,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   return { answer: answer as Json, operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
  } finally {
   const cleanup = await Promise.allSettled(uploaded.map(async (file) => {
-   const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-   if (!production) throw new StateConflict("production not found");
-   if (isStudioState(production.state)) await assertStudioWorkActive(db, address, claim.lease.workEpoch ?? null);
-   if (options.callerGuard) await db.transaction((tx) => options.callerGuard!(tx));
-   return withHostedExecution(() => port.delete(file.name, file.key));
+   await file.options.authorize();
+   return withHostedExecution(() => port.delete(file.name, file.options));
   }));
   const failed = cleanup.filter((item) => item.status === "rejected");
   if (failed.length > 0) reportCleanup("studio_model_file_cleanup_failed", failed.length, cleanupOperationId);

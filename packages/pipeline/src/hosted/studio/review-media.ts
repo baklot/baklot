@@ -6,7 +6,7 @@ import { ReviewMediaError, type ReviewMediaOutcome } from "../../../../bridge/sr
 import { REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_PROFILE_ID } from "../../../../bridge/src/review-profile.ts";
 import { reviewMediaOutputsSchema, reviewMediaItemsSchema, reviewMediaItemsRefSchema, reviewMediaStagedFilesSchema, reviewMediaOutputsRefSchema, reviewMediaFilesRefSchema, reviewSoundSchema, REVIEW_SOUND_MAX_BYTES, REVIEW_WHOLE_AUDIO_MAX_BYTES, REVIEW_OUTPUTS_MAX_BYTES, REVIEW_FILES_MAX_BYTES, validateReviewMediaRecord, validateReviewMediaState, validateReviewSource, type ReviewMediaFailure, type ReviewMediaOutputs, type ReviewMediaRecord, type ReviewMediaState, type StudioReviewSource, type StudioReviewItems, type StudioReviewSound, type StudioReviewSoundEntry, type StudioReviewItem } from "../../../../core/src/studio/review-media.ts";
 import { TRANSCRIBE_MAX_WAV_BYTES, TranscribeError } from "../../../../bridge/src/inspection/transcribe.ts";
-import { TRANSCRIBE_TIMEOUT_MS } from "../../../../bridge/src/sandbox-launch.ts";
+import { REVIEW_MEDIA_TIMEOUT_MS, TRANSCRIBE_TIMEOUT_MS } from "../../../../bridge/src/sandbox-launch.ts";
 import { GcsPreconditionError, type GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../artifact-grants.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -17,9 +17,10 @@ import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioActJournal } from "./act-journal.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
-import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
+import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, StudioMediaRefused, studioGrantedMediaFrom, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
 import type { StudioReviewSourceStagingName } from "./media-store.ts";
-import type { StudioMediaLaunch, StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioStagedReviewFile, StudioStagedReviewSource, StudioStoredMedia } from "./media-ports.ts";
+import type { StudioMediaLaunch, StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioReviewSend, StudioStagedReviewFile, StudioStagedReviewSource, StudioStoredMedia } from "./media-ports.ts";
 import { readStudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_FORMAT, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, syncStudioReviewWork, writeStudioReviewWorkIndex } from "./review-media-index.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
@@ -30,6 +31,7 @@ export type StudioDerivedReviewMedia = ReviewMediaOutcome;
 /** The wiring slice adds this field to the shared runtime. */
 export type StudioReviewRuntime = StudioRuntime & { readonly media: StudioMediaRuntime };
 export type StudioReviewJobRuntime = Pick<StudioRuntime, "db" | "clock"> & {
+  readonly maxClockSkewMs?: number;
   readonly media: Pick<StudioMediaRuntime, "store" | "tool">;
 };
 export type StudioReviewJobDisposition = "claimed" | "committed" | "promotion_blocked" | "settled" | "busy" | "exhausted" | "lost";
@@ -121,6 +123,10 @@ interface PermittedReviewLaunch {
   readonly attemptId: string;
   readonly epoch: string | null;
   readonly deadlineMs: number;
+  readonly wireNonce?: string;
+  readonly consumed?: boolean;
+  readonly delivery?: "unconfirmed" | "accepted";
+  readonly nextAttemptAtMs?: number;
 }
 type ReviewLaunch = LegacyReviewLaunch | PermittedReviewLaunch;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -137,6 +143,13 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
       !("epoch" in value) || (value.epoch !== null && (typeof value.epoch !== "string" || !UUID.test(value.epoch))) ||
       !("deadlineMs" in value) || !Number.isSafeInteger(value.deadlineMs) ||
       (value.deadlineMs as number) <= (value.atMs as number))) throw new StateConflict("invalid review launch permit");
+  if (value.format === "studio-review-launch-v2" &&
+    (("wireNonce" in value && (typeof value.wireNonce !== "string" || !UUID.test(value.wireNonce))) ||
+      ("consumed" in value && typeof value.consumed !== "boolean") ||
+      ("delivery" in value && value.delivery !== "unconfirmed" && value.delivery !== "accepted") ||
+      ("nextAttemptAtMs" in value && (!Number.isSafeInteger(value.nextAttemptAtMs) || (value.nextAttemptAtMs as number) < 0)))) {
+    throw new StateConflict("invalid review launch retry");
+  }
   return value as ReviewLaunch;
 }
 interface ReviewLaunchPermitIndex {
@@ -459,10 +472,17 @@ async function prepareReviewLaunch(
     if (livePermits.some((entry) => entry.id === id)) return null;
     if (livePermits.length >= STUDIO_REVIEW_WORK_MAX) throw new StateConflict("review launch permits full");
     const delay = prior === null ? 0 : Math.min(RESTART_MS * 2 ** Math.min(prior.attempts - 1, 6), MAX_RESTART_MS);
-    if (!options.force && prior !== null && prior.atMs + delay >= now) return null;
+    if (!options.force && prior !== null && (prior.format === "studio-review-launch-v2" ? prior.nextAttemptAtMs ?? prior.atMs + delay : prior.atMs + delay) >= now) return null;
     if (options.guard) await options.guard(tx);
-    const attempts = options.force || prior === null ? 1 : Math.min(prior.attempts + 1, Number.MAX_SAFE_INTEGER);
-    const next: PermittedReviewLaunch = { format: "studio-review-launch-v2", atMs: now, attempts, attemptId: randomUUID(), epoch: fence.epoch, deadlineMs: now + LAUNCH_PERMIT_MS };
+    if (clock(rt) + skew >= now + LAUNCH_PERMIT_MS) throw new StateConflict("review launch permit expired");
+    const attempts = prior === null ? 1 : Math.min(prior.attempts + 1, Number.MAX_SAFE_INTEGER);
+    const stable = prior?.format === "studio-review-launch-v2" && prior.epoch === fence.epoch &&
+      prior.consumed !== true && state.state === "queued";
+    const next: PermittedReviewLaunch = {
+      format: "studio-review-launch-v2", atMs: now, attempts, attemptId: stable ? prior.attemptId : randomUUID(),
+      epoch: fence.epoch, deadlineMs: now + LAUNCH_PERMIT_MS, wireNonce: randomUUID(), consumed: false,
+      delivery: "unconfirmed", nextAttemptAtMs: now + Math.min(RESTART_MS * 2 ** Math.min(attempts - 1, 6), MAX_RESTART_MS),
+    };
     const nextPermits: ReviewLaunchPermitIndex = { format: "studio-review-launch-permits-v1", entries: [...livePermits, { id, attemptId: next.attemptId, deadlineMs: next.deadlineMs }] };
     assertStateMutationBudget([next, nextPermits]);
     tx.set(launchPath(address, id), next);
@@ -471,7 +491,7 @@ async function prepareReviewLaunch(
   });
   if (permit === null) return null;
   return {
-    ...address, id, epoch: permit.epoch, attemptId: permit.attemptId, deadlineMs: permit.deadlineMs,
+    ...address, id, epoch: permit.epoch, attemptId: permit.attemptId, deadlineMs: permit.deadlineMs - (rt.maxClockSkewMs ?? 0),
     now: () => clock(rt),
     async authorize() {
       await rt.db.transaction(async (tx) => {
@@ -482,12 +502,22 @@ async function prepareReviewLaunch(
           clock(rt) + (rt.maxClockSkewMs ?? 0) >= permit.deadlineMs) throw new StateConflict("review launch permit lost");
       });
     },
+    async complete(accepted) {
+      await rt.db.transaction(async (tx) => {
+        const [raw, fence] = await Promise.all([tx.get<unknown>(launchPath(address, id)), readStudioWorkFence(tx, address)]);
+        const current = checkedLaunch(raw);
+        if (fence.state !== "active" || fence.epoch !== permit.epoch || current?.format !== "studio-review-launch-v2" ||
+          current.wireNonce !== permit.wireNonce || current.attemptId !== permit.attemptId) return;
+        tx.set(launchPath(address, id), { ...current, delivery: accepted ? "accepted" : "unconfirmed" });
+      });
+    },
   };
 }
 
 function dispatchReviewRecovery(rt: StudioReviewReclaimRuntime, launch: StudioMediaLaunch): void {
   try {
-    void rt.media.jobs.start(launch).then((accepted) => {
+    void rt.media.jobs.start(launch).then(async (accepted) => {
+      await launch.complete?.(accepted);
       if (!accepted) rt.log?.("Review recovery launch was not confirmed.");
     }).catch(() => { rt.log?.("Review recovery launch was not confirmed."); });
   } catch {
@@ -528,8 +558,10 @@ async function failMissingLegacyReview(rt: StudioReviewReclaimRuntime, address: 
       now - updated <= RESTART_MS + 2 * skew) return false;
     const nextWork = syncStudioReviewWork(work, record.id, false);
     if (nextWork === null) return false;
-    const failed: StudioReviewMediaState = { ...observed, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(),
-      outputs: null, failure: { code: "source_missing", detail: "Review source was never uploaded" } };
+    const failed: StudioReviewMediaState = {
+      ...observed, state: "failed", leaseUntil: null, updatedAt: new Date(now).toISOString(),
+      outputs: null, failure: { code: "source_missing", detail: "Review source was never uploaded" }
+    };
     assertStateMutationBudget([failed, { format: STUDIO_REVIEW_WORK_FORMAT, ids: nextWork }]);
     tx.set(statePath(address, record.id), failed);
     writeStudioReviewWorkIndex(tx, address, nextWork);
@@ -577,10 +609,11 @@ export interface StudioReviewMediaRequestResult {
   readonly state: StudioReviewMediaState;
   readonly started: boolean;
 }
-export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: null, authorize?: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult>;
-export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult>;
-export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization): Promise<StudioReviewMediaRequestResult> {
+export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: null, authorize?: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult>;
+export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult>;
+export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult> {
   if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
+  const epoch = expectedEpoch === undefined ? (await assertStudioWorkActive(rt.db, address)).epoch : expectedEpoch;
   const checked = validateReviewSource(source);
   if (!checked.valid || checked.value.productionId !== address.productionId) throw new StudioReviewMediaRefused("invalid_source", "Invalid review source");
   requireWritableProduction(await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId)), address);
@@ -597,7 +630,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     ]);
     requireWritableProduction(production, address);
     if (authorize !== undefined) await authorize(tx);
-    const fence = await assertStudioWorkActive(tx, address);
+    const fence = await assertStudioWorkActive(tx, address, epoch);
     let state: StudioReviewMediaState;
     let start = false;
     let recordToCreate: ReviewMediaRecord | null = null;
@@ -672,10 +705,13 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     const staging = rt.media.store.staging;
     if (!staging?.stageSource || !staging.commitSource) throw new StateConflict("review source staging unavailable");
     const owner = ownerOf(address, checked.value.stageId, id, undefined, result.epoch);
-    const slot = await staging.stageSource(owner, content, "application/json");
+    const slot = await staging.stageSource(owner, content, "application/json", sourceGuard, attemptToken);
     if (slot.digest !== digest || slot.bytes !== content.byteLength || slot.mediaType !== "application/json") throw new StateConflict("review source storage mismatch");
     await staging.commitSource(owner, slot, sourceGuard);
   } catch (error) {
+    // Missing bounded transport or permit capacity leaves the indexed attempt retryable.
+    if ((error instanceof StudioMediaRefused && error.code === "storage_unavailable") ||
+      (error instanceof StateConflict && error.message === "send permits full")) throw error;
     // An older upload must never fail a replacement attempt or an already claimed worker.
     await rt.db.transaction(async (tx) => {
       const [rawState, rawClaim, rawAttempt, rawLaunch, work, fence] = await Promise.all([
@@ -697,6 +733,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
   let started = false;
   try { started = await rt.media.jobs.start(launch); }
   catch { /* The remote service may have accepted the request. Recovery uses the same record. */ }
+  await launch.complete?.(started).catch(() => { /* A later retry retains the same ticket. */ });
   return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started };
 }
 
@@ -709,6 +746,39 @@ export async function studioReviewMediaFrom(reader: Pick<StateTransaction, "get"
   const record = checkedRecord(rawRecord, address, index.id), state = checkedState(rawState);
   if (record.stageId !== stageId || record.version !== version) throw new StateConflict("review media index mismatch");
   return { record, state };
+}
+
+/** A delivery is owned only by the exact finished review or an indexed job with a committed source. */
+export async function studioReviewCopyHandoff(reader: Pick<StateTransaction, "get">, address: StudioAddress, source: StudioReviewSource, id: string): Promise<boolean> {
+  const checked = validateReviewSource(source);
+  if (!checked.valid || checked.value.productionId !== address.productionId) return false;
+  const content = Buffer.from(canonicalStateJson(checked.value), "utf8");
+  const digest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
+  const expectedId = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${digest}`).digest("hex").slice(0, 40)}`;
+  if (id !== expectedId) return false;
+  const read = await studioReviewMediaFrom(reader, address, checked.value.stageId, checked.value.version);
+  if (!read || read.record.id !== id || read.record.sourceDigest !== digest) return false;
+  if (read.state.state === "finished") {
+    if (read.state.outputs === null) return false;
+    const claim = checkedClaim(await reader.get<unknown>(claimPath(address, id)));
+    if (!claim?.committed || claim.reclaimed?.generation === claim.generation) return false;
+    const output = canonicalStateJson(read.state.outputs);
+    return "format" in claim.committed
+      ? `sha256:${createHash("sha256").update(output).digest("hex")}` === claim.committed.outputs.digest
+      : canonicalStateJson(claim.committed.outputs) === output;
+  }
+  if (read.state.state !== "queued" && read.state.state !== "running") return false;
+  const owner = ownerOf(address, checked.value.stageId, id);
+  const [work, staged, artifact, sourceGrant] = await Promise.all([
+    readStudioReviewWorkIndex(reader, address),
+    readStudioReviewSourceRecord(reader, address, id),
+    studioGrantedMediaFrom(reader, address, digest, false),
+    reader.get<{ digest: string; productionId: string; unitId: string; operation: string; sourceDigest?: string }>(hostedArtifactSourceGrantPath(address.accountId, digest, owner)),
+  ]);
+  if (!work.includes(id) || staged?.state !== "staged" || staged.digest !== digest || staged.bytes !== content.byteLength || staged.mediaType !== "application/json") return false;
+  if (await reader.get(studioReviewSourceFencePath(address, id, staged.staged)) !== null) return false;
+  return artifact?.digest === digest && artifact.bytes === content.byteLength && artifact.mediaType === "application/json" && artifact.durationSeconds === null &&
+    sourceGrant?.digest === digest && sourceGrant.productionId === address.productionId && sourceGrant.unitId === owner.unitId && sourceGrant.operation === id && sourceGrant.sourceDigest === undefined;
 }
 
 export async function studioReviewMediaFor(db: StateDatabase, address: StudioAddress, stageId: StageId, version: number): Promise<StudioReviewMediaRead | null> {
@@ -742,6 +812,22 @@ async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, i
   });
 }
 
+async function reviewDecoderSend(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, subject: unknown, timeoutMs: number, lost: AbortSignal): Promise<StudioReviewSend> {
+  const skew = rt.maxClockSkewMs ?? 1_000;
+  const permit = await armStudioSendPermit({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: skew }, address, {
+    kind: "decoder", subject: { recordId: id, ...claim, subject }, expectedEpoch: claim.epoch,
+    ttlMs: timeoutMs + 60_000 + 2 * skew,
+    guard: async (tx) => { if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost"); },
+  });
+  return {
+    recordId: id, ...claim,
+    async authorize() { lost.throwIfAborted(); await permit.authorize(); lost.throwIfAborted(); },
+    signal() { return AbortSignal.any([lost, permit.signal()]); },
+    complete() { return permit.complete(); },
+    workSignal: lost,
+  };
+}
+
 interface Join { readonly at: number; readonly before: string; readonly after: string; readonly label: string }
 function joinsOf(source: StudioReviewSource): Join[] {
   if (source.joins !== null) return [...source.joins].sort((a, b) => a.at - b.at);
@@ -757,20 +843,26 @@ function joinsOf(source: StudioReviewSource): Join[] {
   return joins.sort((a, b) => a.at - b.at);
 }
 
-async function deriveWithHeartbeat(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, input: Parameters<StudioReviewMediaTool["derive"]>[0]): Promise<ReviewMediaOutcome> {
+async function deriveWithHeartbeat(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, input: Omit<Parameters<StudioReviewMediaTool["derive"]>[0], "send">): Promise<ReviewMediaOutcome> {
   if (rt.media.tool === null) throw new MediaFailure("worker_unavailable", "Media tool unavailable");
   let held = true;
+  const controller = new AbortController();
   let renewal: Promise<void> = Promise.resolve();
   const timer = setInterval(() => {
-    renewal = renewal.then(async () => { if (held) held = (await updateClaim(rt, address, id, claim, "renew")).held; }).catch(() => { held = false; });
+    renewal = renewal.then(async () => {
+      if (held) held = (await updateClaim(rt, address, id, claim, "renew")).held;
+      if (!held) controller.abort();
+    }).catch(() => { held = false; controller.abort(); });
   }, LEASE_MS / 3);
   try {
     if (!(await rt.db.transaction((tx) => readClaim(tx, rt, address, id, claim))).held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
-    const output = await rt.media.tool.derive(input);
+    const send = await reviewDecoderSend(rt, address, id, claim, { operation: "derive", digest: input.program.digest, rate: input.rate, windows: input.windows }, REVIEW_MEDIA_TIMEOUT_MS, controller.signal);
+    const output = await rt.media.tool.derive({ ...input, send });
     await renewal;
     if (!held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
     return output;
   } finally {
+    controller.abort();
     clearInterval(timer);
     await renewal;
   }
@@ -792,8 +884,12 @@ async function soundForTarget(
     return { ...base, speech: { state: "unavailable", code: "too_long", detail: "The decoded audio exceeds the transcription limit" } };
   }
   let held = true, renewal: Promise<void> = Promise.resolve();
+  const controller = new AbortController();
   const timer = setInterval(() => {
-    renewal = renewal.then(async () => { if (held) held = (await updateClaim(rt, address, id, claim, "renew")).held; }).catch(() => { held = false; });
+    renewal = renewal.then(async () => {
+      if (held) held = (await updateClaim(rt, address, id, claim, "renew")).held;
+      if (!held) controller.abort();
+    }).catch(() => { held = false; controller.abort(); });
   }, LEASE_MS / 3);
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -803,13 +899,20 @@ async function soundForTarget(
       const began = clock(rt);
       try {
         if (!(await rt.db.transaction((tx) => readClaim(tx, rt, address, id, claim))).held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
-        const result = await rt.media.tool.transcribe({ source, measuredDurationMs: sound.durationUs / 1000 });
+        const send = await reviewDecoderSend(rt, address, id, claim, { operation: "transcribe", digest: source.digest, measuredDurationMs: sound.durationUs / 1000 }, TRANSCRIBE_TIMEOUT_MS, controller.signal);
+        const result = await rt.media.tool.transcribe({ source, measuredDurationMs: sound.durationUs / 1000, send });
         await renewal;
         if (!held) throw new MediaFailure("worker_unavailable", "Review lease was lost");
         if (result.outcome.sourceDigest !== source.digest) throw new TranscribeError("worker_unavailable", "Transcription source mismatch");
         return { ...base, speech: { state: "measured", tool: result.outcome.tool, transcript: { digest: result.outcome.transcript.digest, bytes: result.outcome.transcript.bytes }, decodedMs: result.outcome.durationMs, text: result.transcription.text, words: [...result.transcription.words] } };
       } catch (error) {
+        if (controller.signal.aborted) throw new MediaFailure("worker_unavailable", "Review lease was lost");
+        if (!(await rt.db.transaction((tx) => readClaim(tx, rt, address, id, claim))).held) {
+          controller.abort();
+          throw new MediaFailure("worker_unavailable", "Review lease was lost");
+        }
         if (error instanceof MediaFailure) throw error;
+        if (error instanceof StateConflict && error.message === "send permits full") throw error;
         const code = error instanceof TranscribeError ? error.code : "worker_unavailable";
         const detail = error instanceof Error && error.message ? [...error.message].slice(0, 500).join("") : "Transcription unavailable";
         if (code !== "worker_unavailable" || attempt === 2 || clock(rt) - began >= 60_000) return { ...base, speech: { state: "unavailable", code, detail } };
@@ -822,6 +925,7 @@ async function soundForTarget(
     }
     throw new MediaFailure("worker_unavailable", "Transcription attempts exhausted");
   } finally {
+    controller.abort();
     clearInterval(timer);
     await renewal;
   }
@@ -1066,17 +1170,14 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawClaim);
     const launch = options.launchAttempt === undefined ? null : checkedLaunch(rawLaunch);
     if (fence.state !== "active" || fence.epoch !== (options.epoch ?? null) ||
-      (options.launchAttempt !== undefined && (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== options.launchAttempt || launch.epoch !== fence.epoch))) {
+      (options.launchAttempt !== undefined && (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== options.launchAttempt || launch.epoch !== fence.epoch || launch.consumed === true))) {
       return { record, state, claim: null, disposition: "busy" as const };
     }
     if (state.state === "finished") return { record, state, claim: null, disposition: "settled" as const };
     if (document?.committed !== undefined) {
       if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) {
         if (state.runner === null || state.attempt < 1) throw new StateConflict("invalid live review recovery identity");
-        const claim = { runner: state.runner, attempt: state.attempt, generation: document.generation, epoch: fence.epoch };
-        const nextWork = syncStudioReviewWork(work, id, true);
-        if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
-        return { record, state, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
+        return { record, state, claim: null, disposition: "busy" as const };
       }
       const attempt = state.attempt + 1;
       if (!Number.isSafeInteger(attempt)) throw new StateConflict("review recovery attempt exhausted");
@@ -1086,6 +1187,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
         leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null
       };
       const nextWork = syncStudioReviewWork(work, id, true);
+      if (launch?.format === "studio-review-launch-v2") tx.set(launchPath(address, id), { ...launch, consumed: true });
       tx.set(statePath(address, id), running);
       if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
       return { record, state: running, claim, disposition: "committed" as const, committed: document.committed, generation: document.generation };
@@ -1108,6 +1210,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const claim = { runner: options.runner, attempt: state.attempt + 1, generation: generation + 1, epoch: fence.epoch };
     const running: StudioReviewMediaState = { ...state, state: "running", attempt: claim.attempt, runner: claim.runner, leaseUntil: new Date(now + LEASE_MS).toISOString(), updatedAt: new Date(now).toISOString(), outputs: null, failure: null };
     const nextWork = syncStudioReviewWork(work, id, true);
+    if (launch?.format === "studio-review-launch-v2") tx.set(launchPath(address, id), { ...launch, consumed: true });
     tx.set(claimPath(address, id), { schemaVersion: 1, generation: claim.generation });
     tx.set(statePath(address, id), running);
     if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
@@ -1290,6 +1393,22 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     if (durable !== null) {
       options.onDisposition?.("promotion_blocked");
       return checkedState(await rt.db.get<unknown>(statePath(address, id)));
+    }
+    if ((error instanceof StateConflict && error.message === "send permits full") ||
+      (error instanceof StudioMediaRefused && error.code === "storage_unavailable")) {
+      const deferred = await rt.db.transaction(async (tx) => {
+        const current = await readClaim(tx, rt, address, id, claim);
+        if (!current.held) return current;
+        const previousAttempt = Math.max(0, claim.attempt - 1);
+        const state: StudioReviewMediaState = previousAttempt === 0
+          ? { ...current.state, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: new Date(current.now).toISOString() }
+          : { ...current.state, attempt: previousAttempt, leaseUntil: new Date(Math.max(0, current.now - 1)).toISOString(), updatedAt: new Date(current.now).toISOString() };
+        tx.set(statePath(address, id), state);
+        return { ...current, state };
+      });
+      if (!deferred.held) return lost(deferred.state);
+      options.onDisposition?.("busy");
+      return deferred.state;
     }
     const failed = await updateClaim(rt, address, id, claim, { failure: failureOf(error) });
     return failed.held ? failed.state : lost(failed.state);

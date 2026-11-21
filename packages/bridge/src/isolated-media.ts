@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { createReadStream } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
-import { connect, constants, type ClientHttp2Session } from "node:http2";
+import { connect, constants, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform, Readable as NodeReadable } from "node:stream";
@@ -22,6 +23,7 @@ export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
 export { TranscribeError, TRANSCRIBE_MAX_WAV_BYTES } from "./inspection/transcribe.ts";
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
+import type { GcsSendBoundary } from "../../core/src/gcs-driver.ts";
 import type {
  ArtifactStore,
  Assembler,
@@ -110,9 +112,9 @@ export interface IsolatedMediaClientOptions {
 }
 
 export interface IsolatedMediaPort {
- reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome>;
- transcribe(req: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
- probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }>;
+ reviewMedia(req: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ReviewMediaOutcome>;
+ transcribe(req: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
+ probeMedia(source: { readonly path: string }, mediaType: string, boundary?: GcsSendBoundary): Promise<{ readonly durationSeconds: number }>;
  technicalGate(store: ArtifactStore): TechnicalGate;
  shotGates(req: { readonly sourceDigest: ArtifactDigest; readonly controlDigest: string; readonly medium: string; readonly expectation: TechnicalExpectation }): Promise<ShotGateMeasurement>;
  inspectTimelineArchive(req: TimelineInspectionRequest): Promise<{ readonly archiveDigest: ArtifactDigest; readonly contentDigest: ArtifactDigest; readonly verified: true }>;
@@ -362,8 +364,8 @@ function parseReviewOutcome(value: unknown, request: ReviewMediaRequest): Review
  return value as unknown as ReviewMediaOutcome;
 }
 
-export function isolatedStudioMediaProbe(client: IsolatedMediaPort): (source: { readonly path: string }, mediaType: string) => Promise<{ readonly durationSeconds: number }> {
- return (source, mediaType) => client.probeMedia(source, mediaType);
+export function isolatedStudioMediaProbe(client: IsolatedMediaPort): (source: { readonly path: string }, mediaType: string, boundary?: GcsSendBoundary) => Promise<{ readonly durationSeconds: number }> {
+ return (source, mediaType, boundary) => client.probeMedia(source, mediaType, boundary);
 }
 const pngCrcTable = Uint32Array.from({ length: 256 }, (_, index) => {
  let crc = index;
@@ -402,6 +404,15 @@ export function frameTimelineInspection(metadata: object, source: Readable): { s
  return { metadataBytes: bytes.length, stream: Readable.from((async function*() { yield prefix; yield bytes; for await (const chunk of source) yield chunk; })()) };
 }
 
+async function closeDecoderWire(session: ClientHttp2Session, stream: ClientHttp2Stream): Promise<void> {
+ if (!stream.closed && !stream.destroyed) {
+  const closed = once(stream, "close");
+  stream.close();
+  await closed;
+ }
+ session.destroy();
+}
+
 
 export class IsolatedMediaClient implements IsolatedMediaPort {
  private readonly audience?: string;
@@ -433,15 +444,22 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   metadata: object,
   sourceStream: Readable,
   sourceLength: number,
-  timeoutMs = DECODER_TIMEOUT_MS
+  timeoutMs = DECODER_TIMEOUT_MS,
+  boundary?: GcsSendBoundary,
  ): Promise<unknown> {
   if (this.options.localRunner) {
    const chunks: Buffer[] = [];
    for await (const chunk of sourceStream) {
     chunks.push(Buffer.from(chunk));
    }
+   await boundary?.authorize();
+   const signal = boundary?.signal();
+   signal?.throwIfAborted();
    const raw = await this.options.localRunner(operation, metadata, Buffer.concat(chunks));
-   return JSON.parse(raw.toString("utf8"));
+   signal?.throwIfAborted();
+   const parsed: unknown = JSON.parse(raw.toString("utf8"));
+   await boundary?.complete?.();
+   return parsed;
   }
 
   if (!this.options.decoderServiceUrl || !this.audience) {
@@ -464,6 +482,13 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    metaStr = framed ? "timeline-v1" : Buffer.from(JSON.stringify(metadata)).toString("base64url");
    if (!framed && metaStr.length > 4096) throw new Error("Decoder request metadata exceeds maximum size");
   } catch (error) { sourceStream.destroy(); throw error; }
+  let signal: AbortSignal | undefined;
+  try {
+   await boundary?.authorize();
+   signal = boundary?.signal();
+   signal?.throwIfAborted();
+  } catch (error) { framed?.stream.destroy(); sourceStream.destroy(); throw error; }
+
 
   const session = this.dial(this.audience);
   session.on("error", () => { });
@@ -476,6 +501,9 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    "content-length": String(sourceLength + (framed ? framed.metadataBytes + 4 : 0)),
    "x-backlot-inspection": metaStr,
   });
+  const abort = () => { sourceStream.destroy(); stream.close(constants.NGHTTP2_CANCEL); session.destroy(); };
+  signal?.addEventListener("abort", abort, { once: true });
+  if (signal?.aborted) abort();
 
   let statusCode = 0;
   stream.on("response", (headers) => {
@@ -516,29 +544,33 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    // A probe refusal is authoritative even if the worker stopped reading the upload.
    if (operation === "probe_media" && measurementRecord(parsed) && parsed.kind === "media-probe-error") return parsed;
    await Promise.all([transfer, upload]);
+   if (boundary) await closeDecoderWire(session, stream);
+   signal?.throwIfAborted();
+   await boundary?.complete?.();
    return parsed;
   } finally {
    clearTimeout(timer);
+   signal?.removeEventListener("abort", abort);
    sourceStream.destroy();
    stream.close();
    session.close();
   }
  }
 
- async probeMedia(source: { readonly path: string }, mediaType: string): Promise<{ readonly durationSeconds: number }> {
+ async probeMedia(source: { readonly path: string }, mediaType: string, boundary?: GcsSendBoundary): Promise<{ readonly durationSeconds: number }> {
   const info = await stat(source.path).catch(() => null);
   if (!info?.isFile() || info.size < 1 || info.size > MAX_SOURCE_BYTES) throw new ReviewMediaError("source_unreadable", "Media source is missing or has an invalid size");
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(source.path)) hash.update(chunk as Buffer);
   const sourceDigest = `sha256:${hash.digest("hex")}`;
-  const raw = await this.callDecoderStream("probe_media", { operation: "probe_media", sourceDigest, mediaType }, createReadStream(source.path), info.size, MEDIA_PROBE_TIMEOUT_MS);
+  const raw = await this.callDecoderStream("probe_media", { operation: "probe_media", sourceDigest, mediaType }, createReadStream(source.path), info.size, MEDIA_PROBE_TIMEOUT_MS, boundary);
   reviewFailure(raw, sourceDigest, "media-probe-error");
   if (!measurementRecord(raw) || raw.kind !== "media-probe" || raw.sourceDigest !== sourceDigest ||
    typeof raw.durationSeconds !== "number" || !Number.isFinite(raw.durationSeconds) || raw.durationSeconds <= 0) throw new Error("Invalid isolated media duration");
   return { durationSeconds: raw.durationSeconds };
  }
 
- async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<ReviewMediaOutcome> {
+ async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ReviewMediaOutcome> {
   if (!request || typeof request.sourceDigest !== "string" || !DIGEST_REGEX.test(request.sourceDigest) || !Array.isArray(request.windows) || request.windows.length > REVIEW_MAX_WINDOWS ||
    request.windows.some(window => !window || !Number.isSafeInteger(window.start) || window.start < 0 || !positiveInteger(window.duration, REVIEW_MAX_WINDOW_FRAMES)) ||
    (request.rate !== null && !positiveInteger(request.rate, 120)) ||
@@ -555,7 +587,11 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   const metadata = { operation: "review_media", sourceDigest: request.sourceDigest, programMediaType: request.programMediaType, rate: request.rate, windows: request.windows };
   const workDir = await mkdtemp(join(tmpdir(), "backlot-review-client-"));
   let session: ClientHttp2Session | undefined;
+  let wireStream: ClientHttp2Stream | undefined;
+  let wireSource: Readable | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let signal: AbortSignal | undefined;
+  let abort: (() => void) | undefined;
   try {
    let source: Readable;
    let transfer: Promise<void> | undefined;
@@ -563,6 +599,9 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    if (this.options.localRunner) {
     const chunks: Buffer[] = [];
     for await (const chunk of createReadStream(item.path)) chunks.push(Buffer.from(chunk));
+    await boundary?.authorize();
+    signal = boundary?.signal();
+    signal?.throwIfAborted();
     const raw = await this.options.localRunner("review_media", metadata, Buffer.concat(chunks));
     if (raw.length > MAX_REVIEW_RESPONSE_BYTES) throw new Error("Review response exceeds its limit");
     source = Readable.from([raw]);
@@ -570,13 +609,21 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     if (!this.options.decoderServiceUrl || !this.audience) throw new ReviewMediaError("worker_unavailable", "Isolated decoder service is not configured");
     const token = await this.tokenProvider(this.audience);
     if (!token || /[\r\n]/.test(token)) throw new ReviewMediaError("worker_unavailable", "Decoder IAM token issuance failed");
-    const framed = frameTimelineInspection(metadata, createReadStream(item.path));
+    wireSource = createReadStream(item.path);
+    const framed = frameTimelineInspection(metadata, wireSource);
+    await boundary?.authorize();
+    signal = boundary?.signal();
+    signal?.throwIfAborted();
     session = this.dial(this.audience);
     session.on("error", () => { });
     const stream = session.request({
      ":method": "POST", ":path": "/inspect", authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
      "content-length": String(info.size + framed.metadataBytes + 4), "x-backlot-inspection": "review-media-v1",
     });
+    wireStream = stream;
+    abort = () => { wireSource?.destroy(); framed.stream.destroy(); stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     const response = Promise.withResolvers<{ status: number; contentType: string }>();
     let received = false;
     stream.once("response", headers => {
@@ -627,19 +674,27 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    for await (const chunk of source) if (Buffer.from(chunk).length) throw new Error("Unexpected trailing review data");
    if (transfer) await transfer;
    if (upload) await upload;
+   signal?.throwIfAborted();
+   if (boundary && wireStream && session) await closeDecoderWire(session, wireStream);
+   signal?.throwIfAborted();
+   await boundary?.complete?.();
    for (const file of staged) {
+    boundary?.workSignal?.throwIfAborted();
     const saved = await out.put(file.path, file.mediaType);
+    boundary?.workSignal?.throwIfAborted();
     if (saved.digest !== file.digest || saved.bytes !== file.bytes || !await out.verify(file.digest)) throw new Error("Review media persistence verification failed");
    }
    return outcome;
   } finally {
    clearTimeout(timer);
+   if (abort) signal?.removeEventListener("abort", abort);
+   wireSource?.destroy();
    session?.destroy();
    await rm(workDir, { recursive: true, force: true });
   }
  }
 
- async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
+ async transcribe(request: MeasuredTranscribeRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }> {
   if (!request || !validMeasuredSourceDuration(request.measuredSourceDurationMs)) throw new TranscribeError("duration_unavailable", "Measured source duration is unavailable");
   if (!validTranscribeRequest(request)) throw new TranscribeError("invalid_source", "Invalid transcription request");
   const item = await this.store.get(request.sourceDigest).catch(() => { throw new TranscribeError("worker_unavailable", "Transcription source could not be read"); });
@@ -651,7 +706,11 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   if (!verified) throw new TranscribeError("worker_unavailable", "Transcription source is unavailable");
   const metadata = { operation: "transcribe", sourceDigest: request.sourceDigest, mediaType: request.mediaType };
   let session: ClientHttp2Session | undefined;
+  let wireStream: ClientHttp2Stream | undefined;
+  let wireSource: Readable | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let signal: AbortSignal | undefined;
+  let abort: (() => void) | undefined;
   try {
    let source: Readable;
    let transfer: Promise<void> | undefined;
@@ -659,6 +718,9 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    if (this.options.localRunner) {
     const chunks: Buffer[] = [];
     for await (const chunk of createReadStream(item.path)) chunks.push(Buffer.from(chunk));
+    await boundary?.authorize();
+    signal = boundary?.signal();
+    signal?.throwIfAborted();
     const raw = await this.options.localRunner("transcribe", metadata, Buffer.concat(chunks));
     if (raw.length > TRANSCRIBE_MAX_RESPONSE_BYTES) throw new Error("Transcription response exceeds its limit");
     source = Readable.from([raw]);
@@ -667,12 +729,19 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     const token = await this.tokenProvider(this.audience);
     if (!token || /[\r\n]/.test(token)) throw new TranscribeError("worker_unavailable", "Decoder IAM token issuance failed");
     const encoded = Buffer.from(JSON.stringify(metadata), "utf8").toString("base64url");
+    await boundary?.authorize();
+    signal = boundary?.signal();
+    signal?.throwIfAborted();
     session = this.dial(this.audience);
     session.on("error", () => { });
     const stream = session.request({
      ":method": "POST", ":path": "/inspect", authorization: `Bearer ${token}`, "content-type": "application/octet-stream",
      "content-length": String(info.size), "x-backlot-inspection": encoded,
     });
+    wireStream = stream;
+    abort = () => { wireSource?.destroy(); stream.close(constants.NGHTTP2_CANCEL); session?.destroy(); };
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
     const response = Promise.withResolvers<{ status: number; contentType: string }>();
     let received = false;
     stream.once("response", headers => {
@@ -693,7 +762,8 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
     });
     transfer = pipeline(stream, meter);
     transfer.catch(() => { });
-    upload = pipeline(createReadStream(item.path), stream);
+    wireSource = createReadStream(item.path);
+    upload = pipeline(wireSource, stream);
     upload.catch(() => { });
     const headers = await response.promise;
     if (headers.status !== 200 || !headers.contentType.startsWith("application/octet-stream")) throw new TranscribeError("worker_unavailable", `Decoder request failed (${headers.status})`);
@@ -702,11 +772,19 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
    const result = await readTranscriptionResponse(source, request.sourceDigest, request.measuredSourceDurationMs);
    if (transfer) await transfer;
    if (upload) await upload;
+   signal?.throwIfAborted();
+   if (boundary && wireStream && session) await closeDecoderWire(session, wireStream);
+   signal?.throwIfAborted();
+   await boundary?.complete?.();
+   boundary?.workSignal?.throwIfAborted();
    const saved = await out.put(result.bytes, "application/json");
+   boundary?.workSignal?.throwIfAborted();
    if (saved.digest !== result.outcome.transcript.digest || saved.bytes !== result.outcome.transcript.bytes || !await out.verify(saved.digest)) throw new Error("Transcription persistence verification failed");
    return { outcome: result.outcome, transcription: result.transcription };
   } finally {
    clearTimeout(timer);
+   if (abort) signal?.removeEventListener("abort", abort);
+   wireSource?.destroy();
    session?.destroy();
   }
  }
