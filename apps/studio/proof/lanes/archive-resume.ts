@@ -8,24 +8,34 @@ import { runProductionWork } from "../../server/work-main.ts";
 import { writeIdentity } from "../../server/identity.ts";
 import { connectProofAgent, openProofMcp, PROOF_AGENT_REDIRECT_URI, type FetchLike } from "../agent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
-import { ArchiveResumeObserver } from "../archive-resume-observer.ts";
+import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
 import { TEST_READINESS } from "../archive-readiness-fixture.ts";
 import { installLegacyUnknownFixture } from "../archive-legacy-fixture.ts";
+import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
 import { addVirtualPasskey, inviteAndSignIn, type InvitedReviewer } from "../review-helpers.ts";
 import type { LaneStack } from "../lanes.ts";
 import { seedF3, F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { claimAction, clock, lockIntent, runtimeOf } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { studioChangeSendReadinessPath } from "../../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
-import { agentExecutorPath, agentWorkPath } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { agentExecutorPath, agentWorkPath, readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { capIn } from "../../../../packages/pipeline/src/hosted/studio/admission.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { claimAgentRunner } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { advanceAgentGateWork, claimAgentRunner, claimAgentWork, holdAgentWork, prepareStudioAgentContinuation } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { STUDIO_AGENT_REVIEW_NOT_READY } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
+import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
+import type { StudioAgentLaunchPermit, StudioHostedExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { INTENT_UNIT } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { enqueueStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { seedStudioStarter } from "../../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { enqueueStudioGeneration, executeStudioGeneration, resumeStudioRendererWait } from "../../../../packages/pipeline/src/hosted/studio/generation.ts";
 import { readStudioRendererWait } from "../../../../packages/pipeline/src/hosted/studio/renderer-wait.ts";
 import { readStudioActJournal, studioActJournalPath } from "../../../../packages/pipeline/src/hosted/studio/act-journal.ts";
-import { readStudioResumeHold, studioResumeHoldPath, type StudioResumeView } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { readStudioResumeAct, readStudioResumeHold, studioResumeHoldPath, type StudioResumeView } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioArchivedPath } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { nudgeStudioWork, sweepStudioWork } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { syntheticPng } from "../../../../packages/providers/test/wire-fakes/png.ts";
@@ -134,11 +144,138 @@ async function createControl(page: Page, origin: string, title: string, accept: 
   return productionId;
 }
 
-async function setBudget(page: Page, origin: string, dollars: string): Promise<void> {
+async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page): Promise<void> {
+  const productionId = await createControl(page, local.origin, "Connected settled control", false);
+  const target = { accountId: F3_ACCOUNT_ID, productionId };
+  const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
+  await installSettledMeteredFixture(db, target, local.deps.clock.now());
+  await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(target), TEST_READINESS); });
+  await page.goto(`${local.origin}/studio/${productionId}/brief`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+  const second = await page.context().newPage();
+  let barrier: Barrier | undefined;
+  try {
+    await second.goto(`${local.origin}/studio`, { waitUntil: "load" });
+    const journalPath = studioActJournalPath(target);
+    barrier = db.pauseAfterCommit((writes) => writes.some((write) => write.path === journalPath && write.kind !== "delete"));
+    const response = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/stages/brief/calls`);
+    await page.click('button[data-action="accept"]');
+    await within(barrier.reached, "connected Brief acceptance");
+    const journal = await readStudioActJournal(db, target);
+    const accepted = Object.values(journal?.entries ?? {}).find((entry) => entry.act.kind === "stage_call" && entry.act.stageId === "brief");
+    requireThat(accepted !== undefined, "connected Brief acceptance has no committed continuation");
+    const archived = await browserRequest(second, "POST", `${root}/archive`, {});
+    requireThat(archived.status === 200, "the connected settled control could not be archived");
+    barrier.release();
+    barrier = undefined;
+    requireThat((await within(response, "connected Brief response")).status() === 200, "the accepted Brief response failed");
+    const restored = await browserRequest(second, "POST", `${root}/restore`, {});
+    requireThat(restored.status === 200, "the connected settled control could not be restored");
+    const vendorBefore = local.vendor.served();
+    const view = await preview(second, root);
+    requireThat(view.budget.spentMicros === 45_000 && view.budget.reservedMicros === 0 && view.budget.remainingMicros === 0
+      && view.refusal === null && view.items.some((item) => item.id === `continuation:${accepted.key}` && item.cost === "external")
+      && view.items.every((item) => item.cost !== "priced_at_start"), "the connected-only continuation or settled debit was misclassified");
+    const released = await browserRequest(second, "POST", `${root}/resume`, { holdId: view.holdId, previewDigest: view.previewDigest });
+    requireThat(released.status === 200 && released.body.changed === true && local.vendor.served() === vendorBefore,
+      "the connected-only settled case did not release without a vendor quote");
+  } finally {
+    barrier?.release();
+    await second.close();
+  }
+}
+
+async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page): Promise<void> {
+  const target = { accountId: F3_ACCOUNT_ID, productionId: "studio-resume-gate-proof" };
+  const person = { kind: "person" as const, accountId: target.accountId };
+  const now = () => local.deps.clock.now();
+  const options = { clock: now, maxClockSkewMs: 1_000 };
+  await seedStudioStarter(db, target, person, { clock: now });
+  await ensureStudioTitle(db, target, "Reviewed gate control");
+  await ensureStudioIndexEntry(db, target.accountId, target.productionId, new Date(now()).toISOString());
+  const compiled = await recompileStudioPlan(db, target, { clock: now });
+  requireThat(compiled.failures.length === 0, "the gate control starter did not compile");
+  await startStudioIntent(db, target, { clock: now });
+  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
+  await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(target), TEST_READINESS); });
+  const root = `/api/studio/productions/${encodeURIComponent(target.productionId)}`;
+  requireThat((await browserRequest(page, "POST", `${root}/archive`, {})).status === 200, "the reviewed gate control could not be archived");
+  requireThat((await browserRequest(page, "POST", `${root}/restore`, {})).status === 200, "the reviewed gate control could not be restored");
+  const vendorBefore = local.vendor.served();
+  const view = await preview(page, root);
+  requireThat(view.refusal === null && view.items.some((item) => item.id === `gate:${gate.action.id}` && item.cost === "no_studio_charge"),
+    "the actual pending instrument was not offered in the reviewed preview");
+  const response = await browserRequest(page, "POST", `${root}/resume`, { holdId: view.holdId, previewDigest: view.previewDigest });
+  requireThat(response.status === 200 && response.body.changed === true, "the reviewed gate control did not Resume");
+  const manifest = await readStudioResumeAct(db, target, view.holdId);
+  requireThat(manifest?.instrumentGates.length === 1 && manifest.instrumentGates[0]?.actionId === gate.action.id
+    && manifest.instrumentGates[0]?.fingerprint === gate.action.fingerprint, "Resume did not persist the exact reviewed gate");
+  // Reuse loop.test.ts's additional judged-action input after the owner's preview.
+  const otherId = `${gate.action.id}-unreviewed`;
+  const other: Action = {
+    ...gate.action, id: otherId, fingerprint: "unreviewed-judged-fingerprint",
+    payload: { ...(gate.action.payload as Record<string, Json>), cost: "judged" },
+  };
+  await db.transaction(async (tx) => { tx.create(hostedActionPath(target.accountId, otherId), other); });
+  const headBefore = await readStudioHead(db, target);
+  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE };
+  const worker = studioWorkRuntime(local.deps, runtime, { log: () => undefined });
+  await nudgeStudioWork(worker, target, { budgetMs: 10_000 });
+  const completed = await db.get<Action>(hostedActionPath(target.accountId, gate.action.id));
+  const result = completed?.result as { readonly evidenceId?: unknown; readonly result?: unknown } | null | undefined;
+  requireThat(completed?.status === "succeeded" && result?.result === "pass" && typeof result.evidenceId === "string",
+    "the real runtime did not execute and record the reviewed instrument");
+  const repeatedMark = db.mark();
+  await nudgeStudioWork(worker, target, { budgetMs: 10_000 });
+  requireThat(db.writesSince(repeatedMark).every((write) => write.path !== hostedActionPath(target.accountId, gate.action.id)),
+    "a second wake executed the reviewed gate again");
+  const remaining = await db.listActions(hostedAccountKey(target.accountId), target.productionId);
+  const headAfter = await readStudioHead(db, target);
+  requireThat(remaining.length === 1 && remaining[0]?.id === otherId
+    && JSON.stringify(await db.get<Action>(hostedActionPath(target.accountId, otherId))) === JSON.stringify(other)
+    && headBefore?.planRevision === headAfter?.planRevision && headBefore?.planDigest === headAfter?.planDigest
+    && local.vendor.served() === vendorBefore, "wake executed an unreviewed gate, changed the plan, or reached a vendor");
+
+  // Remove only the proof's unreviewed input before exercising a real agent gate.
+  await db.transaction(async (tx) => { tx.delete(hostedActionPath(target.accountId, otherId)); });
+  await setExecutor(page, local.origin, "assistant");
+  const agentGate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
+  await page.goto(`${local.origin}/studio/${target.productionId}/brief`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+  await page.click('button[data-action="accept"]');
+  await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
+  const index = await readAgentWorkIndex(db, target);
+  const works = await Promise.all(index.open.map((entry) => readAgentWork(db, target, entry.workId)));
+  const linked = works.find((work) => work?.subject?.kind === "gate" && work.subject.actionId === agentGate.action.id);
+  requireThat(linked !== undefined && linked !== null && linked.stageId === "script-review", "the actual agent gate did not produce its enabled Script review");
+  const tasks = loadStudioAgentTasks();
+  const taskFor = (stage: keyof typeof tasks) => tasks[stage];
+  const claim = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:hold-proof", taskFor });
+  requireThat(claim?.lease !== null && claim?.lease !== undefined, "the linked gate read was not claimable");
+  await holdAgentWork(runtime, target, { workId: linked.workId, lease: claim.lease, reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY });
+  const heldBefore = await readAgentWork(db, target, linked.workId);
+  const plain = await prepareStudioAgentContinuation(runtime, target, null, taskFor);
+  requireThat(plain.effects.some((effect) => effect.actionId === agentGate.action.id && effect.workId === linked.workId && effect.state === "blocked"),
+    "the held gate read was projected as releasable without its media event");
+  await unchanged(db, async () => {
+    for (const event of [{ kind: "media_ready", stageId: "storyboard", version: 1 }, { kind: "media_ready", stageId: "script-review", version: 1 }] as const) {
+      const projected = await prepareStudioAgentContinuation(runtime, target, event, taskFor);
+      requireThat(projected.effects.some((effect) => effect.actionId === agentGate.action.id && effect.workId === linked.workId && effect.state === "blocked"),
+        "a mismatched or non-media event made the held gate eligible");
+      const advanced = await advanceAgentGateWork(runtime, target, event, taskFor);
+      requireThat(!advanced.workIds.includes(linked.workId), "a mismatched event requeued the held gate");
+    }
+    requireThat(JSON.stringify(await readAgentWork(db, target, linked.workId)) === JSON.stringify(heldBefore),
+      "the mismatched media events changed the held gate");
+  }, "held gate media-event negatives");
+}
+
+async function setBudget(page: Page, origin: string, dollars: string, agentCap?: string): Promise<void> {
   await page.goto(`${origin}/account/limits?${new URLSearchParams({ productionId: F3_PRODUCTION_ID })}`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="limits"][data-ready="true"]');
   await page.fill("#limits-production-budget", dollars);
-  await page.fill("#limits-cap-agent-authoring", "1");
+  await page.fill("#limits-cap-model-review", "1");
+  if (agentCap !== undefined) await page.fill("#limits-cap-agent-authoring", agentCap);
   const saved = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/limits" && response.request().method() === "POST");
   await page.click('form[data-action="save-limits"] button[type="submit"]');
   requireThat((await saved).status() === 200, "the limits correction was refused");
@@ -170,6 +307,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   const db = new ArchiveResumeObserver();
   const nodeExternal: string[] = [];
   const localFetch = loopbackFetch(nodeExternal);
+  let clockOffsetMs = 0;
+  const localClock = () => Date.now() + clockOffsetMs;
   let local: StudioLocalStack | undefined;
   let owner: BrowserSession | undefined;
   let foreign: BrowserSession | undefined;
@@ -194,6 +333,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat(waits.length === 1, "the local production has no single backed renderer wait");
 
     local = await startStudioLocalStack({ db, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    Object.assign(local.deps.clock, { now: localClock });
     stack.providers.setAddress(address);
     owner = await openBrowserSession();
     requireThat(await signIn(owner, local, OWNER) === F3_ACCOUNT_ID, "the captured-mail session did not name the F3 account");
@@ -237,21 +377,34 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await page.goto(`${local.origin}/studio/${legacyProductionId}/resume`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
     requireThat((await page.locator("main").innerText()).includes("Some earlier work could not be verified"), "the browser did not show the legacy-work refusal");
+    await proveConnectedSettled(db, local, page);
 
-    const connected = await connectProofAgent({ origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
-      await page.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
-      await page.goto(authorizeUrl, { waitUntil: "load" });
-      await page.waitForSelector('main[data-screen="consent"][data-ready="true"]');
-      const callback = page.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
-      await page.click('[data-consent] button[data-action="allow"]');
-      return (await callback).url();
-    } });
+    const connected = await connectProofAgent({
+      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
+        await page.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
+        await page.goto(authorizeUrl, { waitUntil: "load" });
+        await page.waitForSelector('main[data-screen="consent"][data-ready="true"]');
+        const callback = page.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
+        await page.click('[data-consent] button[data-action="allow"]');
+        return (await callback).url();
+      }
+    });
     client = await openProofMcp(connected);
     const initialList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: F3_PRODUCTION_ID } }));
     const items = initialList.items;
-    requireThat(Array.isArray(items) && items.length > 0, "Brief did not make connected work visible");
-    const workId: unknown = Reflect.get(items[0] as object, "workId");
+    requireThat(Array.isArray(items), "Brief did not make connected work visible");
+    const made = items.find((item: unknown) => typeof item === "object" && item !== null
+      && Reflect.get(item, "kind") === "make" && Reflect.get(item, "stageId") === "audience");
+    requireThat(made !== undefined && made !== null && typeof made === "object", "Brief did not queue the Audience make");
+    const workId: unknown = Reflect.get(made, "workId");
     requireThat(typeof workId === "string", "connected work has no identity");
+    const assistantRead = await client.callTool({ name: "studio_work_read", arguments: { workId } });
+    requireThat(assistantRead.isError !== true && toolBody(assistantRead).workId === workId, "the assistant did not actually claim the work");
+    const claimedBeforePause = await readAgentWork(db, address, workId);
+    requireThat(claimedBeforePause?.state === "running" && claimedBeforePause.executor === "assistant" && claimedBeforePause.lease !== null,
+      "the connected claim was not recorded");
+    clockOffsetMs = Math.max(0, claimedBeforePause.lease.expiresAtMs + 1_001 - Date.now());
+    requireThat(local.deps.clock.now() >= claimedBeforePause.lease.expiresAtMs + 1_000, "the connected claim did not pass the skew boundary");
     const controlList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: controlProductionId } }));
     requireThat(Array.isArray(controlList.items) && controlList.items.length > 0, "the active control has no connected work");
     const controlWorkId: unknown = Reflect.get(controlList.items[0] as object, "workId");
@@ -301,7 +454,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const restoreWrites = db.writesSince(restoreMark);
     requireThat(restoreWrites.length === 2 && restoreWrites.some((write) => write.path === studioArchivedPath(F3_ACCOUNT_ID)) && restoreWrites.some((write) => write.path.includes("/archiveActs/")), "Restore changed more than membership and its act");
     await archivePage.getByRole("link", { name: "Open it" }).click();
-    await archivePage.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+    await archivePage.waitForURL(new RegExp(`/studio/${F3_PRODUCTION_ID}/[^/]+$`));
+    await archivePage.waitForSelector('main[data-ready="true"] [data-paused]');
     await unchanged(db, async () => {
       const replay = await browserRequest(archivePage, "POST", `${root}/restore`, {});
       requireThat(replay.status === 200, "Restore replay was refused");
@@ -311,7 +465,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await archivePage.waitForSelector('main[data-screen="resume"][data-ready="true"]');
     const firstPreview = await preview(archivePage, root);
     const pausedText = await archivePage.locator("main").innerText();
-    requireThat(firstPreview.items.some((item) => item.kind === "renderer") && firstPreview.items.some((item) => item.kind === "agent") && pausedText.includes("Spent") && pausedText.includes("Reserved for work in progress") && pausedText.includes("Left to reserve at your limits"), "the preview did not name waiting work and the spending boundary");
+    requireThat(firstPreview.items.some((item) => item.kind === "renderer") && firstPreview.items.some((item) => item.kind === "agent") && pausedText.includes("Spent") && pausedText.includes("Reserved for work in progress") && pausedText.includes("Production budget left to reserve"), "the preview did not name waiting work and the spending boundary");
     const displayed = await archivePage.locator(".held-table tbody tr").evaluateAll((rows) => rows.map((row) => ({
       id: row.getAttribute("data-item"),
       label: row.querySelector("th")?.textContent?.trim(),
@@ -332,6 +486,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const firstVendorRefused = local.vendor.refused();
     await local.close();
     local = await startStudioLocalStack({ port, db, vaultMaster, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    Object.assign(local.deps.clock, { now: localClock });
     client = await openProofMcp(connected);
     const studio = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: { async dispatch() { jobs++; } } };
     const jobRuntime = { ...studio, agentExecutor: { async run() { hostedExecutions++; } } };
@@ -366,13 +521,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const controlWrites = db.writesSince(controlMark);
     requireThat(controlWrites.some((write) => write.path.startsWith(hostedProductionPath(F3_ACCOUNT_ID, controlProductionId)))
       && controlWrites.every((write) => !write.path.startsWith(hostedProductionPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID))),
-    "the active control did not advance independently of the paused production");
+      "the active control did not advance independently of the paused production");
 
     await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
     await member.session.page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     requireThat((await member.session.page.locator("main").innerText()).includes("Production paused")
       && await member.session.page.getByRole("link", { name: "Review waiting work" }).count() === 0,
-    "the member did not get status-only paused framing");
+      "the member did not get status-only paused framing");
 
     const first = await preview(archivePage, root);
     await unchanged(db, async () => {
@@ -424,6 +579,21 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       requireThat(posts === 1, "refresh automatically sent another Resume request");
       stalePage.off("request", observe);
     }, "changed-preview refusal and refresh");
+    const [authoringCap, reviewCap] = await Promise.all([
+      capIn(db, F3_ACCOUNT_ID, "agent-authoring"), capIn(db, F3_ACCOUNT_ID, "model-review"),
+    ]);
+    const needsAuthoring = await preview(archivePage, root);
+    requireThat(authoringCap.kind !== "set" && reviewCap.kind === "set" && needsAuthoring.budget.remainingMicros > 0
+      && needsAuthoring.items.some((item) => item.id === `agent:${workId}` && item.availability === "ready" && item.cost === "priced_at_start")
+      && needsAuthoring.refusal?.code === "budget_unavailable", "expired assistant work did not use the Studio authoring cap");
+    await unchanged(db, async () => {
+      const denied = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: needsAuthoring.holdId, previewDigest: needsAuthoring.previewDigest });
+      requireThat(denied.status === 409 && denied.body.error === "budget_unavailable", "the missing authoring cap did not refuse Resume");
+    }, "missing authoring cap");
+    await setBudget(archivePage, local.origin, "20", "1");
+    const hasAuthoring = await preview(archivePage, root);
+    requireThat((await capIn(db, F3_ACCOUNT_ID, "agent-authoring")).kind === "set" && hasAuthoring.refusal === null,
+      "adding the authoring cap did not make the expired work releasable");
     await setBudget(archivePage, local.origin, "0");
     const noRoom = await preview(archivePage, root);
     requireThat(noRoom.refusal?.code === "budget_unavailable", "the paid preview did not refuse the exhausted budget");
@@ -508,6 +678,73 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat((await readStudioActJournal(db, address))?.entries[backed.key] === undefined && afterClaim?.entries[backed.key] === undefined
       && db.writesSince(repeatMark).every((write) => write.path !== journalPath), "a repeated sweep replayed the accepted act");
     requireThat(jobs === 0 && renders === 0 && local.vendor.served() === vendorStart, "the connected release made a provider, renderer or job call");
+
+    // An already accepted send loses its response. A fresh server and worker recover the same ticket.
+    const connectedClaim = await readAgentWork(db, address, workId);
+    requireThat(connectedClaim?.state === "running" && connectedClaim.lease !== null, "the connected claim disappeared before launch recovery");
+    await client.close(); client = undefined;
+    clockOffsetMs = Math.max(clockOffsetMs, connectedClaim.lease.expiresAtMs + 1_001 - Date.now());
+    await setExecutor(archivePage, local.origin, "studio");
+    const permits: StudioAgentLaunchPermit[] = [];
+    const fakeJob = {
+      async dispatch(_target: typeof address, permit: StudioAgentLaunchPermit) {
+        await permit.authorize();
+        permits.push(permit);
+        if (permits.length === 1) throw new Error("accepted job response lost");
+      },
+    };
+    const beforeLost = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
+    const lost = await requestAgentWorkDispatch(beforeLost, address, current.holdId);
+    requireThat(!lost.ok && Number(permits.length) === 1, "the first accepted fake job did not lose its response");
+    const firstTicket = (await readAgentWorkIndex(db, address)).launch;
+    requireThat(firstTicket?.state === "failed" && firstTicket.nextAttemptAtMs !== undefined && firstTicket.sendPermit !== undefined,
+      "the lost launch left no retryable ticket");
+    const secondVendorRefused = local.vendor.refused();
+    const secondVendorServed = local.vendor.served();
+    await local.close();
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    Object.assign(local.deps.clock, { now: localClock });
+    const restarted = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
+    const retryWorker = studioWorkRuntime(local.deps, restarted, { log: () => undefined });
+    await nudgeStudioWork(retryWorker, address, { budgetMs: 10_000 });
+    requireThat(Number(permits.length) === 1, "a worker retried before the launch deadline");
+    clockOffsetMs = Math.max(clockOffsetMs, firstTicket.nextAttemptAtMs + 1 - Date.now());
+    await nudgeStudioWork(retryWorker, address, { budgetMs: 10_000 });
+    const retryTicket = (await readAgentWorkIndex(db, address)).launch;
+    requireThat(permits.length === 2 && retryTicket?.attemptId === firstTicket.attemptId
+      && retryTicket.sendPermit?.nonce !== firstTicket.sendPermit.nonce, "restart did not resend the same logical ticket with a fresh send permit");
+    const fakeProvider = {
+      requests: [] as string[],
+      async send(workId: string) { this.requests.push(workId); },
+    };
+    const executed: string[] = [];
+    const fakeExecutor: StudioHostedExecutor = {
+      async run(rt, target, work, context) {
+        requireThat(work.workId === workId, "the recovered runner claimed different work");
+        executed.push(work.workId);
+        await fakeProvider.send(work.workId);
+        await context.withWorkLease((lease) => holdAgentWork(rt, target, {
+          workId: work.workId, lease, runner: context.runner, reason: "binding_unavailable", detail: "Fake provider held this proof work.",
+        }));
+      },
+    };
+    const tasks = loadStudioAgentTasks();
+    const taskFor = (stage: keyof typeof tasks) => stage === "audience" ? tasks[stage] : null;
+    const recoveredJob = { ...restarted, agentExecutor: fakeExecutor };
+    const recoveredJobOptions = {
+      taskFor, complete: async () => { throw new Error("fake provider produced no output"); },
+      scheduleRenewal: () => () => undefined, budgetMs: 10_000,
+    };
+    await runProductionWork(recoveredJob, address, { ...recoveredJobOptions, launch: { attemptId: permits[0]!.attemptId, epoch: permits[0]!.epoch } });
+    requireThat(fakeProvider.requests.length === 1 && fakeProvider.requests[0] === workId && executed.length === 1 && executed[0] === workId,
+      "the delayed first execution did not claim the same work exactly once");
+    await unchanged(db, async () => {
+      await runProductionWork(recoveredJob, address, { ...recoveredJobOptions, launch: { attemptId: permits[1]!.attemptId, epoch: permits[1]!.epoch } });
+      requireThat(fakeProvider.requests.length === 1 && executed.length === 1, "a duplicate job reached the fake provider");
+    }, "duplicate delayed job");
+    requireThat(secondVendorRefused === 0 && local.vendor.refused() === 0 && local.vendor.served() === 0 && secondVendorServed === vendorStart,
+      "launch recovery reached or was refused by a vendor");
+    await proveReviewedGate(db, local, archivePage);
     const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");
     return [
@@ -518,6 +755,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "refusals: foreign owner, member, bearer, CSRF, Origin, changed preview, insufficient budget, unresolved legacy work and an old hold token left snapshots unchanged",
       "resume: browser showed waiting work and limits; a double-click sent one request, interrupted owner commit left a pending wake, and replay was write-free",
       "connected: the original continuation was delivered once and the same work became claimable; repeated sweep did not redeliver it",
+      "cost: expired assistant work followed the Studio authoring cap; an unrelated review cap did not authorize it",
+      "settled: connected-only continuation and a metered debit released at zero room without a vendor request",
+      "gate: the real runtime ran the reviewed instrument once and left an unreviewed judged action pending",
+      "held gate: mismatched and non-media events left the real Script review blocked; no enabled timed-media gate is available for the matching-event control",
+      "launch: a lost response retried the same ticket after restart; one delayed job reached the fake provider and its duplicate reached nothing",
       "network: 0 non-loopback requests, 0 refused vendor requests",
     ];
   } finally {
