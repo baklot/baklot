@@ -88,7 +88,7 @@ function tracking(memory: MemoryStateDatabase) {
 }
 
 
-async function world(ready = true) {
+async function world(ready = true, options: { readonly testOnlySimulatedHoldWriterCutover?: boolean } = {}) {
  const memory = new MemoryStateDatabase();
  const counted = tracking(memory);
  const fakes = fakesWith();
@@ -100,6 +100,7 @@ async function world(ready = true) {
  };
  const stack = await startStudioLocalStack({
   db: counted.db, accounts: [LISTED, OTHER_LISTED], bundleDir: await testBundleDirectory(),
+  ...(options.testOnlySimulatedHoldWriterCutover === true ? { testOnlySimulatedHoldWriterCutover: async () => true } : {}),
   wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }]
  });
  started.push(stack);
@@ -191,7 +192,7 @@ async function lostRequest(w: LossWorld): Promise<string> {
  return requestId;
 }
 
-/** The rollout receipt archive reads before it archives anything (change-send-index.ts). */
+/** Local v2 coverage fixture only, not a writer-cutover or rollback authority. */
 async function archiveReady(w: LossWorld): Promise<void> {
  await w.memory.transaction(async (tx) => {
   tx.set(studioChangeSendReadinessPath({ accountId: w.session.accountId, productionId: w.productionId }), {
@@ -647,7 +648,7 @@ describe("Stop waiting on a request whose paid answer was not saved", () => {
  const acknowledged = { acknowledgeLostAnswer: true };
 
  test("the request reads lost, refuses Send and holds archive with a link to it until its owner stops waiting with a passkey", async () => {
-  const w = await world();
+  const w = await world(true, { testOnlySimulatedHoldWriterCutover: true });
   const other = await signIn(w.stack, OTHER_LISTED);
   const requestId = await lostRequest(w);
   await archiveReady(w);

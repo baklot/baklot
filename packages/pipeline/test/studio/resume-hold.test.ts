@@ -23,6 +23,7 @@ import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeHold, read
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 
@@ -34,7 +35,7 @@ const BUDGET: Budget = { limitMicros: 1_000_000, spentMicros: 100_000, reservedM
 const allowed = async () => true;
 
 function runtime(db: StateDatabase): StudioRuntime {
-  return runtimeWithFixedReadiness({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+  return withSimulatedHoldWriterCutover(runtimeWithFixedReadiness({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null }));
 }
 async function fixture(): Promise<MemoryStateDatabase> {
   const db = new MemoryStateDatabase();
@@ -56,7 +57,7 @@ function snapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
 function watched(db: StateDatabase): { readonly db: StateDatabase; readonly writes: string[] } {
   const writes: string[] = [];
   return {
-    writes, db: {
+    writes, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path),
       listActions: (account, production) => db.listActions(account, production),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
@@ -65,7 +66,7 @@ function watched(db: StateDatabase): { readonly db: StateDatabase; readonly writ
         set: (path, value) => { writes.push(path); tx.set(path, value); },
         delete: (path) => { writes.push(path); tx.delete(path); },
       })),
-    }
+    })
   };
 }
 

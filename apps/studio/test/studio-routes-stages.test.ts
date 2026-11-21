@@ -28,9 +28,12 @@ afterEach(async () => {
   for (const stack of started.splice(0)) await stack.close();
 });
 
-async function world(token: string) {
+async function world(token: string, options: { readonly testOnlySimulatedHoldWriterCutover?: boolean } = {}) {
   const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+  const stack = await startChangeStack({
+    db, accounts: [LISTED, OTHER_LISTED],
+    ...(options.testOnlySimulatedHoldWriterCutover === true ? { testOnlySimulatedHoldWriterCutover: async () => true } : {}),
+  });
   started.push(stack);
   const session = await signIn(stack, LISTED);
   const productionId = await createProduction(stack, session, token);
@@ -85,7 +88,7 @@ function refused(reply: LoopbackResponse, status: number, code: string): void {
 
 describe("studio stage routes", () => {
   test("archive routes fence browser authority, hide members, preserve spend and restore the production", async () => {
-    const { db, stack, session, productionId } = await world("stage-routes-archive");
+    const { db, stack, session, productionId } = await world("stage-routes-archive", { testOnlySimulatedHoldWriterCutover: true });
     const root = `/api/studio/productions/${productionId}`;
     const memberEmail = "archive-member@example.test";
     expect((await send(stack, "POST", `${root}/invitations`, { ...session, json: { email: memberEmail, role: "approver" } })).status).toBe(200);
@@ -114,6 +117,16 @@ describe("studio stage routes", () => {
       });
     });
 
+    // The same v2 coverage does not authorize a stack without the explicit local cutover simulation.
+    const withoutCutover = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED], vaultMaster: stack.deps.vaultMaster });
+    started.push(withoutCutover);
+    const withoutCutoverSession = await signIn(withoutCutover, LISTED);
+    const beforeCutoverRefusal = storedText(db);
+    const cutoverRefusal = await send(withoutCutover, "POST", `${root}/archive`, { ...withoutCutoverSession, json: {} });
+    expect(cutoverRefusal.status).toBe(409);
+    expect(jsonOf(cutoverRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(storedText(db)).toBe(beforeCutoverRefusal);
+
     const budgetPath = productionBudgetPath(session.accountId, productionId);
     const original = await db.get<Record<string, unknown>>(budgetPath);
     if (original === null) throw new Error("production budget missing");
@@ -125,6 +138,11 @@ describe("studio stage routes", () => {
     const archived = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
     expect(archived.status).toBe(200);
     expect(jsonOf(archived)).toEqual({ productionId, archived: true });
+    const beforeRestoreRefusal = storedText(db);
+    const restoreRefusal = await send(withoutCutover, "POST", `${root}/restore`, { ...withoutCutoverSession, json: {} });
+    expect(restoreRefusal.status).toBe(409);
+    expect(jsonOf(restoreRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(storedText(db)).toBe(beforeRestoreRefusal);
     const home = jsonOf(await send(stack, "GET", "/api/studio/home", { cookie: session.cookie })) as StudioHomeView;
     expect(home.archived).toBe(1);
     expect(home.items.some((item) => item.productionId === productionId)).toBe(false);

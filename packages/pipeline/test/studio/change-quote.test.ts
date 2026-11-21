@@ -22,6 +22,7 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { ADDRESS, MODELS, PERSON, NOW_MS, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 import { ADDRESS as CHANGE_ADDRESS, OWNER, STARTER_SCRIPT, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { answer, literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { SpendHoldReason } from "../../../core/src/provider-vocabulary.ts";
@@ -269,7 +270,7 @@ describe("interpretation quote and ceiling", () => {
    },
   };
   let now = NOW_MS;
-  const rt = runtimeOver(db, interpreter, () => now);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter, () => now));
   const owner = { kind: "person", accountId: ADDRESS.accountId } as const;
   const productionId = await seedStarterFixture(rt, owner.accountId, "Paid proposal", "archive-paid-proposal-race");
   const address = { accountId: owner.accountId, productionId };
@@ -326,7 +327,7 @@ describe("interpretation quote and ceiling", () => {
   fakes.openai.inject("openai.responses", { kind: "network_after_accept" });
   fakes.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
   const interpreter = interpreterFor(db, fakes);
-  const rt = runtimeOver(db, interpreter, () => NOW_MS);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter, () => NOW_MS));
   const owner = { kind: "person", accountId: ADDRESS.accountId } as const;
   const productionId = await seedStarterFixture(rt, owner.accountId, "Write-off", "archive-written-off-send");
   const address = { accountId: owner.accountId, productionId };
@@ -399,7 +400,7 @@ describe("interpretation quote and ceiling", () => {
     ...scripted,
     quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
    };
-   const rt = runtimeOver(db, interpreter);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter));
    const productionId = await seedStarterFixture(rt, OWNER.accountId, "Many settled sends", `archive-batch-${size}`);
    const address = { accountId: OWNER.accountId, productionId };
    await db.transaction(async (tx) => {
@@ -442,7 +443,7 @@ describe("interpretation quote and ceiling", () => {
    });
    const writes: number[] = [];
    let interrupt = size === 130;
-   const bounded: StateDatabase = {
+   const bounded: StateDatabase = wrapSimulatedMemoryDatabase(db, {
     get: (path) => db.get(path), listActions: (accountKey, production) => db.listActions(accountKey, production),
     transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
      let count = 0;
@@ -460,9 +461,9 @@ describe("interpretation quote and ceiling", () => {
      if (interrupt && count > 0) { interrupt = false; throw new Error("interrupted after cleanup committed"); }
      return result;
     },
-   };
+   });
    if (size === 130) {
-    await expect(archiveStudioProduction(runtimeOver(bounded, interpreter), address, OWNER)).rejects.toThrow("interrupted after cleanup committed");
+    await expect(archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(bounded, interpreter)), address, OWNER)).rejects.toThrow("interrupted after cleanup committed");
     const remaining = await readStudioChangeSendIndex(db, address);
     expect(remaining.length).toBeGreaterThan(0);
     expect(remaining.length).toBeLessThan(size);
@@ -472,7 +473,7 @@ describe("interpretation quote and ceiling", () => {
     // An expired claim no longer stops the next cleanup batch.
     await db.transaction(async (tx) => { tx.set(markerPath, { ...marker, expiresAtMs: 0 }); });
    }
-   expect(await archiveStudioProduction(runtimeOver(bounded, interpreter), address, OWNER)).toEqual({ changed: true });
+   expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(bounded, interpreter)), address, OWNER)).toEqual({ changed: true });
    expect(writes.every((count) => count <= 64)).toBe(true);
    expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
    for (const requestId of requests) {
@@ -714,7 +715,7 @@ describe("paid change crash recovery", () => {
     expect(wasPaid).toBe(boundary === "claim" || boundary === "enqueued" || boundary === "reserved" || boundary === "permit" ? 0 : 1);
     world.expire();
     if (boundary === "answer" || boundary === "settled") {
-     const pending = runtimeOver(db, null, clock);
+     const pending = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
      await expect(sendStudioChange(pending, address, { person: owner, requestId })).rejects.toMatchObject({ code: "submission_unknown" });
      await expect(archiveStudioProduction(pending, address, owner)).rejects.toMatchObject({ code: "busy" });
     }
@@ -730,7 +731,7 @@ describe("paid change crash recovery", () => {
      if (proposal === null) throw new Error("saved answer is not a proposal");
      expectedId = proposal.proposalId;
     }
-    const recovered = runtimeOver(db, wasPaid ? null : interpreterFor(db, fakes), clock);
+    const recovered = withSimulatedHoldWriterCutover(runtimeOver(db, wasPaid ? null : interpreterFor(db, fakes), clock));
     if (path === "archive") {
      if (boundary === "answer") {
       await expect(archiveStudioProduction(recovered, address, owner)).rejects.toMatchObject({ code: "busy" });
@@ -834,7 +835,7 @@ describe("recovered interpretation accounting", () => {
    expect(reservation).toMatchObject({ status: "reserved", maximumMicros: operation.maximumMicros });
    world.expire();
    await sweepExpired(db, address, clock);
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    const recovered = await sendStudioChange(rt, address, { person: owner, requestId });
    expect(recovered.kind).toBe("proposal");
    expect((await studioSpendPage(db, address)).toSettle).toContainEqual(expect.objectContaining({
@@ -942,9 +943,9 @@ describe("paid change recovery fences", () => {
     const legacy = { ...payload };
     delete legacy.sendClaimId;
     await db.transaction(async (tx) => { tx.set(hostedActionPath(owner.accountId, action.id), { ...action, payload: legacy }); });
-    await expect(archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).rejects.toMatchObject({ code: "busy" });
+    await expect(archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).rejects.toMatchObject({ code: "busy" });
    } else {
-    expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+    expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
     expect((await db.get<Action>(hostedActionPath(owner.accountId, action.id)))?.status).toBe("failed");
    }
    expect(requestCounts(fakes).paid).toBe(0);
@@ -976,7 +977,7 @@ describe("paid change recovery fences", () => {
   }
   await db.transaction(async (tx) => { tx.set(studioChangeSendIndexPath(address), { format: "studio-change-send-index-v1", requestIds }); });
   const writes: number[] = [];
-  const bounded: StateDatabase = {
+  const bounded: StateDatabase = wrapSimulatedMemoryDatabase(db, {
    get: <T>(path: string) => db.get<T>(path),
    listActions: (account, production) => db.listActions(account, production),
    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
@@ -994,8 +995,8 @@ describe("paid change recovery fences", () => {
     writes.push(count);
     return result;
    },
-  };
-  expect(await archiveStudioProduction(runtimeOver(bounded, null, clock), address, owner)).toEqual({ changed: true });
+  });
+  expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(bounded, null, clock)), address, owner)).toEqual({ changed: true });
   expect(writes.every((count) => count <= 64)).toBe(true);
   expect(writes.filter((count) => count > 0).length).toBeGreaterThan(2);
   expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
@@ -1071,7 +1072,7 @@ describe("paid change recovery fences", () => {
     else if (corruption === "digest") tx.set(answerPath, { ...saved, resultDigest: `sha256:${"0".repeat(64)}` });
     else tx.set(answerPath, { ...saved, answer: { ok: true, proposal: {} } });
    });
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    if (corruption === "missing") {
     await expect(sendStudioChange(rt, address, { person: owner, requestId })).rejects.toMatchObject({ code: "submission_unknown" });
     await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
@@ -1088,7 +1089,7 @@ describe("paid change recovery fences", () => {
   const { db, fakes, owner, address, requestId, clock } = world;
   fakes.openai.inject("openai.responses", { kind: "network_after_accept" });
   fakes.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
-  const rt = runtimeOver(db, interpreterFor(db, fakes), clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreterFor(db, fakes), clock));
   await expect(sendStudioChange(rt, address, { person: owner, requestId })).rejects.toMatchObject({ code: "submission_unknown" });
   const operation = storedOperations(db).find((op) => op.productionId === address.productionId);
   if (operation === undefined) throw new Error("operation missing");
@@ -1125,7 +1126,7 @@ describe("paid change recovery fences", () => {
   const operation = storedOperations(db).find((op) => op.productionId === address.productionId);
   if (operation === undefined) throw new Error("operation missing");
   expect(operation.state).toBe("unknown");
-  const rt = runtimeOver(db, interpreterFor(db, fakes), clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreterFor(db, fakes), clock));
   await expect(sendStudioChange(rt, address, { person: owner, requestId })).rejects.toMatchObject({ code: "submission_unknown" });
   await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
   await writeOffForRecovery(db, owner, operation.id, clock);
@@ -1141,7 +1142,7 @@ describe("paid change recovery fences", () => {
   const { db, fakes, owner, address, requestId, clock } = world;
   fakes.openai.inject("openai.responses", { kind: "network_after_accept" });
   fakes.gemini.inject("gemini.generate-content", { kind: "network_after_accept" });
-  const rt = runtimeOver(db, interpreterFor(db, fakes), clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreterFor(db, fakes), clock));
   await expect(sendStudioChange(rt, address, { person: owner, requestId })).rejects.toMatchObject({ code: "submission_unknown" });
   const operation = storedOperations(db).find((op) => op.productionId === address.productionId);
   if (operation === undefined) throw new Error("operation missing");
@@ -1181,7 +1182,7 @@ describe("paid change recovery fences", () => {
     if (operation === undefined) throw new Error("operation missing");
     expect(operation.state).toBe("settled");
     await db.transaction(async (tx) => { tx.delete(savedAnswerPath(address, operation.id)); });
-    const rt = runtimeOver(db, null, clock);
+    const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
     await expect(prepareLossAct(db, owner, address, requestId, clock)).rejects.toMatchObject({ code: "moved" });
     world.expire();
     await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({
@@ -1226,7 +1227,7 @@ describe("paid change recovery fences", () => {
    author: owner, origin: "human_edit", summary: "The target changed after the old response was lost."
   });
   world.expire();
-  const rt = runtimeOver(db, null, clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
   const view = await studioChangeRequestView(runtimeOver(db, interpreterFor(db, fakes), clock), address, { person: owner, requestId });
   expect(view).toMatchObject({
    answerUnavailable: true, canCloseLoss: true,
@@ -1275,7 +1276,7 @@ describe("paid change recovery fences", () => {
   test(`a passkey loss act cannot be prepared for a ${state} request`, async () => {
    const world = await quotedWireWorld(`loss-ineligible-${state}`);
    const { db, fakes, owner, address, requestId, clock } = world;
-   const rt = runtimeOver(db, interpreterFor(db, fakes), clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreterFor(db, fakes), clock));
    if (state === "answered") {
     expect((await sendStudioChange(rt, address, { person: owner, requestId })).kind).toBe("proposal");
    } else if (state === "unresolved") {
@@ -1355,7 +1356,7 @@ describe("paid change recovery fences", () => {
    expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
    resume.resolve();
    expect((await original).kind).toBe("proposal");
-   expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+   expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
    expect(requestCounts(fakes).paid).toBe(1);
   } finally {
    resume.resolve();
@@ -1383,7 +1384,7 @@ describe("paid change recovery fences", () => {
      tx.set(hostedActionPath(owner.accountId, operation.parentActionId), { ...action, status: "failed" });
     }
    });
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    const view = await studioChangeRequestView(runtimeOver(db, interpreterFor(db, fakes), clock), address, { person: owner, requestId });
    expect(view).toMatchObject({ answerUnavailable: true, canCloseLoss: true, lossWarning: null });
    expect(view.readyLine).toContain("cannot be recovered");
@@ -1436,7 +1437,7 @@ describe("paid change recovery fences", () => {
    author: owner, origin: "human_edit", summary: "The target changed."
   });
   world.expire();
-  const rt = runtimeOver(db, null, clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
   expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
   const result = await db.get<{ result: { kind: "proposal"; proposalId: string } }>(marker);
   if (result === null) throw new Error("recovered marker missing");
@@ -1523,7 +1524,7 @@ describe("paid change recovery fences", () => {
    const operation = storedOperations(db).find((op) => op.productionId === address.productionId);
    if (operation === undefined) throw new Error("operation missing");
    await writeOffForRecovery(db, owner, operation.id, clock);
-   expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+   expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
    const marker = await db.get<{ result: { kind: "proposal"; proposalId: string } }>(studioChangeSendPath(owner.accountId, address.productionId, requestId));
    if (marker === null) throw new Error("recovered proposal missing");
    expect(await loadStudioProposal(db, address, marker.result.proposalId)).not.toBeNull();
@@ -1551,7 +1552,7 @@ describe("paid change recovery fences", () => {
   if (operation === undefined) throw new Error("operation missing");
   expect(await db.get(savedAnswerPath(address, operation.id))).toMatchObject({ resultDigest: null, answer: { ok: false } });
   await writeOffForRecovery(db, owner, operation.id, clock);
-  expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+  expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
   const stored = await db.get<{ result: { kind: "proposal"; proposalId: string } }>(marker);
   if (stored === null) throw new Error("recovered proposal missing");
   const proposal = await loadStudioProposal(db, address, stored.result.proposalId);
@@ -1592,7 +1593,7 @@ describe("paid change recovery fences", () => {
    await Promise.race([claimed.promise, original.then(() => { throw new Error("send ended before action claim"); })]);
    world.expire();
    await sweepExpired(db, address, clock);
-   expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+   expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
    archived = true;
    resume.resolve();
    await expect(original).rejects.toThrow();
@@ -1623,7 +1624,7 @@ describe("paid change recovery fences", () => {
   try {
    await Promise.race([entered.promise, original.then(() => { throw new Error("send ended before requote pause"); })]);
    world.expire();
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
    expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
    await releaseRestoredHoldFixture(db, address);
@@ -1664,10 +1665,10 @@ describe("paid change recovery fences", () => {
    if (operation === undefined) throw new Error("operation missing");
    expect(operation.state).toBe("unknown");
    await writeOffForRecovery(db, owner, operation.id, clock);
-   expect(await archiveStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+   expect(await archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
    result = await db.get(studioChangeSendPath(owner.accountId, address.productionId, requestId));
    expect(result?.result).toBeUndefined();
-   expect(await restoreStudioProduction(runtimeOver(db, null, clock), address, owner)).toEqual({ changed: true });
+   expect(await restoreStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(db, null, clock)), address, owner)).toEqual({ changed: true });
    const before = counted.writes();
    resume.resolve();
    await expect(original).rejects.toThrow();
@@ -1697,7 +1698,7 @@ describe("quoted change work epochs", () => {
     return literalReplace(text, STARTER_SCRIPT);
    },
   };
-  const rt = runtimeOver(db, interpreter, clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter, clock));
   const quoteInput = { person: owner, stageId: "pages" as const, artifactId: "script", baseRevision: 1, text };
   const first = await quoteStudioChange(rt, address, quoteInput);
   if (first.kind !== "quoted") throw new Error("expected quote");
@@ -1732,7 +1733,7 @@ describe("quoted change work epochs", () => {
  for (const alreadyReleased of [false, true]) {
   test(`an old ${alreadyReleased ? "released" : "never-held"} epoch cannot claim a send after rearchive and release`, async () => {
    const { db, owner, address, requestId, clock } = await quotedWireWorld(`old-send-${alreadyReleased}`);
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    let previousEpoch: string | null = null;
    if (alreadyReleased) {
     expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
@@ -1798,7 +1799,7 @@ describe("quoted change work epochs", () => {
   void original.catch(() => undefined);
   try {
    await Promise.race([entered.promise, original.then(() => { throw new Error("quote ended before preparation pause"); })]);
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
    expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
    await releaseRestoredHoldFixture(db, address);
@@ -1823,7 +1824,7 @@ describe("quoted change work epochs", () => {
    tx.set(markerPath, { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" });
    tx.set(studioChangeSendIndexPath(address), { format: "studio-change-send-index-v1", requestIds: [] });
   });
-  const rt = runtimeOver(db, null, clock);
+  const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
   expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
   expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
   const counted = tracking(db);
@@ -1865,7 +1866,7 @@ describe("quoted change work epochs", () => {
   try {
    await Promise.race([entered.promise, original.then(() => { throw new Error("recovery ended before its request read"); })]);
    world.expire();
-   const rt = runtimeOver(db, null, clock);
+   const rt = withSimulatedHoldWriterCutover(runtimeOver(db, null, clock));
    expect(await archiveStudioProduction(rt, address, owner)).toEqual({ changed: true });
    expect(await restoreStudioProduction(rt, address, owner)).toEqual({ changed: true });
    await releaseRestoredHoldFixture(db, address);

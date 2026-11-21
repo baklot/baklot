@@ -4,6 +4,7 @@ import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.t
 import { studioRenderJobSchema } from "../../../packages/core/src/studio/render-job.ts";
 import { asJson } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
@@ -61,6 +62,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   };
   return {
     db: deps.db,
+    ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
+      ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
     maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
