@@ -1,9 +1,13 @@
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
+import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
+import { request as httpsRequest } from "node:https";
+import type { Socket } from "node:net";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import { finished, pipeline } from "node:stream/promises";
 import { Storage } from "@google-cloud/storage";
+import { isDeterministicFetchGuardActive } from "./spend-authority.ts";
 
 export interface GcsObjectMetadata {
  readonly size: number;
@@ -365,7 +369,7 @@ export class FileSystemGcsStorageDriver implements GcsStorageDriver {
 export class CloudGcsStorageDriver implements GcsStorageDriver {
  private readonly storage: Storage;
 
- constructor(storage?: Storage, private readonly bounded: { readonly getAccessToken?: () => Promise<string | null>; readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>; readonly origin?: string } = {}) {
+ constructor(storage?: Storage, private readonly bounded: { readonly getAccessToken?: () => Promise<string | null>; readonly origin?: string; readonly observeSocket?: (socket: Socket) => void } = {}) {
   this.storage = storage ?? new Storage();
  }
 
@@ -398,35 +402,90 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
     yield tail;
    })());
   }
+  let request: ClientRequest | undefined;
+  let response: IncomingMessage | undefined;
   try {
+   if (isDeterministicFetchGuardActive() && (url.protocol !== "http:" || url.hostname !== "127.0.0.1")) {
+    throw new Error("Network access prohibited in deterministic test suite");
+   }
    const token = await (this.bounded.getAccessToken?.() ?? this.storage.authClient.getAccessToken());
    if (!token || /[\r\n]/.test(token)) throw new Error("GCS credentials unavailable");
    headers.authorization = `Bearer ${token}`;
    await boundary.authorize();
    const signal = boundary.signal();
    signal.throwIfAborted();
-   const response = await (this.bounded.fetch ?? fetch)(url, {
-    method, headers, signal,
-    ...(body ? { body: Readable.toWeb(body) as unknown as BodyInit, duplex: "half" } : {}),
-   } as RequestInit);
-   if (response.status === 412) throw new GcsPreconditionError("GCS generation precondition failed");
-   if (method === "DELETE" && (response.ok || response.status === 404)) {
-    await response.arrayBuffer();
+   const bodyDone = body ? finished(body, { signal, cleanup: true }).then(() => null, (error: unknown) => error) : undefined;
+   const closed = Promise.withResolvers<boolean>();
+   const connection: { socket?: Socket; error?: unknown; closing: boolean } = { closing: false };
+   const send = url.protocol === "https:" ? httpsRequest : url.protocol === "http:" ? httpRequest : null;
+   if (!send) throw new Error("Invalid GCS protocol");
+   const received = Promise.withResolvers<IncomingMessage>();
+   const outgoing = send(url, { method, headers, signal, agent: false }, received.resolve);
+   request = outgoing;
+   outgoing.once("socket", (socket) => {
+    connection.socket = socket;
+    socket.once("close", closed.resolve);
+    this.bounded.observeSocket?.(socket);
+   });
+   outgoing.on("error", (error) => {
+    if (!connection.closing) connection.error = error;
+    received.reject(error);
+   });
+   if (body) {
+    body.on("error", (error: Error) => outgoing.destroy(error));
+    body.pipe(outgoing);
+   } else outgoing.end();
+   const incoming = await received.promise;
+   response = incoming;
+   const closeTransport = async () => {
     signal.throwIfAborted();
+    if (connection.error !== undefined) throw connection.error;
+    if (!connection.socket) throw new Error("GCS transport did not open");
+    connection.closing = true;
+    connection.socket.destroy();
+    if (await closed.promise) throw new Error("GCS transport closed with an error");
+    signal.throwIfAborted();
+   };
+   const drainResponse = async () => {
+    incoming.resume();
+    await finished(incoming, { signal, cleanup: true });
+    if (!incoming.complete) throw new Error("GCS response closed prematurely");
+   };
+   if (response.statusCode === 412) {
+    const stopped = body !== undefined && !body.destroyed;
+    body?.unpipe(request);
+    body?.destroy();
+    const bodyError = await bodyDone;
+    if (bodyError !== null && bodyError !== undefined &&
+     !(stopped && isErrorWithCode(bodyError) && bodyError.code === "ERR_STREAM_PREMATURE_CLOSE")) throw bodyError;
+    await drainResponse();
+    await closeTransport();
     await boundary.complete?.();
-    return response.ok;
+    throw new GcsPreconditionError("GCS generation precondition failed");
    }
-   if (!response.ok) throw new Error(`GCS ${method} failed (${response.status})`);
-   const result: unknown = await response.json();
+   if (method === "DELETE" && (response.statusCode === 404 || (response.statusCode !== undefined && response.statusCode >= 200 && response.statusCode < 300))) {
+    await drainResponse();
+    await closeTransport();
+    await boundary.complete?.();
+    return response.statusCode !== 404;
+   }
+   if (response.statusCode === undefined || response.statusCode < 200 || response.statusCode >= 300) throw new Error(`GCS ${method} failed (${response.statusCode ?? "unknown"})`);
+   const chunks: Buffer[] = [];
+   for await (const chunk of response) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+   if (!response.complete) throw new Error("GCS response closed prematurely");
+   const result: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
    if (typeof result !== "object" || result === null || !("generation" in result)) throw new Error("GCS returned no generation");
    const generation = Number(result.generation);
    if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("GCS returned an invalid generation");
-   if (body) await finished(body, { signal, cleanup: true });
-   signal.throwIfAborted();
+   const bodyError = await bodyDone;
+   if (bodyError !== null && bodyError !== undefined) throw bodyError;
+   await closeTransport();
    await boundary.complete?.();
    return { generation };
   } finally {
    body?.destroy();
+   response?.destroy();
+   request?.destroy();
   }
  }
 

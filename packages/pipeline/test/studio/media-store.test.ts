@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { digestBytes } from "../../../core/src/fingerprint.ts";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -10,12 +13,19 @@ import { CloudGcsStorageDriver, GcsPreconditionError, MemoryGcsStorageDriver } f
 import { GcsArtifactStore, withArtifactScope } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { createStudioMediaStore, parseStudioReviewSourceStagingName, readStudioReviewSourceRecord, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioReviewSourceSlot } from "../../src/hosted/studio/media-ports.ts";
+import { archiveStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { armStudioSendPermit, studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
+import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };
@@ -204,6 +214,89 @@ describe("studio media store", () => {
     await staging.commitSource!(sourceOwner, slot, guard);
     expect(await driver.list(BUCKET, { prefix: `${STUDIO_MEDIA_PREFIX}/`, limit: 100 })).toEqual([]);
   });
+
+  for (const outcome of ["precondition", "lost-response"] as const) {
+    test(`review source ${outcome} replay preserves the exact send permit boundary through Archive`, async () => {
+      dir = await mkdtemp(join(tmpdir(), "studio-media-replay-"));
+      const db = new MemoryStateDatabase(), now = Date.UTC(2026, 10, 18, 12);
+      const clock = () => now, skew = 1_000;
+      const owner = { kind: "person" as const, accountId: sourceOwner.accountId };
+      await db.transaction(async (tx) => {
+        tx.create(hostedProductionPath(sourceOwner.accountId, sourceOwner.productionId), {
+          id: sourceOwner.productionId, revision: 1, status: "active", state: { format: "fixture" }, updatedAtMs: now,
+        });
+        tx.create(studioIndexPath(sourceOwner.accountId), {
+          format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: sourceOwner.productionId, createdAt: new Date(now).toISOString() }],
+        });
+        tx.create(productionBudgetPath(sourceOwner.accountId, sourceOwner.productionId), {
+          limitMicros: 1_000_000, spentMicros: 0, reservedMicros: 0, breached: false, revision: 1,
+        });
+        tx.create(studioChangeSendReadinessPath(sourceOwner), TEST_READINESS);
+      });
+      const runtime = withSimulatedHoldWriterCutover(runtimeWithFixedReadiness({
+        db, clock, leaseMs: 60_000, maxClockSkewMs: skew, isProven: () => false, interpreter: null,
+      }));
+      const bytes = Buffer.from('{"review":"existing source"}'), digest = digestOf(bytes);
+      const name = studioReviewSourceStagingObjectName(sourceOwner, digest);
+      const existing = new MemoryGcsStorageDriver(), generations: number[] = [];
+      const { generation } = await existing.upload(BUCKET, name, bytes, {
+        contentType: "application/json", metadata: { digest, mediaType: "application/json", bytes: String(bytes.length) },
+      });
+      const requests: { method: string; match: string | null }[] = [];
+      const server = createServer((request, response) => {
+        const url = new URL(request.url!, "http://127.0.0.1");
+        requests.push({ method: request.method!, match: url.searchParams.get("ifGenerationMatch") });
+        request.resume();
+        request.on("end", () => {
+          if (request.method === "DELETE") { response.statusCode = 404; response.end("not found"); }
+          else if (outcome === "precondition") { response.statusCode = 412; response.end("object already exists"); }
+          else request.socket.destroy();
+        });
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const address = server.address();
+      if (address === null || typeof address === "string") throw new Error("missing loopback listener");
+      class ReplayDriver extends CloudGcsStorageDriver {
+        override stat(bucket: string, path: string) { return existing.stat(bucket, path); }
+        override list(bucket: string, options: Parameters<MemoryGcsStorageDriver["list"]>[1]) { return existing.list(bucket, options); }
+        override downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, version: number, signal?: AbortSignal) {
+          generations.push(version);
+          return existing.downloadRange(bucket, path, range, version, signal);
+        }
+      }
+      const driver = new ReplayDriver(undefined, { origin: `http://127.0.0.1:${address.port}`, getAccessToken: async () => "fixture" });
+      const store = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, clock, maxClockSkewMs: skew, probe: async () => { throw new Error("unexpected probe"); } });
+      try {
+        const other = outcome === "precondition" ? await armStudioSendPermit({ db, clock, maxClockSkewMs: skew }, sourceOwner, {
+          kind: "gcs", subject: { operation: "other" }, expectedEpoch: null, ttlMs: 10_000,
+        }) : null;
+        const slot = await store.staging!.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+        expect(slot).toEqual({ digest, bytes: bytes.length, mediaType: "application/json", generation });
+        expect(generations).toEqual([generation]);
+        await store.staging!.commitSource!(sourceOwner, slot, guard);
+        expect((await readStudioReviewSourceRecord(db, sourceOwner, recordId))?.staged).toBe(generation);
+        expect(requests).toEqual([{ method: "POST", match: "0" }]);
+        const index = await db.get<{ entries: Record<string, unknown> }>(studioSendPermitsPath(sourceOwner));
+        expect(Object.keys(index!.entries)).toHaveLength(1);
+        if (other) expect(Object.keys(index!.entries)).toEqual([other.id]);
+        await expect(archiveStudioProduction(runtime, sourceOwner, owner)).rejects.toMatchObject({ code: "busy" });
+        expect(await db.get(studioArchivedPath(sourceOwner.accountId))).toBeNull();
+        if (other) {
+          expect(await driver.guardedDelete(BUCKET, "unrelated", { precondition: { ifGenerationMatch: generation } }, other)).toBe(false);
+          expect(requests).toEqual([{ method: "POST", match: "0" }, { method: "DELETE", match: String(generation) }]);
+          expect(await db.get(studioSendPermitsPath(sourceOwner))).toBeNull();
+          expect(await archiveStudioProduction(runtime, sourceOwner, owner)).toEqual({ changed: true });
+        }
+      } finally {
+        await store.dispose!();
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+      }
+    });
+  }
 
   test("source staging rejects invalid identities, empty content, media types, and oversized JSON before upload", async () => {
     const { db, driver, store } = await setup();
