@@ -26,11 +26,12 @@ import { studioGateBinding } from "./graph.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { loadStudioCheckCalls, studioCheckStanding } from "./control-standing.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
-import { afterStudioAct } from "./after-act.ts";
 import type { StudioAdvanceRuntime } from "./loop.ts";
 import type { StudioAgentReadinessPort } from "./agent-ports.ts";
 import { readStudioProduction } from "./production.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
+import { deliverStudioJournalAct, prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { studioAgentReadWords } from "./agent-context.ts";
 import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -168,6 +169,7 @@ async function requireStudioProduction(db: StateDatabase, address: StudioAddress
  const production = await readStudioProduction(db, address);
  if (production === null || !isStudioState(production.state)) refuse("not_found", "no studio production");
  if (production.status === "cancelled" || production.status === "completed") refuse("not_found", "the production is not active");
+ if ((await readStudioWorkFence(db, address)).state !== "active") refuse("not_found", "no studio production");
  return production;
 }
 
@@ -231,10 +233,17 @@ export async function readStudioPlanBound(
 }
 
 /** Gives a claim back when its finish fails. An expired claim of an unpaid agent is claimable again on its own. */
-async function releaseClaim(db: StateDatabase, address: StudioAddress, lease: Lease, clock: () => number, maxClockSkewMs: number): Promise<void> {
+async function releaseClaim(db: StateDatabase, address: StudioAddress, lease: Lease, clock: () => number, maxClockSkewMs: number, workEpoch: string | null): Promise<void> {
  const current = await db.get<Production>(productionPathOf(address));
  if (current === null) return;
- await new ProductionRepository(db, address.accountId, { maxClockSkewMs, clock }).release(address.productionId, current.revision, lease);
+ const guarded: StateDatabase = {
+  get: db.get.bind(db), listActions: db.listActions.bind(db),
+  transaction: (body) => db.transaction(async (tx) => {
+   await assertStudioWorkActive(tx, address, workEpoch);
+   return body(tx);
+  }),
+ };
+ await new ProductionRepository(guarded, address.accountId, { maxClockSkewMs, clock }).release(address.productionId, current.revision, lease);
 }
 
 /**
@@ -248,6 +257,8 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  requireSameProduction(address, request.productionId);
  const production = await requireStudioProduction(db, address);
  ownerOf(address, request.principal);
+ const workFence = await readStudioWorkFence(db, address);
+ if (workFence.state !== "active") refuse("not_found", "no studio production");
  const clock = options.clock ?? Date.now;
  const release = options.release ?? STUDIO_GATE_RELEASE;
 
@@ -309,6 +320,8 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   const current = await tx.get<Production>(productionPathOf(address));
   const again = await tx.get<Action>(hostedActionPath(address.accountId, action.id));
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "no studio production");
+  try { await assertStudioWorkActive(tx, address, workFence.epoch); }
+  catch (error) { if (error instanceof StudioWorkStopped) refuse("not_found", "no studio production"); throw error; }
   const now = clock();
   if (current === null || current.revision !== production.revision) refuse("binding_moved", "the production moved while the assessment was checked");
   if (again === null || !assessable(again, now, options.maxClockSkewMs)) refuse("already_completed", "the assessment was completed while it was checked");
@@ -318,28 +331,39 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   if (canonicalStateJson(await readStudioPlanPointer(tx, address)) !== canonicalStateJson(pointer)) refuse("binding_moved", "the plan pointer moved while the assessment was checked");
   const epoch = again.epoch + 1;
   const expiresAtMs = now + options.leaseMs;
-  const claimed: Lease = { actionId: action.id, productionId: address.productionId, owner: AGENT_LEASE_OWNER, claimId: `agent-${action.id}-${epoch}`, epoch, expiresAtMs };
-  tx.set(hostedActionPath(address.accountId, action.id), { ...again, status: "running", owner: claimed.owner, claimId: claimed.claimId, epoch, expiresAtMs, updatedAtMs: now });
+  const claimed: Lease = { actionId: action.id, productionId: address.productionId, owner: AGENT_LEASE_OWNER, claimId: `agent-${action.id}-${epoch}`, epoch, expiresAtMs, workEpoch: workFence.epoch };
+  tx.set(hostedActionPath(address.accountId, action.id), { ...again, status: "running", owner: claimed.owner, claimId: claimed.claimId, epoch, expiresAtMs, workEpoch: workFence.epoch, updatedAtMs: now });
   return claimed;
  });
 
+ const committedTokens: StudioActToken[] = [];
  try {
   await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, {
    clock, maxClockSkewMs: options.maxClockSkewMs, fence,
    within: async (tx) => {
     const current = await loadStudioCheckCalls(tx, release, options.loop?.catalog ?? []);
     if (studioDigest([...current.entries()].sort(([a], [b]) => a.localeCompare(b))) !== confirmationDigest) refuse("binding_moved", "the confirmed examples moved while the assessment was checked");
+    const journal = await prepareStudioActJournal(tx, address, clock(), workFence.epoch);
+    const token = journal.append({ kind: "plan_assessed", actionId: action.id });
     await recordAgentReadInTransaction(tx, address, read);
+    journal.write();
+    committedTokens.push(token);
    },
   });
  } catch (error) {
   // The original error is the one reported. A claim that cannot be released expires and is claimable again.
-  await releaseClaim(db, address, lease, clock, options.maxClockSkewMs).catch(() => undefined);
+  await releaseClaim(db, address, lease, clock, options.maxClockSkewMs, workFence.epoch).catch(() => undefined);
+  if (error instanceof StudioWorkStopped) refuse("not_found", "no studio production");
   throw error;
  }
  if (options.loop !== undefined) {
   const { clock: loopClock, catalog, release: loopRelease, measure, ...loop } = options.loop;
-  await afterStudioAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }), ...(measure === undefined ? {} : { measure }) }, address, { kind: "plan_assessed", actionId: action.id });
+  const token = committedTokens.at(-1);
+  if (token !== undefined) {
+   try {
+    await deliverStudioJournalAct({ db, interpreter: null, ...loop, ...(loopClock === undefined ? {} : { clock: loopClock }), ...(catalog === undefined ? {} : { catalog }), ...(loopRelease === undefined ? {} : { release: loopRelease }), ...(measure === undefined ? {} : { measure }) }, address, token, workFence.epoch);
+   } catch (error) { console.error("Studio continuation delivery failed", error instanceof Error ? error.name : typeof error); }
+  }
  }
  return { actionId: action.id, result: result.result === "env_blocked" ? "held" : result.result };
 }

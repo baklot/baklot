@@ -81,6 +81,8 @@ export interface StudioMediaRuntime {
  readonly leaseMs: number;
  /** Latest time at which this worker may acquire a new claim. */
  readonly claimDeadlineMs?: number;
+ /** Epoch captured by the sweep; null identifies work started before any hold. */
+ readonly expectedWorkEpoch?: string | null;
  readonly withClaimScope?: <T>(lease: Lease, fn: () => Promise<T>) => Promise<T>;
  readonly clock?: (() => number) | undefined;
  /** Returns the stored media record's measured duration, never the caller's value. */
@@ -915,7 +917,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
  const repository = new ProductionRepository(db, address.accountId, { clock: runtime.clock ?? Date.now, maxClockSkewMs: runtime.maxClockSkewMs });
  let lease: Lease | null;
  if (runtime.claimDeadlineMs === undefined) {
-  lease = await repository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs);
+  lease = await repository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs, runtime.expectedWorkEpoch);
  } else {
   const deadline = runtime.claimDeadlineMs;
   if (!Number.isSafeInteger(deadline) || deadline < 0) throw new StateConflict("invalid media claim deadline");
@@ -928,7 +930,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
     return now;
    }
   });
-  try { lease = await claimRepository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs); }
+  try { lease = await claimRepository.claim(address.productionId, actionId, production.revision, runtime.workerId, randomUUID(), runtime.leaseMs, runtime.expectedWorkEpoch); }
   catch (error) { if (error === expired) return { kind: "nothing", nextAtMs: null }; throw error; }
  }
  if (lease === null) return { kind: "nothing", nextAtMs: null };

@@ -17,6 +17,8 @@ export interface StudioMediaOwner {
   readonly unitId: string;
   readonly operation: string;
   readonly staging?: { readonly recordId: string; readonly generation: number };
+  /** Review staging carries the epoch of the worker or source request. */
+  readonly workEpoch?: string | null;
 }
 
 export interface StudioLayerMediaOwner {
@@ -40,7 +42,7 @@ export interface StudioStagedReviewSource { readonly generation: number; readonl
 export interface StudioReviewPromotionProof { readonly storeGeneration: number; readonly bytes: number; readonly mediaType: string; readonly verifiedAtMs: number }
 export interface StudioReviewStagingStore {
   list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
-  remove(name: string, generation: number): Promise<"deleted" | "gone">;
+  remove(name: string, generation: number, expectedEpoch?: string | null): Promise<"deleted" | "gone">;
   stored(file: StudioStagedReviewFile): Promise<boolean>;
   storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
@@ -68,8 +70,19 @@ export interface StudioReviewMediaTool {
   derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<ReviewMediaOutcome>;
   transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
 }
+export interface StudioMediaLaunch {
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly id: string;
+  readonly epoch: string | null;
+  readonly attemptId: string;
+  readonly deadlineMs: number;
+  /** Rechecked after credentials are fetched, immediately before the launch request. */
+  readonly authorize: () => Promise<void>;
+  readonly now: () => number;
+}
 export interface StudioMediaJobs {
-  start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
+  start(target: StudioMediaLaunch): Promise<boolean>;
 }
 export interface StudioReviewOpened {
   readonly address: StudioAddress;

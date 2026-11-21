@@ -5,10 +5,26 @@ import { openAllStages } from "./dialogs.ts";
 
 /**
  * The production's frame: the ten phases down the left and the work to their right. `content` is what the page shows in
- * the work column (a stage, a proposal, or the list of stages when the address names none).
+ * the work column (a stage, a proposal, or the list of stages when the address names none). A paused production says so
+ * over every page of it, except Review waiting work, whose own head says it (`showPaused` false).
  */
-export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement): HTMLElement {
-  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, content));
+export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement, showPaused = true): HTMLElement {
+  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, frame.paused && showPaused ? pausedLine(frame) : null, content));
+}
+
+/**
+ * A paused production's line: the Held stamp, what the pause means, and for the owner alone the way to the work that
+ * waits. A member reads the status only: Review waiting work is the owner's, and nothing of what waits reaches them.
+ */
+export function pausedLine(frame: StudioProductionFrameView): HTMLElement {
+  const owner = frame.viewer.kind === "owner";
+  return h(
+    "p",
+    { class: "paused-line glass-pane has-edge", "data-status": "held", "data-paused": true, role: "status" },
+    h("span", { class: "stamp", "data-status": "held" }, "Production paused"),
+    h("span", null, owner ? "Nothing on it starts until you resume it." : "Nothing on it starts until its owner resumes it."),
+    owner ? h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}/resume` }, "Review waiting work") : null,
+  );
 }
 
 /**

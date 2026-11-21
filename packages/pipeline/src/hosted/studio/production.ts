@@ -16,6 +16,7 @@ import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeS
 import { studioDigest, studioPolicyPath } from "./contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
 
@@ -190,6 +191,7 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
         storedBudget !== null &&
         storedBudget.limitMicros === budgetLimitMicros;
       if (!same) throw new StateConflict("production already commissioned with a different input");
+      await assertStudioWorkActive(tx, { accountId, productionId });
       return { production: existing, created: false };
     }
     if (storedPolicy !== null || storedBudget !== null) throw new StateConflict("production records exist without their production");

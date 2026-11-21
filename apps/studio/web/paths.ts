@@ -21,6 +21,7 @@ export const STUDIO_CLIENT_PATHS = [
   "/studio/:productionId/invite",
   "/studio/:productionId/models-spend",
   "/studio/:productionId/operations",
+  "/studio/:productionId/resume",
   "/studio/:productionId/:stageId",
   "/studio/:productionId/:stageId/requests/:requestId",
   "/studio/:productionId/:stageId/proposals/:proposalId",

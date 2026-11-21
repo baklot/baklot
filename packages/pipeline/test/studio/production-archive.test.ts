@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_READINESS as SHARED_TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import type { ReviewMediaOutcome } from "../../../bridge/src/inspection/review-media.ts";
 import { REVIEW_PROFILE_ID } from "../../../bridge/src/review-profile.ts";
@@ -51,13 +52,7 @@ const productionPath = hostedProductionPath(ACCOUNT, ADDRESS.productionId);
 const filePath = `${productionPath}/files/kept`;
 const spentAction = "settled-action";
 const operationId = "settled-operation";
-const TEST_READINESS = {
-  format: "studio-change-send-readiness-v2",
-  sourceRevision: "a".repeat(40),
-  verifiedAt: "2026-11-18T00:00:00.000Z",
-  coverage: { changeSends: true, reviewMedia: true },
-  evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
-};
+const TEST_READINESS = SHARED_TEST_READINESS;
 
 async function seedReadiness(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }): Promise<void> {
   await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });

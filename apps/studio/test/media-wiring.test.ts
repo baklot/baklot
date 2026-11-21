@@ -10,6 +10,8 @@ import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import type { StudioMediaLaunch } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewRuntime, type StudioReviewMediaState } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { executeStudioMediaJob } from "../server/media-job.ts";
@@ -45,10 +47,11 @@ async function world() {
   const store = createStudioMediaStore({ db, bucket: "media-wiring", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
   const program = await store.put({ ...address, unitId: "fixture", operation: "fixture" }, Buffer.from("source"), "video/mp4");
   let beforeDerive: (() => Promise<void>) | undefined;
+  let launch: StudioMediaLaunch | undefined;
   const rt: StudioReviewRuntime = {
     db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null,
     media: {
-      store, jobs: { async start() { return true; } }, async notify() { }, tool: {
+      store, jobs: { async start(target) { launch = target; return true; } }, async notify() { }, tool: {
         async derive(input) {
           await beforeDerive?.();
           const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
@@ -65,58 +68,53 @@ async function world() {
   const fixture = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
   const requested = await requestStudioReviewMedia(rt, address, { ...fixture, joins: null, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] }, null);
   const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${requested.id}`;
-  return { rt, db, requested, root, setHook(hook: (() => Promise<void>) | undefined) { beforeDerive = hook; } };
+  return { rt, db, requested, root, launch: launch!, setHook(hook: (() => Promise<void>) | undefined) { beforeDerive = hook; } };
 }
 
-test("the winning stored copy wakes the production", async () => {
+test("the winning stored copy journals its continuation", async () => {
   const w = await world();
-  const acts: unknown[] = [];
-  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", async (_rt, a, act) => { acts.push({ address: a, act }); })).toBe(0);
-  expect(acts).toEqual([{ address, act: { kind: "media_ready", stageId: "animatic", version: 2 } }]);
+  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner")).toBe(0);
+  const journal = await readStudioActJournal(w.db, address);
+  expect(Object.values(journal!.entries).map((entry) => entry.act)).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
 });
 
-test("duplicate execution cannot signal a finished copy twice", async () => {
-  const w = await world(); const acts: unknown[] = [];
-  const signal = async (_rt: unknown, _address: unknown, act: unknown) => { acts.push(act); };
-  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", signal)).toBe(0);
-  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "replay", signal)).toBe(0);
-  expect(acts).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
+test("duplicate execution preserves the finished copy's original journal token", async () => {
+  const w = await world();
+  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner")).toBe(0);
+  const journal = await readStudioActJournal(w.db, address);
+  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "replay")).toBe(0);
+  expect(await readStudioActJournal(w.db, address)).toEqual(journal);
 });
 
-test("a finished copy without a signal is recovered once by concurrent replays", async () => {
+test("concurrent replays preserve the continuation installed with the finished copy", async () => {
   const w = await world();
   const finished = await runStudioReviewMedia(w.rt, address, w.requested.id, { runner: "original-winner" });
   expect(finished.state).toBe("finished");
-  expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
-  const acts: unknown[] = [];
-  const signal = async (_rt: unknown, _address: unknown, act: unknown) => { acts.push(act); };
+  const journal = await readStudioActJournal(w.db, address);
+  expect(Object.values(journal!.entries).map((entry) => entry.act)).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
   expect(await Promise.all([
-    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-one", signal),
-    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-two", signal),
+    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-one"),
+    executeStudioMediaJob(w.rt, address, w.requested.id, "replay-two"),
   ])).toEqual([0, 0]);
-  expect(acts).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
-  expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual({
-    schemaVersion: 1, runner: "original-winner", attempt: finished.attempt,
-    generation: 1, timelineDigest: finished.outputs?.timeline.digest,
-  });
+  expect(await readStudioActJournal(w.db, address)).toEqual(journal);
+  expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
   expect(await w.db.get(`${w.root}/state/current`)).toEqual(finished);
 });
 
-test("a lost lease never signals and its replacement signals once", async () => {
-  const w = await world(); const acts: unknown[] = [];
+test("a lost lease never journals and its replacement journals once", async () => {
+  const w = await world();
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   w.setHook(async () => { entered.resolve(); await release.promise; });
-  const signal = async (_rt: unknown, _address: unknown, act: unknown) => { acts.push(act); };
-  const losing = executeStudioMediaJob(w.rt, address, w.requested.id, "loser", signal);
+  const losing = executeStudioMediaJob(w.rt, address, w.requested.id, "loser");
   await entered.promise;
   const previous = await w.db.get<StudioReviewMediaState>(`${w.root}/state/current`);
   if (!previous) throw new Error("missing claim");
   await w.db.transaction(async (tx) => { tx.set(`${w.root}/state/current`, { ...previous, leaseUntil: new Date(now - 1).toISOString() }); });
   w.setHook(undefined);
-  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", signal)).toBe(0);
+  expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner")).toBe(0);
   release.resolve();
   expect(await losing).toBe(0);
-  expect(acts).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
+  expect(Object.values((await readStudioActJournal(w.db, address))!.entries).map((entry) => entry.act)).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
 });
 
 test("media settings are all present or all absent", () => {
@@ -272,33 +270,15 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
   } finally { release.resolve(); await browser.close(); await stack.close(); }
 }, 120_000);
 
-test("the local launcher signals after the durable fence is recorded", async () => {
+test("the local launcher installs the durable continuation before it exits", async () => {
   const w = await world();
   const done = Promise.withResolvers<void>();
-  const events: unknown[] = [];
-  const jobs = localMediaJobs(w.rt, async (_rt, _address, act) => {
-    expect(await w.db.get(`${w.root}/signal/media-ready`)).not.toBeNull();
-    events.push(act);
-    done.resolve();
-  });
-  expect(await jobs.start({ ...address, id: w.requested.id })).toBe(true);
+  const jobs = localMediaJobs(w.rt, async () => { done.resolve(); });
+  expect(await jobs.start(w.launch)).toBe(true);
   await done.promise;
-  expect(events).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
-});
-
-test("an after-act failure leaves a finished copy and replay cannot emit again", async () => {
-  const w = await world();
-  let calls = 0;
-  const original = console.error;
-  console.error = () => { };
-  try {
-    const failing = async () => { calls++; throw new Error("dispatch refused"); };
-    expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "winner", failing)).toBe(0);
-    expect((await w.db.get<StudioReviewMediaState>(`${w.root}/state/current`))?.state).toBe("finished");
-    expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "replay", failing)).toBe(0);
-    expect(calls).toBe(1);
-    expect(await w.db.get(`${w.root}/signal/media-ready`)).not.toBeNull();
-  } finally { console.error = original; }
+  expect((await w.db.get<StudioReviewMediaState>(`${w.root}/state/current`))?.state).toBe("finished");
+  expect(Object.values((await readStudioActJournal(w.db, address))!.entries).map((entry) => entry.act)).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);
+  expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
 });
 
 test("opening a review mails the invited approver and never the owner", async () => {
@@ -326,9 +306,8 @@ test("opening a review mails the invited approver and never the owner", async ()
 test("a failed copy never emits media_ready", async () => {
   const w = await world();
   const failure = { ...w.rt, media: { ...w.rt.media, tool: null } };
-  const events: unknown[] = [];
-  expect(await executeStudioMediaJob(failure, address, w.requested.id, "failure", async (_rt, _address, act) => { events.push(act); })).toBe(1);
+  expect(await executeStudioMediaJob(failure, address, w.requested.id, "failure")).toBe(1);
   expect((await w.db.get<StudioReviewMediaState>(`${w.root}/state/current`))?.state).toBe("failed");
-  expect(events).toEqual([]);
+  expect(await readStudioActJournal(w.db, address)).toBeNull();
   expect(await w.db.get(`${w.root}/signal/media-ready`)).toBeNull();
 });

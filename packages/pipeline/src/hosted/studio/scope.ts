@@ -56,6 +56,8 @@ export interface StudioMemberFrameView {
   readonly title: string;
   readonly scope: string;
   readonly waiting: StageId;
+  /** Whether the production's work is held until its owner resumes it: the status alone, with nothing of what waits. */
+  readonly paused: boolean;
   readonly phases: StudioProductionFrameView["phases"];
 }
 
@@ -72,7 +74,7 @@ export function scopeStudioFrame(frame: StudioProductionFrameView, viewer: Extra
   const stages = phases.flatMap((phase) => phase.stages);
   const waiting = stages.find((stage) => eligible(viewer, stage.id) && stage.stamp === "waiting_human") ?? stages[0];
   if (waiting === undefined) throw new StudioAccessRefused();
-  return { viewer: { kind: "member", role: viewer.role }, productionId: frame.productionId, title: frame.title, scope: frame.scope, waiting: waiting.id, phases };
+  return { viewer: { kind: "member", role: viewer.role }, productionId: frame.productionId, title: frame.title, scope: frame.scope, waiting: waiting.id, paused: frame.paused, phases };
 }
 
 export interface StudioMemberHomeItem {

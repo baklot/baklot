@@ -172,7 +172,8 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
   if (fence.state !== "active" || (expectedEpoch !== undefined && expectedEpoch !== fence.epoch)) return "stopped";
   try {
     if (entry.act.kind === "compile_only") {
-      await recompileStudioPlan(rt.db, address, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fence.epoch });
+      const compiled = await recompileStudioPlan(rt.db, address, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fence.epoch });
+      if (compiled.failures.length > 0) throw new StateConflict("shared production plan cannot compile");
     } else if (await afterStudioAct(rt, address, entry.act, fence.epoch) !== "delivered") return "stopped";
   } catch (error) {
     const changed = await rt.db.transaction(async (tx) => {

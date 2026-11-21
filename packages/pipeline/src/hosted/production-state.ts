@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isStudioState } from "./studio/kind.ts";
-import { isStudioProductionArchived } from "./studio/production-listing.ts";
+import type { StudioWorkFence } from "./studio/resume-hold.ts";
 
 /** Account IDs must come from the server's authenticated principal, never request data. */
 export type AccountId = string;
@@ -27,6 +27,8 @@ export interface Action {
  owner: string | null;
  claimId: string | null;
  expiresAtMs: number | null;
+ /** Studio hold epoch at claim time. Missing on legacy claims means null. */
+ workEpoch?: string | null;
  createdAtMs: number;
  updatedAtMs: number;
  result: Json | null;
@@ -37,6 +39,8 @@ export interface Lease {
  owner: string;
  claimId: string;
  epoch: number;
+ /** Studio hold epoch at claim time. Missing on legacy leases means null. */
+ workEpoch?: string | null;
  expiresAtMs: number;
 }
 export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json }
@@ -46,6 +50,8 @@ export interface EnqueueRequest {
  nextStatus: "active" | "awaiting_review";
  nextState: Json;
  action: ActionSpec;
+ /** Bind an asynchronous producer to the epoch in which it began, including null. */
+ expectedWorkEpoch?: string | null;
  /** Optional. Runs inside the enqueue transaction before the action is created; a throw refuses the enqueue and writes nothing. */
  guard?: (tx: StateTransaction) => Promise<void>;
 }
@@ -126,7 +132,23 @@ function active(production: Production): void {
  if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
 }
 function currentLease(action: Action | null, productionId: string, lease: Lease, now: number, skew: number): asserts action is Action & { expiresAtMs: number } {
- if (!action || lease.productionId !== productionId || action.id !== lease.actionId || action.productionId !== productionId || action.status !== "running" || action.epoch !== lease.epoch || action.owner !== lease.owner || action.claimId !== lease.claimId || action.expiresAtMs === null || action.expiresAtMs !== lease.expiresAtMs || action.expiresAtMs <= now + skew) throw new StateConflict("stale or expired lease");
+ if (!action || lease.productionId !== productionId || action.id !== lease.actionId || action.productionId !== productionId || action.status !== "running" || action.epoch !== lease.epoch || action.owner !== lease.owner || action.claimId !== lease.claimId || (action.workEpoch ?? null) !== (lease.workEpoch ?? null) || action.expiresAtMs === null || action.expiresAtMs !== lease.expiresAtMs || action.expiresAtMs <= now + skew) throw new StateConflict("stale or expired lease");
+}
+
+// The fence imports this module for StateConflict, so load it only after module
+// initialization. A static runtime import would create a class initialization cycle.
+async function readWorkFence(tx: Pick<StateTransaction, "get">, accountId: AccountId, productionId: string): Promise<StudioWorkFence> {
+ const { readStudioWorkFence } = await import("./studio/resume-hold.ts");
+ return readStudioWorkFence(tx, { accountId, productionId });
+}
+async function assertWorkFence(tx: Pick<StateTransaction, "get">, accountId: AccountId, productionId: string, expectedEpoch?: string | null): Promise<StudioWorkFence> {
+ const { assertStudioWorkActive, StudioWorkStopped } = await import("./studio/resume-hold.ts");
+ try {
+  return await assertStudioWorkActive(tx, { accountId, productionId }, expectedEpoch);
+ } catch (error) {
+  if (error instanceof StudioWorkStopped && error.fence.state === "archived") throw new StateConflict("production archived");
+  throw error;
+ }
 }
 
 /** Account identity, clock and maximum clock error are trusted server configuration.
@@ -179,13 +201,17 @@ export class ProductionRepository {
    if (existing) {
     if (existing.fingerprint !== fingerprint || existing.productionId !== request.productionId) throw new StateConflict("action id reused with different request");
     if (!production) throw new StateConflict("production not found");
+    if (isStudioState(production.state)) {
+     const fence = await readWorkFence(tx, this.accountId, request.productionId);
+     if (fence.state === "paused" || (request.expectedWorkEpoch !== undefined && (fence.state !== "active" || fence.epoch !== request.expectedWorkEpoch))) {
+      await assertWorkFence(tx, this.accountId, request.productionId, request.expectedWorkEpoch);
+     }
+    }
     return { production, action: existing };
    }
    revision(production, request.expectedRevision);
    active(production);
-   if (isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId: request.productionId })) {
-    throw new StateConflict("production archived");
-   }
+   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, request.productionId, request.expectedWorkEpoch);
    if (request.guard !== undefined) await request.guard(tx);
    const now = this.now();
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
@@ -201,7 +227,7 @@ export class ProductionRepository {
  }
 
  /** A claim ID is unique to one dispatch attempt and can be retried safely. */
- async claim(productionId: string, actionId: string, expectedRevision: number, owner: string, claimId: string, leaseMs: number): Promise<Lease | null> {
+ async claim(productionId: string, actionId: string, expectedRevision: number, owner: string, claimId: string, leaseMs: number, expectedWorkEpoch?: string | null): Promise<Lease | null> {
   nonempty(owner, "owner"); nonempty(claimId, "claim id");
   if (!Number.isSafeInteger(leaseMs) || leaseMs <= this.skew * 2) throw new Error("invalid lease duration");
   const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, actionId);
@@ -211,21 +237,23 @@ export class ProductionRepository {
    revision(production, expectedRevision);
    if (!action || action.productionId !== productionId) throw new StateConflict("action not found");
    active(production);
-   if (isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId })) return null;
+   const fence = isStudioState(production.state) ? await readWorkFence(tx, this.accountId, productionId) : null;
+   if (fence !== null && (fence.state !== "active" || (expectedWorkEpoch !== undefined && fence.epoch !== expectedWorkEpoch))) return null;
+   const workEpoch = fence === null ? {} : { workEpoch: fence.epoch };
    const now = this.now();
    if (action.status === "succeeded" || action.status === "failed") return null;
    if (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - this.skew) {
-    if (action.expiresAtMs <= now + this.skew || action.owner !== owner || action.claimId !== claimId) return null;
-    return { actionId, productionId, owner, claimId, epoch: action.epoch, expiresAtMs: action.expiresAtMs };
+    if (action.expiresAtMs <= now + this.skew || action.owner !== owner || action.claimId !== claimId || (action.workEpoch ?? null) !== (fence?.epoch ?? null)) return null;
+    return { actionId, productionId, owner, claimId, epoch: action.epoch, expiresAtMs: action.expiresAtMs, ...workEpoch };
    }
    // A paid dispatch may already have reached its provider. Expiry alone is
    // never evidence that it is safe to submit it again.
    if (action.status === "running" && action.paid) return null;
    const expiresAtMs = now + leaseMs;
    if (!Number.isSafeInteger(expiresAtMs) || !Number.isSafeInteger(action.epoch + 1)) throw new Error("lease overflow");
-   const next: Action = { ...action, status: "running", owner, claimId, epoch: action.epoch + 1, expiresAtMs, updatedAtMs: now };
+   const next: Action = { ...action, status: "running", owner, claimId, epoch: action.epoch + 1, expiresAtMs, updatedAtMs: now, ...workEpoch };
    tx.set(ap, next);
-   return { actionId, productionId, owner, claimId, epoch: next.epoch, expiresAtMs };
+   return { actionId, productionId, owner, claimId, epoch: next.epoch, expiresAtMs, ...workEpoch };
   });
  }
 
@@ -240,6 +268,7 @@ export class ProductionRepository {
    active(production);
    const now = this.now();
    currentLease(action, productionId, lease, now, this.skew);
+   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, productionId, lease.workEpoch ?? null);
    const expiresAtMs = Math.max(action.expiresAtMs + 1, now + leaseMs);
    if (!Number.isSafeInteger(expiresAtMs)) throw new Error("lease overflow");
    tx.set(ap, { ...action, expiresAtMs, updatedAtMs: now });
@@ -258,6 +287,7 @@ export class ProductionRepository {
    active(production);
    const now = this.now();
    currentLease(action, productionId, lease, now, this.skew);
+   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, productionId, lease.workEpoch ?? null);
    const next: Action = { ...action, status: action.paid ? "running" : "pending", owner: null, claimId: null, expiresAtMs: action.paid ? now : null, updatedAtMs: now };
    tx.set(ap, next);
    return next;
@@ -284,6 +314,7 @@ export class ProductionRepository {
    active(production);
    const now = this.now();
    currentLease(action, request.productionId, request.lease, now, this.skew);
+   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, request.productionId, request.lease.workEpoch ?? null);
    if (request.guard) await request.guard(tx, action, production);
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
    const done: Action = { ...action, status: request.outcome, result: request.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: now };
@@ -308,6 +339,7 @@ export class ProductionRepository {
   return this.db.transaction(async (tx) => {
    const production = await tx.get<Production>(pp);
    revision(production, expectedRevision); active(production);
+   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, id);
    const next: Production = { ...production, status: "cancelled", revision: production.revision + 1, updatedAtMs: this.now() };
    tx.set(pp, next);
    return next;
@@ -320,12 +352,18 @@ export class ProductionRepository {
    nonempty(productionId, "production id");
    const p = await this.getProduction(productionId);
    if (!p || p.status === "cancelled" || p.status === "completed") return [];
+   if (isStudioState(p.state) && (await readWorkFence(this.db, this.accountId, productionId)).state !== "active") return [];
   }
   const actions = await this.db.listActions(this.accountKey, productionId);
   const candidates = actions.filter((a) => a.status === "pending" || (a.status === "running" && a.expiresAtMs !== null && a.expiresAtMs <= now - this.skew));
   if (productionId !== undefined) return candidates;
-  const productions = new Map<string, Production | null>();
-  for (const action of candidates) if (!productions.has(action.productionId)) productions.set(action.productionId, await this.getProduction(action.productionId));
-  return candidates.filter((a) => { const p = productions.get(a.productionId); return p && p.status !== "cancelled" && p.status !== "completed"; });
+  const eligible = new Map<string, boolean>();
+  for (const action of candidates) {
+   if (eligible.has(action.productionId)) continue;
+   const p = await this.getProduction(action.productionId);
+   eligible.set(action.productionId, !!p && p.status !== "cancelled" && p.status !== "completed" &&
+    (!isStudioState(p.state) || (await readWorkFence(this.db, this.accountId, action.productionId)).state === "active"));
+  }
+  return candidates.filter((a) => eligible.get(a.productionId) === true);
  }
 }

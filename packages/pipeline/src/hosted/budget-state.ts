@@ -2,7 +2,7 @@ import { hostedAccountKey, hostedProductionPath, StateConflict } from "./product
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import type { ProviderOperation } from "./operation-state.ts";
 import { isStudioState } from "./studio/kind.ts";
-import { isStudioProductionArchived } from "./studio/production-listing.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./studio/resume-hold.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import {
  applyAccountingBudgetChange,
@@ -126,14 +126,19 @@ export class BudgetRepository {
 
  /** Reserve against the production and optional station caps in the caller's transaction. Call only after all
   * other transaction reads, including trusted price and authority reads. */
- async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }): Promise<Reservation> {
+ async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }, expectedWorkEpoch?: string | null): Promise<Reservation> {
   if (productionId === STUDIO_LIBRARY_PRODUCTION_ID) throw new StateConflict("shared-library work requires fee approval");
   const stationPath = scope === undefined ? null : stationBudgetPath(this.accountId, productionId, scope.stationId);
   const productionPath = productionBudgetPath(this.accountId, productionId);
   const path = reservationPath(this.accountId, reservationId);
   const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
-  if (production !== null && isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId })) {
-   throw new StateConflict("production archived");
+  if (production !== null && isStudioState(production.state)) {
+   try {
+    await assertStudioWorkActive(tx, { accountId: this.accountId, productionId }, expectedWorkEpoch);
+   } catch (error) {
+    if (error instanceof StudioWorkStopped && error.fence.state === "archived") throw new StateConflict("production archived");
+    throw error;
+   }
   }
   const film = checkedBudget(await tx.get<Budget>(productionPath));
   const existing = await tx.get<Reservation>(path);

@@ -1,6 +1,7 @@
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
+import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { holdArtifactScope } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
@@ -13,8 +14,13 @@ import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
-import { clearStudioOpenWork, markStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, markStudioOpenWork, nudgeStudioWork, prepareStudioOpenWorkBatch, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { studioActJournalPath } from "../../src/hosted/studio/act-journal.ts";
+import { agentExecutorPath, agentWorkIndexPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 
 const RELEASE = `sha256:${"a".repeat(64)}`;
 const RELEASE_NEXT = `sha256:${"b".repeat(64)}`;
@@ -23,13 +29,16 @@ const STUDIO: Json = { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_ST
 const TRANSPORT: OperationTransport = { endpointId: "fal.queue", url: "https://example.invalid/", method: "POST", bodyDigest: "body" };
 const address = (productionId: string, accountId = "account"): StudioAddress => ({ accountId, productionId });
 
+interface TestRuntimeOverrides extends Omit<Partial<StudioWorkRuntime>, "afterWork"> {
+ afterWork?(address: StudioAddress, actionId: string, epoch: string | null): Promise<"delivered" | "stopped" | void>;
+}
 interface Harness {
  readonly db: MemoryStateDatabase;
  readonly logs: string[];
  readonly calls: string[];
  readonly clock: () => number;
  setNow(value: number): void;
- runtime(overrides?: Partial<StudioWorkRuntime>): StudioWorkRuntime;
+ runtime(overrides?: TestRuntimeOverrides): StudioWorkRuntime;
 }
 
 function harness(): Harness {
@@ -42,17 +51,22 @@ function harness(): Harness {
   db, logs, calls, clock,
   setNow(value) { now = value; },
   runtime(overrides = {}) {
+   const { afterWork, ...otherOverrides } = overrides;
    return {
     db, clock, maxClockSkewMs: 0, workerId: "sweeper", leaseMs: 300_000, releaseKey: RELEASE,
     async stepMedia(a, id) { calls.push(`media:${a.productionId}:${id}`); return "nothing"; },
     async stepGeneration(a, id) { calls.push(`generation:${a.productionId}:${id}`); return "nothing"; },
-    async afterWork(a, actionId) { calls.push(`after:${a.productionId}:${actionId}`); },
+    async afterWork(a, actionId, epoch) {
+     if (afterWork) return (await afterWork(a, actionId, epoch)) ?? "delivered";
+     calls.push(`after:${a.productionId}:${actionId}`);
+     return "delivered";
+    },
     async reconcileUnknown(a) { calls.push(`oxen:${a.productionId}`); return "held"; },
     async settle(a) { calls.push(`settle:${a.productionId}`); return 0; },
     async accountsPage() { return []; },
     async productions() { return []; },
     log(line) { logs.push(line); },
-    ...overrides,
+    ...otherOverrides,
    };
   },
  };
@@ -181,7 +195,7 @@ describe("studio work sweep", () => {
    const runtime = h.runtime({
     async stepMedia(target, id) { steps++; await finishAction(h.db, target, id); return "held"; },
     async afterWork(target, id) {
-    await afterStudioAct({ db: h.db, clock: h.clock, leaseMs: 300_000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null }, target, { kind: "action_finished", actionId: id });
+     await afterStudioAct({ db: h.db, clock: h.clock, leaseMs: 300_000, maxClockSkewMs: 0, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null }, target, { kind: "action_finished", actionId: id });
      after++;
     },
     async settle() { settlements++; return 0; },
@@ -859,7 +873,7 @@ describe("release refresh", () => {
    async productions(account) { return account === "a" ? ["p1", "p2"] : ["p3"]; },
   });
   expect(await refreshStudioReleases(base, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
-  const bound = { ...base, async refreshChecks(db: StateDatabase, a: StudioAddress) { expect(db).toBe(counting); seen.push(`${a.accountId}/${a.productionId}`); } };
+  const bound = { ...base, async refreshChecks(db: StateDatabase, a: StudioAddress) { await db.get("refresh/fixture"); seen.push(`${a.accountId}/${a.productionId}`); } };
   const { accountsPage: removedPage, ...unpaged } = bound;
   expect(removedPage).toBeDefined();
   expect(await refreshStudioReleases(unpaged, { untilMs: INITIAL + 20_000 })).toEqual({ state: "unavailable", refreshed: 0, failed: 0 });
@@ -1491,4 +1505,230 @@ describe("reservation recovery and clear", () => {
   expect(await clearing).toBe(false);
   expect((await readStudioOpenWork(h.db))[0]?.revision).toBe(2);
  });
+});
+
+describe("held work and resume wake", () => {
+ function held(a: StudioAddress, holdId: string): StudioResumeHold {
+  return {
+   format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(INITIAL).toISOString(),
+   archivedBy: { kind: "person", accountId: a.accountId }, source: { kind: "archive_act", id: `archive-${holdId}` }, state: "held",
+  };
+ }
+ function released(a: StudioAddress, holdId: string): StudioResumeHold {
+  return { ...held(a, holdId), state: "released", release: { previewDigest: RELEASE, at: new Date(INITIAL).toISOString(), by: { kind: "person", accountId: a.accountId } }, wake: "pending" };
+ }
+
+ test("batch prepares one discovery index for distinct productions and retains existing revisions", async () => {
+  const h = harness(), first = address("batch-first"), second = address("batch-second");
+  await h.db.transaction(async (tx) => {
+   const write = await prepareStudioOpenWorkBatch(tx, [first, second, first], INITIAL);
+   expect(write.documents).toHaveLength(5);
+   write();
+  });
+  expect((await readStudioOpenWork(h.db)).map((entry) => [entry.productionId, entry.revision])).toEqual([["batch-first", 1], ["batch-second", 1]]);
+  await h.db.transaction(async (tx) => {
+   const write = await prepareStudioOpenWorkBatch(tx, [second, first], INITIAL + 1);
+   write();
+  });
+  expect((await readStudioOpenWork(h.db)).map((entry) => [entry.productionId, entry.revision, entry.sinceMs])).toEqual([
+   ["batch-first", 2, INITIAL], ["batch-second", 2, INITIAL],
+  ]);
+ });
+
+ for (const state of ["paused", "archived"] as const) {
+  test(`${state} sweeps preserve obligations, journal, renderer wait and discovery without writes`, async () => {
+   const h = harness(), a = address(`held-${state}`), holdId = randomUUID();
+   const obligationPath = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`;
+   const wait: StudioRendererWaitEntry = { logicalStepId: "shot/SH01/still/1", unitId: "shot/SH01", shotId: "SH01", artifact: "shot-still", attempt: 1, inputDigest: RELEASE, actionId: "renderer-action", heldAtMs: INITIAL, nextAtMs: 0 };
+   const act = { kind: "stage_call" as const, stageId: "brief" as const, callId: "original-call" };
+   const key = studioDigest(act), tokenId = randomUUID();
+   await production(h, a);
+   await enqueue(h, a, [{ ...action(a, "finished", "studio.media"), status: "succeeded" }]);
+   await h.db.transaction(async (tx) => {
+    tx.set(obligationPath, { format: "studio-after-work-v3", obligations: { finished: { tokenId: randomUUID(), dueAtMs: INITIAL, failures: 2 } } });
+    tx.set(studioRendererWaitPath(a), { format: "studio-renderer-wait-v1", steps: { [wait.logicalStepId]: wait } });
+    tx.set(studioActJournalPath(a), { format: "studio-act-journal-v1", entries: { [key]: { key, tokenId, act, dueAtMs: INITIAL, failures: 3 } } });
+    const hold = held(a, holdId);
+    tx.set(studioResumeHoldPath(a), hold);
+    if (state === "archived") tx.set(studioArchivedPath(a.accountId), { format: "studio-archived-v1", productions: [{ productionId: a.productionId, archivedAt: hold.archivedAt, archivedBy: hold.archivedBy, holdId }] });
+   });
+   let writes = 0, rendererCalls = 0, journalCalls = 0;
+   const db: StateDatabase = {
+    get: (path) => h.db.get(path),
+    listActions: (key, productionId) => h.db.listActions(key, productionId),
+    transaction: (body) => h.db.transaction((tx) => body({
+     get: tx.get,
+     create<T>(path: string, value: T) { writes++; tx.create(path, value); },
+     set<T>(path: string, value: T) { writes++; tx.set(path, value); },
+     delete(path: string) { writes++; tx.delete(path); },
+    })),
+   };
+   const paths = [obligationPath, studioRendererWaitPath(a), studioActJournalPath(a), studioResumeHoldPath(a)];
+   const before = await Promise.all(paths.map((path) => h.db.get(path)));
+   const discovery = await readStudioOpenWork(h.db);
+   const rt = h.runtime({
+    db,
+    async resumeRendererWait() { rendererCalls++; return "stale"; },
+    async deliverJournalAct() { journalCalls++; return "delivered"; },
+   });
+   await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+   await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+   await sweepStudioWork(rt, { budgetMs: 45_000 });
+   expect(await clearStudioOpenWork(db, a)).toBe(false);
+   expect(writes).toBe(0);
+   expect({ rendererCalls, journalCalls, calls: h.calls }).toEqual({ rendererCalls: 0, journalCalls: 0, calls: [] });
+   expect(await Promise.all(paths.map((path) => h.db.get(path)))).toEqual(before);
+   expect(await readStudioOpenWork(h.db)).toEqual(discovery);
+  });
+ }
+
+ test("an old delivery cannot acknowledge after a later release and the original token retries", async () => {
+  const h = harness(), a = address("old-epoch-callback"), holdId = randomUUID();
+  const path = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`, tokenId = randomUUID();
+  await production(h, a);
+  await enqueue(h, a, [{ ...action(a, "finished", "studio.media"), status: "succeeded" }]);
+  const obligation = { format: "studio-after-work-v3", obligations: { finished: { tokenId, dueAtMs: INITIAL, failures: 0 } } };
+  await h.db.transaction(async (tx) => tx.set(path, obligation));
+  const entered = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>();
+  const epochs: (string | null)[] = [], effects = new Set<string>();
+  const rt = h.runtime({
+   async afterWork(_address, actionId, epoch) {
+    epochs.push(epoch);
+    effects.add(actionId);
+    if (epochs.length === 1) { entered.resolve(); await unblock.promise; }
+    return "delivered";
+   },
+  });
+  const first = nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await entered.promise;
+  await h.db.transaction(async (tx) => tx.set(studioResumeHoldPath(a), held(a, holdId)));
+  await h.db.transaction(async (tx) => tx.set(studioResumeHoldPath(a), released(a, holdId)));
+  unblock.resolve();
+  await first;
+  expect(await h.db.get(path)).toEqual(obligation);
+  expect((await readStudioOpenWork(h.db)).some((entry) => entry.productionId === a.productionId)).toBe(true);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(epochs).toEqual([null, holdId]);
+  expect([...effects]).toEqual(["finished"]);
+  expect(await h.db.get(path)).toBeNull();
+  expect(await h.db.get<StudioResumeHold>(studioResumeHoldPath(a))).toMatchObject({ state: "released", wake: "done" });
+ });
+
+ test("an unconfirmed hosted launch stays discoverable and retries only after backoff", async () => {
+  const h = harness(), a = address("resume-launch"), holdId = randomUUID(), indexPath = agentWorkIndexPath(a);
+  const workId = `work_${"a".repeat(64)}`;
+  await production(h, a);
+  await h.db.transaction(async (tx) => {
+   await markStudioOpenWork(tx, a, INITIAL);
+   tx.set(studioResumeHoldPath(a), released(a, holdId));
+   tx.set(agentExecutorPath(a.accountId), { schemaVersion: 1, revision: 1, executor: "studio", setAt: new Date(INITIAL).toISOString(), setBy: { kind: "person", accountId: a.accountId } });
+   tx.set(indexPath, { schemaVersion: 1, format: "studio-agent-work-index-v1", open: [{ workId, stageId: "brief", kind: "make", executor: null, state: "queued" }], runner: null });
+  });
+  let launches = 0;
+  const rt = h.runtime({
+   async dispatchAgentWork(_address, epoch) {
+    expect(epoch).toBe(holdId);
+    launches++;
+    await h.db.transaction(async (tx) => {
+     const index = await tx.get<Record<string, unknown>>(indexPath);
+     if (!index) throw new Error("missing agent work index");
+     tx.set(indexPath, { ...index, launch: { attemptId: `${launches}`.padStart(32, "0"), epoch, sendPermit: { expiresAtMs: h.clock() + 30_000 }, state: "failed", at: new Date(h.clock()).toISOString() } });
+    });
+    return { ok: false };
+   },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(launches).toBe(1);
+  expect(await h.db.get<StudioResumeHold>(studioResumeHoldPath(a))).toMatchObject({ wake: "pending" });
+  expect(await readStudioOpenWork(h.db)).toHaveLength(1);
+  h.setNow(INITIAL + 59_999);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(launches).toBe(1);
+  h.setNow(INITIAL + 60_000);
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(launches).toBe(2);
+  await h.db.transaction(async (tx) => {
+   const index = await tx.get<Record<string, unknown>>(indexPath);
+   if (!index) throw new Error("missing agent work index");
+   tx.set(indexPath, { ...index, runner: { executionNonce: "confirmed", expiresAtMs: h.clock() + 300_000, workEpoch: holdId } });
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(await h.db.get<StudioResumeHold>(studioResumeHoldPath(a))).toMatchObject({ wake: "done" });
+ });
+
+ test("a pause between action discovery and after-work arming causes no sweep writes", async () => {
+  const h = harness(), a = address("pause-after-discovery"), holdId = randomUUID(), actionPath = hostedActionPath(a.accountId, "pending");
+  const obligationPath = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`;
+  await production(h, a);
+  await enqueue(h, a, [action(a, "pending", "studio.media")]);
+  const originalAction = await h.db.get(actionPath), originalIndex = await readStudioOpenWork(h.db);
+  let intercepted = false, writes = 0;
+  const db: StateDatabase = {
+   get: (path) => h.db.get(path),
+   async listActions(key, productionId) {
+    const actions = await h.db.listActions(key, productionId);
+    if (!intercepted) {
+     intercepted = true;
+     await h.db.transaction(async (tx) => tx.set(studioResumeHoldPath(a), held(a, holdId)));
+    }
+    return actions;
+   },
+   transaction: (body) => h.db.transaction((tx) => body({
+    get: tx.get,
+    create<T>(path: string, value: T) { writes++; tx.create(path, value); },
+    set<T>(path: string, value: T) { writes++; tx.set(path, value); },
+    delete(path: string) { writes++; tx.delete(path); },
+   })),
+  };
+  await nudgeStudioWork(h.runtime({ db }), a, { budgetMs: 10_000 });
+  expect(intercepted).toBe(true);
+  expect(writes).toBe(0);
+  expect(h.calls).toEqual([]);
+  expect(await h.db.get(actionPath)).toEqual(originalAction);
+  expect(await h.db.get(obligationPath)).toBeNull();
+  expect(await readStudioOpenWork(h.db)).toEqual(originalIndex);
+ });
+
+ test("release hands an existing instrument gate to the loop without inventing an act", async () => {
+  const h = harness(), a = address("resume-gate"), holdId = randomUUID();
+  await production(h, a);
+  await enqueue(h, a, [{ ...action(a, "gate", "studio.gate"), payload: { authority: "instrument" } }]);
+  await h.db.transaction(async (tx) => tx.set(studioResumeHoldPath(a), released(a, holdId)));
+  let gates = 0, acts = 0;
+  const rt = h.runtime({
+   async resumeGates(target, epoch) {
+    expect(epoch).toBe(holdId);
+    gates++;
+    await finishAction(h.db, target, "gate");
+   },
+   async deliverJournalAct() { acts++; return "delivered"; },
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect({ gates, acts }).toEqual({ gates: 1, acts: 0 });
+  expect(await h.db.get<StudioResumeHold>(studioResumeHoldPath(a))).toMatchObject({ wake: "done" });
+ });
+
+ for (const executor of ["studio", "assistant"] as const) {
+  test(`expired running work follows the ${executor} executor after release`, async () => {
+   const h = harness(), a = address(`expired-${executor}`), holdId = randomUUID();
+   const work = {
+    ...workFixture, productionId: a.productionId, startedBy: { ...workFixture.startedBy, person: { kind: "person", accountId: a.accountId } },
+    state: "running", executor: "studio", lease: { owner: "old-worker", claimId: "old-claim", epoch: 1, expiresAtMs: INITIAL - 1 },
+   };
+   await production(h, a);
+   await h.db.transaction(async (tx) => {
+    await markStudioOpenWork(tx, a, INITIAL);
+    tx.set(studioResumeHoldPath(a), released(a, holdId));
+    tx.set(agentExecutorPath(a.accountId), { schemaVersion: 1, revision: 1, executor, setAt: new Date(INITIAL).toISOString(), setBy: { kind: "person", accountId: a.accountId } });
+    tx.set(agentWorkPath(a, work.workId), work);
+    tx.set(agentWorkIndexPath(a), { schemaVersion: 1, format: "studio-agent-work-index-v1", open: [{ workId: work.workId, stageId: "pages", kind: "make", executor: "studio", state: "running" }], runner: null });
+   });
+   let launches = 0;
+   await nudgeStudioWork(h.runtime({ async dispatchAgentWork() { launches++; return { ok: false }; } }), a, { budgetMs: 10_000 });
+   expect(launches).toBe(executor === "studio" ? 1 : 0);
+   expect(await h.db.get<StudioResumeHold>(studioResumeHoldPath(a))).toMatchObject({ wake: executor === "studio" ? "pending" : "done" });
+   expect(await h.db.get(agentWorkPath(a, work.workId))).toEqual(work);
+  });
+ }
 });

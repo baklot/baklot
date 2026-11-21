@@ -4,7 +4,7 @@ import { providerIdSchema } from "../../../../core/src/studio/common.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson } from "../state-values.ts";
-import { prepareAgentCompletion, assertAgentCompletion, bufferedTransaction, completeAgentCandidate, type StudioAgentCompletionInput } from "./agent-candidates.ts";
+import { prepareAgentCompletion, assertAgentCompletion, bufferedTransaction, completeAgentCandidate, fencedAgentResultDatabase, type StudioAgentCompletionInput } from "./agent-candidates.ts";
 import { studioAgentGateNodes, studioAgentReadWords, studioAgentStageScope } from "./agent-context.ts";
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentRunnerLease, StudioAgentWorkLease } from "./agent-ports.ts";
@@ -20,6 +20,7 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
+import { deliverStudioJournalAct, prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
 
 const RESULT = { no_concerns: "pass", concern: "fail", inconclusive: "env_blocked" } as const;
 export function newAgentReadId(): string { return `read_${randomBytes(16).toString("hex")}`; }
@@ -72,11 +73,11 @@ async function assertIndependent(tx: StateTransaction, address: StudioAddress, w
 }
 
 function gateActionLease(action: Action | null, address: StudioAddress, work: StudioAgentWorkRecord, input: StudioAgentCompletionInput): { readonly lease: Lease; readonly payload: StudioGateActionPayload } {
-  if (!action || work.subject?.kind !== "gate" || action.id !== work.subject.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GATE_ACTION_KIND || action.status !== "running" || action.paid || action.owner === null || action.claimId === null || action.owner !== input.lease.owner || action.claimId !== input.lease.claimId || action.expiresAtMs === null) throw new StateConflict("gate action claim is not held by this work");
+  if (!action || work.subject?.kind !== "gate" || action.id !== work.subject.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GATE_ACTION_KIND || action.status !== "running" || action.paid || action.owner === null || action.claimId === null || action.owner !== input.lease.owner || action.claimId !== input.lease.claimId || (action.workEpoch ?? null) !== (input.lease.workEpoch ?? null) || action.expiresAtMs === null) throw new StateConflict("gate action claim is not held by this work");
   const payload = action.payload as unknown as StudioGateActionPayload;
   if (!payload || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent") throw new StateConflict("invalid agent gate action");
   if (work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) throw new StateConflict("gate binding moved");
-  return { payload, lease: { actionId: action.id, productionId: action.productionId, owner: action.owner, claimId: action.claimId, epoch: action.epoch, expiresAtMs: action.expiresAtMs } };
+  return { payload, lease: { actionId: action.id, productionId: action.productionId, owner: action.owner, claimId: action.claimId, epoch: action.epoch, expiresAtMs: action.expiresAtMs, workEpoch: action.workEpoch ?? null } };
 }
 
 export async function completeAgentRead(rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput): Promise<StudioAgentRead> {
@@ -107,6 +108,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
   });
   const release = rt.release ?? STUDIO_GATE_RELEASE;
   let confirmationDigest: string | null = null;
+  let journalToken: StudioActToken | undefined;
   const within = async (tx: StateTransaction): Promise<void> => {
     await assertAgentCompletion(tx, rt, address, input, prepared);
     await assertIndependent(tx, address, work);
@@ -117,7 +119,11 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
       const digest = studioDigest([...confirmations.entries()].sort(([a], [b]) => a.localeCompare(b)));
       if (confirmationDigest === null || digest !== confirmationDigest) throw new StateConflict("gate confirmations moved");
     }
+    const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.lease.workEpoch ?? null);
+    const token = journal.append({ kind: "work_finished", workId: work.workId });
     await recordAgentReadInTransaction(tx, address, read, () => finishAgentWorkInTransaction(tx, rt, address, { workId: work.workId, lease: input.lease, ...(input.runner === undefined ? {} : { runner: input.runner }), resultId: readId }).then(() => undefined));
+    journal.write();
+    journalToken = token;
   };
   if (gate === null) {
     await rt.db.transaction(async (tx) => {
@@ -155,8 +161,11 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
       actor,
       ...(!unknownMedia && standings.length > 0 && standings.every((standing) => "decides" in standing && standing.decides) ? {} : { decides: false as const }),
     };
-    await finishStudioGateAction(rt.db, address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within });
+    await finishStudioGateAction(fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null), address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within });
   }
+  if (journalToken === undefined) throw new StateConflict("agent completion journal missing");
+  try { await deliverStudioJournalAct(rt, address, journalToken, input.lease.workEpoch ?? null); }
+  catch (error) { console.error("Agent read continuation failed", error instanceof Error ? error.name : typeof error); }
   return read;
 }
 

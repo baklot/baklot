@@ -1,7 +1,7 @@
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { describe, expect, spyOn, test } from "bun:test";
 import type { Firestore } from "@google-cloud/firestore";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,6 +34,7 @@ import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/t
 import { refreshStudioReleases } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioOxenReconcileState, StudioWorkStep } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioProviderFailurePath } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioMediaRequest, StudioPrepareContext, StudioSpoolReservation } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -318,6 +319,37 @@ describe("studio provider work runtime", () => {
   await other.sign(artifact);
   expect(w.ttl.at(-1)).toBe(15 * 60_000);
   expect(studioProviderInputPolicy(w.deps, w.db, address, actionId, owner, { provider: "fal", endpointId: "atlas.3d", operationClass: "still-edit", model: "x" }, () => now, 1_000)).toBeNull();
+ });
+
+ test("provider claims reconstruct the exact released work epoch and reject a legacy epoch", async () => {
+  const w = await world(), holdId = randomUUID(), at = new Date(now).toISOString();
+  const person = { kind: "person" as const, accountId: address.accountId };
+  await w.db.transaction(async (tx) => {
+   tx.set(studioResumeHoldPath(address), {
+    format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+    source: { kind: "archive_act", id: "archive-1" }, state: "released", wake: "done",
+    release: { previewDigest: `sha256:${"a".repeat(64)}`, at, by: person },
+   });
+   tx.set(hostedActionPath(address.accountId, actionId), { ...w.action, workEpoch: holdId });
+  });
+  const policy = studioProviderInputPolicy(w.deps, w.db, address, actionId, owner, { provider: "fal", endpointId: "fal.queue", operationClass: "still-edit", model: "fal-ai/flux-pro/kontext" }, () => now, 1_000)!;
+  await policy.sign(artifact);
+  expect(w.ttl).toHaveLength(1);
+  await w.db.transaction(async (tx) => tx.set(hostedActionPath(address.accountId, actionId), w.action));
+  await expect(policy.sign(artifact)).rejects.toThrow();
+  expect(w.ttl).toHaveLength(1);
+ });
+
+ test("the after-work runtime returns stopped without consuming a paused completion", async () => {
+  const w = await world(), holdId = randomUUID(), at = new Date(now).toISOString();
+  await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), {
+   format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: { kind: "person", accountId: address.accountId },
+   source: { kind: "archive_act", id: "archive-1" }, state: "held",
+  }));
+  const studio: StudioRuntime = { db: w.db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
+  const work = studioWorkRuntime(w.deps, studio, { log: () => { } });
+  expect(await work.afterWork(address, actionId, null)).toBe("stopped");
+  expect(await w.db.get(hostedActionPath(address.accountId, actionId))).toEqual(w.action);
  });
 
  test("a stolen claim cannot return a newly signed input", async () => {

@@ -1,0 +1,38 @@
+/* A paused production and Review waiting work (full-studio.css: the paused line over every page of a paused production,
+   the held work, what it may spend and Resume). Page layout only: material, type, controls, statuses and focus come from
+   identity.css; the head, the list panes and the notice from 10-frame.css and 75-l-archive.css. */
+
+/* ---- The paused line: the Held stamp, what the pause means, and the owner's way to what is waiting ------------------- */
+.paused-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 8px 22px 8px 24px; font-weight: 600; }
+.paused-line > span:not(.stamp) { min-width: 0; overflow-wrap: anywhere; }
+.paused-line a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; margin-left: auto; font-weight: 650; }
+
+/* ---- Review waiting work: each held piece, what it may spend, and Resume ----------------------------------------------- */
+.resume-page .page-list > h2 { font-size: var(--size-h2); }
+.resume-page .scrolltable { overflow-x: auto; }
+.resume-page .held-table { table-layout: fixed; }
+.resume-page .held-table th:nth-child(1) { width: 32%; }
+.resume-page .held-table th:nth-child(2) { width: 14%; }
+.resume-page .held-table th:nth-child(3) { width: 28%; }
+.resume-page .held-table th:nth-child(4) { width: 26%; }
+.resume-page .held-table :is(th, td) { overflow-wrap: anywhere; vertical-align: top; }
+.resume-page .held-when { display: grid; justify-items: start; gap: 4px; }
+.resume-page .held-when > span:not(.stamp) { font-size: var(--size-meta); color: var(--ink-2); }
+.resume-page .rules > .rule:first-child { border-top: 0; padding-top: 0; }
+.resume-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.resume-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
+.resume-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
+.resume-page .page-list a:not(.button), .resume-page .page-notice a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.resume-page .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.resume-page .call-alert { margin: 0; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+.resume-page .call-alert[hidden] { display: none; }
+.resume-page .resume-act .meta { color: var(--ink-2); font-size: var(--size-meta); }
+
+/* ---- Narrow widths: the held table stacks as every ledger does at 640px ------------------------------------------------ */
+@media (max-width: 640px) {
+  .resume-page .held-table { table-layout: auto; }
+  .resume-page .held-table th { width: auto !important; }
+  .resume-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .paused-line { padding: 8px 16px 8px 18px; }
+  .paused-line a { margin-left: 0; }
+}

@@ -45,6 +45,7 @@ import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
@@ -825,6 +826,35 @@ test("unusable, outage, unusable restarts the window instead of carrying it acro
   expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   expect(w.sent).toEqual([]);
  });
+
+ for (const deadline of [undefined, NOW + 1000] as const) {
+  for (const expected of [null, "00000000-0000-4000-8000-000000000001"] as const) {
+   test(`a stale ${expected === null ? "never-held" : "prior"} media epoch cannot claim${deadline === undefined ? "" : " with a deadline"}`, async () => {
+    const w = await world("poc-study", ["fal"]);
+    const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"));
+    const path = hostedActionPath(ACCOUNT, queued.actionId);
+    const before = await w.db.get<Action>(path);
+    const current = "00000000-0000-4000-8000-000000000002";
+    const person = { kind: "person", accountId: ACCOUNT };
+    await w.db.transaction(async (tx) => {
+     tx.set(studioResumeHoldPath(ADDRESS), {
+      format: "studio-resume-hold-v1", holdId: current, archivedAt: new Date(NOW).toISOString(), archivedBy: person,
+      source: { kind: "legacy_archive_entry" }, state: "released", wake: "pending",
+      release: { previewDigest: `sha256:${"0".repeat(64)}`, at: new Date(NOW).toISOString(), by: person },
+     });
+    });
+    const runtime = { ...w.runtime, expectedWorkEpoch: expected, ...(deadline === undefined ? {} : { claimDeadlineMs: deadline }) };
+    expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("nothing");
+    expect(await w.db.get<Action>(path)).toEqual(before);
+    expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+    expect(w.quoted).toEqual([]);
+    expect(w.sent).toEqual([]);
+    expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...runtime, expectedWorkEpoch: current })).kind).toBe("finished");
+    expect(w.sent).toHaveLength(1);
+   });
+  }
+ }
 
  test("a deadline crossed after claim does not interrupt result publication or accounting", async () => {
   const w = await world("poc-study", ["fal"]);

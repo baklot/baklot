@@ -57,8 +57,17 @@ export interface StudioHostedExecutor {
 }
 
 
+/** A launch permit is checked at the network send edge, after credentials are obtained. */
+export interface StudioAgentLaunchPermit {
+  readonly attemptId: string;
+  readonly epoch: string | null;
+  readonly deadlineMs: number;
+  readonly authorize: () => Promise<void>;
+  readonly now: () => number;
+}
+
 export interface StudioWorkDispatcher {
-  dispatch(address: StudioAddress): Promise<void>;
+  dispatch(address: StudioAddress, permit: StudioAgentLaunchPermit): Promise<void>;
 }
 
 export interface StudioRenderJob {

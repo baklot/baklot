@@ -14,7 +14,7 @@ import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
 import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
 import { studioLayerSchema, type StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { readStudioPlacement, readStudioProjects } from "./projects.ts";
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
@@ -378,6 +378,7 @@ export function createStudioMediaStore(input: {
       }),
     }),
     async stageSource(owner, bytes, mediaType) {
+      await assertStudioWorkActive(db, owner, owner.workEpoch ?? null);
       if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable");
       if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > STUDIO_REVIEW_SOURCE_MAX_BYTES ||
         mediaType !== "application/json") throw new StudioMediaInputError("Invalid review source");
@@ -500,15 +501,17 @@ export function createStudioMediaStore(input: {
       if (!parseStudioReviewSourceStagingName(name)) throw new StateConflict("invalid review source name");
       return driver.stat(bucket, name);
     },
-    async remove(name, generation) {
+    async remove(name, generation, expectedEpoch = null) {
       const sourceName = parseStudioReviewSourceStagingName(name);
       if (sourceName !== null) {
         if (!Number.isSafeInteger(generation) || generation < 1) throw new StateConflict("invalid review staging removal");
         const allowed = await db.transaction(async (tx) => {
-          const [record, rawFence] = await Promise.all([
+          const [record, rawFence, work] = await Promise.all([
             readStudioReviewSourceRecord(tx, sourceName, sourceName.recordId),
             tx.get<unknown>(studioReviewSourceFencePath(sourceName, sourceName.recordId, generation)),
+            readStudioWorkFence(tx, sourceName),
           ]);
+          if (work.state !== "active" || work.epoch !== expectedEpoch) return false;
           if (!record || record.digest !== sourceName.digest || (record.state === "staged" && record.staged === generation) ||
             typeof rawFence !== "object" || rawFence === null || Array.isArray(rawFence)) return false;
           const fence = rawFence as Record<string, unknown>;
@@ -522,7 +525,8 @@ export function createStudioMediaStore(input: {
       if (!parsed || !Number.isSafeInteger(generation) || generation < 1) throw new StateConflict("invalid review staging removal");
       const allowed = await db.transaction(async (tx) => {
         const path = `${hostedProductionPath(parsed.accountId, parsed.productionId)}/reviewMedia/${parsed.recordId}/claim/current`;
-        const raw = await tx.get<unknown>(path);
+        const [raw, work] = await Promise.all([tx.get<unknown>(path), readStudioWorkFence(tx, parsed)]);
+        if (work.state !== "active" || work.epoch !== expectedEpoch) return false;
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
         const claim = raw as Record<string, unknown>;
         if (claim.schemaVersion !== 1 || !Number.isSafeInteger(claim.generation) || (claim.generation as number) < 1) return false;
@@ -563,7 +567,9 @@ export function createStudioMediaStore(input: {
         ? studioReviewSourceStagingObjectName(owner, digest) : studioReviewStagingObjectName(owner, digest);
       const authorized = await db.transaction(async (tx) => {
         const path = `${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.staging!.recordId}/claim/current`;
-        const raw = await tx.get<unknown>(path);
+        const [raw, fence] = await Promise.all([tx.get<unknown>(path), readStudioWorkFence(tx, owner)]);
+        const epoch = owner.workEpoch ?? null;
+        if (fence.state !== "active" || fence.epoch !== epoch) return false;
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
         const claim = raw as Record<string, unknown>;
         if (claim.schemaVersion !== 1 || claim.generation !== owner.staging!.generation ||
@@ -591,13 +597,12 @@ export function createStudioMediaStore(input: {
             entry.mediaType !== source.mediaType || entry.slot !== source.slot) return false;
         }
         if (source.slot !== "source") return true;
-        const [record, fence, rawState, archived] = await Promise.all([
+        const [record, fence, rawState] = await Promise.all([
           readStudioReviewSourceRecord(tx, owner, owner.operation),
           tx.get<unknown>(studioReviewSourceFencePath(owner, owner.operation, source.generation)),
           tx.get<unknown>(`${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.operation}/state/current`),
-          isStudioProductionArchived(tx, owner),
         ]);
-        if (archived || claim.reclaimed !== undefined || typeof rawState !== "object" || rawState === null || Array.isArray(rawState)) return false;
+        if (claim.reclaimed !== undefined || typeof rawState !== "object" || rawState === null || Array.isArray(rawState)) return false;
         const state = rawState as Record<string, unknown>;
         return state.schemaVersion === 1 && state.state === "running" && typeof state.runner === "string" && state.runner.length > 0 &&
           Number.isSafeInteger(state.attempt) && (state.attempt as number) > 0 && fence === null &&
@@ -668,7 +673,7 @@ export function createStudioMediaStore(input: {
   };
   const exposedStaging: StudioReviewStagingStore = {
     ...(staging.list === undefined ? {} : { list: (after: string | null, limit: number) => tracked(() => staging.list!(after, limit)) }),
-    remove: (name, generation) => tracked(() => staging.remove(name, generation)),
+    remove: (name, generation, expectedEpoch) => tracked(() => staging.remove(name, generation, expectedEpoch)),
     stored: (file) => tracked(() => staging.stored(file)),
     storedMetadata: (digest) => tracked(() => staging.storedMetadata(digest)),
     source: (owner, file) => tracked(() => staging.source(owner, file)),

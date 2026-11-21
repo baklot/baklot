@@ -55,6 +55,10 @@ import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockO
 import { STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
+import { prepareStudioActJournal } from "./act-journal.ts";
+import { readStudioCommission } from "./commission-store.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 
 /** A passkey challenge lives this long, as cld's native review does (L27). */
 export const STUDIO_CHALLENGE_LIFETIME_MS = 300_000;
@@ -209,7 +213,7 @@ export interface StudioDecisionExtraWrite {
 }
 
 /** Reads and prepares companion records after decision validation, before the first write. */
-export type StudioDecisionWritePreparation = (reader: StudioReader, decisions: readonly StudioReviewDecision[]) => Promise<readonly StudioDecisionExtraWrite[]>;
+export type StudioDecisionWritePreparation = ((reader: StudioReader, decisions: readonly StudioReviewDecision[]) => Promise<readonly StudioDecisionExtraWrite[]>) & { readonly stageId?: CreativeStation };
 
 export interface RecordStudioDecisionOptions extends StudioClockOptions {
  readonly verifier: StudioAssertionVerifier;
@@ -359,8 +363,11 @@ export async function openStudioReviewVersion(db: StateDatabase, address: Studio
  if ((input.round === undefined) === (input.subject === undefined)) refuse("invalid_payload", "a version is a round or names one subject, not both and not neither");
  if (input.round !== undefined) checkRoundBinding(input.round, input.binding);
  if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the still of each shot of a round");
+ if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
+ const workFence = await assertStudioWorkActive(db, address);
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
+  await assertStudioWorkActive(tx, address, workFence.epoch);
   assertActive(production);
   if (!Number.isSafeInteger(input.openedAtProductionRevision) || input.openedAtProductionRevision < 0 || input.openedAtProductionRevision > production.revision) {
    refuse("invalid_payload", "openedAtProductionRevision is not a revision of this production");
@@ -496,8 +503,11 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
   refuse("invalid_payload", "invalid candidate decision binding");
  }
  const parts: DecisionParts = { decision: input.decision?.value, reason: input.decision?.reason, vector: input.vector, outcome: input.outcome };
+ if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
+ const workFence = await assertStudioWorkActive(db, address);
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
+  await assertStudioWorkActive(tx, address, workFence.epoch);
   assertActive(production);
   if (input.candidateBinding !== undefined) {
    const binding = input.candidateBinding;
@@ -589,6 +599,8 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
  assertCandidateChallenge(address, input.challengeId, stored);
  if ((await db.get(consumedPath)) !== null) refuse("challenge_consumed", "the challenge was already consumed");
  if (nowOf(options) >= Date.parse(stored.expiresAt)) refuse("challenge_expired", "the challenge expired");
+ if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
+ const workFence = await assertStudioWorkActive(db, address);
 
  let credentialId: string;
  try {
@@ -673,14 +685,31 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    const reader: StudioReader = Object.freeze({ get: tx.get.bind(tx) });
    writes.push(...await options.prepareWrites(reader, decisions));
   }
+  const commission = await readStudioCommission(tx, address);
+  const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
+  const registry = loadStudioStageRegistry();
+  const stages = registry.inPhaseOrder.filter((stage) => effectiveStageDefinition(registry, stage.id, scope).definition.decision?.humanStage === record.version.stage);
+  const stageId = options.prepareWrites?.stageId ?? challenge.candidateBinding?.stageId ?? (stages.length === 1 ? stages[0]!.id : undefined);
+  if (stageId === undefined || !stages.some((stage) => stage.id === stageId)) throw new StateConflict("decision has no unambiguous creative stage");
+  const journalWrites: ({ readonly path: string; readonly value: unknown; readonly create: boolean } | { readonly path: string; readonly remove: true })[] = [];
+  const journalTx: StateTransaction = {
+   get: <T>(path: string) => tx.get<T>(path),
+   create: (path, value) => { journalWrites.push({ path, value, create: true }); },
+   set: (path, value) => { journalWrites.push({ path, value, create: false }); },
+   delete: (path) => { journalWrites.push({ path, remove: true }); },
+  };
+  const journal = await prepareStudioActJournal(journalTx, address, at, workFence.epoch);
+  journal.append({ kind: "decision", stageId, decisionIds });
+  journal.write();
   const paths = new Set<string>();
-  for (const write of writes) {
+  for (const write of [...writes, ...journalWrites]) {
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  assertStateMutationBudget(writes.map((write) => write.value));
-  for (const write of writes) {
-   if (write.create) tx.create(write.path, write.value);
+  assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value)]);
+  for (const write of [...writes, ...journalWrites]) {
+   if ("remove" in write) tx.delete(write.path);
+   else if (write.create) tx.create(write.path, write.value);
    else tx.set(write.path, write.value);
   }
   return decisions;

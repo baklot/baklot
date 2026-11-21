@@ -3,16 +3,13 @@
  *
  * A request assembles one bounded context from the production's own documents, asks the injected interpreter for a typed
  * proposal and validates it on the server. A proposal that fails is recorded with its refusal and never a revision. A
- * held interpretation writes nothing. Preview is computed on read and writes nothing. Accept writes the next revision of
- * the target under the person's identity (origin change_request, the proposal id), recompiles the plan and marks the
- * decision. Reject writes only the marker.
- *
- * Proposal and decision writes never move production.revision, the controller head, an action, the artifact fence or the
- * review sequence. Accept's revision and recompiled plan are written by writeStudioArtifact and recompileStudioPlan.
+ * held interpretation writes nothing. Preview is computed on read and writes nothing. Accept commits the next revision,
+ * the person's decision marker and the original continuation together. The backed continuation recompiles the plan.
+ * Reject writes only the marker.
  */
 import { CHANGE_REFUSALS } from "../../../../core/src/studio/change-refusals-data.ts";
 import { validateChangeRequest, validateChangeProposal, type ChangeOperation, type ChangeProposal, type ChangeRefusal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import { prohibitionSchema, type ArtifactRef, type ArtifactType, type RefusalCode } from "../../../../core/src/studio/common.ts";
+import { creativeStationSchema, prohibitionSchema, type ArtifactRef, type ArtifactType, type RefusalCode } from "../../../../core/src/studio/common.ts";
 import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -21,14 +18,14 @@ import { studioDocumentValidator } from "../../../../core/src/studio/documents/i
 import { sharedAssetDefinitionOf, STUDIO_SHARED_ASSETS } from "../../../../core/src/studio/shared-assets.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import type { Json, StateDatabase, StateTransaction } from "../production-state.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
-import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, StudioArtifactGuardRefused, writeStudioArtifact } from "./artifact-store.ts";
+import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
+import { loadStudioArtifacts, prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, studioArtifactFence, StudioArtifactConflict, writePreparedStudioArtifactRevisions } from "./artifact-store.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import { changeScopeOf, isEditablePath, touchesProhibition, type StudioChangeScope } from "./change-scope.ts";
 import { readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { studioChangeRules, type StudioChangeReads, type StudioChangeRuleInput } from "./change-rules/index.ts";
 import { PLAN_ARTIFACT, asJson, iso, loadStudioRun, nowOf, readStudioHead, studioProduction, type StudioAddress, type StudioClockOptions } from "./controller-core.ts";
-import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
+import { loadStudioBindingState } from "./controller.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument } from "./effective.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
@@ -37,6 +34,9 @@ import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBindin
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
+import { deliverStudioJournalAct, prepareStudioActJournal, type StudioJournalAct } from "./act-journal.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
 import {
  INTENT_UNIT,
  studioArtifactRevisionPath,
@@ -758,13 +758,15 @@ export async function writeProposal(
  db: StateDatabase,
  address: StudioAddress,
  body: Omit<StudioProposalRecord, "format" | "proposal"> & { readonly proposal: ChangeProposal },
+ expectedEpoch?: string | null,
 ): Promise<string> {
  const proposalId = body.proposal.proposalId;
  const path = studioProposalPath(address.accountId, address.productionId, proposalId);
  const record: StudioProposalRecord = { format: STUDIO_PROPOSAL_FORMAT, ...body };
  await db.transaction(async (tx: StateTransaction) => {
-  if ((await tx.get<StudioProposalRecord>(path)) !== null) return;
-  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+  const existing = await tx.get<StudioProposalRecord>(path);
+  await assertStudioWorkActive(tx, address, expectedEpoch);
+  if (existing !== null) return;
   tx.create(path, record as unknown as Json);
  });
  return proposalId;
@@ -783,6 +785,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
  if (interpreter === null) throw new StudioChangeRefused("no_interpreter", NO_INTERPRETER);
  assertPerson(address, input.person);
  await studioProduction(rt.db, address);
+ const workFence = await assertStudioWorkActive(rt.db, address);
  const target = await targetAt(rt.db, address, input.artifactId, input.baseRevision);
  const createdAt = iso(nowOf(clockOf(rt)));
  const requestTarget = { artifactId: target.artifactId, baseRevision: target.baseRevision, baseDigest: target.baseDigest };
@@ -804,12 +807,12 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
    validation: { ok: false, refusal: cause },
    createdAt,
    operationIds: [],
-  });
+  }, workFence.epoch);
   return { kind: "proposal", proposalId };
  }
 
  const context = await assembleContext(rt.db, address, target, interpreter.contextLimitBytes);
- const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stageId, person: input.person, request, context });
+ const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stageId, person: input.person, request, context, workEpoch: workFence.epoch });
  const operationIds: string[] = [];
 
  const first = await ask();
@@ -836,7 +839,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
    validation: { ok: false, refusal: cause },
    createdAt,
    operationIds,
-  });
+  }, workFence.epoch);
   return { kind: "proposal", proposalId };
  }
  const validation = await withInheritedRefusal(rt.db, address, target, proposal, current?.content ?? target.content,
@@ -848,7 +851,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   validation,
   createdAt,
   operationIds,
- });
+ }, workFence.epoch);
  return { kind: "proposal", proposalId };
 }
 
@@ -1127,29 +1130,20 @@ export async function studioProposalPreview(
 
 /* Accept and reject (06 section 2.6, L59) */
 
-async function finishAccept(db: StateDatabase, address: StudioAddress, proposalId: string, person: StudioPerson, revision: ArtifactRef, at: string): Promise<number> {
- const decision: StudioProposalDecision = { format: STUDIO_PROPOSAL_DECISION_FORMAT, outcome: "accepted", actor: person, at, revision };
- const path = studioProposalDecisionPath(address.accountId, address.productionId, proposalId);
- await db.transaction(async (tx: StateTransaction) => {
-  const existing = await tx.get<StudioProposalDecision>(path);
-  if (existing !== null) {
-   if (existing.outcome !== "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
-   return;
-  }
-  if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
-  tx.create(path, decision as unknown as Json);
- });
- return revision.revision;
+function proposalAcceptedAct(record: StudioProposalRecord, type: ArtifactType, revision: number): StudioJournalAct {
+ const recorded = creativeStationSchema.safeParse(record.context.items.find((item) => item.kind === "station-scope")?.id);
+ const stageId = recorded.success ? recorded.data : changeScopeOf(type)?.stageId ?? null;
+ return stageId === null
+  ? { kind: "proposal_accepted", proposalId: record.proposal.proposalId }
+  : { kind: "version", stageId, artifactId: record.request.target.artifactId, revision };
 }
 
-/**
- * Accepts a proposal. The person names the reading when the proposal needs clarification. Accept is idempotent: a replay
- * returns the revision it wrote. A base that moved refuses `expired` with nothing written. A retry that finds the revision
- * carrying the proposal id completes the decision marker and recompiles the plan.
- */
+/** Accept the revision, decision marker and original continuation in one transaction. */
 export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
  assertPerson(address, input.person);
  await studioProduction(rt.db, address);
+ if (await isStudioProductionArchived(rt.db, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+ const workFence = await assertStudioWorkActive(rt.db, address);
  const record = await requireProposal(rt.db, address, input.proposalId);
  const decided = await readDecision(rt.db, address, input.proposalId);
  if (decided !== null) {
@@ -1164,14 +1158,43 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  }
  const target = record.request.target;
  const clock = clockOf(rt);
+ const decisionPath = studioProposalDecisionPath(address.accountId, address.productionId, input.proposalId);
+ const proposalPath = studioProposalPath(address.accountId, address.productionId, input.proposalId);
  const retried = await appliedProposalRevision(rt.db, address, record);
  if (retried !== null) {
   const base = await readStudioArtifact(rt.db, { ...address, artifactId: target.artifactId, revision: target.baseRevision });
-  if (!resultsIn(base?.content, operations, retried.revision.digest)) {
+  if (base?.revision.digest !== target.baseDigest || retried.revision.parentRevision !== target.baseRevision
+   || retried.revision.baseDigest !== target.baseDigest || retried.revision.origin !== "change_request"
+   || !resultsIn(base.content, operations, retried.revision.digest)) {
    throw new StudioChangeRefused("not_permitted", "this reading does not match the change already applied");
   }
-  await recompileStudioPlan(rt.db, address, clock);
-  return { revision: await finishAccept(rt.db, address, input.proposalId, input.person, { artifactId: target.artifactId, revision: retried.revision.revision, digest: retried.revision.digest }, iso(nowOf(clock))) };
+  const revision: ArtifactRef = { artifactId: target.artifactId, revision: retried.revision.revision, digest: retried.revision.digest };
+  const result = await rt.db.transaction(async (tx) => {
+   const existing = await tx.get<StudioProposalDecision>(decisionPath);
+   await assertStudioWorkActive(tx, address, workFence.epoch);
+   if (existing !== null) {
+    if (existing.outcome !== "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
+    return { revision: existing.revision.revision };
+   }
+   const currentRecord = await tx.get<StudioProposalRecord>(proposalPath);
+   const applied = await tx.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, target.artifactId, revision.revision));
+   if (canonicalStateJson(currentRecord) !== canonicalStateJson(record) || canonicalStateJson(applied) !== canonicalStateJson(retried.revision)) {
+    throw new StudioChangeRefused("expired", "the applied proposal changed before reconciliation");
+   }
+   const now = nowOf(clock);
+   const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
+   const token = journal.append(proposalAcceptedAct(record, retried.revision.type, revision.revision));
+   const decision: StudioProposalDecision = { format: STUDIO_PROPOSAL_DECISION_FORMAT, outcome: "accepted", actor: input.person, at: iso(now), revision };
+   assertStateMutationBudget([decision, ...journal.mutationDocuments()]);
+   tx.create(decisionPath, decision as unknown as Json);
+   journal.write();
+   return { revision: revision.revision, token };
+  });
+  if (result.token !== undefined) {
+   try { await deliverStudioJournalAct(rt, address, result.token, workFence.epoch); }
+   catch (error) { console.error("Studio continuation delivery failed", error instanceof Error ? error.name : typeof error); }
+  }
+  return { revision: result.revision };
  }
  const [factsFence, commission] = await Promise.all([
   studioArtifactFence(rt.db, address),
@@ -1179,9 +1202,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  ]);
  const current = await currentOf(rt.db, address, target.artifactId);
  if (current === null) throw new StudioChangeRefused("missing_requirements", `${target.artifactId} has no current revision`);
- if (current.revision !== target.baseRevision) {
-  throw new StudioChangeRefused("expired", `the target is at revision ${current.revision}; this proposal names ${target.baseRevision}`);
- }
+ if (current.revision !== target.baseRevision) throw new StudioChangeRefused("expired", `the target is at revision ${current.revision}; this proposal names ${target.baseRevision}`);
  const scope = changeScopeOf(current.type);
  if (scope === null) throw new StudioChangeRefused("out_of_scope", `${target.artifactId} is a ${current.type}, which no change request may edit in this phase`);
  const inherited = inheritedTouched(current.type, current.content, operations, await inheritedItems(rt.db, address, target.artifactId, current.type));
@@ -1189,48 +1210,67 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  const refused = refuseOperations(scope, operations, current.content, await loadStudioChangeReads(rt.db, address));
  if (refused !== null) throw new StudioChangeRefused(refused.code, refused.detail);
  const content = applyOperations(current.content, operations);
- let written: StudioRevision;
+ const fencedDb: StateDatabase = {
+  get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
+  transaction: (body) => rt.db.transaction(async (tx) => {
+   await assertStudioWorkActive(tx, address, workFence.epoch);
+   return body(tx);
+  }),
+ };
+ const write = {
+  accountId: address.accountId, productionId: address.productionId, artifactId: target.artifactId,
+  type: current.type, baseRevision: target.baseRevision, content, author: input.person,
+  origin: "change_request" as const, proposalId: input.proposalId,
+  summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
+ };
+ const prepared = await prepareStudioArtifactWrite(fencedDb, write);
+ const layerFences = await prepareStudioLayerRefusals(fencedDb, address.accountId, [{
+  layer: { kind: "production", productionId: address.productionId }, artifactId: write.artifactId, type: write.type,
+  baseRevision: write.baseRevision, content, author: write.author, origin: write.origin, summary: write.summary,
+ }]);
  try {
-  written = await writeStudioArtifact(
-   rt.db,
-   {
-    accountId: address.accountId,
-    productionId: address.productionId,
-    artifactId: target.artifactId,
-    type: current.type,
-    baseRevision: target.baseRevision,
-    content,
-    author: input.person,
-    origin: "change_request",
-    proposalId: input.proposalId,
-    summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
-   },
-   clock,
-   async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) throw new StudioChangeRefused("not_permitted", "production archived");
-    const [currentFence, currentCommission, currentDecision] = await Promise.all([
-     studioArtifactFence(tx, address),
-     tx.get<Json>(studioCommissionPath(address)),
-     tx.get<StudioProposalDecision>(studioProposalDecisionPath(address.accountId, address.productionId, input.proposalId)),
-    ]);
-    if (currentDecision?.outcome === "rejected") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
-    return currentFence === factsFence && canonicalStateJson(currentCommission) === canonicalStateJson(commission)
-     ? null : refusal("expired", "the documents used to check this change have changed");
-   },
-  );
+  const result = await rt.db.transaction(async (tx) => {
+   const [currentDecision, currentRecord, currentFence, currentCommission] = await Promise.all([
+    tx.get<StudioProposalDecision>(decisionPath), tx.get<StudioProposalRecord>(proposalPath),
+    studioArtifactFence(tx, address), tx.get<Json>(studioCommissionPath(address)),
+   ]);
+   await assertStudioWorkActive(tx, address, workFence.epoch);
+   if (currentDecision !== null) {
+    if (currentDecision.outcome !== "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was rejected");
+    return { revision: currentDecision.revision.revision };
+   }
+   if (canonicalStateJson(currentRecord) !== canonicalStateJson(record) || currentFence !== factsFence
+    || canonicalStateJson(currentCommission) !== canonicalStateJson(commission)) {
+    throw new StudioChangeRefused("expired", "the documents used to check this change have changed");
+   }
+   const now = nowOf(clock);
+   const revision = await prepareStudioArtifactRevision(tx, prepared, iso(now), workFence.epoch);
+   await assertStudioLayerRefusalsCurrent(tx, layerFences);
+   const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
+   const token = journal.append(proposalAcceptedAct(record, revision.record.type, revision.record.revision));
+   const ref: ArtifactRef = { artifactId: target.artifactId, revision: revision.record.revision, digest: revision.record.digest };
+   const decision: StudioProposalDecision = { format: STUDIO_PROPOSAL_DECISION_FORMAT, outcome: "accepted", actor: input.person, at: iso(now), revision: ref };
+   writePreparedStudioArtifactRevisions(tx, [revision], [{ path: decisionPath, value: decision, create: true }], journal.mutationDocuments());
+   journal.write();
+   return { revision: revision.record.revision, token };
+  });
+  if (result.token !== undefined) {
+   try { await deliverStudioJournalAct(rt, address, result.token, workFence.epoch); }
+   catch (error) { console.error("Studio continuation delivery failed", error instanceof Error ? error.name : typeof error); }
+  }
+  return { revision: result.revision };
  } catch (error) {
   if (error instanceof StudioArtifactConflict) throw new StudioChangeRefused("expired", error.message);
-  if (error instanceof StudioArtifactGuardRefused) throw new StudioChangeRefused(error.refusal.code, error.refusal.detail);
   throw error;
  }
- await recompileStudioPlan(rt.db, address, clock);
- return { revision: await finishAccept(rt.db, address, input.proposalId, input.person, { artifactId: target.artifactId, revision: written.revision, digest: written.digest }, iso(nowOf(clock))) };
 }
 
 /** Rejects a proposal. It writes only the decision marker. Replays are idempotent; an accepted proposal cannot be rejected. */
 export async function rejectStudioProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput & { readonly reason?: string }): Promise<void> {
  assertPerson(address, input.person);
  await studioProduction(rt.db, address);
+ if (await isStudioProductionArchived(rt.db, address)) throw new StudioChangeRefused("not_permitted", "production archived");
+ const workFence = await assertStudioWorkActive(rt.db, address);
  const record = await requireProposal(rt.db, address, input.proposalId);
  const path = studioProposalDecisionPath(address.accountId, address.productionId, input.proposalId);
  const decision: StudioProposalDecision = {
@@ -1242,6 +1282,7 @@ export async function rejectStudioProposal(rt: StudioRuntime, address: StudioAdd
  };
  await rt.db.transaction(async (tx: StateTransaction) => {
   const existing = await tx.get<StudioProposalDecision>(path);
+  await assertStudioWorkActive(tx, address, workFence.epoch);
   if (existing !== null) {
    if (existing.outcome === "accepted") throw new StudioChangeRefused("not_permitted", "the proposal was accepted");
    return;

@@ -11,7 +11,7 @@ import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -30,6 +30,7 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { readStudioSettlementHold } from "../../src/hosted/studio/settlement.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { ADDRESS, NOW_MS } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
@@ -280,6 +281,47 @@ async function firstOperation(h: { db: StateDatabase; address: { accountId: stri
 }
 
 describe("hosted studio model calls", () => {
+ test("a hold after nonce consumption stops the actual send and leaves the admitted operation untouched", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: h.address.accountId }, source: { kind: "legacy_archive_entry" }, state: "held" };
+  let operationId: string | null = null;
+  let snapshot: unknown;
+  const db: StateDatabase = {
+   get: (path) => h.db.get(path),
+   listActions: (account, productionId) => h.db.listActions(account, productionId),
+   transaction: async (body) => {
+    let consumedId: string | null = null;
+    const result = await h.db.transaction((tx) => body({
+     get: (path) => tx.get(path),
+     create: (path, value) => tx.create(path, value),
+     set: (path, value) => {
+      if (typeof value === "object" && value !== null && "state" in value && value.state === "dispatching" && "dispatchConsumed" in value && value.dispatchConsumed === true && "id" in value && typeof value.id === "string") consumedId = value.id;
+      tx.set(path, value);
+     },
+     delete: (path) => tx.delete(path),
+    }));
+    if (consumedId !== null && operationId === null) {
+     operationId = consumedId;
+     await h.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(h.address), hold); });
+     snapshot = {
+      operation: await h.db.get(hostedOperationPath(h.address.accountId, consumedId)),
+      budget: await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId)),
+      index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
+     };
+    }
+    return result;
+   },
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("production_paused");
+  if (operationId === null) throw new Error("dispatch nonce was not consumed");
+  expect({
+   operation: await h.db.get(hostedOperationPath(h.address.accountId, operationId)),
+   budget: await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId)),
+   index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
+  }).toEqual(snapshot);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
  test("current, granted review proxies, windows, previews and strips reach the model", async () => {
   for (const role of ["video", "audio", "graded", "ascut", "window", "preview", "strip"] as const) {
    const h = await harness({ keys: ["gemini"], models: [GEMINI] });

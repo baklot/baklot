@@ -8,6 +8,8 @@ import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionVi
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -90,6 +92,55 @@ function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; reado
  return { db: recorded, writes };
 }
 describe("ordinary stage calls and immutable notes", () => {
+ test("a crash after a stage call commits retains its exact continuation", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const crashed: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    let committedCall = false;
+    const result = await db.transaction((tx) => body({
+     get: tx.get.bind(tx),
+     create: (path, value) => {
+      if (path.startsWith(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/stageCalls/`)) committedCall = true;
+      tx.create(path, value);
+     },
+     set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+    }));
+    if (committedCall) throw new Error("crash after acceptance");
+    return result;
+   },
+  };
+  await expect(recordStageCall(runtimeOver(crashed, null), ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }))
+   .rejects.toThrow("crash after acceptance");
+  const calls = await readStageCalls(db, ADDRESS, "brief");
+  expect(calls).toHaveLength(1);
+  const journal = await readStudioActJournal(db, ADDRESS);
+  expect(Object.values(journal?.entries ?? {}).map((entry) => entry.act)).toContainEqual({ kind: "stage_call", stageId: "brief", callId: calls[0]!.id });
+ });
+
+ test("a pause between the active preflight and stage-call commit writes neither call nor continuation", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const before = await readStudioActJournal(db, ADDRESS);
+  let inserted = false;
+  const raced: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    if (!inserted) {
+     inserted = true;
+     await db.transaction(async (tx) => tx.create(studioResumeHoldPath(ADDRESS), {
+      format: "studio-resume-hold-v1", holdId: "01234567-89ab-4cde-8fab-0123456789ab",
+      archivedAt: new Date(clock()).toISOString(), archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held",
+     }));
+    }
+    return db.transaction(body);
+   },
+  };
+  await expect(recordStageCall(runtimeOver(raced, null), ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }))
+   .rejects.toMatchObject({ name: "StudioWorkStopped" });
+  expect(inserted).toBe(true);
+  expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+  expect(await readStudioActJournal(db, ADDRESS)).toEqual(before);
+ });
  test("an archive committed after the page was read fences calls, notes, withdrawal and answers", async () => {
   const db = await startedProduction();
   const first = await briefView(db);

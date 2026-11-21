@@ -13,7 +13,7 @@ import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
 import { createStudioServer } from "../server/app.ts";
 import type { StudioContext, StudioRouteModule } from "../server/http.ts";
 import { loadStudioBundle, studioStaticRoutes, type StudioBundle } from "../server/static.ts";
-import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView } from "../web/api.ts";
+import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView, StudioResumePage } from "../web/api.ts";
 import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
 /**
@@ -53,6 +53,8 @@ interface Production {
   /** The signed-in owner's own production, or another studio's shared with them. */
   readonly own: boolean;
   archivedAt: string | null;
+  /** Restored and not yet resumed: its work waits for the owner's Resume. */
+  paused?: boolean;
 }
 
 /** Two of the owner's own productions, one with a spending limit, and one another studio shares with them. */
@@ -109,11 +111,31 @@ function archivedView(): StudioArchivedView {
   return { items: archived.map((entry) => ({ productionId: entry.productionId, title: entry.title, formWord: entry.formWord, archivedAt: entry.archivedAt ?? "", spend: entry.spend })) };
 }
 
+/** The Resume routes' stub: reads and presses counted, refusals answered in order, and a page that changed once read. */
+const HOLD_ID = "0f8c6a52-6f3e-4d55-9c1b-3e7a2b4c5d6e";
+const resumeStub = { reads: 0, posts: [] as { readonly path: string; readonly body: unknown; readonly csrf: unknown }[], refusals: [] as { readonly status: number; readonly body: unknown }[], changed: false };
+
+/** Review waiting work as the server sends it: one piece of each cost, and the amounts in money words. */
+function resumePage(entry: Production): StudioResumePage {
+  return {
+    productionId: entry.productionId, title: entry.title, holdId: HOLD_ID, previewDigest: `sha256:${(resumeStub.changed ? "b" : "a").repeat(64)}`,
+    items: [
+      { id: "continuation:act_1", kind: "continuation", label: "Brief: continue accepted work", availability: "ready", cost: "no_studio_charge" },
+      { id: "agent:work_1", kind: "agent", label: "Script: work", availability: "ready", cost: "priced_at_start" },
+      { id: "agent:work_2", kind: "agent", label: "Script: review", availability: "waiting", cost: "external" },
+      { id: "renderer:step_1", kind: "renderer", label: "Shot SH071: still renderer", availability: "blocked", cost: "priced_at_start" },
+    ],
+    budget: { spentMicros: 400_000, reservedMicros: 100_000, remainingMicros: resumeStub.changed ? 1_500_000 : 4_500_000 },
+    amounts: { spent: "$0.40", reserved: "$0.10", remaining: resumeStub.changed ? "$1.50" : "$4.50" },
+    refusal: null,
+  };
+}
+
 function frameView(entry: Production): StudioProductionFrameView {
   const phases = [{ id: "development", name: "Development", number: "01", stages: [BRIEF] }];
   return state.standing === "member"
-    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, phases }
-    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, phases };
+    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, paused: entry.paused === true, phases }
+    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, paused: entry.paused === true, phases };
 }
 
 /** Brief, waiting on the owner: what the production opens on once it is back. */
@@ -185,6 +207,8 @@ async function act(ctx: StudioContext, kind: "archive" | "restore"): Promise<voi
   const entry = state.productions.get(productionId);
   if (entry === undefined || !entry.own || state.standing === "member") return ctx.json(404, { error: "not_found" });
   entry.archivedAt = kind === "archive" ? entry.archivedAt ?? ARCHIVED_NOW : null;
+  // Restore leaves the work the archive held waiting: the production comes back paused.
+  if (kind === "restore") entry.paused = true;
   ctx.json(200, { productionId, archived: kind === "archive" });
 }
 
@@ -210,6 +234,31 @@ function stub(): StudioRouteModule {
     },
     { method: "POST", path: "/api/studio/productions/:id/archive", handle: (ctx: StudioContext) => act(ctx, "archive") },
     { method: "POST", path: "/api/studio/productions/:id/restore", handle: (ctx: StudioContext) => act(ctx, "restore") },
+    {
+      method: "GET",
+      path: "/api/studio/productions/:id/resume",
+      handle: (ctx: StudioContext) => {
+        resumeStub.reads += 1;
+        const entry = state.productions.get(ctx.params["id"] ?? "");
+        if (entry === undefined || !entry.own || state.standing === "member" || entry.archivedAt !== null) return ctx.json(404, { error: "not_found" });
+        if (entry.paused !== true) return ctx.json(409, { error: "not_paused", message: "This production is not paused." });
+        ctx.json(200, resumePage(entry));
+      },
+    },
+    {
+      method: "POST",
+      path: "/api/studio/productions/:id/resume",
+      handle: (ctx: StudioContext) => {
+        const productionId = ctx.params["id"] ?? "";
+        resumeStub.posts.push({ path: `/api/studio/productions/${productionId}/resume`, body: ctx.readJson(), csrf: ctx.headers["x-csrf-token"] });
+        const refusal = resumeStub.refusals.shift();
+        if (refusal !== undefined) return ctx.json(refusal.status, refusal.body);
+        const entry = state.productions.get(productionId);
+        if (entry === undefined || !entry.own || state.standing === "member") return ctx.json(404, { error: "not_found" });
+        entry.paused = false;
+        ctx.json(200, { productionId, holdId: HOLD_ID, changed: true });
+      },
+    },
     {
       method: "GET",
       path: "/api/studio/productions/:id",
@@ -711,7 +760,7 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice")?.textContent ?? null,
       link: document.querySelector("main .page-notice a")?.getAttribute("href") ?? null,
       focus: document.activeElement?.tagName ?? null,
-    }))).toEqual({ notice: "Overnight, Episode 2 is back in your productions. Open it", link: "/studio/prod_night", focus: "H1" });
+    }))).toEqual({ notice: "Overnight, Episode 2 is back in your productions. Nothing on it starts until you resume it. Open it", link: "/studio/prod_night", focus: "H1" });
     expect((await archivedRows(page)).map((row) => row.title)).toEqual(["Desk lamp, six seconds"]);
     expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/restore", body: {}, csrf: CSRF }]);
 
@@ -732,6 +781,77 @@ describe("Archive in the browser", () => {
     await open(page, "/studio", "studio");
     expect(await page.locator('main a[href="/studio/archived"]').count()).toBe(0);
     expect(await rowTitles(page)).toEqual(["Overnight, Episode 2", "Desk lamp, six seconds", "Harbor at night"]);
+  }, TIMEOUT_MS);
+
+  test("a restored production opens paused; its owner reviews the waiting work, refreshes a changed page and resumes it once", async () => {
+    const page = session.page;
+    production("prod_night").archivedAt = "2026-11-18T09:14:00.000Z";
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    await open(page, "/studio/archived", "archived");
+    await page.click("#archived-0-restore");
+    await page.waitForSelector("main .page-notice a");
+    await page.click("main .page-notice a");
+    await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+    // Every page of a paused production says so first; the owner's line leads to Review waiting work.
+    expect(await page.evaluate(() => ({
+      line: document.querySelector("main .paused-line[data-paused]")?.textContent ?? null,
+      stamp: document.querySelector("main .paused-line .stamp")?.getAttribute("data-status") ?? null,
+      link: document.querySelector("main .paused-line a")?.getAttribute("href") ?? null,
+    }))).toEqual({ line: "Production pausedNothing on it starts until you resume it.Review waiting work", stamp: "held", link: "/studio/prod_night/resume" });
+    await page.click("main .paused-line a");
+    await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+    expect(await page.title()).toBe("Review waiting work · Overnight, Episode 2 · Baklot");
+    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => [row.getAttribute("data-item"), ...[...row.children].map((cell) => cell.textContent)]))).toEqual([
+      ["continuation:act_1", "Brief: continue accepted work", "Next step", "ReadyStarts when you resume.", "No Studio spend ($0.00)"],
+      ["agent:work_1", "Script: work", "Agent work", "ReadyStarts when you resume.", "Priced when work starts"],
+      ["agent:work_2", "Script: review", "Agent work", "WaitingStarts after the work it waits for.", "Outside Studio: your connected agent's own costs"],
+      ["renderer:step_1", "Shot SH071: still renderer", "Render", "BlockedBlocked before the pause. Resume does not start it.", "Priced when work starts"],
+    ]);
+    expect(await page.$$eval("main .resume-page .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual(["Spent$0.40", "Reserved for work in progress$0.10", "Left to reserve at your limits$4.50"]);
+    expect(await page.getAttribute('main .resume-page a[href^="/account/limits"]', "href")).toBe("/account/limits?productionId=prod_night");
+    expect(await page.locator("main .paused-line").count()).toBe(0);
+
+    // The limits changed after the page was read: Resume is refused, nothing is resumed, and Refresh takes its place.
+    resumeStub.refusals.push({ status: 409, body: { error: "preview_changed", message: "Waiting work or limits changed. Review the updated information before resuming." } });
+    await page.click('main [data-action="resume"]');
+    await page.waitForSelector('main [data-action="resume-refresh"]');
+    expect(await page.textContent("main .resume-act .call-alert")).toBe("The work or the spending limits changed after this page was read. Refresh to see them as they are now, then resume.");
+    expect([await page.locator('main [data-action="resume"]').count(), await page.evaluate(() => document.activeElement?.getAttribute("data-action") ?? null)]).toEqual([0, "resume-refresh"]);
+    expect(resumeStub.posts).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"a".repeat(64)}` }, csrf: CSRF }]);
+
+    // Refresh reads the page again and presses nothing; the next Resume sends what that read showed.
+    resumeStub.changed = true;
+    const reads = resumeStub.reads;
+    await page.click('main [data-action="resume-refresh"]');
+    await page.waitForFunction(() => document.querySelectorAll("main .resume-page .rule")[2]?.textContent === "Left to reserve at your limits$1.50");
+    expect([resumeStub.reads, resumeStub.posts.length]).toEqual([reads + 1, 1]);
+    await page.dblclick('main [data-action="resume"]');
+    await page.waitForSelector("main .page-notice[data-resumed]");
+    expect(await page.evaluate(() => ({
+      notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
+      open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
+      paused: document.querySelectorAll("main .paused-line").length,
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can start now, and each paid start is checked against your limits. Open it", open: "/studio/prod_night", paused: 0 });
+    expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
+
+    // A production that is not paused has nothing to resume.
+    await open(page, "/studio/prod_night/resume", "resume");
+    expect(await page.textContent("main .resume-not-paused")).toBe("This production is not paused. Its work runs as it was asked.");
+    expect(await page.locator('main [data-action="resume"]').count()).toBe(0);
+  }, TIMEOUT_MS);
+
+  test("an invited member sees a paused production's status only: no link, no waiting work and no Resume", async () => {
+    const page = session.page;
+    state.standing = "member";
+    production("prod_harbor").paused = true;
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    await open(page, "/studio/prod_harbor/brief", "brief");
+    expect(await page.evaluate(() => ({
+      line: document.querySelector("main .paused-line[data-paused]")?.textContent ?? null,
+      links: document.querySelectorAll("main .paused-line a").length,
+    }))).toEqual({ line: "Production pausedNothing on it starts until its owner resumes it.", links: 0 });
+    await open(page, "/studio/prod_harbor/resume", "not-found");
+    expect([await page.locator("main .held-table, main [data-action='resume']").count(), resumeStub.reads, resumeStub.posts.length]).toEqual([0, 0, 0]);
   }, TIMEOUT_MS);
 
   test("a refused restore is said on its row, and the row stays", async () => {

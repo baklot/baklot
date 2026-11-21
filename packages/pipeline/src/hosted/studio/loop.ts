@@ -33,7 +33,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress } from "./controller-core.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -55,6 +55,7 @@ import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media
 import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 
 /** The most passes one `advanceStudio` call runs before it refuses (L52, step 7). */
 export const STUDIO_LOOP_MAX_PASSES = 16;
@@ -78,6 +79,8 @@ export interface StudioAdvanceRuntime {
  readonly measure?: StudioMeasurePort | undefined;
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
+ /** Bind all advancement, including claims and publication, to this work epoch. */
+ readonly expectedEpoch?: string | null;
  readonly maxClockSkewMs: number;
 }
 
@@ -118,6 +121,7 @@ interface Loop {
  readonly db: StateDatabase;
  readonly address: StudioAddress;
  readonly rt: Resolved;
+ readonly epoch: string | null;
  readonly actions: StudioAdvancedAction[];
  waiting: StudioAdvanceWait[];
  intentStarted: boolean;
@@ -231,10 +235,10 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
   && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent"))) return false;
  const repository = new ProductionRepository(loop.db, loop.address.accountId, { maxClockSkewMs: loop.rt.maxClockSkewMs, clock: loop.rt.clock });
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
- const lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs);
+ const lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs, loop.epoch);
  if (lease === null) return false;
  try {
-  const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed);
+  const finished = await runGate(loop.db, loop.address, lease, production.revision, loop.rt, confirmed, loop.epoch);
   loop.actions.push({ actionId: action.id, gate, authority, step: "finished", result: finished.evidence.result });
   return true;
  } catch (error) {
@@ -279,7 +283,7 @@ async function replanIfBehind(loop: Loop): Promise<boolean> {
   loop.waiting.push({ step: "replan", reasons: ["an action is outstanding for this production"] });
   return false;
  }
- return (await replanStudioProduction(loop.db, loop.address, { clock: loop.rt.clock })).replanned;
+ return (await replanStudioProduction(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch })).replanned;
 }
 
 /** Enqueues one intent gate action. A refusal is recorded as a wait, and the step returns null. */
@@ -289,11 +293,12 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs },
+   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: "enqueued", result: null });
   return enqueued.action;
  } catch (error) {
+  if (error instanceof StudioWorkStopped) throw error;
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
    loop.waiting.push({ step: `${gate} ${authority}`, reasons: reasonsOf(error) });
    return null;
@@ -368,12 +373,12 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
 async function onePass(loop: Loop): Promise<boolean> {
  loop.waiting = [];
  let changed = false;
- const recompiled = await recompileStudioPlan(loop.db, loop.address, { clock: loop.rt.clock });
+ const recompiled = await recompileStudioPlan(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch });
  if (recompiled.changed) changed = true;
  const production = await requireStudio(loop.db, loop.address);
  if (!isStudioStarted(production)) {
   if ((await readStudioPlanPointer(loop.db, loop.address)) === null) return changed;
-  await startStudioIntent(loop.db, loop.address, { clock: loop.rt.clock });
+  await startStudioIntent(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch });
   loop.intentStarted = true;
   changed = true;
  }
@@ -391,11 +396,14 @@ async function onePass(loop: Loop): Promise<boolean> {
  * STUDIO_LOOP_MAX_PASSES refuses. The facade calls this after the create and after an accepted proposal (B11).
  */
 export async function advanceStudio(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ db = fenced.db;
  await requireStudio(db, address);
- const loop: Loop = { db, address, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
+ const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
  for (let passes = 1; passes <= STUDIO_LOOP_MAX_PASSES; passes++) {
   const changed = await onePass(loop);
   if (!changed) {
+   await assertStudioWorkActive(db, address, loop.epoch);
    const pointer = await readStudioPlanPointer(db, address);
    return { passes, intentStarted: loop.intentStarted, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting };
   }
@@ -407,8 +415,10 @@ export async function advanceStudio(db: StateDatabase, address: StudioAddress, r
  * Refreshes only stale free instrument evidence. It never starts an agent read, paid model step, replan or decision.
  */
 export async function refreshStudioChecks(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ db = fenced.db;
  await requireStudio(db, address);
- const loop: Loop = { db, address, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
+ const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
  const initial = await currentView(loop);
  if (initial.evaluation !== null) {
   for (const evaluated of initial.evaluation.units) {
@@ -437,6 +447,7 @@ export async function refreshStudioChecks(db: StateDatabase, address: StudioAddr
    }
   }
  }
+ await assertStudioWorkActive(db, address, loop.epoch);
  const pointer = await readStudioPlanPointer(db, address);
  return { passes: 1, intentStarted: false, planRevision: pointer?.revision ?? null, actions: loop.actions, waiting: loop.waiting };
 }
@@ -601,10 +612,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
  * runs a live agent action: a connected agent finishes that one through its own tool (L87).
  */
 export async function runStudioGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, runtime: StudioAdvanceRuntime): Promise<StudioGateFinished> {
- return runGate(db, address, lease, expectedRevision, resolve(runtime));
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ await assertStudioWorkActive(fenced.db, address, lease.workEpoch ?? null);
+ return runGate(fenced.db, address, lease, expectedRevision, resolve(runtime), undefined, fenced.epoch);
 }
 
-async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls?: StudioConfirmedChecks): Promise<StudioGateFinished> {
+async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, expectedRevision: number, rt: Resolved, knownCalls: StudioConfirmedChecks | undefined, expectedEpoch: string | null): Promise<StudioGateFinished> {
+ await assertStudioWorkActive(db, address, expectedEpoch);
+ await assertStudioWorkActive(db, address, lease.workEpoch ?? null);
  const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
  const payload = action === null ? null : payloadOf(action, address.productionId);
  if (payload === null) throw new StudioControllerRefused("not a studio gate action", [`action ${lease.actionId} is not a studio gate action`]);
@@ -629,5 +644,5 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
    { confirmed, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
- return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence });
+ return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence, expectedEpoch });
 }

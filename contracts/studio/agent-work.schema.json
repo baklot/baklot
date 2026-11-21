@@ -350,6 +350,12 @@
             },
             "expiresAtMs": {
               "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "workEpoch": {
+              "anyOf": [
+                { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                { "type": "null" }
+              ]
             }
           }
         },
@@ -492,6 +498,12 @@
                 },
                 "expiresAtMs": {
                   "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "workEpoch": {
+                  "anyOf": [
+                    { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                    { "type": "null" }
+                  ]
                 }
               }
             },
@@ -503,8 +515,23 @@
         "launch": {
           "type": "object",
           "additionalProperties": false,
+          "dependentRequired": { "epoch": ["sendPermit"], "sendPermit": ["epoch"] },
           "required": ["attemptId", "state", "at"],
           "properties": {
+            "epoch": {
+              "anyOf": [
+                { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                { "type": "null" }
+              ]
+            },
+            "sendPermit": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["expiresAtMs"],
+              "properties": {
+                "expiresAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+              }
+            },
             "attemptId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
             "state": { "enum": ["starting", "requested", "failed"] },
             "at": {

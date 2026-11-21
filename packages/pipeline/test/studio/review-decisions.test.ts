@@ -4,11 +4,13 @@ import type { Principal } from "../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { validateReviewVersion } from "../../../core/src/studio/review.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { studioDigest, studioHeadPath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import {
  loadStudioReviewState,
@@ -211,6 +213,47 @@ async function authorityOf(db: StateDatabase) {
 const shotUnit = (shotId: string) => `shot/${shotId}`;
 
 describe("review decisions: one assertion, currency and refusals (S1, L25 to L27)", () => {
+ test("a decision survives a crash with its exact committed IDs in the journal", async () => {
+  const db = await commissioned(); await openProductionStage(db, "board", "journal decision");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const consumedPath = studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId);
+  const crashed: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    let consumed = false;
+    const result = await db.transaction((tx) => body({
+     get: tx.get.bind(tx),
+     create: (path, value) => { if (path === consumedPath) consumed = true; tx.create(path, value); },
+     set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+    }));
+    if (consumed) throw new Error("crash after decision");
+    return result;
+   },
+  };
+  await expect(recordStudioDecision(crashed, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier, clock }))
+   .rejects.toThrow("crash after decision");
+  const consumed = await db.get<{ decisionIds: string[] }>(consumedPath);
+  expect(consumed?.decisionIds).toHaveLength(1);
+  const journal = await readStudioActJournal(db, ADDRESS);
+  expect(Object.values(journal?.entries ?? {}).map((entry) => entry.act)).toContainEqual({
+   kind: "decision", stageId: "storyboard", decisionIds: consumed!.decisionIds,
+  });
+ });
+
+ test("a paused decision leaves the challenge unconsumed and the journal unchanged", async () => {
+  const db = await commissioned(); await openProductionStage(db, "board", "paused decision");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const before = await readStudioActJournal(db, ADDRESS);
+  await db.transaction(async (tx) => tx.create(studioResumeHoldPath(ADDRESS), {
+   format: "studio-resume-hold-v1", holdId: "01234567-89ab-4cde-8fab-0123456789ab",
+   archivedAt: NOW, archivedBy: person(ACCOUNT), source: { kind: "legacy_archive_entry" }, state: "held",
+  }));
+  await expect(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: assertion(prepared.challengeId) }, { verifier, clock }))
+   .rejects.toMatchObject({ name: "StudioWorkStopped" });
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect((await loadStudioReviewState(db, ADDRESS)).versions[0]!.decisions).toEqual([]);
+  expect(await readStudioActJournal(db, ADDRESS)).toEqual(before);
+ });
  test("an archived production cannot consume a previously prepared decision", async () => {
   const db = await commissioned();
   await openProductionStage(db, "board", "archive decision");

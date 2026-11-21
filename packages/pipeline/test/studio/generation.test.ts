@@ -1,6 +1,6 @@
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,6 +56,7 @@ import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
@@ -1105,6 +1106,45 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(completed.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1" });
     expect(await attemptsOf(w.db)).toMatchObject([{ mode: "transform", n: 1, outcome: "held" }, { mode: "transform", n: 1, outcome: "result" }]);
     expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
+  });
+
+  test("a pause at renderer enqueue preserves the wait until the new epoch resumes it once", async () => {
+    const w = await world(), holdId = randomUUID(), person = { kind: "person" as const, accountId: ACCOUNT };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: NOW, archivedBy: person, source: { kind: "archive_act" as const, id: "archive-1" }, state: "held" as const };
+    const beforeProduction = await w.db.get(hostedProductionPath(ACCOUNT, PRODUCTION));
+    let intercepted = false, writes = 0;
+    const racing: StateDatabase = {
+      get: (path) => w.db.get(path), listActions: (key, id) => w.db.listActions(key, id),
+      async transaction(body) {
+        if (!intercepted) {
+          intercepted = true;
+          await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), hold));
+        }
+        return w.db.transaction((tx) => body({
+          get: tx.get,
+          create<T>(path: string, value: T) { writes++; tx.create(path, value); },
+          set<T>(path: string, value: T) { writes++; tx.set(path, value); },
+          delete(path: string) { writes++; tx.delete(path); },
+        }));
+      },
+    };
+    expect(await resumeStudioRendererWait(racing, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: null })).toBe("stopped");
+    expect(intercepted).toBe(true);
+    expect(writes).toBe(0);
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([wait]);
+    expect(await w.db.get(hostedProductionPath(ACCOUNT, PRODUCTION))).toEqual(beforeProduction);
+    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
+    await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), {
+      ...hold, state: "released", wake: "pending", release: { previewDigest: wait.inputDigest, at: NOW, by: person },
+    }));
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: null })).toBe("stopped");
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: holdId })).toBe("resumed");
+    expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: holdId })).toBe("busy");
+    expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([]);
+    expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toHaveLength(1);
   });
 
   test("overlapping renderer resumes enqueue only one action", async () => {

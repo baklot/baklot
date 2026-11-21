@@ -30,7 +30,6 @@ import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
 import { studioAgentReviewSource } from "./agent-review-source.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
-import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -101,7 +100,6 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     rt: runtime,
     taskFor: (stageId) => loadStudioAgentTasks()[stageId],
     reviewSource: studioAgentReviewSource,
-    onFinished: (address, workId) => afterStudioAct(runtime, address, { kind: "work_finished", workId }),
   });
   const production: readonly StudioRouteModule[] = [
     healthRoutes,

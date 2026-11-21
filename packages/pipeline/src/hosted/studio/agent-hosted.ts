@@ -20,6 +20,7 @@ import { asJson, outstandingStudioActions, studioProduction, type StudioAddress 
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
@@ -46,27 +47,32 @@ const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/
 const actionIdOf = (address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string => hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
 
 /** Only a new, finished and granted copy permits a free pre-admission retry. */
-async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence): Promise<boolean> {
+async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, transition: Transition): Promise<boolean> {
   if (rt.media === undefined || !fence.reviewMedia?.length) return false;
+  // The old rendition can have moved; its remaining source and both leases must still be current.
+  const { reviewMedia: _reviewMedia, ...sourceFence } = fence;
   let replaced = false;
   for (const { ref } of fence.reviewMedia) {
     let current;
     try { current = await studioReviewMediaFor(rt.db, address, ref.stageId, ref.version); }
-    catch (error) { if (error instanceof StateConflict) return false; throw error; }
+    catch (error) { if (error instanceof StudioWorkStopped) throw error; if (error instanceof StateConflict) return false; throw error; }
     if (!current || current.state.state !== "finished" || !current.state.outputs) return false;
     const outputs = current.state.outputs, selected = ref.rendition;
     const items = selected.role === "item" || selected.role === "item-strip"
       ? await loadStudioReviewItems(rt.db, address, outputs) : null;
     const file = studioReviewRenditionFile(outputs, selected, items);
     if (!file || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.mediaType !== ref.mediaType) return false;
+    await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, sourceFence, transition.lease, transition.runner));
     let stored;
-    try { stored = await rt.media.store.stat(address, file.digest); } catch { return false; }
+    try { stored = await rt.media.store.stat(address, file.digest); }
+    catch (error) { if (error instanceof StudioWorkStopped) throw error; return false; }
     if (!stored || stored.digest !== file.digest || stored.bytes !== file.bytes || stored.mediaType !== file.mediaType) return false;
     // readRange verifies the stored object's generation and digest before returning even one byte.
+    await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, sourceFence, transition.lease, transition.runner));
     try {
       const firstByte = await rt.media.store.readRange(address, file.digest, { start: 0, end: 0 });
       if (!firstByte || firstByte.byteLength !== 1) return false;
-    } catch { return false; }
+    } catch (error) { if (error instanceof StudioWorkStopped) throw error; return false; }
     if (current.record.id === ref.reviewMediaId) {
       if (file.digest !== ref.digest || file.bytes !== ref.bytes) return false;
     } else replaced = true;
@@ -139,6 +145,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
   return {
     async run(rt, address, work, context) {
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
+        await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
         if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
         const transition: Transition = { workId: work.workId, lease, runner: context.runner };
         const gate = work.kind === "read" && work.subject?.kind === "gate";
@@ -152,7 +159,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         const close = async (outcome: string, release = false): Promise<void> => {
           if (createdAction && actionLease === null) {
             const production = await studioProduction(rt.db, address);
-            actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS);
+            actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
             if (actionLease === null) throw new StateConflict("agent action claim was lost");
           }
           if (actionLease !== null && !actionClosed) {
@@ -204,6 +211,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             const payload: AgentActionPayload = { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: stepOf(work, 1), operationClass, stationId: work.stageId };
             const enqueued = await repository.enqueue({
               productionId: address.productionId, expectedRevision: production.revision,
+              expectedWorkEpoch: lease.workEpoch ?? null,
               nextStatus: "active", nextState: production.state,
               guard: async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, preEnqueueFence, lease, context.runner); await subjectMaker(tx, address, work); await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)()); },
               action: { id: actionId, kind: STUDIO_AGENT_WORK_ACTION_KIND, paid: false, payload: asJson(payload) },
@@ -221,14 +229,16 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             if (action.kind !== STUDIO_AGENT_WORK_ACTION_KIND || payload?.format !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload.workId !== work.workId || payload.logicalStepId !== stepOf(work, 1) || payload.operationClass !== operationClass || payload.stationId !== work.stageId) throw new StateConflict("agent action identity conflict");
           }
           if (action.status === "succeeded" || action.status === "failed") return moved();
-          actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS);
+          actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
           if (actionLease === null) {
+            await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
             await releaseAgentWorkClaim(rt, address, transition);
             return null;
           }
           await rt.db.transaction(async (tx) => {
             const path = hostedActionOperationIndexPath(address.accountId, actionId);
             const index = await tx.get(path);
+            await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
             if (gate) await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
             if (index === null) tx.create(path, emptyActionOperationIndex(address.productionId, actionId));
           });
@@ -243,18 +253,24 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const inputFence = await prepareAgentWorkFence(rt, address, work.workId);
           const maker = await subjectMaker(rt.db, address, work);
           const instructions = instructionsFor(work, maker === undefined ? {} : { subjectMaker: maker });
-          const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource });
+          await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
+          const assembled = await assembleAgentContext(rt, address, work, options.reviewSource === undefined ? {} : { reviewSource: options.reviewSource }, { expectedEpoch: lease.workEpoch ?? null, runner: context.runner });
           if (assembled.kind === "held") return hold(assembled.reason, assembled.detail, assembled.media ? { media: assembled.media } : {});
           if (studioDigest(assembled.sourceFence) !== studioDigest(inputFence.source)) return moved();
           const fence = await fenceAgentReviewMedia(rt, address, inputFence, assembled.parts, assembled.evidence, assembled.items);
           await rt.db.transaction(async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); });
           await recordAgentWorkSend(rt, address, { ...transition, instructionsDigest: instructions.digest, context: assembled.context, fence });
           const policy = await readStudioPolicy(rt.db, address);
+          await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
           const pin = gate && options.gateReadPin ? await options.gateReadPin(rt, address, action.payload as unknown as StudioGateActionPayload) : null;
           const baseRequest: StudioModelCallRequest = { operationClass, stationId: work.stageId, pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens };
           const readInput: StudioModelCallOptions["readInput"] = async (...args) => {
-            try { return await options.readInput(...args); }
+            try {
+              await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner));
+              return await options.readInput(...args);
+            }
             catch (error) {
+              if (error instanceof StudioWorkStopped) throw error;
               if (error instanceof StateConflict && (error.message.includes("lease") || error.message.includes("revision") || error.message === "binding_moved")) throw error;
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
@@ -268,6 +284,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             let answer: StudioModelCallResult | null = null;
             let answerDigest: string | null = null;
             let failure: string | null = null;
+            await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
             try {
               answer = await callStudioModel(rt.db, address, { lease: actionLease, expectedRevision: production.revision }, request, options.port, {
                 logicalStepId: stepOf(work, attempt), keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}),
@@ -276,6 +293,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               });
               answerDigest = studioDigest(answer.answer);
             } catch (error) {
+              if (error instanceof StudioWorkStopped) throw error;
+              await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
               const observed = await operationsOf(rt, address, actionId, work);
               for (const operation of observed) await recordAgentWorkOperation(rt, address, { ...transition, instructionsDigest: instructions.digest, contextDigest: assembled.context.digest, operationId: operation.id });
               if (error instanceof StudioModelCallRefused) {
@@ -287,7 +306,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
                   : error.failure?.kind === "schema" ? `Schema ${error.failure.schemaPath} failed ${error.failure.keyword}.` : error.message;
               } else if (error instanceof StudioAdmissionHeld) return hold(error.reason, error.detail);
               else if (error instanceof StateConflict && error.message === "the review rendition is no longer current") {
-                if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence)) return moved(!gate);
+                if (observed.length === 0 && work.operationIds.length === 0 && await replacementReviewReady(rt, address, fence, transition)) return moved(!gate);
                 return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
               } else if (error instanceof AgentMediaUnavailable || (error instanceof StateConflict && error.message === "the model input is missing or does not match its digest")) {
                 return hold("binding_unavailable", STUDIO_AGENT_REVIEW_NOT_READY);
@@ -321,6 +340,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           }
           throw new StateConflict("agent attempt limit is invalid");
         } catch (error) {
+          if (error instanceof StudioWorkStopped) throw error;
+          await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
           if (error instanceof StateConflict && (error.message === "binding_moved" || error.message === "production revision conflict" || error.message === "view_changed" || error.message === "production revision or status conflict" || error.message === "studio artifacts or reviews moved during admission" || error.message === "studio artifacts or reviews moved after admission")) return moved();
           await close("error");
           throw error;

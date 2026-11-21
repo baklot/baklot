@@ -7,6 +7,7 @@ import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSend
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import type { StudioResumeItem, StudioResumeRefusalCode, StudioResumeView } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { OwnerActStep } from "./providers-api.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
@@ -48,6 +49,24 @@ export interface StudioArchivedFrame {
 export interface StudioArchiveReply {
   readonly productionId: string;
   readonly archived: boolean;
+}
+
+/** A paused production's held work, as the server's types (resume-hold.ts). */
+export type { StudioResumeItem, StudioResumeRefusalCode, StudioResumeView };
+
+/**
+ * Review waiting work as the resume route sends it: the server's view, with its spend, reservation and what is left to
+ * reserve in the studio's money words, which the page prints as they are.
+ */
+export interface StudioResumePage extends StudioResumeView {
+  readonly amounts: { readonly spent: string; readonly reserved: string; readonly remaining: string };
+}
+
+/** What Resume answers: the production, the hold it released, and whether this press released it (false for a replay). */
+export interface StudioResumeReply {
+  readonly productionId: string;
+  readonly holdId: string;
+  readonly changed: boolean;
 }
 
 /**
@@ -170,6 +189,11 @@ export const api = {
   archived: () => getJson<StudioArchivedView>("/api/studio/archived"),
   archiveProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/archive`, {}, csrfToken),
   restoreProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/restore`, {}, csrfToken),
+  /** Review waiting work, the owner's alone: anyone else is answered 404. A production that is not paused answers 409. */
+  resumeView: (productionId: string) => getJson<StudioResumePage>(`${productionPath(productionId)}/resume`),
+  /** Resume, bound to the hold and the preview the owner read. Nothing else is sent: no account and no amount. */
+  resumeProduction: (csrfToken: string, productionId: string, read: { readonly holdId: string; readonly previewDigest: string }) =>
+    postJson<StudioResumeReply>(`${productionPath(productionId)}/resume`, { holdId: read.holdId, previewDigest: read.previewDigest }, csrfToken),
   signOut: (csrfToken: string) => postJson<{ status: string }>("/auth/sign-out", {}, csrfToken),
   keySaveOptions: (csrfToken: string, provider: string, keyDigest: string) => postJson<PasskeyStepView>("/account/keys/save/options", { provider, keyDigest }, csrfToken),
   keySave: (csrfToken: string, provider: string, key: string, stepId: string, response: unknown) =>

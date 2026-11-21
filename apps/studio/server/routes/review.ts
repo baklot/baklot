@@ -8,6 +8,7 @@ import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packag
 import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { StudioReviewWorkFullError } from "../../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -139,6 +140,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const note = view.notes.find((item) => item.id === noteId);
           if (access.viewer.kind === "member" && note === undefined) throw new HttpError(404, "not_found");
           const result = await rt.db.transaction(async (tx) => {
+            await assertStudioWorkActive(tx, access.address);
             if (access.viewer.kind === "member" && note !== undefined) {
               await assertStudioMemberMediaNoteAccess(tx, access, note.anchor, note.madeOn,
                 view.made.kind === "player" ? view.made.player.stageId : null);

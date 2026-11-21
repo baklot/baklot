@@ -590,14 +590,14 @@ describe("studio review media engine", () => {
     expect(id).toBeDefined();
     expect(w.starts).toEqual([]);
     const marker = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id!}/launch/current`;
-    expect(await w.db.get(marker)).toMatchObject({ format: "studio-review-launch-v1", attempts: 1 });
+    expect(await w.db.get(marker)).toMatchObject({ format: "studio-review-launch-v2", attempts: 1 });
     w.setTime(INITIAL_TIME + 62_001);
     await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 });
     expect(w.starts).toEqual([id!]);
     expect((await runStudioReviewMedia(w.rt, ADDRESS, id!, { runner: "recovered" })).state).toBe("finished");
   });
 
-  test("a producer resumed after archive writes only reclaimable staging, not permanent bytes or grants", async () => {
+  test("a producer stopped by archive cannot stage or grant its source", async () => {
     const w = await world(), staging = w.store.staging!;
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const store: StudioMediaStore = { ...w.store, staging: { ...staging, async stageSource(owner, bytes, mediaType) {
@@ -625,8 +625,8 @@ describe("studio review media engine", () => {
       expect(await w.db.get(hostedArtifactPath(ADDRESS.accountId, digest))).toBeNull();
       expect(await w.db.get(hostedArtifactProductionGrantPath(ADDRESS.accountId, digest, ADDRESS.productionId))).toBeNull();
       expect(await w.driver.stat("review-test", storePath(digest))).toBeNull();
-      expect((await w.driver.list("review-test", { prefix: "review-staging/", limit: 100 })).length).toBe(1);
-      expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 })).deleted).toBe(1);
+      expect((await w.driver.list("review-test", { prefix: "review-staging/", limit: 100 })).length).toBe(0);
+      expect((await reclaimStudioReviewStaging(w.rt, { untilMs: INITIAL_TIME + 63_000 })).deleted).toBe(0);
       expect(await w.driver.stat("review-test", storePath(digest))).toBeNull();
     } finally {
       release.resolve();
@@ -1404,7 +1404,7 @@ describe("studio review media engine", () => {
         ...w.rt.media, jobs: {
           async start(target) {
             await w.rt.media.jobs.start(target);
-            if (w.starts.length === 2) void runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "relaunched" }).then(relaunched.resolve, relaunched.reject);
+            if (w.starts.length === 2) void runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "relaunched", epoch: target.epoch, launchAttempt: target.attemptId }).then(relaunched.resolve, relaunched.reject);
             return true;
           }
         }

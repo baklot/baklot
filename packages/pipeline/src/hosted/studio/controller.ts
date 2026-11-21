@@ -35,7 +35,7 @@ import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -76,6 +76,7 @@ import {
  StudioControllerRefused,
  asJson,
  assertActive,
+ fenceStudioWorkDatabase,
  headPathOf,
  iso,
  loadStudioRun,
@@ -370,6 +371,7 @@ function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
  */
 export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioRecompile> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
@@ -429,6 +431,7 @@ function intentRun(productionId: string, pipeline: PipelineSpec, at: string): St
  * outside the transaction; the transaction creates the head and sets the production's engine.
  */
 export async function startStudioIntent(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioStart> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const before = await studioProduction(db, address);
  if (engineOf(before) !== null) throw new StateConflict("intent is already started");
  if ((await readPlanPointer(db, address)) === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
@@ -443,7 +446,6 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
   const production = await tx.get<Production>(productionPath);
   if (!production || !isStudioState(production.state)) throw new StateConflict("studio production not found");
   assertActive(production);
-  if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   if (engineOf(production) !== null) throw new StateConflict("intent is already started");
   const pointer = await readPlanPointer(tx, address);
   if (pointer === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
@@ -486,6 +488,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
  * while any action is pending or running (L14), and refuses if the production moved between the check and the transaction.
  */
 export async function replanStudioProduction(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioReplan> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const production = await studioProduction(db, address);
  if (engineOf(production) === null) throw new StateConflict("intent is not started");
  assertActive(production);
@@ -502,7 +505,6 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
  return db.transaction(async (tx) => {
   const current = await tx.get<Production>(productionPath);
   if (!current || current.revision !== production.revision) throw new StateConflict("production moved; re-plan again");
-  if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   const persisted = await readHead(tx, address);
   if (persisted === null) throw new StateConflict("controller head is missing");
   const pointer = await readPlanPointer(tx, address);
@@ -630,6 +632,8 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  * pointer, while any action is outstanding, and while the gate may not run (gateRunReasons, and the binding).
  */
 export async function enqueueStudioGateAction(db: StateDatabase, address: StudioAddress, request: StudioGateRequest, options: StudioGateLeaseOptions): Promise<StudioGateEnqueued> {
+ const work = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = work.db;
  const fence = await studioCommitFence(db, address);
  const production = await studioProduction(db, address);
  if (engineOf(production) === null) throw new StateConflict("intent is not started");
@@ -688,6 +692,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const enqueued = await repository.enqueue({
   productionId: address.productionId,
   expectedRevision: production.revision,
+  expectedWorkEpoch: work.epoch,
   nextStatus: production.status === "awaiting_review" ? "awaiting_review" : "active",
   nextState: production.state,
   action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
@@ -718,6 +723,8 @@ function gatePayloadOf(action: Action, productionId: string): StudioGateActionPa
  */
 export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence; readonly within?: (tx: StateTransaction) => Promise<void> }): Promise<StudioGateFinished> {
  const { lease, expectedRevision, outcome } = finish;
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ await assertStudioWorkActive(db, address, lease.workEpoch ?? null);
  const { productionId } = address;
  const scope = scopeOf(address);
  const productionPath = productionPathOf(address);
@@ -949,6 +956,7 @@ function currentStillArtifactId(state: StudioBindingState, shotId: string): stri
  * Review writes never move the production revision, the head or an action (L18).
  */
 export async function openStudioStillRound(db: StateDatabase, address: StudioAddress, input: StudioStillRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -962,6 +970,7 @@ export async function openStudioStillRound(db: StateDatabase, address: StudioAdd
 
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -976,6 +985,7 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
 export async function openStudioIntentReview(db: StateDatabase, address: StudioAddress, stage: StudioIntentReviewStage, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -991,6 +1001,7 @@ export async function openStudioIntentReview(db: StateDatabase, address: StudioA
  * the shot needs none. The binding is the escalation decision's over the shot's contract, stills and takes.
  */
 export async function openStudioEscalation(db: StateDatabase, address: StudioAddress, shotId: string, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const view = await readStudioProductionView(db, address, input.release);

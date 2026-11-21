@@ -1,10 +1,17 @@
+import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import {
   archiveStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused,
 } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import { readStudioResumeView, resumeStudioProduction, StudioResumeRefused } from "../../../../packages/pipeline/src/hosted/studio/production-resume.ts";
+import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioResumePage, StudioResumeReply } from "../../web/api.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
+import { studioOwnerActOptions } from "../limits.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+const HOLD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const PREVIEW_DIGEST = /^sha256:[0-9a-f]{64}$/;
 
 
 function productionIdOf(ctx: StudioContext): string {
@@ -18,6 +25,28 @@ function requireEmptyBody(ctx: StudioContext): void {
   if (body === null || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== 0) {
     throw new HttpError(400, "invalid_body");
   }
+}
+
+/** Resume takes exactly the hold and the preview the owner read: no account, price or anything else from the request. */
+function resumeBody(ctx: StudioContext): { readonly holdId: string; readonly previewDigest: string } {
+  const body = ctx.readJson();
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "invalid_body");
+  const fields = body as Readonly<Record<string, unknown>>;
+  const keys = Object.keys(fields).sort();
+  const holdId = fields["holdId"];
+  const previewDigest = fields["previewDigest"];
+  if (keys.length !== 2 || keys[0] !== "holdId" || keys[1] !== "previewDigest"
+    || typeof holdId !== "string" || !HOLD_ID.test(holdId) || typeof previewDigest !== "string" || !PREVIEW_DIGEST.test(previewDigest)) {
+    throw new HttpError(400, "invalid_body");
+  }
+  return { holdId, previewDigest };
+}
+
+/** A refused Resume read or press: a production that is not the owner's is not found; the rest answer 409 with words and links. */
+function resumeRefusal(ctx: StudioContext, error: unknown): void {
+  if (!(error instanceof StudioResumeRefused)) throw error;
+  if (error.code === "not_found") throw new HttpError(404, "not_found");
+  ctx.json(409, { error: error.code, message: error.message, ...(error.links.length === 0 ? {} : { links: error.links }) });
 }
 
 export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
@@ -53,5 +82,49 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         }
       },
     })),
+    // Review waiting work: the owner's read of a paused production's held work, its spend and what is left to reserve,
+    // with the amounts in the studio's money words. A read never writes, and it never calls a provider or a dispatcher.
+    {
+      method: "GET", path: "/api/studio/productions/:id/resume", bearerRefusalStatus: 401,
+      handle: async (ctx) => {
+        const session = await requireBrowserSession(ctx, { members: true });
+        if (session.standing !== "owner") throw new HttpError(404, "not_found");
+        const productionId = productionIdOf(ctx);
+        try {
+          const view = await readStudioResumeView(rt, { accountId: session.accountId, productionId }, { kind: "person", accountId: session.accountId });
+          const page: StudioResumePage = {
+            ...view,
+            amounts: { spent: studioMoney(view.budget.spentMicros), reserved: studioMoney(view.budget.reservedMicros), remaining: studioMoney(view.budget.remainingMicros) },
+          };
+          ctx.json(200, page);
+        } catch (error) {
+          resumeRefusal(ctx, error);
+        }
+      },
+    },
+    // Resume: the owner's press, bound to the hold and preview they read. The session, standing and access are checked again
+    // inside the committing transaction. The handler starts nothing: work waiting on the hold is picked up by the sweep.
+    {
+      method: "POST", path: "/api/studio/productions/:id/resume", bearerRefusalStatus: 401,
+      handle: async (ctx) => {
+        const session = await requireSignedInWrite(ctx, { members: true });
+        if (session.standing !== "owner") throw new HttpError(404, "not_found");
+        const productionId = productionIdOf(ctx);
+        const input = resumeBody(ctx);
+        const person = { kind: "person" as const, accountId: session.accountId };
+        // Session and standing only: resumeStudioProduction checks the listing and the archive in its own transaction, so
+        // an archived production answers 409 archived, and one that is not the owner's answers 404.
+        const ownerFence = studioOwnerActOptions(ctx.deps, session.token).ownerFence;
+        if (ownerFence === undefined) throw new Error("the owner fence is missing");
+        try {
+          const resumed = await resumeStudioProduction(rt, { accountId: session.accountId, productionId }, person, input,
+            (tx: StateTransaction) => ownerFence(tx, session.accountId, person));
+          const reply: StudioResumeReply = { productionId: resumed.productionId, holdId: resumed.holdId, changed: resumed.changed };
+          ctx.json(200, reply);
+        } catch (error) {
+          resumeRefusal(ctx, error);
+        }
+      },
+    },
   ];
 }

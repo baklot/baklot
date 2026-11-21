@@ -77,7 +77,7 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
           const ownedStore = jobStore;
           const jobTool = isolatedReviewMediaTool(new IsolatedMediaClient(jobSource, { localRunner: localInspectionRunner(runnerOptions) }), ownedStore);
           const jobMedia = { ...media, store: ownedStore, tool: jobTool };
-          return await localMediaJobs({ ...studioRuntimeOf(deps), media: jobMedia }, undefined, async () => {
+          return await localMediaJobs({ ...studioRuntimeOf(deps), media: jobMedia }, async () => {
             await ownedStore.dispose!();
             await jobSource.dispose();
             await destroyPrivateArtifactCacheRoot(jobCacheDir);

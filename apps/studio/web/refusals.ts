@@ -4,8 +4,40 @@ import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
 
+/** What a paused production's refused workflow change says (409 `production_paused`); the frame's line leads to Resume. */
+export const PRODUCTION_PAUSED = "This production is paused. Nothing new starts until it is resumed.";
+
+/** A refusal the work fence answers on any workflow route (server http.ts), or null for anything else. */
+function fenceRefusal(error: unknown): string | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  if (error.code === "production_paused") return PRODUCTION_PAUSED;
+  if (error.code === "production_changed") return "This production changed while the request was made. Reload and try again.";
+  return null;
+}
+
+/** What a changed preview or hold says on Resume: the page is read again before the next press. */
+export const RESUME_CHANGED = "The work or the spending limits changed after this page was read. Refresh to see them as they are now, then resume.";
+
+/**
+ * What a refused Resume says. A changed preview or hold asks for Refresh; any other refusal the resume route answers
+ * prints the sentence it sent (limits that leave no room, work that could not be verified); a production not in the
+ * person's studio, a refused token or origin, and a failure with no answer each have one line.
+ */
+export function resumeRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "preview_changed" || error.code === "hold_changed") return RESUME_CHANGED;
+    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+    if (error.status === 409 && message !== "") return message;
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused" || error.code === "invalid_body") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
 /** What a refused passkey-confirmed change says. The codes are the server's (routes/browser-act.ts, forms, owner acts). */
 export function passkeyRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof PasskeyCancelled) return "No change was made. The passkey was cancelled.";
   if (error instanceof ApiError) {
     switch (error.code) {
@@ -77,6 +109,8 @@ function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_RE
  * an answer and not a refusal: the change control and the quote print the server's line for it.
  */
 export function changeRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     if (isRegisteredChangeRefusal(error.code)) return CHANGE_REFUSAL_MESSAGES[error.code];
     switch (error.code) {
@@ -102,6 +136,8 @@ export function changeRefusal(error: unknown): string {
 
 /** What a refused proposal decision says. */
 export function proposalRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     switch (error.code) {
       case "expired":
@@ -232,6 +268,8 @@ export const NOT_AN_OWNER = "This is for the production's owner.";
  * passed through (the greenlight's prepare and record). Anything else is the passkey ceremony's own refusal.
  */
 export function stageRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     switch (error.code) {
       case "choice_unavailable":

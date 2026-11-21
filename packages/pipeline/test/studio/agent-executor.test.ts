@@ -10,6 +10,7 @@ import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from ".
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath, type StudioIndexEntry } from "../../src/hosted/studio/production-index.ts";
 import { ADDRESS, CLOCK_MS, OWNER, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -105,6 +106,26 @@ function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
 }
 
 describe("account executor choice", () => {
+  test("a paused production is omitted from work lists and executor-switch launches", async () => {
+    const db = await startedProduction();
+    const works = await seed(db, 2, 2);
+    const paused = { accountId: ADDRESS.accountId, productionId: works[0]!.productionId };
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(paused), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId: "12345678-1234-4123-8123-123456789abc",
+        archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held",
+      });
+    });
+    const observed = countingWrites(db);
+    const rt = runtimeOver(observed.db, null);
+    const before = await readAgentWork(db, paused, works[0]!.workId);
+    expect((await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).map((work) => work.workId)).toEqual([works[1]!.workId]);
+    expect(observed.writes()).toBe(0);
+    const choice = await setAgentExecutor(rt, paused, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    expect(choice.queuedProductionIds).toEqual([works[1]!.productionId]);
+    expect(observed.writes()).toBe(1);
+    expect(await readAgentWork(db, paused, works[0]!.workId)).toEqual(before);
+  });
   test("archived work is hidden and cannot be claimed, but restored and pre-index work remains claimable", async () => {
     const db = await startedProduction();
     const works = await seed(db, 3, 3);

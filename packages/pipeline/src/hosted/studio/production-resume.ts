@@ -47,7 +47,12 @@ function refusal(address: StudioAddress, code: StudioResumeRefusalCode): StudioR
     budget_unavailable: "The current Studio limits do not allow this work to start.",
     unresolved_work: "Some earlier work could not be verified. Resolve it before resuming.",
   };
-  return new StudioResumeRefused(code, messages[code], code === "budget_unavailable" ? limitsLink(address) : []);
+  const productionPath = `/studio/${encodeURIComponent(address.productionId)}`;
+  const links = code === "budget_unavailable" ? limitsLink(address)
+    : code === "hold_changed" || code === "preview_changed"
+      ? [{ text: "Review waiting work", path: `${productionPath}/resume` }]
+      : [{ text: "Open the production", path: productionPath }];
+  return new StudioResumeRefused(code, messages[code], links);
 }
 function validBudget(value: unknown): value is Budget {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;

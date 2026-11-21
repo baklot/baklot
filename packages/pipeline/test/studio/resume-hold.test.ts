@@ -272,4 +272,39 @@ describe("studio archive holds and owner Resume", () => {
     expect(await deliverStudioJournalAct(runtime(replay.db), address, entry.token, view.holdId)).toBe("delivered");
     expect(replay.writes).toEqual([]);
   });
+
+  test("a failed compile-only delivery keeps its identity and schedules a bounded retry", async () => {
+    const db = await fixture();
+    const [entry] = await db.transaction(async (tx) => {
+      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS], studioDigest({ proposalId: "uncompilable" }), NOW);
+      prepared.write();
+      return prepared.entries;
+    });
+    if (!entry) throw new Error("missing compile continuation");
+    await expect(deliverStudioJournalAct(runtime(db), ADDRESS, entry.token, null)).rejects.toThrow();
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[entry.token.key]).toMatchObject({
+      tokenId: entry.token.tokenId, failures: 1, dueAtMs: NOW + 60_000,
+    });
+  });
+
+  test("duplicate journal acceptance retains the original token without discovery writes", async () => {
+    const db = await fixture();
+    const act = { kind: "stage_call", stageId: "brief", callId: "same-call" } as const;
+    const token = await db.transaction(async (tx) => {
+      const prepared = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
+      const result = prepared.append(act);
+      prepared.write();
+      return result;
+    });
+    const observed = watched(db);
+    const duplicate = await observed.db.transaction(async (tx) => {
+      const prepared = await prepareStudioActJournal(tx, ADDRESS, NOW + 1, null);
+      const result = prepared.append(act);
+      prepared.write();
+      return result;
+    });
+    expect(duplicate).toEqual(token);
+    expect(observed.writes).toEqual([]);
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toMatchObject({ tokenId: token.tokenId, dueAtMs: NOW, failures: 0 });
+  });
 });

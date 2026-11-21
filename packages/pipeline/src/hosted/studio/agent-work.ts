@@ -19,7 +19,8 @@ import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, 
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 export { closeProductionAgentWork } from "./agent-records.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
+import { deliverStudioJournalAct, prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, studioReviewChallengePath, studioSubjectKey, type StudioGateActionPayload, type StudioPerson, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
@@ -62,11 +63,11 @@ function workEntry(work: StudioAgentWorkRecord): StudioAgentWorkIndex["open"][nu
 }
 function checkedWork(value: unknown): StudioAgentWorkRecord { return studioAgentWorkRecordSchema.parse(value); }
 function assertRunner(index: StudioAgentWorkIndex, lease: AgentRunnerLease | undefined, now: number, skew: number): void {
-  if (!lease || !index.runner || index.runner.executionNonce !== lease.executionNonce || index.runner.expiresAtMs !== lease.expiresAtMs || lease.expiresAtMs <= now + skew) throw new StateConflict("stale or expired runner lease");
+  if (!lease || !index.runner || index.runner.executionNonce !== lease.executionNonce || index.runner.expiresAtMs !== lease.expiresAtMs || (index.runner.workEpoch ?? null) !== (lease.workEpoch ?? null) || lease.expiresAtMs <= now + skew) throw new StateConflict("stale or expired runner lease");
 }
 function assertLease(work: StudioAgentWorkRecord, lease: AgentWorkLease, now: number, skew: number): void {
   const current = work.lease;
-  if (work.state !== "running" || current === null || current.owner !== lease.owner || current.claimId !== lease.claimId || current.epoch !== lease.epoch || current.expiresAtMs !== lease.expiresAtMs || current.expiresAtMs <= now + skew) throw new StateConflict("stale or expired work lease");
+  if (work.state !== "running" || current === null || current.owner !== lease.owner || current.claimId !== lease.claimId || current.epoch !== lease.epoch || current.expiresAtMs !== lease.expiresAtMs || (current.workEpoch ?? null) !== (lease.workEpoch ?? null) || current.expiresAtMs <= now + skew) throw new StateConflict("stale or expired work lease");
 }
 
 /** The opaque challenge binds both the served material and this particular claim. */
@@ -81,16 +82,26 @@ async function activeProduction(tx: StateTransaction, address: StudioAddress): P
 }
 
 /** Only one execution owns a production's runner; a new nonce fences the old execution. */
-export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress): Promise<AgentRunnerLease | null> {
+export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress, launch?: { readonly attemptId: string; readonly epoch: string | null }): Promise<AgentRunnerLease | null> {
   const nonce = randomBytes(16).toString("hex");
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) return null;
+    const fence = await readStudioWorkFence(tx, address);
+    if (fence.state !== "active" || (launch === undefined && fence.epoch !== null)) return null;
     const now = nowOf(rt);
     const [index] = await Promise.all([readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
-    if (index.runner !== null && index.runner.expiresAtMs + rt.maxClockSkewMs > now) return null;
-    const runner = { executionNonce: nonce, expiresAtMs: now + AGENT_RUNNER_LEASE_MS };
+    if (launch !== undefined && (launch.epoch !== fence.epoch || index.launch?.attemptId !== launch.attemptId || index.launch.epoch !== launch.epoch)) return null;
+    if (index.runner !== null && index.runner.expiresAtMs + rt.maxClockSkewMs > now) {
+      if (launch !== undefined) {
+        const { launch: _launch, ...withoutLaunch } = index;
+        const next = studioAgentWorkIndexSchema.parse(withoutLaunch);
+        assertStateMutationBudget([next]);
+        tx.set(agentWorkIndexPath(address), next);
+      }
+      return null;
+    }
+    const runner = { executionNonce: nonce, expiresAtMs: now + AGENT_RUNNER_LEASE_MS, workEpoch: fence.epoch };
     const { launch: _launch, ...withoutLaunch } = index;
-    const next = studioAgentWorkIndexSchema.parse({ ...withoutLaunch, runner });
+    const next = studioAgentWorkIndexSchema.parse(launch === undefined ? { ...index, runner } : { ...withoutLaunch, runner });
     assertStateMutationBudget([next]);
     tx.set(agentWorkIndexPath(address), next);
     return runner;
@@ -98,17 +109,18 @@ export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress
 }
 export async function renewAgentRunner(rt: StudioRuntime, address: StudioAddress, lease: AgentRunnerLease): Promise<AgentRunnerLease> {
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
+    await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
     const now = nowOf(rt); const index = await readAgentWorkIndex(tx, address);
     await activeProduction(tx, address);
     assertRunner(index, lease, now, rt.maxClockSkewMs);
-    const runner = { executionNonce: lease.executionNonce, expiresAtMs: now + AGENT_RUNNER_LEASE_MS };
+    const runner = { executionNonce: lease.executionNonce, expiresAtMs: now + AGENT_RUNNER_LEASE_MS, workEpoch: lease.workEpoch ?? null };
     const next = studioAgentWorkIndexSchema.parse({ ...index, runner });
     assertStateMutationBudget([next]); tx.set(agentWorkIndexPath(address), next); return runner;
   });
 }
 export async function releaseAgentRunner(rt: StudioRuntime, address: StudioAddress, lease: AgentRunnerLease): Promise<void> {
   await rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
     const now = nowOf(rt); const index = await readAgentWorkIndex(tx, address);
     assertRunner(index, lease, now, rt.maxClockSkewMs);
     const next = studioAgentWorkIndexSchema.parse({ ...index, runner: null });
@@ -220,8 +232,10 @@ export interface StudioAgentInputFence {
   readonly provenance: readonly { readonly path: string; readonly digest: string }[];
 }
 export async function prepareAgentWorkFence(rt: StudioRuntime, address: StudioAddress, id: string): Promise<StudioAgentInputFence> {
+  await assertStudioWorkActive(rt.db, address);
   const work = await readAgentWork(rt.db, address, id);
   if (work === null || work.state !== "running" || work.lease === null) throw new StateConflict("work is not claimed");
+  await assertStudioWorkActive(rt.db, address, work.lease.workEpoch ?? null);
   const [env, commission] = await Promise.all([prepareEnvironment(rt, address), commissionOf(rt, address)]);
   if (work.kind === "make" && inputDigest(work.stageId, env, commission, address.productionId)?.digest !== work.inputBindingDigest) throw new StateConflict("binding_moved");
   for (const base of work.bases) {
@@ -273,6 +287,8 @@ export async function fenceAgentReviewMedia(rt: StudioRuntime, address: StudioAd
 }
 /** A send's reservation and dispatch authorization must call this before their writes. */
 export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, lease: AgentWorkLease, runner?: AgentRunnerLease): Promise<void> {
+  await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
+  if (runner !== undefined && (runner.workEpoch ?? null) !== (lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
   if (fence.productionId !== address.productionId) throw new StateConflict("binding_moved");
   const [work, index, source, heads, notes, commission, candidateHead, candidateRecord, provenance, reviewMedia] = await Promise.all([
     readAgentWork(tx, address, fence.workId), readAgentWorkIndex(tx, address),
@@ -478,8 +494,12 @@ export interface StudioAgentAdvanceResult {
 }
 
 /** Records only work caused by a recorded act. Dispatch is the caller's responsibility. */
-async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
-  if (act.kind === "media_ready" && ports.reviewSource === undefined) return { workIds: [], dispatch: false };
+async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null): Promise<StudioAgentAdvanceResult> {
+  const reviewSource: StudioAgentReviewSourcePort | undefined = ports.reviewSource === undefined ? undefined : async (runtime, target, input) => {
+    await assertStudioWorkActive(runtime.db, target, expectedEpoch);
+    return ports.reviewSource!(runtime, target, input);
+  };
+  if (act.kind === "media_ready" && reviewSource === undefined) return { workIds: [], dispatch: false };
   if (act.kind === "work_finished" && !studioAgentWorkIdSchema.safeParse(act.workId).success) return { workIds: [], dispatch: false };
   const commission = await commissionOf(rt, address);
   if (act.kind === "commission" && commission === null) return { workIds: [], dispatch: false };
@@ -540,7 +560,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       if (!read.enabled || read.gate) continue;
       for (const value of await subjectsFor(stage, read.subjects)) subjects.set(studioDigest(value.subject), value.subject);
     }
-    const answers = await Promise.all([...subjects.values()].map((subject) => ports.reviewSource!(rt, address, { stageId: act.stageId, subject, version: act.version })));
+    const answers = await Promise.all([...subjects.values()].map((subject) => reviewSource!(rt, address, { stageId: act.stageId, subject, version: act.version })));
     validMediaEvent = answers.some((answer) => answer.kind === "ready" && answer.version === act.version);
   }
 
@@ -573,7 +593,6 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         }
       }
     }
-    if (act.kind === "restored") continue;
 
 
     if (humanAct && task.revise?.enabled) {
@@ -641,7 +660,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     }
     for (const { value: { subject, startedBy, bases, makers }, reads } of subjects.values()) {
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
-      const media = ports.reviewSource === undefined ? null : await ports.reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
+      const media = reviewSource === undefined ? null : await reviewSource(rt, address, { stageId: stage.id, subject, version: isMediaStage ? act.version : null });
       if (isMediaStage && (media?.kind !== "ready" || media.version !== act.version)) continue;
       for (const read of reads) {
         if (makers.unknown !== null || makers.roles.has(read.role)) continue;
@@ -655,7 +674,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
 
   const now = nowOf(rt); const at = new Date(now).toISOString();
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) return { workIds: [], dispatch: false };
+    await assertStudioWorkActive(tx, address, expectedEpoch);
     const [index, open, choice] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), activeProduction(tx, address), assertEnvironment(tx, address, env)]);
     const storedCommission = await tx.get(`${hostedProductionPath(address.accountId, address.productionId)}/commission/current`);
     if ((storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
@@ -752,15 +771,15 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   });
 }
 
-async function hasClaimableStudioWork(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup): Promise<boolean> {
+async function hasClaimableStudioWork(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup, expectedEpoch: string | null): Promise<boolean> {
   return rt.db.transaction(async (tx) => {
-    const [production, index, choice, archived] = await Promise.all([
+    const [production, index, choice] = await Promise.all([
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
       readAgentWorkIndex(tx, address),
       readAgentExecutor(tx, address.accountId),
-      isStudioProductionArchived(tx, address),
+      assertStudioWorkActive(tx, address, expectedEpoch),
     ]);
-    if (archived || !production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed" || choice.choice !== "studio") return false;
+    if (!production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed" || choice.choice !== "studio") return false;
     const now = nowOf(rt);
     const entries = index.open.filter((entry) => entry.state === "queued" || entry.state === "running");
     const records = await Promise.all(entries.map((entry) => readAgentWork(tx, address, entry.workId)));
@@ -782,7 +801,7 @@ async function hasClaimableStudioWork(rt: StudioRuntime, address: StudioAddress,
 }
 
 /** Requeue a held non-gate read only after every exact source remains current. */
-async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: Extract<StudioAgentAct, { kind: "media_ready" }>, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
+async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: Extract<StudioAgentAct, { kind: "media_ready" }>, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null): Promise<StudioAgentAdvanceResult> {
   if (ports.reviewSource === undefined) return { workIds: [], dispatch: false };
   const source = ports.reviewSource;
   const initial = await readAgentWorkIndex(rt.db, address);
@@ -803,13 +822,15 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
     }
     let matched = false;
     const reviewSource: StudioAgentReviewSourcePort = async (runtime, target, input) => {
+      await assertStudioWorkActive(runtime.db, target, expectedEpoch);
       const result = await source(runtime, target, input);
       if (input.stageId === act.stageId && result.kind === "ready" && result.version === act.version) matched = true;
       return result;
     };
     let assembled;
-    try { assembled = await assembleAgentContext(rt, address, work, { reviewSource }); }
+    try { assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch }); }
     catch (error) {
+      if (error instanceof StudioWorkStopped) throw error;
       if (error instanceof StateConflict) continue;
       throw error;
     }
@@ -823,7 +844,7 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
       return !matchesReviewRendition(ref, snapshot, selection.role === "item" || selection.role === "item-strip" ? assembled.items.get(selection.index) ?? null : null);
     })) continue;
     const result = await rt.db.transaction(async (tx) => {
-      if (await isStudioProductionArchived(tx, address)) return false;
+      await assertStudioWorkActive(tx, address, expectedEpoch);
       const [index, open, choice, current, storedCommission, media] = await Promise.all([
         readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
         readAgentWork(tx, address, work.workId), tx.get(studioCommissionPath(address)),
@@ -856,14 +877,18 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
   return { workIds: resumed, dispatch };
 }
 
-export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "restored", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
-  if (await isStudioProductionArchived(rt.db, address)) return { workIds: [], dispatch: false };
-  const resumed = act.kind === "media_ready" ? await resumeMediaReads(rt, address, act, taskFor, ports) : { workIds: [], dispatch: false };
-  let result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
-  if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports);
+export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}, expectedEpoch?: string | null): Promise<StudioAgentAdvanceResult> {
+  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  const fence = await readStudioWorkFence(rt.db, address);
+  if (fence.state !== "active" || (expectedEpoch !== undefined && fence.epoch !== expectedEpoch)) {
+    if (expectedEpoch !== undefined) throw new StudioWorkStopped(fence);
+    return { workIds: [], dispatch: false };
+  }
+  const resumed = act.kind === "media_ready" ? await resumeMediaReads(rt, address, act, taskFor, ports, fence.epoch) : { workIds: [], dispatch: false };
+  let result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports, fence.epoch);
+  if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await advanceAgentWorkOnce(rt, address, act, taskFor, ports, fence.epoch);
   result = { ...result, workIds: [...new Set([...resumed.workIds, ...result.workIds])], dispatch: resumed.dispatch || result.dispatch };
-  return act.kind === "media_ready" ? result : { ...result, dispatch: result.dispatch || await hasClaimableStudioWork(rt, address, taskFor) };
+  return act.kind === "media_ready" ? result : { ...result, dispatch: result.dispatch || await hasClaimableStudioWork(rt, address, taskFor, fence.epoch) };
 }
 
 
@@ -929,7 +954,7 @@ async function gateWorkOrigin(
 }
 
 
-async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, view: StudioProductionView, gate: LiveAgentGate, stage: StudioStageDefinition, ports: StudioAgentWorkPorts, act: StudioAgentAct): Promise<boolean> {
+async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, view: StudioProductionView, gate: LiveAgentGate, stage: StudioStageDefinition, ports: StudioAgentWorkPorts, act: StudioAgentAct, expectedEpoch: string | null): Promise<boolean> {
   const nodes = studioAgentGateNodes(view.state, env.scope.medium, stage, gate.payload.gate, gate.unit.kind);
   if (nodes.length === 0) return false;
   let needsMedia = nodes.some((node) => node.media.some((kind) => kind !== "document"));
@@ -957,18 +982,20 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   const inputs = [...media.values()];
   let matched = false;
   for (const input of inputs.filter((item) => item.stageId === act.stageId)) {
+    await assertStudioWorkActive(rt.db, address, expectedEpoch);
     const answer = await ports.reviewSource(rt, address, { ...input, version: act.version });
     if (answer.kind === "ready" && answer.version === act.version) matched = true;
   }
   if (!matched) return false;
   for (const input of inputs) {
+    await assertStudioWorkActive(rt.db, address, expectedEpoch);
     const answer = await ports.reviewSource(rt, address, { ...input, version: null });
     if (answer.kind !== "ready" && answer.kind !== "no_source") return false;
   }
   return true;
 }
 
-async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null): Promise<StudioAgentAdvanceResult> {
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") return { workIds: [], dispatch: false };
   const [env, commission, observedIndex, actions] = await Promise.all([
@@ -1012,7 +1039,7 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
     const waiting = current.some((work) => work?.subject?.kind === "gate" && work.subject.actionId === action.id
       && work.stageId === match.stage.id && work.role === match.role && work.state === "held" && work.hold?.reason === "binding_unavailable");
     const ready = eligible && waiting && gateActionClaimable(action, now, rt.maxClockSkewMs)
-      && await gateReviewSourcesReady(rt, address, env, view, gate, match.stage, ports, act);
+      && await gateReviewSourcesReady(rt, address, env, view, gate, match.stage, ports, act, expectedEpoch);
     gates.set(action.id, { gate, ...match, eligible, ready });
   }
   if (act.kind === "media_ready" && ![...gates.values()].some((gate) => gate.ready)) return { workIds: [], dispatch: false };
@@ -1021,7 +1048,7 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
     noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ actionId: gate.action.id, binding: gate.payload.binding }), attempt: 1,
   }));
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) return { workIds: [], dispatch: false };
+    await assertStudioWorkActive(tx, address, expectedEpoch);
     const [index, open, choice] = await Promise.all([
       readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
       activeProduction(tx, address), assertEnvironment(tx, address, env),
@@ -1106,24 +1133,29 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
 }
 
 /** Gate work is admitted after the controllers have enqueued their unpaid actions. */
-export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "restored", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
-  if (await isStudioProductionArchived(rt.db, address)) return { workIds: [], dispatch: false };
-  let result = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
+export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}, expectedEpoch?: string | null): Promise<StudioAgentAdvanceResult> {
+  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  const fence = await readStudioWorkFence(rt.db, address);
+  if (fence.state !== "active" || (expectedEpoch !== undefined && fence.epoch !== expectedEpoch)) {
+    if (expectedEpoch !== undefined) throw new StudioWorkStopped(fence);
+    return { workIds: [], dispatch: false };
+  }
+  let result = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports, fence.epoch);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) {
-    const next = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports);
+    const next = await advanceAgentGateWorkOnce(rt, address, act, taskFor, ports, fence.epoch);
     result = { ...next, workIds: [...new Set([...result.workIds, ...next.workIds])], dispatch: result.dispatch || next.dispatch };
   }
-  return act.kind === "media_ready" ? result : { ...result, dispatch: result.dispatch || await hasClaimableStudioWork(rt, address, taskFor) };
+  return act.kind === "media_ready" ? result : { ...result, dispatch: result.dispatch || await hasClaimableStudioWork(rt, address, taskFor, fence.epoch) };
 }
 
-export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup }): Promise<StudioAgentWorkRecord | null> {
+export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup; readonly expectedWorkEpoch?: string | null }): Promise<StudioAgentWorkRecord | null> {
+  const initialFence = await readStudioWorkFence(rt.db, address);
+  if (initialFence.state !== "active" || (input.expectedWorkEpoch !== undefined && input.expectedWorkEpoch !== initialFence.epoch) || (input.runner !== undefined && (input.runner.workEpoch ?? null) !== initialFence.epoch)) return null;
   const before = await readAgentWork(rt.db, address, input.workId);
   if (before === null) return null;
-  if (await isStudioProductionArchived(rt.db, address)) return null;
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") {
-    await closeProductionAgentWork(rt, address);
+    await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch });
     return null;
   }
   const env = before.kind === "make" || (before.kind === "read" && before.subject?.kind === "gate") ? await prepareEnvironment(rt, address) : null;
@@ -1138,7 +1170,8 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     }
   }
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) return null;
+    const fence = await readStudioWorkFence(tx, address);
+    if (fence.state !== "active" || fence.epoch !== initialFence.epoch) return null;
     const now = nowOf(rt);
     const [work, index, open, choice, currentProduction] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), tx.get<Production>(hostedProductionPath(address.accountId, address.productionId))]);
     if (!work) return null;
@@ -1160,6 +1193,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     if (!workTaskEnabled(input.taskFor, work) || (work.state !== "queued" && work.state !== "running")) return null;
     const renewing = work.state === "running" && work.lease?.owner === input.owner && work.lease.expiresAtMs > now + rt.maxClockSkewMs;
     const expired = work.state === "running" && work.lease !== null && work.lease.expiresAtMs + rt.maxClockSkewMs <= now;
+    if (renewing && (work.lease!.workEpoch ?? null) !== fence.epoch) return null;
     if (!renewing && !expired && work.state !== "queued") return null;
     if ((work.state === "queued" || expired) && choice.choice !== requested) return null;
     if (renewing && work.executor !== requested) throw new StateValueIntegrityError("work claim disagrees with its executor");
@@ -1181,7 +1215,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       staleRead = gate === null;
       if (gate !== null) {
         const claimable = renewing
-          ? gate.action.status === "pending" || (gate.action.status === "running" && gate.action.owner === work.lease!.owner && gate.action.claimId === work.lease!.claimId)
+          ? gate.action.status === "pending" || (gate.action.status === "running" && gate.action.owner === work.lease!.owner && gate.action.claimId === work.lease!.claimId && (gate.action.workEpoch ?? null) === (work.lease!.workEpoch ?? null))
           : gateActionClaimable(gate.action, now, rt.maxClockSkewMs);
         if (!claimable) return null;
         if (gateRows === null) throw new StateConflict("view_changed");
@@ -1213,7 +1247,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     const epoch = renewing ? work.lease!.epoch : (work.lease?.epoch ?? 0) + 1;
     // Release clears the lease, so a new claim needs an identity even when its epoch and clock repeat.
     const claimId = renewing ? work.lease!.claimId : `${input.owner}:${work.workId}:${epoch}:${randomBytes(16).toString("hex")}`;
-    const lease = { owner: input.owner, claimId, epoch, expiresAtMs: now + (assistant ? AGENT_ASSISTANT_LEASE_MS : AGENT_STUDIO_LEASE_MS) };
+    const lease = { owner: input.owner, claimId, epoch, expiresAtMs: now + (assistant ? AGENT_ASSISTANT_LEASE_MS : AGENT_STUDIO_LEASE_MS), workEpoch: fence.epoch };
     const next = checkedWork({ ...work, state: "running", executor: requested, lease, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });
     assertStateMutationBudget([next, nextIndex]); tx.set(agentWorkPath(address, work.workId), next); tx.set(agentWorkIndexPath(address), nextIndex); return next;
@@ -1226,7 +1260,9 @@ export interface AgentWorkTransition {
   readonly runner?: AgentRunnerLease;
 }
 /** Used by E3 after its own reads, in the same transaction as the result record. */
-export async function finishAgentWorkInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly resultId: string }): Promise<StudioAgentWorkRecord> {
+export async function finishAgentWorkInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly resultId: string }, journalDocuments: readonly unknown[] = []): Promise<StudioAgentWorkRecord> {
+  await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+  if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
   const now = nowOf(rt);
   const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), activeProduction(tx, address)]);
   if (!work) throw new StateConflict("work not found");
@@ -1236,14 +1272,25 @@ export async function finishAgentWorkInTransaction(tx: StateTransaction, rt: Stu
   const next = checkedWork({ ...work, state: "done", resultId: input.resultId, lease: null, updatedAt: new Date(now).toISOString() });
   const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.filter((item) => item.workId !== work.workId) });
   const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: open.items.filter((item) => item.productionId !== address.productionId || item.workId !== work.workId) });
-  assertStateMutationBudget([next, nextIndex, nextOpen]);
+  assertStateMutationBudget([next, nextIndex, nextOpen, ...journalDocuments]);
   tx.set(agentWorkPath(address, work.workId), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen); return next;
 }
 export async function finishAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly resultId: string }): Promise<StudioAgentWorkRecord> {
-  return rt.db.transaction((tx) => finishAgentWorkInTransaction(tx, rt, address, input));
+  const committed = await rt.db.transaction(async (tx) => {
+    const journal = await prepareStudioActJournal(tx, address, nowOf(rt), input.lease.workEpoch ?? null);
+    const token = journal.append({ kind: "work_finished", workId: input.workId });
+    const work = await finishAgentWorkInTransaction(tx, rt, address, input, journal.mutationDocuments());
+    journal.write();
+    return { work, token };
+  });
+  try { await deliverStudioJournalAct(rt, address, committed.token, input.lease.workEpoch ?? null); }
+  catch (error) { console.error("Agent result continuation failed", error instanceof Error ? error.name : typeof error); }
+  return committed.work;
 }
 export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly reason: StatusReasonCode; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly unusable?: boolean }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+    if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), activeProduction(tx, address)]);
     if (!work) throw new StateConflict("work not found");
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
@@ -1287,6 +1334,8 @@ export async function recordConnectedAgentFailure(
 }
 export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+    if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId)]);
     if (!work) throw new StateConflict("work not found");
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
@@ -1300,14 +1349,14 @@ export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddre
 
 export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions }
 export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
-async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput): Promise<StudioMakeAgainResult> {
+async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch: string | null): Promise<StudioMakeAgainResult & { readonly token?: StudioActToken }> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const view = await readStudioStageCallView(rt, address, input.person, input.stageId, input.options);
   if (input.viewDigest !== view.viewDigest) throw new StateConflict("view_changed");
   const now = nowOf(rt); const at = new Date(now).toISOString();
   const againId = `again_${randomBytes(16).toString("hex")}`;
   return rt.db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("not_found");
+    await assertStudioWorkActive(tx, address, expectedEpoch);
     const [index, open, choice, source] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), readStageSourceFence(tx, address, view.fence.source.series?.id ?? null), activeProduction(tx, address)]);
     const [calls, notes] = await Promise.all([readStageCallsHead(tx, address, input.stageId), tx.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/stageNotes/${input.stageId}`)]);
     if (studioDigest(source) !== studioDigest(view.fence.source) || studioDigest(calls) !== view.fence.callsHead || studioDigest(notes) !== view.fence.notesHead) throw new StateConflict("view_changed");
@@ -1349,21 +1398,33 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     items.push({ productionId: address.productionId, workId: id });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items });
     if (!agentWorkOpenFits(nextOpen)) return { workId: null, dispatch: false, capacity: { openWork: open.items.length } };
-    assertStateMutationBudget([old, next, nextIndex, nextOpen]);
+    const journal = await prepareStudioActJournal(tx, address, now, expectedEpoch);
+    const token = journal.append({ kind: "make_again", stageId: input.stageId, workId: id });
+    assertStateMutationBudget([old, next, nextIndex, nextOpen, ...journal.mutationDocuments()]);
     tx.set(agentWorkPath(address, old.workId), old); tx.create(agentWorkPath(address, id), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
-    return { workId: id, dispatch: choice.choice === "studio" };
+    journal.write();
+    return { workId: id, dispatch: choice.choice === "studio", token };
   });
 }
 
-export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput): Promise<StudioMakeAgainResult> {
-  let result = await queueMakeAgainOnce(rt, address, input);
-  if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input);
-  return result;
+export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch?: string | null): Promise<StudioMakeAgainResult> {
+  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
+  const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
+  let result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
+  if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
+  const { token, ...answer } = result;
+  if (token !== undefined) {
+    try { await deliverStudioJournalAct(rt, address, token, fence.epoch); }
+    catch (error) { console.error("Agent make-again continuation failed", error instanceof Error ? error.name : typeof error); }
+  }
+  return answer;
 }
 
 /** Persist the served manifest under the current work claim. */
 export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly fence?: StudioAgentInputFence }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+    if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     if (input.context.items.some((item) => item.kind === "media" || item.kind === "media-audio" || item.kind === "words" || item.kind === "no-speech" || item.kind === "no-sound" || /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(item.kind)) && input.fence?.reviewMedia === undefined) throw new StateConflict("binding_moved");
     if (input.fence !== undefined) {
       if (input.fence.workId !== input.workId) throw new StateConflict("binding_moved");
@@ -1385,6 +1446,8 @@ export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddr
 /** Record an observed operation against its already-served manifest, even if the source later moves. */
 export async function recordAgentWorkOperation(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly operationId: string; readonly instructionsDigest: string; readonly contextDigest: string }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+    if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt);
     const [work, index] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
     if (!work) throw new StateConflict("work not found");
@@ -1403,6 +1466,8 @@ export async function recordAgentWorkOperation(rt: StudioRuntime, address: Studi
 /** Release without retiring work: the account's open entry remains available to the next claimant. */
 export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
+    if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt);
     const [work, index] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), activeProduction(tx, address)]);
     if (!work) throw new StateConflict("work not found");

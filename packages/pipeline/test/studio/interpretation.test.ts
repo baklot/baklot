@@ -4,12 +4,13 @@ import { lookupTextModelFacts, type TextProvider } from "../../../providers/src/
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
 import { hostedOperationPath, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { ProductionRepository } from "../../src/hosted/production-state.ts";
+import { ProductionRepository, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { createHostedChangeInterpreter, StudioInterpretationRefused } from "../../src/hosted/studio/interpretation.ts";
 import { interpretationQuote, type InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
 import { studioMoney } from "../../src/hosted/studio/stage-view.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
 import { ADDRESS, ALL_MODELS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, TODAY, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, meteredMicrosOf, moveTarget, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, storedText, testKeys, type CountLog, type Fakes, type RoutingRule } from "./fixtures/interpretation-harness.ts";
 
 /** The quote the pricing module gives a model at a counted input, from the facts the registry holds. */
@@ -46,7 +47,261 @@ async function expectHeld(db: Awaited<ReturnType<typeof seed>>, fakes: Fakes, re
   for (const budget of [budgets.production, budgets.station]) expect(budget?.reservedMicros ?? 0).toBe(0);
 }
 
+const OLD_WORK_EPOCH = "11111111-1111-4111-8111-111111111111";
+const NEW_WORK_EPOCH = "22222222-2222-4222-8222-222222222222";
+
+function interpretationHold(holdId: string, state: "held" | "released"): StudioResumeHold {
+  const at = new Date(NOW_MS).toISOString();
+  const base = { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON, source: { kind: "legacy_archive_entry" } } as const;
+  return state === "held"
+    ? { ...base, state }
+    : { ...base, state, release: { previewDigest: `sha256:${"a".repeat(64)}`, at, by: PERSON }, wake: "pending" };
+}
+
+async function installInterpretationHold(db: StateDatabase, holdId: string, state: "held" | "released"): Promise<void> {
+  await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(ADDRESS), interpretationHold(holdId, state)); });
+}
+
 describe("change interpretation (IN3)", () => {
+  test("paused and stale explicit-null quotes and interpretations do not contact a provider or write", async () => {
+    for (const state of ["held", "released"] as const) {
+      const db = await seed({ keys: ["openai", "gemini"] });
+      await installInterpretationHold(db, NEW_WORK_EPOCH, state);
+      const fakes = fakesWith();
+      const interpreter = interpreterFor(db, fakes);
+      const input = { address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-preflight-${state}`), context: changeContext(), workEpoch: null };
+      const snapshot = storedText(db);
+      const reason = state === "held" ? "production_paused" : "work_epoch_changed";
+      await expect(interpreter.quote(input)).rejects.toThrow(reason);
+      await expect(interpreter.interpret(input)).rejects.toThrow(reason);
+      expect(storedText(db)).toBe(snapshot);
+      expect(requestCounts(fakes)).toEqual({ counts: 0, paid: 0 });
+      if (state === "released") {
+        expect((await interpreter.quote({ ...input, workEpoch: NEW_WORK_EPOCH })).kind).toBe("quoted");
+        expect((await interpreter.quote({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: input.request, context: input.context })).kind).toBe("quoted");
+        expect(requestCounts(fakes).counts).toBeGreaterThan(0);
+        expect(storedText(db)).toBe(snapshot);
+      }
+    }
+  });
+
+  test("a hold or newer released epoch between count preflight and the count send refuses quotes and interpretations", async () => {
+    const scenarios = [
+      { initial: false, state: "held", supplied: null, reason: "production_paused" },
+      { initial: false, state: "released", supplied: null, reason: "work_epoch_changed" },
+      { initial: true, state: "released", supplied: undefined, reason: "work_epoch_changed" },
+    ] as const;
+    for (const mode of ["quote", "interpret"] as const) {
+      for (const scenario of scenarios) {
+        const db = await seed({ keys: ["openai", "gemini"] });
+        if (scenario.initial) await installInterpretationHold(db, OLD_WORK_EPOCH, "released");
+        const fakes = fakesWith();
+        let snapshot: string | null = null;
+        const interpreter = interpreterFor(db, fakes, {
+          wrap: (port) => ({
+            ...port,
+            async count(call, options) {
+              await installInterpretationHold(db, NEW_WORK_EPOCH, scenario.state);
+              snapshot = storedText(db);
+              return port.count(call, options);
+            },
+          }),
+        });
+        const input = {
+          address: ADDRESS, stationId: PAGES_STATION, person: PERSON,
+          request: changeRequest(`req-count-${mode}-${scenario.initial}-${scenario.state}`), context: changeContext(),
+          ...(scenario.supplied === undefined ? {} : { workEpoch: scenario.supplied }),
+        };
+        const pending = mode === "quote" ? interpreter.quote(input) : interpreter.interpret(input);
+        await expect(pending).rejects.toThrow(scenario.reason);
+        expect(snapshot).not.toBeNull();
+        expect(storedText(db)).toBe(snapshot);
+        expect(requestCounts(fakes)).toEqual({ counts: 0, paid: 0 });
+      }
+    }
+  });
+
+  test("a hold after pricing stops both enqueue and a later claim without further writes", async () => {
+    for (const [boundary, state] of [["enqueue", "held"], ["claim", "held"], ["enqueue", "released"], ["claim", "released"]] as const) {
+      const base = await seed({ keys: ["openai", "gemini"] });
+      const fakes = fakesWith();
+      let snapshot: string | null = null;
+      const db: StateDatabase = {
+        get: (path) => base.get(path),
+        listActions: (accountId, productionId) => base.listActions(accountId, productionId),
+        async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+          if (boundary === "enqueue" && snapshot === null) {
+            await installInterpretationHold(base, NEW_WORK_EPOCH, state);
+            snapshot = storedText(base);
+          }
+          let createdAction = false;
+          const result = await base.transaction((tx) => body({
+            get: (path) => tx.get(path),
+            create: (path, value) => { if (path.includes("/actions/")) createdAction = true; tx.create(path, value); },
+            set: (path, value) => tx.set(path, value),
+            delete: (path) => tx.delete(path),
+          }));
+          if (boundary === "claim" && createdAction && snapshot === null) {
+            await installInterpretationHold(base, NEW_WORK_EPOCH, state);
+            snapshot = storedText(base);
+          }
+          return result;
+        },
+      };
+      const interpreter = interpreterFor(db, fakes);
+      await expect(interpreter.interpret({
+        address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-${boundary}-race`),
+        context: changeContext(), workEpoch: null,
+      })).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
+      expect(snapshot).not.toBeNull();
+      expect(storedText(base)).toBe(snapshot);
+      expect((await storedActions(base)).map((action) => action.status)).toEqual(boundary === "claim" ? ["pending"] : []);
+      expect(storedOperations(base)).toEqual([]);
+      expect(requestCounts(fakes).counts).toBeGreaterThan(0);
+      expect(requestCounts(fakes).paid).toBe(0);
+    }
+  });
+
+  test("a consumed dispatch from an old epoch cannot send after a later resume", async () => {
+    for (const origin of ["explicit-null", "legacy-null", "explicit-epoch", "legacy-epoch"] as const) {
+      const base = await seed({ keys: ["openai", "gemini"] });
+      const priorEpoch = origin.endsWith("-epoch") ? OLD_WORK_EPOCH : null;
+      if (priorEpoch !== null) await installInterpretationHold(base, priorEpoch, "released");
+      const fakes = fakesWith();
+      let snapshot: string | null = null;
+      let consumedId: string | null = null;
+      const db: StateDatabase = {
+        get: (path) => base.get(path),
+        listActions: (accountId, productionId) => base.listActions(accountId, productionId),
+        async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+          let consumed: string | null = null;
+          const result = await base.transaction((tx) => body({
+            get: (path) => tx.get(path),
+            create: (path, value) => tx.create(path, value),
+            set: (path, value) => {
+              if (typeof value === "object" && value !== null && "state" in value && value.state === "dispatching"
+                && "dispatchConsumed" in value && value.dispatchConsumed === true && "id" in value && typeof value.id === "string") consumed = value.id;
+              tx.set(path, value);
+            },
+            delete: (path) => tx.delete(path),
+          }));
+          if (consumed !== null && snapshot === null) {
+            consumedId = consumed;
+            await installInterpretationHold(base, NEW_WORK_EPOCH, "released");
+            snapshot = storedText(base);
+          }
+          return result;
+        },
+      };
+      const interpreter = interpreterFor(db, fakes);
+      const input = {
+        address: ADDRESS, stationId: PAGES_STATION, person: PERSON,
+        request: changeRequest(`req-old-send-${origin}`), context: changeContext(),
+        ...(origin.startsWith("explicit") ? { workEpoch: priorEpoch } : {}),
+      };
+      await expect(interpreter.interpret(input)).rejects.toThrow("work_epoch_changed");
+      expect(consumedId).not.toBeNull();
+      expect(snapshot).not.toBeNull();
+      expect(storedText(base)).toBe(snapshot);
+      const operation = storedOperations(base)[0];
+      expect(operation).toMatchObject({ id: consumedId, state: "dispatching", dispatchConsumed: true, workEpoch: priorEpoch });
+      expect((await budgetsOf(base)).production?.reservedMicros).toBeGreaterThan(0);
+      expect(requestCounts(fakes).paid).toBe(0);
+    }
+  });
+
+  test("a hold after a provider reply preserves the operation and reservation without writing its stale result", async () => {
+    for (const state of ["held", "released"] as const) {
+      const db = await seed({ keys: ["openai", "gemini"] });
+      const fakes = fakesWith();
+      let snapshot: string | null = null;
+      const interpreter = interpreterFor(db, fakes, {
+        wrap: (port) => ({
+          ...port,
+          async send(call, options) {
+            const result = await port.send(call, options);
+            await installInterpretationHold(db, NEW_WORK_EPOCH, state);
+            snapshot = storedText(db);
+            return result;
+          },
+        }),
+      });
+      const pending = interpreter.interpret({
+        address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-reply-${state}`),
+        context: changeContext(), workEpoch: null,
+      });
+      await expect(pending).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
+      expect(snapshot).not.toBeNull();
+      expect(storedText(db)).toBe(snapshot);
+      expect(storedOperations(db)[0]).toMatchObject({ state: "dispatching", dispatchConsumed: true, resultDigest: null });
+      expect((await budgetsOf(db)).production?.reservedMicros).toBeGreaterThan(0);
+      expect(requestCounts(fakes).paid).toBe(1);
+    }
+  });
+
+  test("a hold after reservation prevents dispatch and automatic reservation cleanup", async () => {
+    for (const state of ["held", "released"] as const) {
+      const base = await seed({ keys: ["openai", "gemini"] });
+      const fakes = fakesWith();
+      let snapshot: string | null = null;
+      const db: StateDatabase = {
+        get: (path) => base.get(path),
+        listActions: (accountId, productionId) => base.listActions(accountId, productionId),
+        async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+          let reserved = false;
+          const result = await base.transaction((tx) => body({
+            get: (path) => tx.get(path),
+            create: (path, value) => {
+              if (path.includes("/operations/") && typeof value === "object" && value !== null
+                && "state" in value && value.state === "reserved") reserved = true;
+              tx.create(path, value);
+            },
+            set: (path, value) => tx.set(path, value),
+            delete: (path) => tx.delete(path),
+          }));
+          if (reserved && snapshot === null) {
+            await installInterpretationHold(base, NEW_WORK_EPOCH, state);
+            snapshot = storedText(base);
+          }
+          return result;
+        },
+      };
+      const interpreter = interpreterFor(db, fakes);
+      await expect(interpreter.interpret({
+        address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-reserved-${state}`),
+        context: changeContext(), workEpoch: null,
+      })).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
+      expect(snapshot).not.toBeNull();
+      expect(storedText(base)).toBe(snapshot);
+      expect(storedOperations(base)[0]).toMatchObject({ state: "reserved", dispatchNonce: null });
+      expect((await budgetsOf(base)).production?.reservedMicros).toBeGreaterThan(0);
+      expect(requestCounts(fakes).paid).toBe(0);
+    }
+  });
+
+  test("explicit provider-billed accounting repair remains available while the production is held", async () => {
+    const db = await seed({ keys: ["openai", "gemini"] });
+    const fakes = fakesWith();
+    const result = await interpret(interpreterFor(db, fakes), "req-held-accounting");
+    if (result.kind !== "proposal") throw new Error("expected a settled interpretation");
+    const operation = storedOperations(db)[0];
+    if (!operation?.dispatchNonce || !operation.resultDigest) throw new Error("settled interpretation is missing its evidence");
+    await installInterpretationHold(db, NEW_WORK_EPOCH, "held");
+    const repair = new OperationRepository(db, ADDRESS.accountId, {
+      maxClockSkewMs: 0, clock: () => NOW_MS, authority: {
+        quote: async () => { throw new Error("unexpected quote"); },
+        dispatch: async () => { throw new Error("unexpected dispatch"); },
+        cost: async (_tx, _operation, evidenceDigest) => ({ basis: "provider_billed", micros: 400, evidenceDigest }),
+      },
+    });
+    await repair.recordResultAndAccount({ operationId: operation.id, nonce: operation.dispatchNonce }, operation.resultDigest, "final-bill");
+    expect(await operationOf(db, operation.id)).toMatchObject({ state: "settled", actualMicros: 400, costEvidenceDigest: "final-bill" });
+    const budgets = await budgetsOf(db);
+    expect(budgets.production?.spentMicros).toBe(400);
+    expect(budgets.station?.spentMicros).toBe(400);
+    expect(requestCounts(fakes).paid).toBe(1);
+  });
+
   test("with keys, a cap and routing, one request counts each eligible model, reserves the cheapest quote on production and pages, sends once, settles and returns the proposal", async () => {
     const db = await seed({ keys: ["openai", "gemini"] });
     const fakes = fakesWith();

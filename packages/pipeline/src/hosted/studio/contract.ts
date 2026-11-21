@@ -745,6 +745,8 @@ export interface StudioInterpretationInput {
   readonly context: StudioChangeContext;
   /** The claimed send that must still own the request when an operation is admitted and dispatched. */
   readonly sendClaimId?: string;
+  /** Epoch captured when the request started; explicit null is a never-held production. */
+  readonly workEpoch?: string | null;
 }
 
 

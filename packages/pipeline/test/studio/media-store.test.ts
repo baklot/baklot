@@ -15,6 +15,7 @@ import { hostedProductionPath, StateConflict, type StateTransaction } from "../.
 import { createStudioMediaStore, parseStudioReviewSourceStagingName, readStudioReviewSourceRecord, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioReviewSourceSlot } from "../../src/hosted/studio/media-ports.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };
@@ -298,6 +299,47 @@ describe("studio media store", () => {
     expect((await driver.stat(BUCKET, objectOf(slot.digest)))?.generation).toBe(storeGeneration);
     expect(Buffer.from((await store.readRange(sourceOwner, slot.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
     expect((await staging.promote(worker, slot.digest, source, true))?.storeGeneration).toBe(storeGeneration);
+  });
+
+  test("source promotion requires the captured active epoch, including the initial null epoch", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"promote":"held"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json");
+    await staging.commitSource!(sourceOwner, slot, guard);
+    await commitClaim(db, 1, slot);
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const person = { kind: "person", accountId: sourceOwner.accountId };
+    const held = { format: "studio-resume-hold-v1", holdId: epoch, archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: person, source: { kind: "legacy_archive_entry" }, state: "held" };
+    const source = { generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source" as const };
+    await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(sourceOwner), held); });
+    await expect(staging.stageSource!(sourceOwner, bytes, "application/json")).rejects.toThrow("production_paused");
+    expect(await staging.promote(workerOwner(1), slot.digest, source, true)).toBeNull();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(sourceOwner), { ...held, state: "released", release: { previewDigest: `sha256:${"0".repeat(64)}`, at: held.archivedAt, by: person }, wake: "pending" });
+    });
+    expect(await staging.promote(workerOwner(1), slot.digest, source, true)).toBeNull();
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+    expect(await staging.promote({ ...workerOwner(1), workEpoch: epoch }, slot.digest, source, true)).not.toBeNull();
+  });
+
+  test("source reclaim cannot delete an object using an epoch from before Resume", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"reclaim":"held"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json");
+    const name = studioReviewSourceStagingObjectName(sourceOwner, slot.digest);
+    await fenceSource(db, slot);
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const person = { kind: "person", accountId: sourceOwner.accountId };
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(sourceOwner), {
+        format: "studio-resume-hold-v1", holdId: epoch, archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: person,
+        source: { kind: "legacy_archive_entry" }, state: "released", wake: "pending",
+        release: { previewDigest: `sha256:${"0".repeat(64)}`, at: "2026-01-01T00:00:00.000Z", by: person },
+      });
+    });
+    await expect(staging.remove(name, slot.generation, null)).rejects.toThrow("review source removal is not fenced");
+    expect((await driver.stat(BUCKET, name))?.generation).toBe(slot.generation);
+    expect(await staging.remove(name, slot.generation, epoch)).toBe("deleted");
   });
 
   test("source slots and promotion work with a scoped artifact cache without a cache scope", async () => {

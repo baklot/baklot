@@ -10,9 +10,11 @@ import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema, studioAgent
 import { isStudioReviewPermanentCode, REVIEW_WHOLE_AUDIO_MAX_BYTES, studioReviewRenditionFile, type StudioReviewItems } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, StateConflict, type Action, type Json } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
-import { readAgentWork, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
+import { readAgentWork, readAgentWorkIndex, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import type { StudioAgentRunnerLease } from "./agent-ports.ts";
 import type { StudioAgentWorkPorts } from "./agent-work.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
@@ -230,7 +232,41 @@ export function studioAgentStageScope(source: StudioStageBindingSource, state: S
 }
 
 /** Material is assembled separately from the immutable rules, charter and task. */
-export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentContextResult> {
+export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}, fence?: {
+  readonly expectedEpoch: string | null;
+  readonly runner?: StudioAgentRunnerLease;
+}): Promise<StudioAgentContextResult> {
+  const lease = work.lease;
+  const guardMedia = async (): Promise<void> => {
+    // Candidate/view-only reads have no execution fence and remain available while paused.
+    if (lease === null && fence === undefined) return;
+    const expectedEpoch = fence === undefined ? lease?.workEpoch ?? null : fence.expectedEpoch;
+    await rt.db.transaction(async (tx) => {
+      await assertStudioWorkActive(tx, address, expectedEpoch);
+      if (lease === null) return;
+      const [current, index] = await Promise.all([
+        readAgentWork(tx, address, work.workId),
+        work.executor === "studio" ? readAgentWorkIndex(tx, address) : null,
+      ]);
+      const now = (rt.clock ?? Date.now)();
+      if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(rt.maxClockSkewMs) || rt.maxClockSkewMs < 0
+        || current?.state !== "running" || current.lease === null || current.lease.owner !== lease.owner
+        || current.lease.claimId !== lease.claimId || current.lease.epoch !== lease.epoch
+        || (lease.workEpoch ?? null) !== expectedEpoch
+        || (current.lease.workEpoch ?? null) !== expectedEpoch
+        || current.lease.expiresAtMs <= now + rt.maxClockSkewMs) {
+        throw new StateConflict("stale or expired work lease");
+      }
+      if (work.executor === "studio") {
+        const runner = fence?.runner;
+        if (!runner || !index?.runner || runner.executionNonce !== index.runner.executionNonce
+          || runner.expiresAtMs !== index.runner.expiresAtMs || (runner.workEpoch ?? null) !== expectedEpoch
+          || (index.runner.workEpoch ?? null) !== expectedEpoch || runner.expiresAtMs <= now + rt.maxClockSkewMs) {
+          throw new StateConflict("stale or expired runner lease");
+        }
+      }
+    });
+  };
   await assertWork(rt, address, work);
   const [source, commission] = await Promise.all([
     loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address),
@@ -529,7 +565,15 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   for (const entry of [...inputMedia, ...gateMedia]) needs.push({ stageId: entry.stageId, subject: { kind: "revision", ...entry.ref }, kind: null });
   if (gateNeedsMedia && gateMedia.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   if (needs.length > 0) {
-    const store = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
+    const rawStore = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
+    const store = rawStore === undefined || (lease === null && fence === undefined) ? rawStore : new Proxy(rawStore, {
+      get(target, property, receiver) {
+        if (property === "stat") return async (...args: Parameters<StudioMediaStore["stat"]>) => { await guardMedia(); return target.stat(...args); };
+        if (property === "readRange") return async (...args: Parameters<StudioMediaStore["readRange"]>) => { await guardMedia(); return target.readRange(...args); };
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     if (!ports.reviewSource || !store) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     const seen = new Set<string>();
     const records: { readonly stageId: CreativeStation; readonly version: number; readonly digest: string }[] = [];
@@ -547,7 +591,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const key = `${need.stageId}:${identity}:${kind}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const review = await ports.reviewSource(rt, address, { stageId: need.stageId, subject: need.subject, version: null });
+      await guardMedia();
+      const reviewRuntime = rt.media && store !== rawStore ? { ...rt, media: { ...rt.media, store } } : rt;
+      const review = await ports.reviewSource(reviewRuntime, address, { stageId: need.stageId, subject: need.subject, version: null });
       const held = (detail: string, version: number | null, failure: StudioAgentHoldMedia["failure"] = null): StudioAgentContextResult => ({ kind: "held", reason: "binding_unavailable", detail, media: { stageId: need.stageId, version, failure } });
       if (review.kind === "waiting") return held(STUDIO_AGENT_REVIEW_NOT_READY, null);
       if (review.kind === "failed") return held(STUDIO_AGENT_REVIEW_UNUSABLE, review.version, { scope: "copy", code: review.code });
@@ -651,6 +697,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (mediaParts.length === 0 && evidence.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   }
 
+  await guardMedia();
   const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
