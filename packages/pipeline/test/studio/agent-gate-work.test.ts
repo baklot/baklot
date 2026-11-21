@@ -6,7 +6,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, type Acti
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentRunner, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, prepareStudioApprovalReads, queueMakeAgain, releaseAgentRunner, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
-import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { listAgentWorkForExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioCommissionPath, type StudioCommissionRecord } from "../../src/hosted/studio/commission-store.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
@@ -15,7 +15,8 @@ import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, readStudioReviewedRelease, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
 import { ADDRESS, CLOCK_MS, OWNER, clock, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -144,7 +145,7 @@ async function unplacedGateSource(db: MemoryStateDatabase): Promise<void> {
 }
 
 describe("agent gate work admission", () => {
-  test("a new owner act cannot sweep up an older held gate, but can advance a current-epoch gate", async () => {
+  test("a new owner act cannot sweep up an older gate or authorize its newly derived read", async () => {
     const epoch = "22222222-2222-4222-8222-222222222222";
     for (const mode of ["retained", "fresh"] as const) {
       const { db, gate } = await pendingGate(undefined, mode === "fresh" ? epoch : undefined);
@@ -152,6 +153,9 @@ describe("agent gate work admission", () => {
       const rt = runtimeOver(db, null);
       const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "brief", viewOptions);
       const call = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view, expectedEpoch: epoch });
+      await db.transaction(async (tx) => tx.set(studioIndexPath(ADDRESS.accountId), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(CLOCK_MS).toISOString() }],
+      }));
       const before = await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id));
       const observed = countingWrites(db);
       const result = await advanceAgentGateWork(runtimeOver(observed.db, null), ADDRESS, { kind: "stage_call", stageId: "brief", callId: call.callId }, taskFor, {}, epoch);
@@ -160,8 +164,18 @@ describe("agent gate work admission", () => {
         expect(observed.writes()).toBe(0);
         expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id))).toEqual(before);
       } else {
-        expect(result.workIds).toHaveLength(1);
-        expect(await readAgentWork(db, ADDRESS, result.workIds[0]!)).toMatchObject({ kind: "read", subject: { kind: "gate", actionId: gate.action.id }, authorizedEpoch: epoch });
+        expect(result).toMatchObject({ workIds: [], dispatch: false, incomplete: "review" });
+        const entries = (await readAgentWorkIndex(db, ADDRESS)).open;
+        expect(entries).toHaveLength(1);
+        const id = entries[0]!.workId;
+        expect(await readAgentWork(db, ADDRESS, id)).toMatchObject({
+          kind: "read", subject: { kind: "gate", actionId: gate.action.id }, authorizedEpoch: epoch, releaseHoldId: epoch, state: "queued",
+        });
+        expect((await readStudioReviewedRelease(db, ADDRESS, epoch))?.agentWork.some((item) => item.workId === id)).toBe(false);
+        expect((await readAgentWorkOpen(db, ADDRESS.accountId)).items).toContainEqual({ productionId: ADDRESS.productionId, workId: id });
+        expect((await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).map((item) => item.workId)).not.toContain(id);
+        expect(await claimAgentWork(rt, ADDRESS, { workId: id, owner: "assistant:one", taskFor, expectedWorkEpoch: epoch })).toBeNull();
+        expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id))).toEqual(before);
       }
     }
   });
