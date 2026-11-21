@@ -59,6 +59,8 @@ async function world(start?: (rt: StudioReviewRuntime, target: StudioMediaLaunch
     media: {
       store, jobs: { async start(target) { launch = target; return start ? start(rt, target) : true; } }, async notify() { }, tool: {
         async derive(input) {
+          const complete = input.send.complete;
+          if (complete === undefined) throw new Error("review send completion missing");
           await input.send.authorize();
           const signal = input.send.signal();
           try {
@@ -71,7 +73,7 @@ async function world(start?: (rt: StudioReviewRuntime, target: StudioMediaLaunch
             }));
             return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 }, sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
           } finally {
-            await input.send.complete();
+            await complete.call(input.send);
           }
         },
         async transcribe() { throw new Error("No audio to transcribe"); },
