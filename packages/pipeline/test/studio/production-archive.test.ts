@@ -790,10 +790,14 @@ describe("production archive", () => {
       const updatedAt = new Date(NOW - 120_000).toISOString();
       try {
         await db.transaction(async (tx) => {
-          tx.create(path, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: input.stageId, version: input.version,
-            sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: updatedAt, requestedBy: null });
-          tx.create(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
-            leaseUntil: null, updatedAt, outputs: null, failure: null });
+          tx.create(path, {
+            schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: input.stageId, version: input.version,
+            sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: updatedAt, requestedBy: null
+          });
+          tx.create(studioReviewWorkStatePath(ADDRESS, id), {
+            schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+            leaseUntil: null, updatedAt, outputs: null, failure: null
+          });
           tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
           if (source === "accepted") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW - 120_000, attempts: 1 });
         });
@@ -807,22 +811,28 @@ describe("production archive", () => {
         }
         const staging = world.store.staging!;
         let raced = false;
-        const raceStore: StudioMediaStore = { ...world.store, staging: { ...staging, async sourceMetadata(name) {
-          const metadata = await staging.sourceMetadata!(name);
-          if (!raced && source.startsWith("racing-")) {
-            raced = true;
-            await db.transaction(async (tx) => {
-              if (source === "racing-launch") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW, attempts: 1 });
-              if (source === "racing-grant") tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
-              if (source === "racing-attempt") {
-                tx.create(`${path}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "new-attempt", phase: "uploading" });
-                tx.set(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
-                  leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null });
+        const raceStore: StudioMediaStore = {
+          ...world.store, staging: {
+            ...staging, async sourceMetadata(name) {
+              const metadata = await staging.sourceMetadata!(name);
+              if (!raced && source.startsWith("racing-")) {
+                raced = true;
+                await db.transaction(async (tx) => {
+                  if (source === "racing-launch") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW, attempts: 1 });
+                  if (source === "racing-grant") tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
+                  if (source === "racing-attempt") {
+                    tx.create(`${path}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "new-attempt", phase: "uploading" });
+                    tx.set(studioReviewWorkStatePath(ADDRESS, id), {
+                      schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+                      leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null
+                    });
+                  }
+                });
               }
-            });
+              return metadata;
+            }
           }
-          return metadata;
-        } } };
+        };
         const rt = { ...world.rt, media: { ...world.rt.media, store: raceStore } };
         expect(await db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId))).toBeNull();
         await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
@@ -855,13 +865,13 @@ describe("production archive", () => {
       const staging = world.store.staging!;
       const store: StudioMediaStore = {
         ...world.store, staging: {
-          ...staging, async stageSource(owner, bytes, mediaType) {
+          ...staging, async stageSource(owner, bytes, mediaType, guard, attemptToken) {
             if (owner.operation === id) {
               entered.resolve();
               if (failure === "halt") await release.promise;
               else throw new Error("source upload failed");
             }
-            return staging.stageSource!(owner, bytes, mediaType);
+            return staging.stageSource!(owner, bytes, mediaType, guard, attemptToken);
           },
         },
       };
@@ -1134,10 +1144,10 @@ describe("production archive", () => {
       ...rt, media: {
         ...rt.media, store: {
           ...world.store, staging: {
-            ...staging, async stageSource(owner, bytes, mediaType) {
+            ...staging, async stageSource(owner, bytes, mediaType, guard, attemptToken) {
               if (++entered === STATE_MUTATION_MAX_DOCUMENTS + 1) allEntered.resolve();
               await release.promise;
-              return staging.stageSource!(owner, bytes, mediaType);
+              return staging.stageSource!(owner, bytes, mediaType, guard, attemptToken);
             },
           },
         },
