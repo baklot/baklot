@@ -1,7 +1,7 @@
 import { creativeStationSchema, type ArtifactRef, type Principal } from "../../../../core/src/studio/common.ts";
 import { validateStageNoteAnswer, validateStageNoteWithdrawal, type StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import type { StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget } from "../state-values.ts";
+import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { isStudioMediaAnchor } from "./anchors.ts";
 import { readStageAgentState, studioCandidateTargetDigest } from "./agent-records.ts";
@@ -9,6 +9,7 @@ import { studioArtifactPointerPath, studioDigest, type StudioPerson, type Studio
 import type { StudioReader } from "./controller-core.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readScopedStudioStageView, studioReviewMediaEligible, studioReviewVersionEligible, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
 import {
   readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageSourceFence,
@@ -89,9 +90,12 @@ export async function assertStudioMemberMediaNoteAccess(reader: StudioReader, ac
 /** Must be called before any writes in the caller's transaction. */
 export async function writeStudioNoteAnswer(tx: StateTransaction, access: StudioAccess, input: {
   readonly stageId: StageId; readonly noteId: string; readonly body: string; readonly at: string; readonly view: StudioStageCallView;
+  readonly expectedEpoch: string | null;
 }): Promise<{ readonly noteId: string }> {
   if (!NOTE_ID.test(input.noteId) || input.view.stageId !== input.stageId) throw new StudioReviewRefused("not_found");
   await assertStudioNoteStageAccess(tx, access, input.stageId);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, access.address, input.expectedEpoch);
   await assertStudioReviewFence(tx, access, input.view);
   const head = await readStageNotesHead(tx, access.address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
@@ -121,10 +125,13 @@ export async function writeStudioNoteAnswer(tx: StateTransaction, access: Studio
 /** Withdrawal remains the author's act, including for the production owner. */
 export async function writeStudioNoteWithdrawal(tx: StateTransaction, access: StudioAccess, input: {
   readonly stageId: StageId; readonly noteId: string; readonly at: string;
+  readonly expectedEpoch: string | null;
   readonly visibleMedia?: { readonly sourceStage: StageId; readonly version: number; readonly anchor: StageNoteAnchor };
 }): Promise<{ readonly noteId: string }> {
   if (!NOTE_ID.test(input.noteId)) throw new StudioReviewRefused("not_found");
   await assertStudioNoteStageAccess(tx, access, input.stageId);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, access.address, input.expectedEpoch);
   const head = await readStageNotesHead(tx, access.address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) throw new StudioReviewRefused("not_found");
@@ -191,8 +198,10 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
         : !view.versions.some((version) => version.version === call.version)))) continue;
       const day = studioDayMonth(call.createdAt, timeZone);
       const who = await actorWords(rt.db, access, call.actor);
-      items.push({ kind: "call", at: call.createdAt, when: day, stage,
-        text: `${stage.label}: ${call.call === "accept" ? "accepted" : "sent back"}${who}, ${day}` });
+      items.push({
+        kind: "call", at: call.createdAt, when: day, stage,
+        text: `${stage.label}: ${call.call === "accept" ? "accepted" : "sent back"}${who}, ${day}`
+      });
     }
     if (record.stage.decision !== null) {
       for (const version of snapshot.review.versions) for (const decision of version.decisions) {
@@ -200,8 +209,10 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
         if (decision.stage !== record.stage.decision.humanStage || decision.decision === undefined) continue;
         const day = studioDayMonth(decision.createdAt, timeZone);
         const who = await actorWords(rt.db, access, decision.actor);
-        items.push({ kind: "call", at: decision.createdAt, when: day, stage,
-          text: `${stage.label}: ${decision.decision === "approve" ? "accepted" : "sent back"} with a passkey${who}, ${day}` });
+        items.push({
+          kind: "call", at: decision.createdAt, when: day, stage,
+          text: `${stage.label}: ${decision.decision === "approve" ? "accepted" : "sent back"} with a passkey${who}, ${day}`
+        });
       }
     }
   }
@@ -230,9 +241,11 @@ export async function readStudioHistory(rt: StudioRuntime, access: StudioAccess,
     if (pointer === null) continue;
     const view = await readScopedStudioStageView(rt, access, stage.id, options, ownerAgentGrants);
     if (view.versions.length === 0) continue;
-    groups.push({ stage: { id: stage.id, label: stage.label }, versions: view.versions.map((version) => ({
-      version: version.version, date: version.when, summary: version.summary, by: version.by,
-    })) });
+    groups.push({
+      stage: { id: stage.id, label: stage.label }, versions: view.versions.map((version) => ({
+        version: version.version, date: version.when, summary: version.summary, by: version.by,
+      }))
+    });
   }
   await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
   return { productionId: access.address.productionId, groups };

@@ -26,8 +26,12 @@ const records = new Map([document, image, other].map((ref) => [studioArtifactPoi
 const reader = { async get<T>(path: string): Promise<T | null> { return (records.get(path) ?? null) as T | null; } };
 const checked = validateReviewSource(JSON.parse(readFileSync(new URL("../../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")));
 if (!checked.valid) throw new Error("invalid review source fixture");
-const source: StudioReviewSource = { ...checked.value, tracks: checked.value.tracks.map((track) => ({ ...track, items: track.items.map((item) => item.id === "SH001"
-  ? { ...item, source: { artifactId: "take/SH001", revision: 1, digest: studioDigest("take"), start: 10, duration: 60 } } : item) })) };
+const source: StudioReviewSource = {
+  ...checked.value, tracks: checked.value.tracks.map((track) => ({
+    ...track, items: track.items.map((item) => item.id === "SH001"
+      ? { ...item, source: { artifactId: "take/SH001", revision: 1, digest: studioDigest("take"), start: 10, duration: 60 } } : item)
+  }))
+};
 const targets: StudioAnchorTargets = { stageId: "animatic", version: 2, source, images: [{ ref: image, objectId: "SH001" }, { ref: other, objectId: "SH002" }], documents: [{ ref: document, content: script }] };
 const words = { lineText: (artifactId: string, revision: number, path: string) => artifactId === "script" && revision === 2 && path === "/lines/0/text" ? "The first line of the script." : null };
 const line = { kind: "line", artifactId: "script", path: "/lines/0/text", revision: 2, range: { from: 4, to: 14 } } as const;
@@ -79,8 +83,10 @@ describe("stage note anchors", () => {
 
   test("a known-length clip uses the player's start and duration even if the displayed range is clipped", async () => {
     const picture = playerModel(source).tracks[0]!, item = picture.items[1]!;
-    const pin = { kind: "timeline" as const, start: item.start + 5, duration: item.end - item.start - 10, rate: 30,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start + 5, duration: item.end - item.start - 10, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     expect([item.start, item.end]).toEqual([60, 180]);
     await expect(validate(pin)).resolves.toEqual(pin);
     await expect(validate({ ...pin, start: item.start - 1 })).rejects.toMatchObject({ code: "invalid_body" });
@@ -96,13 +102,17 @@ describe("stage note anchors", () => {
 
   test("the timeline, player label helper and validator agree on an unknown item with 201-character labels", async () => {
     const long = "x".repeat(201), first = source.tracks[0]!;
-    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
-      tracks: [{ ...first, label: long, items: [{ ...first.items[0]!, label: long, start: 0, duration: 1, source: null }] }] };
+    const unknown: StudioReviewSource = {
+      ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, label: long, items: [{ ...first.items[0]!, label: long, start: 0, duration: 1, source: null }] }]
+    };
     const model = playerModel(unknown), picture = model.tracks[0]!, item = picture.items[0]!;
     expect(item.end - item.start).toBe(studioReviewItemDuration(null, 180, 1));
     expect(studioReviewItemDuration(180, 180, 1)).toBe(1);
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
-      track: picture.id, trackLabel: studioAnchorLabel(picture.label), item: item.item, itemLabel: studioAnchorLabel(item.short) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: studioAnchorLabel(picture.label), item: item.item, itemLabel: studioAnchorLabel(item.short)
+    };
     expect(pin.trackLabel).toBe("x".repeat(200));
     expect(pin.itemLabel).toBe("x".repeat(200));
     await expect(validate(pin, { ...targets, source: unknown, measured: { rate: 30, frames: 180 } })).resolves.toEqual(pin);
@@ -112,14 +122,18 @@ describe("stage note anchors", () => {
 
   test("regression: an unknown-length shot uses the measured player span", async () => {
     const first = source.tracks[0]!;
-    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
-      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    const unknown: StudioReviewSource = {
+      ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }]
+    };
     expect(validateReviewSource(unknown).valid).toBe(true);
     const model = playerModel(unknown);
     const picture = model.tracks[0]!, item = picture.items[0]!;
     expect([item.start, item.end, model.rate]).toEqual([0, 180, 30]);
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     expect(pin).toEqual({ ...shot, duration: 180 });
     const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
     await expect(validate(pin, target)).resolves.toEqual(pin);
@@ -130,8 +144,10 @@ describe("stage note anchors", () => {
 
   test("regression: an unknown-length shot accepts a frame near its measured end", async () => {
     const first = source.tracks[0]!;
-    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
-      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    const unknown: StudioReviewSource = {
+      ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }]
+    };
     const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
     const pin = { kind: "frame" as const, frame: 179, sourceShotId: "SH001" };
     await expect(validate(pin, target)).resolves.toEqual(pin);
@@ -141,8 +157,10 @@ describe("stage note anchors", () => {
 
   test("regression: an unknown-length shot accepts a time near its measured end", async () => {
     const first = source.tracks[0]!;
-    const unknown: StudioReviewSource = { ...source, frames: null, rate: null, markers: [], joins: null,
-      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }] };
+    const unknown: StudioReviewSource = {
+      ...source, frames: null, rate: null, markers: [], joins: null,
+      tracks: [{ ...first, items: [{ ...first.items[0]!, start: 0, duration: 1, source: null }] }]
+    };
     const target = { ...targets, source: unknown, measured: { rate: 30, frames: 180 } };
     const pin = { kind: "time" as const, ms: 5900, sourceShotId: "SH001" };
     await expect(validate(pin, target)).resolves.toEqual(pin);
@@ -154,8 +172,10 @@ describe("stage note anchors", () => {
     const long = "x".repeat(201);
     const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id === "V1" ? { ...entry, label: long } : entry) };
     const picture = playerModel(changed).tracks[0]!;
-    const pin = { kind: "timeline" as const, start: 0, duration: 180, rate: 30,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: null, itemLabel: null };
+    const pin = {
+      kind: "timeline" as const, start: 0, duration: 180, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: null, itemLabel: null
+    };
     expect(pin.trackLabel).toBe("x".repeat(200));
     await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
     await expect(validate({ ...pin, trackLabel: `${"x".repeat(199)}y` }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
@@ -163,11 +183,15 @@ describe("stage note anchors", () => {
 
   test("regression: the player's bounded item label is accepted and a forged label is refused", async () => {
     const long = "y".repeat(201);
-    const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
-      { ...entry, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label: long } : item) }) };
+    const changed: StudioReviewSource = {
+      ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
+        { ...entry, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label: long } : item) })
+    };
     const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     expect(pin.itemLabel).toBe("y".repeat(200));
     await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
     await expect(validate({ ...pin, itemLabel: `${"y".repeat(199)}z` }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
@@ -175,11 +199,15 @@ describe("stage note anchors", () => {
 
   test("bounded player labels use UTF-16 code units on both the track and item", async () => {
     const label = `${"x".repeat(199)}\u{1D11E}tail`;
-    const changed: StudioReviewSource = { ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
-      { ...entry, label, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label } : item) }) };
+    const changed: StudioReviewSource = {
+      ...source, tracks: source.tracks.map((entry) => entry.id !== "V1" ? entry :
+        { ...entry, label, items: entry.items.map((item) => item.id === "SH001" ? { ...item, label } : item) })
+    };
     const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     expect(pin.trackLabel.length).toBe(200);
     expect(pin.itemLabel.length).toBe(200);
     await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
@@ -188,19 +216,25 @@ describe("stage note anchors", () => {
 
   test("regression: duplicate item ids resolve in playback order, not source array order", async () => {
     const first = source.tracks[0]!, earlier = first.items[0]!, later = first.items[1]!;
-    const changed: StudioReviewSource = { ...source, tracks: [
-      { ...first, items: [{ ...later, id: earlier.id, label: "Later" }, { ...earlier, label: "Earlier" }] },
-      ...source.tracks.slice(1),
-    ] };
+    const changed: StudioReviewSource = {
+      ...source, tracks: [
+        { ...first, items: [{ ...later, id: earlier.id, label: "Later" }, { ...earlier, label: "Earlier" }] },
+        ...source.tracks.slice(1),
+      ]
+    };
     expect(validateReviewSource(changed).valid).toBe(true);
     const picture = playerModel(changed).tracks[0]!, item = picture.items[0]!;
     expect([item.start, item.short]).toEqual([0, "Earlier"]);
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: 30,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     await expect(validate(pin, { ...targets, source: changed })).resolves.toEqual(pin);
-    const reordered: StudioReviewSource = { ...changed, tracks: [
-      { ...changed.tracks[0]!, items: [...changed.tracks[0]!.items].reverse() }, ...changed.tracks.slice(1),
-    ] };
+    const reordered: StudioReviewSource = {
+      ...changed, tracks: [
+        { ...changed.tracks[0]!, items: [...changed.tracks[0]!.items].reverse() }, ...changed.tracks.slice(1),
+      ]
+    };
     expect(studioAnchorPointsAt(pin, changed, reordered)).toBe("same");
     await expect(validate({ ...pin, itemLabel: "Later" }, { ...targets, source: changed })).rejects.toMatchObject({ code: "invalid_body" });
   });
@@ -222,15 +256,17 @@ describe("stage note anchors", () => {
     };
     expect(validateReviewSource(changed).valid).toBe(true);
     const model = playerModel(changed), picture = model.tracks[0]!, item = picture.items[0]!;
-    const pin = { kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
-      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200) };
+    const pin = {
+      kind: "timeline" as const, start: item.start, duration: item.end - item.start, rate: model.rate,
+      track: picture.id, trackLabel: picture.label.slice(0, 200), item: item.item, itemLabel: item.short.slice(0, 200)
+    };
     expect(pin.track).toBe("Picture 1");
     expect(pin.item).toBe("shot/1");
     const validation = { stageId: "brief" as const, version: view.version, source: changed, images: [], documents: [] };
     await expect(validateStudioAnchor(db, production, view.binding, pin, validation)).resolves.toEqual(pin);
     await expect(validateStudioAnchor(db, production, view.binding, { ...pin, item: "shot/2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
     await expect(validateStudioAnchor(db, production, view.binding, { ...pin, track: "Picture 2" }, validation)).rejects.toMatchObject({ code: "invalid_body" });
-    const created = await pinStageNote(rt, production, { person, view, clientViewDigest: view.viewDigest, body: "Change this shot.", anchor: pin, targets: validation });
+    const created = await pinStageNote(rt, production, { expectedEpoch: null, person, view, clientViewDigest: view.viewDigest, body: "Change this shot.", anchor: pin, targets: validation });
     expect((await readStageNotes(db, production, "brief")).find((entry) => entry.note.id === created.noteId)?.note.anchor).toEqual(pin);
   });
 
@@ -279,10 +315,12 @@ describe("stage note anchors", () => {
     const content: Json = { lines: [{ text }] };
     const ref = { ...document, digest: studioDigest(content) };
     const docBinding = { ...binding, artifacts: [ref] };
-    const docReader = { async get<T>(path: string): Promise<T | null> {
-      return (path === studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId)
-        ? { revision: ref.revision, digest: ref.digest } : null) as T | null;
-    } };
+    const docReader = {
+      async get<T>(path: string): Promise<T | null> {
+        return (path === studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId)
+          ? { revision: ref.revision, digest: ref.digest } : null) as T | null;
+      }
+    };
     const pin = { ...line, range: { from: 1, to: 3 } };
     const validation = { ...targets, images: [], documents: [{ ref, content }] };
     await expect(validateStudioAnchor(docReader, address, docBinding, pin, validation)).resolves.toEqual(pin);

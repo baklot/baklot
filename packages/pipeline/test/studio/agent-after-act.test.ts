@@ -48,7 +48,7 @@ describe("installed after-act agent step", () => {
     const before = await readAgentWorkIndex(db, ADDRESS);
     const view = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
     expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(before);
-    await studioPinStageNote(rt, ADDRESS, { person: OWNER, stageId: "pages", viewDigest: view.viewDigest, body: "Clarify this line." }, options);
+    await studioPinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, stageId: "pages", viewDigest: view.viewDigest, body: "Clarify this line." }, options);
     expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(before);
     expect(starts).toBe(0);
   });

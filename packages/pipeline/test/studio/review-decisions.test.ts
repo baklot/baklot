@@ -6,7 +6,7 @@ import { validateReviewVersion } from "../../../core/src/studio/review.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
-import { studioDigest, studioHeadPath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
@@ -16,6 +16,7 @@ import {
  loadStudioReviewState,
  openStudioReviewVersion,
  prepareStudioDecision,
+ readStudioReviewChallenge,
  recordStudioDecision,
  studioEligibility,
  studioHumanAuthority,
@@ -213,6 +214,69 @@ async function authorityOf(db: StateDatabase) {
 const shotUnit = (shotId: string) => `shot/${shotId}`;
 
 describe("review decisions: one assertion, currency and refusals (S1, L25 to L27)", () => {
+ test("ordinary, vector and outcome challenge IDs bind the original work epoch", async () => {
+  for (const kind of ["ordinary", "vector", "outcome"] as const) {
+   const db = await commissioned();
+   let parts: Parts;
+   if (kind === "vector") {
+    const items = THREE();
+    await openRound(db, items);
+    parts = { vector: items.map((item) => ({ shotId: item.shotId, decision: "approve" as const })) };
+   } else if (kind === "outcome") {
+    await openStudioReviewVersion(db, ADDRESS, {
+     stage: "escalation", subject: { kind: "shot", shotId: "SH01" }, binding: singleBinding("epoch escalation"),
+     eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision,
+    }, { clock });
+    parts = { outcome: { kind: "amend_contract" } };
+   } else {
+    await openProductionStage(db, "board", "epoch ordinary");
+    parts = { decision: { value: "approve" } };
+   }
+   const prepared = await prepareAs(db, APPROVER_1, 1, parts);
+   const path = studioReviewChallengePath(ACCOUNT, PRODUCTION, prepared.challengeId);
+   const challenge = await readStudioReviewChallenge(db, ADDRESS, prepared.challengeId);
+   if (challenge?.preparedWorkEpoch === undefined) throw new Error("challenge has no work epoch");
+   expect(challenge.preparedWorkEpoch.epoch).toBeNull();
+   await db.transaction(async (tx) => {
+    tx.set(path, { ...challenge, preparedWorkEpoch: { ...challenge.preparedWorkEpoch!, epoch: "01234567-89ab-4cde-8fab-0123456789ab" } });
+   });
+   const before = await loadStudioReviewState(db, ADDRESS);
+   const journal = await readStudioActJournal(db, ADDRESS);
+   let verified = 0;
+   const checking: StudioAssertionVerifier = { async verify() { verified++; return { credentialId: CREDENTIAL }; } };
+   await expect(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: {} }, { verifier: checking, clock }))
+    .rejects.toMatchObject({ code: "binding_moved" });
+   expect(verified).toBe(0);
+   expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+   expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+   expect(await readStudioActJournal(db, ADDRESS)).toEqual(journal);
+  }
+ });
+
+ test("a changed ordinary challenge is refused after its verifier returns", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "changed challenge");
+  const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
+  const path = studioReviewChallengePath(ACCOUNT, PRODUCTION, prepared.challengeId);
+  const before = await loadStudioReviewState(db, ADDRESS);
+  const journal = await readStudioActJournal(db, ADDRESS);
+  const changing: StudioAssertionVerifier = {
+   async verify() {
+    await db.transaction(async (tx) => {
+     const stored = await readStudioReviewChallenge(tx, ADDRESS, prepared.challengeId);
+     if (stored === null) throw new Error("challenge missing");
+     tx.set(path, { ...stored, reason: "changed during verification" });
+    });
+    return { credentialId: CREDENTIAL };
+   },
+  };
+  await expect(recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: {} }, { verifier: changing, clock }))
+   .rejects.toMatchObject({ code: "binding_moved" });
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  expect(await readStudioActJournal(db, ADDRESS)).toEqual(journal);
+ });
+
  test("a decision survives a crash with its exact committed IDs in the journal", async () => {
   const db = await commissioned(); await openProductionStage(db, "board", "journal decision");
   const prepared = await prepareAs(db, APPROVER_1, 1, { decision: { value: "approve" } });
@@ -260,9 +324,11 @@ describe("review decisions: one assertion, currency and refusals (S1, L25 to L27
   const prepared = await prepareAs(db, OWNER, 1, { decision: { value: "approve" } });
   const before = await loadStudioReviewState(db, ADDRESS);
   await db.transaction(async (tx) => {
-   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
-    productionId: PRODUCTION, archivedAt: NOW, archivedBy: { kind: "person", accountId: ACCOUNT },
-   }] });
+   tx.set(studioArchivedPath(ACCOUNT), {
+    format: STUDIO_ARCHIVED_FORMAT, productions: [{
+     productionId: PRODUCTION, archivedAt: NOW, archivedBy: { kind: "person", accountId: ACCOUNT },
+    }]
+   });
   });
   expect(await refusalOf(recordAs(db, prepared.challengeId, OWNER))).toBe("not_found");
   expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();

@@ -52,7 +52,7 @@ import {
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
-import { STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
+import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal } from "./act-journal.ts";
@@ -125,6 +125,8 @@ export interface StudioReviewChallengeRecord {
  /** The viewing digest a greenlight challenge was prepared on (N2). Record recomputes the view and refuses view_changed on a mismatch. */
  readonly viewDigest?: string;
  readonly candidateBinding?: StudioCandidateDecisionBinding;
+ /** Missing on historical records, which remain readable but cannot authorize a decision. */
+ readonly preparedWorkEpoch?: { readonly format: typeof STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT; readonly epoch: string | null };
  readonly createdAt: string;
  readonly expiresAt: string;
 }
@@ -281,14 +283,26 @@ function refuse(code: StudioDecisionRefusalCode, message: string): never {
 
 const hex = (value: unknown): string => studioDigest(value).slice("sha256:".length);
 
-function assertCandidateChallenge(address: StudioAddress, id: string, record: StudioReviewChallengeRecord): void {
+function challengeIdOf(address: StudioAddress, version: number, actor: Principal, payload: unknown, createdAt: string,
+ preparedWorkEpoch: NonNullable<StudioReviewChallengeRecord["preparedWorkEpoch"]>): string {
+ return `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version, actor, payload, createdAt, preparedWorkEpoch })}`;
+}
+
+function assertChallengeBinding(address: StudioAddress, id: string, record: StudioReviewChallengeRecord): string | null {
+ const prepared = record.preparedWorkEpoch;
+ if (typeof prepared !== "object" || prepared === null || Array.isArray(prepared)
+  || Object.keys(prepared).sort().join(",") !== "epoch,format" || prepared.format !== STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT
+  || (prepared.epoch !== null && (typeof prepared.epoch !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(prepared.epoch)))) {
+  refuse("binding_moved", "the challenge has no valid work epoch binding");
+ }
  const challenge = record.challenge;
  const signed = challenge.vector !== undefined ? { vector: challenge.vector }
   : challenge.outcome !== undefined ? { outcome: challenge.outcome } : { decision: challenge.decision };
  const viewBound = record.viewDigest === undefined ? {} : { viewDigest: record.viewDigest };
  const payload = { ...signed, ...(record.reason === undefined ? {} : { reason: record.reason }), ...viewBound, ...(record.candidateBinding === undefined ? {} : { candidateBinding: record.candidateBinding }) };
- const expected = `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version: challenge.version, actor: record.actor, payload, createdAt: record.createdAt })}`;
- if (challenge.id !== id || expected !== id) refuse("binding_moved", "the candidate challenge binding changed");
+ const expected = challengeIdOf(address, challenge.version, record.actor, payload, record.createdAt, prepared);
+ if (challenge.id !== id || expected !== id) refuse("binding_moved", "the challenge binding changed");
+ return prepared.epoch;
 }
 
 /** The four digests a human decision is current on (phase C2 L23): the bytes judged, their inputs, the rubric and the config. */
@@ -554,8 +568,8 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
   // A greenlight's viewing digest is part of the challenge it signs for: a different view is a different challenge (N2).
   const viewBound = input.viewDigest === undefined ? {} : { viewDigest: input.viewDigest };
   const candidateBound = input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding };
-  // The id names the account and production and binds the exact candidate when one was shown.
-  const challengeId = `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version: number, actor: input.actor, payload: { ...signed, ...(single === undefined ? {} : { reason: single }), ...viewBound, ...candidateBound }, createdAt })}`;
+  const preparedWorkEpoch = { format: STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, epoch: workFence.epoch } as const;
+  const challengeId = challengeIdOf(address, number, input.actor, { ...signed, ...(single === undefined ? {} : { reason: single }), ...viewBound, ...candidateBound }, createdAt, preparedWorkEpoch);
   const challengeValue = {
    schemaVersion: 1,
    id: challengeId,
@@ -574,6 +588,7 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
    ...(single === undefined ? {} : { reason: single }),
    ...viewBound,
    ...candidateBound,
+   preparedWorkEpoch,
    createdAt,
    expiresAt: iso(now + STUDIO_CHALLENGE_LIFETIME_MS),
   };
@@ -596,11 +611,11 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
  const consumedPath = studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId);
  const stored = await db.get<StudioReviewChallengeRecord>(challengePath);
  if (stored === null || canonicalStateJson(stored.actor) !== canonicalStateJson(input.actor)) refuse("not_found", "no challenge of this actor has that id");
- assertCandidateChallenge(address, input.challengeId, stored);
+ const preparedEpoch = assertChallengeBinding(address, input.challengeId, stored);
  if ((await db.get(consumedPath)) !== null) refuse("challenge_consumed", "the challenge was already consumed");
  if (nowOf(options) >= Date.parse(stored.expiresAt)) refuse("challenge_expired", "the challenge expired");
  if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(db, address);
+ const workFence = await assertStudioWorkActive(db, address, preparedEpoch);
 
  let credentialId: string;
  try {
@@ -614,10 +629,10 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   if ((await tx.get(consumedPath)) !== null) refuse("challenge_consumed", "the challenge was already consumed");
   const challenge = await tx.get<StudioReviewChallengeRecord>(challengePath);
   if (challenge === null) refuse("not_found", "no challenge of this actor has that id");
-  if (challenge.candidateBinding !== undefined || stored.candidateBinding !== undefined) {
-   if (canonicalStateJson(challenge) !== canonicalStateJson(stored)) refuse("binding_moved", "the candidate challenge changed");
-   assertCandidateChallenge(address, input.challengeId, challenge);
-  }
+  if (canonicalStateJson(challenge) !== canonicalStateJson(stored)) refuse("binding_moved", "the challenge changed");
+  if (assertChallengeBinding(address, input.challengeId, challenge) !== preparedEpoch) refuse("binding_moved", "the challenge work epoch changed");
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+  await assertStudioWorkActive(tx, address, preparedEpoch);
   // The clock is read again here: a challenge that expired while the verifier ran writes nothing (L27).
   const at = nowOf(options);
   if (at >= Date.parse(challenge.expiresAt)) refuse("challenge_expired", "the challenge expired");

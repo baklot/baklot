@@ -551,6 +551,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
 }
 export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, input: {
  readonly person: StudioPerson; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly body: string;
+ readonly expectedEpoch: string | null;
  readonly anchor?: StageNoteAnchor | null; readonly access?: StudioAccess; readonly targets?: StudioAnchorTargets;
  readonly candidateTarget?: NonNullable<StageNote["target"]>;
  readonly authorize?: (tx: StateTransaction) => Promise<void>;
@@ -570,8 +571,9 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  if (!checked.valid) refuse("invalid_body", "a note needs 1 to 2000 characters and a valid anchor");
  return rt.db.transaction(async function pinStageNoteMutation(tx) {
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
-  await assertStudioWorkActive(tx, address);
   if (input.access !== undefined) await assertStudioAccessCurrent(tx, input.access);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
   if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls);
@@ -591,12 +593,13 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
   return { noteId };
  });
 }
-export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string }): Promise<{ readonly noteId: string }> {
+export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string; readonly expectedEpoch: string | null }): Promise<{ readonly noteId: string }> {
  validStage(input.stageId); validRecord(input.noteId, "note");
  const at = iso(nowOf(rt));
  return rt.db.transaction(async (tx) => {
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
-  await assertStudioWorkActive(tx, address);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");
@@ -612,14 +615,15 @@ export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddres
   return { noteId: input.noteId };
  });
 }
-export async function answerStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly noteId: string; readonly author: Exclude<Principal, { kind: "system" }>; readonly body: string; readonly version: number | null }): Promise<{ readonly noteId: string }> {
+export async function answerStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly noteId: string; readonly author: Exclude<Principal, { kind: "system" }>; readonly body: string; readonly version: number | null; readonly expectedEpoch: string | null }): Promise<{ readonly noteId: string }> {
  validStage(input.stageId); validRecord(input.noteId, "note");
  const answer = validateStageNoteAnswer({ author: input.author, body: input.body, version: input.version, createdAt: iso(nowOf(rt)) });
  if (!answer.valid) refuse("invalid_body", "an answer needs 1 to 2000 characters");
  if ((input.author.kind === "person" ? input.author.accountId : input.author.onBehalfOf) !== address.accountId) refuse("not_found", "note not found");
  return rt.db.transaction(async (tx) => {
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
-  await assertStudioWorkActive(tx, address);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");

@@ -115,6 +115,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
 
 export interface StudioPinStageNoteInput {
  readonly person: StudioPerson; readonly stageId: StageId; readonly viewDigest: string; readonly body: string; readonly anchor?: StageNoteAnchor;
+ readonly expectedEpoch: string | null;
  readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
  readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>;
 }
@@ -139,6 +140,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
   });
   return pinStageNote(rt, address, {
    person: input.person, clientViewDigest: before.viewDigest, view: before, body: input.body, candidateTarget: candidate.target,
+   expectedEpoch: input.expectedEpoch,
    ...(access === undefined ? {} : { access }),
    authorize: async (tx) => {
     if (access !== undefined) {
@@ -204,6 +206,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  if (studioDigest(before.fence) !== studioDigest(view.fence) || before.viewDigest !== view.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  return pinStageNote(rt, address, {
   person: input.person, clientViewDigest: view.viewDigest, view, body: input.body, targets,
+  expectedEpoch: input.expectedEpoch,
   ...(input.anchor === undefined ? {} : { anchor: input.anchor }), ...(access === undefined ? {} : { access }),
   authorize: async (tx) => {
    if (access !== undefined) {
@@ -223,6 +226,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
 
 export async function studioWithdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: {
  readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string; readonly access?: StudioAccess;
+ readonly expectedEpoch: string | null;
  readonly options?: StudioStageViewOptions; readonly ownerAgentGrants?: StudioOwnerAgentGrants;
 }): Promise<{ readonly noteId: string }> {
  if (input.access?.viewer.kind === "member") {
@@ -236,10 +240,9 @@ export async function studioWithdrawStageNote(rt: StudioRuntime, address: Studio
   const visibleMedia = mediaAnchor && view.made.kind === "player" && note.madeOn !== null
    ? { sourceStage: view.made.player.stageId, version: note.madeOn, anchor: note.anchor } : undefined;
   return rt.db.transaction(async (tx) => {
-   await assertStudioWorkActive(tx, address);
    return writeStudioNoteWithdrawal(tx, access, {
     stageId: input.stageId, noteId: input.noteId, at: new Date(rt.clock?.() ?? Date.now()).toISOString(),
-    ...(visibleMedia === undefined ? {} : { visibleMedia })
+    expectedEpoch: input.expectedEpoch, ...(visibleMedia === undefined ? {} : { visibleMedia })
    });
   });
  }

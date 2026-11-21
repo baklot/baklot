@@ -174,7 +174,7 @@ describe("review routes", () => {
     await withServer(w.deps, [studioReviewRoutes(w.rt)], async (port) => {
       const base = baseOf(w.productionId);
       const view = await readStudioStageView(w.rt, w.address, PERSON, "brief", options);
-      const { noteId } = await studioPinStageNote(w.rt, w.address, { person: PERSON, stageId: "brief", viewDigest: view.viewDigest, body: "Please revise." }, options);
+      const { noteId } = await studioPinStageNote(w.rt, w.address, { expectedEpoch: null, person: PERSON, stageId: "brief", viewDigest: view.viewDigest, body: "Please revise." }, options);
       const withdrawn = await request(port, "POST", `${base}/notes/${noteId}/withdraw`, w.owner, {});
       expect(withdrawn.status).toBe(200);
       const fresh = await readStudioStageView(w.rt, w.address, PERSON, "brief", options);
@@ -308,7 +308,7 @@ describe("review routes", () => {
     expect(memberView.notes.map((note) => note.id)).not.toContain("note_candidate_private");
     const ownerCall = await readStudioStageCallView(w.rt, w.address, PERSON, "brief", options);
     await expect(w.db.transaction((tx) => writeStudioNoteAnswer(tx, delegate.access, {
-      stageId: "brief", noteId: "note_candidate_private", body: "Answer.", at: new Date(NOW).toISOString(), view: ownerCall,
+      expectedEpoch: null, stageId: "brief", noteId: "note_candidate_private", body: "Answer.", at: new Date(NOW).toISOString(), view: ownerCall,
     }))).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(studioStageNoteAnswerPath(w.address, "brief", "note_candidate_private"))).toBeNull();
   });
@@ -320,10 +320,10 @@ describe("review routes", () => {
     await w.addNote("brief", "note_member", DELEGATE);
     await w.addNote("brief", "note_member_withdraw", DELEGATE);
     await expect(w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_owned", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_owned", at: new Date(NOW).toISOString(),
     }))).rejects.toMatchObject({ code: "not_author" });
     expect(await w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_member_withdraw", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_member_withdraw", at: new Date(NOW).toISOString(),
     }))).toEqual({ noteId: "note_member_withdraw" });
     const view = await readStudioStageCallView(w.rt, w.address, PERSON, "brief", options);
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -335,13 +335,13 @@ describe("review routes", () => {
     });
     await entered.promise;
     const answer = w.db.transaction((tx) => writeStudioNoteAnswer(tx, delegate.access, {
-      stageId: "brief", noteId: "note_owned", body: "Revoked.", at: new Date(NOW).toISOString(), view,
+      expectedEpoch: null, stageId: "brief", noteId: "note_owned", body: "Revoked.", at: new Date(NOW).toISOString(), view,
     }));
     release.resolve();
     await revocation;
     await expect(answer).rejects.toMatchObject({ code: "not_found" });
     await expect(w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_member", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_member", at: new Date(NOW).toISOString(),
     }))).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(studioStageNoteAnswerPath(w.address, "brief", "note_owned"))).toBeNull();
     expect((await readStageNotesHead(w.db, w.address, "brief"))?.notes.find((item) => item.id === "note_member")?.withdrawal).toBe(false);

@@ -8,7 +8,7 @@ import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView 
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioArchivedView } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { assertStudioNoteStageAccess, StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { StudioRoundRefused } from "../../../../packages/pipeline/src/hosted/studio/rounds.ts";
 import {
   studioPinStageNote,
@@ -220,9 +220,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const body = objectBody(ctx, ["viewDigest", "body", "anchor", "candidate", "tz"]);
           const input = noteBodyOf(body);
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(body["tz"]), session.accountId);
           ctx.json(200, await studioPinStageNote(rt, access.address, {
-            person: access.person, access, stageId, ...input,
+            person: access.person, access, stageId, expectedEpoch, ...input,
             ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
           }, options));
         });
@@ -238,9 +242,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           objectBody(ctx, []);
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access.address.accountId, "UTC", session.accountId);
           ctx.json(200, await studioWithdrawStageNote(rt, access.address, {
-            person: access.person, stageId, noteId, access, options,
+            person: access.person, stageId, noteId, access, options, expectedEpoch,
             ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
           }));
         });
