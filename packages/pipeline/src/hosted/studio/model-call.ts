@@ -536,7 +536,10 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    },
   };
   const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
-  const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest });
+  const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
+   if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");
+   throw error;
+  });
   cleanupOperationId = begun.operation.id;
   if (begun.disposition !== "send") throw new StateConflict(`the model step already holds an operation in state ${begun.operation.state}`);
   const operation = begun.operation;

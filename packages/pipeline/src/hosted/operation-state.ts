@@ -1,14 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BudgetRepository, productionBudgetPath, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "./budget-state.ts";
-import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
+import { validateAccountedOperation, type OperationAccounting, type VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
 import { hostedOperationPath } from "./operation-paths.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
-import { isStudioState, STUDIO_ADMISSION, STUDIO_MEDIA_ACTION_KIND } from "./studio/kind.ts";
-import { assertStudioWorkActive } from "./studio/resume-hold.ts";
+import { isStudioState, STUDIO_ADMISSION, STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./studio/kind.ts";
+import { assertStudioWorkActive, readStudioResumeBalance, readStudioReviewedRelease, studioReleaseScope } from "./studio/resume-hold.ts";
+import { readAgentWork } from "./studio/agent-records.ts";
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
 import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
@@ -135,6 +136,8 @@ export interface ProviderOperation extends TrustedQuote {
  admissionOrdinal?: number;
  /** The Studio epoch under which this operation was admitted; absent legacy records mean null. */
  workEpoch?: string | null;
+ /** Immutable reviewed release whose balance funded this operation, if any. */
+ releaseHoldId?: string;
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
@@ -288,6 +291,56 @@ export async function verifyPendingReviewResultInTransaction(tx: StateTransactio
  return operation;
 }
 
+/** The producer record supplies authority; a lease epoch only fences the claim. */
+async function reviewedOperationRelease(tx: StateTransaction, accountId: string, productionId: string, action: OperationContext["action"], lease: Lease, now: number, skew: number): Promise<string | undefined> {
+ const epoch = lease.workEpoch ?? null;
+ const address = { accountId, productionId };
+ const actionScope = studioReleaseScope(action, epoch);
+ const payload = action.payload;
+ if (action.studioWorkId !== undefined) {
+  const work = await readAgentWork(tx, address, action.studioWorkId);
+  if (!work || work.state !== "running" || work.executor !== "studio" || work.lease === null
+   || work.lease.owner !== lease.owner || work.lease.claimId !== lease.claimId || work.lease.expiresAtMs <= now + skew || (work.lease.workEpoch ?? null) !== epoch) {
+   throw new StateConflict("agent work operation provenance unavailable");
+  }
+  if (action.kind === STUDIO_AGENT_WORK_ACTION_KIND) {
+   if (typeof payload !== "object" || payload === null || Array.isArray(payload)
+    || payload["format"] !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload["workId"] !== work.workId) throw new StateConflict("agent work action binding changed");
+  } else if (action.kind !== STUDIO_GATE_ACTION_KIND || work.subject?.kind !== "gate" || work.subject.actionId !== action.id) {
+   throw new StateConflict("agent work action binding changed");
+  }
+  const scope = studioReleaseScope(work, epoch);
+  if (scope === null) {
+   if (actionScope !== null) throw new StateConflict("agent action release provenance unavailable");
+   return undefined;
+  }
+  const act = await readStudioReviewedRelease(tx, address, epoch);
+  const reviewed = act?.agentWork.find((entry) => entry.workId === work.workId);
+  if (!reviewed || reviewed.inputBindingDigest !== work.inputBindingDigest || reviewed.executor !== "studio") throw new StateConflict("reviewed agent work binding changed");
+  if (action.authorizedEpoch === epoch) {
+   if (action.releaseHoldId !== scope) throw new StateConflict("agent action release provenance unavailable");
+  } else if (action.kind !== STUDIO_GATE_ACTION_KIND || work.subject?.kind !== "gate" || work.subject.actionId !== action.id) {
+   throw new StateConflict("retained agent action is not a gate");
+  }
+  return scope;
+ }
+ if (epoch !== null && (action.kind === STUDIO_AGENT_WORK_ACTION_KIND || (action.kind === STUDIO_GATE_ACTION_KIND
+  && typeof payload === "object" && payload !== null && !Array.isArray(payload) && payload["authority"] === "agent"))) {
+  throw new StateConflict("agent work action binding unavailable");
+ }
+ if (actionScope === null) return undefined;
+ if (action.authorizedEpoch !== epoch || action.releaseHoldId !== actionScope) throw new StateConflict("renderer release provenance unavailable");
+ const act = await readStudioReviewedRelease(tx, address, epoch);
+ const origin = action.studioRendererSource;
+ if (!origin || action.kind !== STUDIO_GENERATE_ACTION_KIND || typeof payload !== "object" || payload === null || Array.isArray(payload)
+  || payload["format"] !== STUDIO_GENERATE_ACTION_FORMAT || payload["mode"] !== "transform"
+  || payload["logicalStepId"] !== origin.logicalStepId || payload["inputDigest"] !== origin.inputDigest
+  || !act?.rendererWaits.some((entry) => entry.logicalStepId === origin.logicalStepId && entry.actionId === origin.actionId && entry.inputDigest === origin.inputDigest)) {
+  throw new StateConflict("renderer release provenance unavailable");
+ }
+ return actionScope;
+}
+
 /** A repository is scoped to the authenticated account, not request-supplied ownership.
  * Authority callbacks are server-owned and perform only transaction reads. */
 export class OperationRepository {
@@ -308,6 +361,29 @@ export class OperationRepository {
  private async assertOperationActive(tx: StateTransaction, operation: ProviderOperation): Promise<void> {
   const production = await tx.get<Production>(hostedProductionPath(this.accountId, operation.productionId));
   if (production && isStudioState(production.state)) await assertStudioWorkActive(tx, { accountId: this.accountId, productionId: operation.productionId }, operation.workEpoch ?? null);
+ }
+ private async assertReleaseBacking(tx: StateTransaction, operation: ProviderOperation): Promise<void> {
+  if (operation.releaseHoldId === undefined) return;
+  const address = { accountId: this.accountId, productionId: operation.productionId };
+  const [reservation, balance, act] = await Promise.all([
+   tx.get<Reservation>(reservationPath(this.accountId, operation.id)),
+   readStudioResumeBalance(tx, address, operation.releaseHoldId),
+   readStudioReviewedRelease(tx, address, operation.workEpoch ?? null),
+  ]);
+  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== operation.productionId
+   || reservation.maximumMicros !== operation.maximumMicros || reservation.releaseHoldId !== operation.releaseHoldId
+   || act === null || act.holdId !== operation.releaseHoldId || balance === null || balance.approvedHeadroomMicros !== act.approvedHeadroomMicros) {
+   throw new StateConflict("operation release backing unavailable");
+  }
+  validateReservationBudgetKind(reservation);
+  validateAccountedOperation(operation, reservation);
+  if (reservation.status === "reserved" && balance.reservedMicros < reservation.maximumMicros) throw new StateConflict("operation release backing unavailable");
+ }
+ private async assertOperationRelease(tx: StateTransaction, context: OperationContext, operation: ProviderOperation): Promise<void> {
+  if (!isStudioState(context.production.state)) return;
+  const releaseHoldId = await reviewedOperationRelease(tx, this.accountId, operation.productionId, context.action, context.lease, this.now(), this.options.maxClockSkewMs);
+  if (operation.releaseHoldId !== releaseHoldId) throw new StateConflict("operation release provenance changed");
+  await this.assertReleaseBacking(tx, operation);
  }
  private async context(tx: StateTransaction, productionId: string, expectedRevision: number, lease: Lease, preparedAuthority: unknown): Promise<OperationContext> {
   const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
@@ -341,10 +417,15 @@ export class OperationRepository {
    if (admissionPath && (!sameAdmission(current, admission) || await studioAdmissionOrdinal(tx, this.accountId, request, current) !== ordinal)) throw new StateConflict("operation admission moved");
    const existing = await tx.get<ProviderOperation>(path);
    const index = await readActionOperationIndexInTransaction(tx, this.accountId, request.productionId, context.action.id);
+   const releaseHoldId = isStudioState(context.production.state)
+    ? await reviewedOperationRelease(tx, this.accountId, request.productionId, context.action, request.lease, this.now(), this.options.maxClockSkewMs)
+    : undefined;
    if (existing) {
     await prepareOperationIndexTransition(tx, this.accountId, existing, existing.state);
-    if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
     if (isStudioState(context.production.state) && (existing.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+    if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
+    if (existing.releaseHoldId !== releaseHoldId) throw new StateConflict("operation release provenance changed");
+    await this.assertReleaseBacking(tx, existing);
     if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID && existing.state === "reserved") {
      if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
      await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation: existing, membership: feeMembership });
@@ -354,6 +435,7 @@ export class OperationRepository {
    }
    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
+   if ("releaseHoldId" in quote) throw new StateConflict("quote cannot supply release provenance");
    const payload = context.action.payload;
    const namedClass = typeof payload === "object" && payload !== null && !Array.isArray(payload) ? payload["operationClass"] : undefined;
    const actionClass = typeof namedClass === "string" && (OPERATION_CLASS_IDS as readonly string[]).includes(namedClass) ? namedClass as OperationClass : undefined;
@@ -362,7 +444,7 @@ export class OperationRepository {
    if (isStudioLibrary(context.production) && (operationClass === undefined || !OPERATION_CLASSES[operationClass].sharedLibrary || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the shared library");
    if (isStudioChecks(context.production) && (operationClass !== "gate-instrument" || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the checks address");
    quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}) };
+   const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
    if (operation.estimateConsent) {
     if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
     const valid = isReviewEstimateConsent(operation.estimateConsent)
@@ -381,7 +463,7 @@ export class OperationRepository {
     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
     const fee = await prepareStudioFeeReservationInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
     fee.commit();
-   } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) }, isStudioState(context.production.state) ? request.lease.workEpoch ?? null : undefined);
+   } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) }, isStudioState(context.production.state) ? request.lease.workEpoch ?? null : undefined, releaseHoldId);
    tx.create(path, operation);
    if (admissionPath) {
     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
@@ -404,6 +486,7 @@ export class OperationRepository {
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation || operation.id !== request.operationId || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "reserved") throw new StateConflict("operation not dispatchable");
    if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
@@ -427,6 +510,7 @@ export class OperationRepository {
    const operation = await this.observation(tx, request.permit);
    if (operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "dispatching" || operation.dispatchConsumed !== false) throw new StateConflict("dispatch permit unavailable");
    if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    if (!operation.transportDigest || operation.transportDigest !== operationTransportDigest(request.transport)) throw new StateConflict("dispatch transport binding conflict");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
@@ -448,6 +532,7 @@ export class OperationRepository {
    const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, request.operationId));
    if (!operation || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "acknowledged" || !operation.providerJobId) throw new StateConflict("operation not pollable");
    if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    const transport = request.transport;
    let url: URL;
    try { url = new URL(transport.url); } catch { throw new StateConflict("invalid poll URL"); }

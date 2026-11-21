@@ -16,11 +16,11 @@ import { readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
-import { asJson, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
-import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
@@ -208,13 +208,29 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           let production = await studioProduction(rt.db, address);
           if (!gate && action === null) {
             const preEnqueueFence = await prepareAgentWorkFence(rt, address, work.workId);
+            const releaseScope = studioReleaseScope(work, lease.workEpoch ?? null);
             const payload: AgentActionPayload = { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: stepOf(work, 1), operationClass, stationId: work.stageId };
             const enqueued = await repository.enqueue({
               productionId: address.productionId, expectedRevision: production.revision,
               expectedWorkEpoch: lease.workEpoch ?? null,
               nextStatus: "active", nextState: production.state,
-              guard: async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, preEnqueueFence, lease, context.runner); await subjectMaker(tx, address, work); await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)()); },
-              action: { id: actionId, kind: STUDIO_AGENT_WORK_ACTION_KIND, paid: false, payload: asJson(payload) },
+              guard: async (tx) => {
+                await assertAgentWorkFenceInTransaction(tx, rt, address, preEnqueueFence, lease, context.runner);
+                const current = await readAgentWork(tx, address, work.workId);
+                if (!current || current.executor !== "studio" || current.inputBindingDigest !== work.inputBindingDigest
+                  || current.authorizedEpoch !== work.authorizedEpoch || current.releaseHoldId !== work.releaseHoldId) throw new StateConflict("agent work identity changed");
+                if (studioReleaseScope(current, lease.workEpoch ?? null) !== releaseScope) throw new StateConflict("agent work release provenance changed");
+                if (releaseScope !== null) {
+                  const release = await readStudioReviewedRelease(tx, address, lease.workEpoch ?? null);
+                  if (release?.holdId !== releaseScope || !release.agentWork.some((entry) => entry.workId === current.workId
+                    && entry.inputBindingDigest === current.inputBindingDigest && entry.executor === "studio")) {
+                    throw new StateConflict("reviewed agent work binding changed");
+                  }
+                }
+                await subjectMaker(tx, address, current);
+                await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
+              },
+              action: { id: actionId, kind: STUDIO_AGENT_WORK_ACTION_KIND, paid: false, payload: asJson(payload), studioWorkId: work.workId, ...(releaseScope === null ? {} : { releaseHoldId: releaseScope }) },
             });
             createdAction = true;
             production = enqueued.production;
@@ -229,17 +245,50 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             if (action.kind !== STUDIO_AGENT_WORK_ACTION_KIND || payload?.format !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload.workId !== work.workId || payload.logicalStepId !== stepOf(work, 1) || payload.operationClass !== operationClass || payload.stationId !== work.stageId) throw new StateConflict("agent action identity conflict");
           }
           if (action.status === "succeeded" || action.status === "failed") return moved();
+          if (gate) {
+            const gateFence = await prepareAgentWorkFence(rt, address, work.workId);
+            const expectedFingerprint = action.fingerprint;
+            const expectedPayloadDigest = studioDigest(action.payload);
+            await rt.db.transaction(async (tx) => {
+              const path = hostedActionPath(address.accountId, actionId);
+              const currentAction = await tx.get<Action>(path);
+              await assertAgentWorkFenceInTransaction(tx, rt, address, gateFence, lease, context.runner);
+              const currentWork = await readAgentWork(tx, address, work.workId);
+              if (!currentAction || currentAction.id !== actionId || currentAction.productionId !== address.productionId
+                || currentAction.kind !== STUDIO_GATE_ACTION_KIND || currentAction.paid || currentAction.fingerprint !== expectedFingerprint
+                || studioDigest(currentAction.payload) !== expectedPayloadDigest || (currentAction.status !== "pending" && currentAction.status !== "running")
+                || !currentWork || currentWork.executor !== "studio" || currentWork.inputBindingDigest !== work.inputBindingDigest
+                || currentWork.authorizedEpoch !== work.authorizedEpoch || currentWork.releaseHoldId !== work.releaseHoldId
+                || currentWork.subject?.kind !== "gate" || currentWork.subject.actionId !== actionId
+                || (currentAction.studioWorkId !== undefined && currentAction.studioWorkId !== currentWork.workId)) {
+                throw new StateConflict("agent work action binding changed");
+              }
+              if (currentAction.studioWorkId === undefined) tx.set(path, { ...currentAction, studioWorkId: currentWork.workId });
+            });
+          }
           actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
           if (actionLease === null) {
             await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
             await releaseAgentWorkClaim(rt, address, transition);
             return null;
           }
+          const bindingFence = await prepareAgentWorkFence(rt, address, work.workId);
           await rt.db.transaction(async (tx) => {
             const path = hostedActionOperationIndexPath(address.accountId, actionId);
             const index = await tx.get(path);
-            await assertStudioWorkActive(tx, address, lease.workEpoch ?? null);
+            const actionPath = hostedActionPath(address.accountId, actionId);
+            const currentAction = await tx.get<Action>(actionPath);
+            assertStudioLease(currentAction, actionLease!, address.productionId, (rt.clock ?? Date.now)(), rt.maxClockSkewMs);
+            await assertAgentWorkFenceInTransaction(tx, rt, address, bindingFence, lease, context.runner);
+            const currentWork = await readAgentWork(tx, address, work.workId);
+            if (!currentWork || currentWork.executor !== "studio" || currentWork.inputBindingDigest !== work.inputBindingDigest
+              || currentWork.authorizedEpoch !== work.authorizedEpoch || currentWork.releaseHoldId !== work.releaseHoldId
+              || (currentAction.studioWorkId !== undefined && currentAction.studioWorkId !== currentWork.workId)
+              || (gate && (currentWork.subject?.kind !== "gate" || currentWork.subject.actionId !== currentAction.id))) {
+              throw new StateConflict("agent work action binding changed");
+            }
             if (gate) await markStudioOpenWork(tx, address, (rt.clock ?? Date.now)());
+            if (currentAction.studioWorkId === undefined) tx.set(actionPath, { ...currentAction, studioWorkId: currentWork.workId });
             if (index === null) tx.create(path, emptyActionOperationIndex(address.productionId, actionId));
           });
           const previous = await operationsOf(rt, address, actionId, work);
