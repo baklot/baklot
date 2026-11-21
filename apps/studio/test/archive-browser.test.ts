@@ -801,9 +801,9 @@ describe("Archive in the browser", () => {
     await page.click("main .paused-line a");
     await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
     expect(await page.title()).toBe("Review waiting work · Overnight, Episode 2 · Baklot");
-    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => [row.getAttribute("data-item"), ...[...row.children].map((cell) => cell.textContent)]))).toEqual([
-      ["continuation:act_1", "Brief: continue accepted work", "Next step", "ReadyStarts when you resume.", "No Studio spend ($0.00)"],
-      ["agent:work_1", "Script: work", "Agent work", "ReadyStarts when you resume.", "Priced when work starts"],
+    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => [row.getAttribute("data-item"), ...Array.from(row.children, (cell) => cell.textContent)]))).toEqual([
+      ["continuation:act_1", "Brief: continue accepted work", "Next step", "ReadyCan start after you resume.", "No Studio spend ($0.00)"],
+      ["agent:work_1", "Script: work", "Agent work", "ReadyCan start after you resume.", "Priced when work starts"],
       ["agent:work_2", "Script: review", "Agent work", "WaitingStarts after the work it waits for.", "Outside Studio: your connected agent's own costs"],
       ["renderer:step_1", "Shot SH071: still renderer", "Render", "BlockedBlocked before the pause. Resume does not start it.", "Priced when work starts"],
     ]);

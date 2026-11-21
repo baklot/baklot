@@ -11,12 +11,12 @@ import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository, productionBudgetPath } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type ActionOperationIndex, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
@@ -285,7 +285,13 @@ describe("hosted studio model calls", () => {
   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
   const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: h.address.accountId }, source: { kind: "legacy_archive_entry" }, state: "held" };
   let operationId: string | null = null;
-  let snapshot: unknown;
+  type HeldSnapshot = { operation: ProviderOperation | null; budget: Budget | null; index: ActionOperationIndex | null };
+  const capture = async (id: string): Promise<HeldSnapshot> => ({
+   operation: await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id)),
+   budget: await h.db.get<Budget>(productionBudgetPath(h.address.accountId, h.address.productionId)),
+   index: await h.db.get<ActionOperationIndex>(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
+  });
+  let snapshot: HeldSnapshot | undefined;
   const db: StateDatabase = {
    get: (path) => h.db.get(path),
    listActions: (account, productionId) => h.db.listActions(account, productionId),
@@ -303,22 +309,15 @@ describe("hosted studio model calls", () => {
     if (consumedId !== null && operationId === null) {
      operationId = consumedId;
      await h.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(h.address), hold); });
-     snapshot = {
-      operation: await h.db.get(hostedOperationPath(h.address.accountId, consumedId)),
-      budget: await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId)),
-      index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
-     };
+     snapshot = await capture(consumedId);
     }
     return result;
    },
   };
   await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("production_paused");
   if (operationId === null) throw new Error("dispatch nonce was not consumed");
-  expect({
-   operation: await h.db.get(hostedOperationPath(h.address.accountId, operationId)),
-   budget: await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId)),
-   index: await h.db.get(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
-  }).toEqual(snapshot);
+  if (snapshot === undefined) throw new Error("the held snapshot was not captured");
+  expect(await capture(operationId)).toEqual(snapshot);
   expect(h.gemini.generations).toHaveLength(0);
  });
 

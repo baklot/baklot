@@ -114,7 +114,7 @@ describe("change interpretation (IN3)", () => {
         };
         const pending = mode === "quote" ? interpreter.quote(input) : interpreter.interpret(input);
         await expect(pending).rejects.toThrow(scenario.reason);
-        expect(snapshot).not.toBeNull();
+        if (snapshot === null) throw new Error("count hold snapshot missing");
         expect(storedText(db)).toBe(snapshot);
         expect(requestCounts(fakes)).toEqual({ counts: 0, paid: 0 });
       }
@@ -153,7 +153,7 @@ describe("change interpretation (IN3)", () => {
         address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-${boundary}-race`),
         context: changeContext(), workEpoch: null,
       })).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
-      expect(snapshot).not.toBeNull();
+      if (snapshot === null) throw new Error("enqueue or claim hold snapshot missing");
       expect(storedText(base)).toBe(snapshot);
       expect((await storedActions(base)).map((action) => action.status)).toEqual(boundary === "claim" ? ["pending"] : []);
       expect(storedOperations(base)).toEqual([]);
@@ -201,7 +201,7 @@ describe("change interpretation (IN3)", () => {
       };
       await expect(interpreter.interpret(input)).rejects.toThrow("work_epoch_changed");
       expect(consumedId).not.toBeNull();
-      expect(snapshot).not.toBeNull();
+      if (snapshot === null) throw new Error("consumed dispatch snapshot missing");
       expect(storedText(base)).toBe(snapshot);
       const operation = storedOperations(base)[0];
       expect(operation).toMatchObject({ id: consumedId, state: "dispatching", dispatchConsumed: true, workEpoch: priorEpoch });
@@ -231,7 +231,7 @@ describe("change interpretation (IN3)", () => {
         context: changeContext(), workEpoch: null,
       });
       await expect(pending).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
-      expect(snapshot).not.toBeNull();
+      if (snapshot === null) throw new Error("provider reply hold snapshot missing");
       expect(storedText(db)).toBe(snapshot);
       expect(storedOperations(db)[0]).toMatchObject({ state: "dispatching", dispatchConsumed: true, resultDigest: null });
       expect((await budgetsOf(db)).production?.reservedMicros).toBeGreaterThan(0);
@@ -271,7 +271,7 @@ describe("change interpretation (IN3)", () => {
         address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-reserved-${state}`),
         context: changeContext(), workEpoch: null,
       })).rejects.toThrow(state === "held" ? "production_paused" : "work_epoch_changed");
-      expect(snapshot).not.toBeNull();
+      if (snapshot === null) throw new Error("reservation hold snapshot missing");
       expect(storedText(base)).toBe(snapshot);
       expect(storedOperations(base)[0]).toMatchObject({ state: "reserved", dispatchNonce: null });
       expect((await budgetsOf(base)).production?.reservedMicros).toBeGreaterThan(0);

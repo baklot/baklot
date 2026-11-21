@@ -31,7 +31,7 @@ const owner: StudioMediaOwner = { ...address, unitId: "fixture", operation: "fix
 const now = Date.UTC(2026, 10, 15, 12);
 const holdId = "00000000-0000-4000-8000-000000000001";
 const resumedHoldId = "00000000-0000-4000-8000-000000000002";
-const readyAct = { kind: "media_ready", stageId: "animatic", version: 2 };
+const readyAct = { kind: "media_ready", stageId: "animatic", version: 2 } as const;
 const journalActs = async (db: StateDatabase) => Object.values((await readStudioActJournal(db, address))?.entries ?? {}).map((entry) => entry.act);
 const hold = (id: string, state: "held" | "released") => ({
   format: "studio-resume-hold-v1", holdId: id, archivedAt: new Date(now).toISOString(),

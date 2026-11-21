@@ -597,7 +597,7 @@ export function createStudioMediaStore(input: {
             entry.mediaType !== source.mediaType || entry.slot !== source.slot) return false;
         }
         if (source.slot !== "source") return true;
-        const [record, fence, rawState] = await Promise.all([
+        const [record, sourceFence, rawState] = await Promise.all([
           readStudioReviewSourceRecord(tx, owner, owner.operation),
           tx.get<unknown>(studioReviewSourceFencePath(owner, owner.operation, source.generation)),
           tx.get<unknown>(`${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.operation}/state/current`),
@@ -605,7 +605,7 @@ export function createStudioMediaStore(input: {
         if (claim.reclaimed !== undefined || typeof rawState !== "object" || rawState === null || Array.isArray(rawState)) return false;
         const state = rawState as Record<string, unknown>;
         return state.schemaVersion === 1 && state.state === "running" && typeof state.runner === "string" && state.runner.length > 0 &&
-          Number.isSafeInteger(state.attempt) && (state.attempt as number) > 0 && fence === null &&
+          Number.isSafeInteger(state.attempt) && (state.attempt as number) > 0 && sourceFence === null &&
           record?.state === "staged" && record.staged === source.generation && record.digest === digest &&
           record.bytes === source.bytes && record.mediaType === source.mediaType;
       });

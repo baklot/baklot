@@ -11,7 +11,7 @@ import type { StudioAgentOutput, StudioAgentReviewSourcePort } from "../../../pa
 import { readAgentWork, readAgentWorkOpen } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { completeStudioAgentOutput, readStudioAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-validate.ts";
-import { AGENT_STUDIO_LEASE_MS, agentWorkChallenge, assertAgentWorkFenceInTransaction, claimAgentWork, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, recordConnectedAgentFailure, releaseAgentWorkClaim, supersedeAgentWork, workTaskEnabled, type AgentWorkLease } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { AGENT_STUDIO_LEASE_MS, agentWorkChallenge, assertAgentWorkFenceInTransaction, claimAgentWork, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, recordConnectedAgentFailure, releaseAgentWorkClaim, supersedeAgentWork, workTaskEnabled, type AgentWorkLease, type StudioAgentInputFence } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { readStudioCommission } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { studioDigest, type StudioGateActionPayload, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioProduction, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -159,7 +159,7 @@ export function createStudioAgentWorkAdapter(options: {
     let resolved = false;
     try {
       const instructions = instructionsFor(claimed, { subjectMaker: SUBJECT_MAKER });
-      let fence;
+      let fence: StudioAgentInputFence;
       try { fence = await prepareAgentWorkFence(rt, address, claimed.workId); }
       catch (error) {
         if (error instanceof StateConflict && error.message === "binding_moved") {

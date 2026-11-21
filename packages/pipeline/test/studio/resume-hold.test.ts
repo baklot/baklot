@@ -71,6 +71,7 @@ describe("studio archive holds and owner Resume", () => {
     expect(recorded.writes).toContain(studioArchivedPath(ADDRESS.accountId));
     expect(recorded.writes).toContain(studioResumeHoldPath(ADDRESS));
     const hold = await readStudioResumeHold(db, ADDRESS);
+    if (hold === null) throw new Error("archive did not create its hold");
     const entry = (await readStudioArchived(db, ADDRESS.accountId)).get(ADDRESS.productionId);
     expect(hold?.state).toBe("held");
     expect(entry?.holdId).toBe(hold?.holdId);
@@ -84,7 +85,7 @@ describe("studio archive holds and owner Resume", () => {
     expect(await restoreStudioProduction(runtime(restored.db), ADDRESS, OWNER)).toEqual({ changed: true });
     expect(restored.writes).toHaveLength(2);
     expect(restored.writes).not.toContain(studioResumeHoldPath(ADDRESS));
-    expect(await readStudioWorkFence(db, ADDRESS)).toEqual({ state: "paused", epoch: hold?.holdId });
+    expect(await readStudioWorkFence(db, ADDRESS)).toEqual({ state: "paused", epoch: hold.holdId });
     const afterRestore = snapshot(db);
     const restoreReplay = watched(db);
     expect(await restoreStudioProduction(runtime(restoreReplay.db), ADDRESS, OWNER)).toEqual({ changed: false });

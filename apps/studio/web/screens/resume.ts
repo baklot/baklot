@@ -18,7 +18,7 @@ const HEADING = "Review waiting work";
 const KIND: Readonly<Record<StudioResumeItem["kind"], string>> = { agent: "Agent work", renderer: "Render", continuation: "Next step", gate: "Check", study: "Study" };
 /** Whether Resume starts a piece: its stamp, its word and its line. Work blocked before the pause stays blocked. */
 const WHEN: Readonly<Record<StudioResumeItem["availability"], readonly [status: "pending" | "held", word: string, line: string]>> = {
-  ready: ["pending", "Ready", "Starts when you resume."],
+  ready: ["pending", "Ready", "Can start after you resume."],
   waiting: ["pending", "Waiting", "Starts after the work it waits for."],
   blocked: ["held", "Blocked", "Blocked before the pause. Resume does not start it."],
 };
@@ -42,7 +42,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
   const toolbar = h("div", { class: "toolbar" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
-    h("p", { class: "meta" }, "Resume starts only the work listed here. Each paid start is quoted and checked against your limits when it starts."));
+    h("p", { class: "meta" }, "Resume makes this waiting work eligible to continue. Each paid start is quoted and checked against your limits when it starts."));
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
