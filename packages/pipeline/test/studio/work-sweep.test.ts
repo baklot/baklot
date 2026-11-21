@@ -472,11 +472,12 @@ describe("durable completion obligations", () => {
   await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
   const path = hostedActionPath(a.accountId, "job");
   const observed = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
-  let intercepted = false;
+  // The authority check reads the action first; race the subsequent recovery observation.
+  let intercepted = false, actionReads = 0;
   const db: StateDatabase = {
    async get<T>(name: string): Promise<T | null> {
     const value = await h.db.get<T>(name);
-    if (!intercepted && name === path) { intercepted = true; observed.resolve(); await resume.promise; }
+    if (!intercepted && name === path && ++actionReads === 2) { intercepted = true; observed.resolve(); await resume.promise; }
     return value;
    },
    listActions: (key, productionId) => h.db.listActions(key, productionId),
@@ -505,11 +506,11 @@ describe("durable completion obligations", () => {
   await finishAction(h.db, a, "job");
   await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
   const path = hostedActionPath(a.accountId, "job");
-  let intercepted = false;
+  let intercepted = false, actionReads = 0;
   const db: StateDatabase = {
    async get<T>(name: string): Promise<T | null> {
     const value = await h.db.get<T>(name);
-    if (!intercepted && name === path && value !== null) {
+    if (!intercepted && name === path && value !== null && ++actionReads === 2) {
      intercepted = true;
      return { ...(value as unknown as Action), status: "pending" } as unknown as T;
     }
@@ -521,6 +522,7 @@ describe("durable completion obligations", () => {
   const delivered: string[] = [];
   const rt = h.runtime({ db, async afterWork(_address, id) { delivered.push(id); } });
   await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(intercepted).toBe(true);
   expect(delivered).toEqual([]);
   expect((await h.db.get<Stored>(pathOf(a)))?.obligations["job"]).toEqual(original.obligations["job"]);
   await nudgeStudioWork({ ...rt, db: h.db }, a, { budgetMs: 10_000 });
@@ -584,7 +586,7 @@ describe("durable completion obligations", () => {
    await new ProductionRepository(h.db, a.accountId, { clock: h.clock, maxClockSkewMs: 0 }).cancel(a.productionId, 0);
    const productionPath = hostedProductionPath(a.accountId, a.productionId);
    const actionPath = hostedActionPath(a.accountId, "job");
-   let intercepted = false;
+   let intercepted = false, actionReads = 0;
    const db: StateDatabase = {
     async get<T>(name: string): Promise<T | null> {
      const value = await h.db.get<T>(name);
@@ -594,7 +596,7 @@ describe("durable completion obligations", () => {
       const changed = staleField === "productionId" ? { id: "another-production" } : staleField === "revision" ? { revision: film.revision - 1 } : { status: "completed" };
       return { ...film, ...changed } as unknown as T;
      }
-     if (!intercepted && value !== null && staleField === "epoch" && name === actionPath) {
+     if (!intercepted && value !== null && staleField === "epoch" && name === actionPath && ++actionReads === 2) {
       intercepted = true;
       const current = value as unknown as Action;
       return { ...current, epoch: current.epoch + 1 } as unknown as T;
