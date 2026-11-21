@@ -15,12 +15,16 @@ export interface ProposalStage {
 
 /** The mock's line under Goes out of date: a change never pays for regeneration by itself. */
 const PAID = "Paid regeneration: none";
+/** The one action on a proposal whose revision was written but whose acceptance did not finish. */
+const FINISH = "Finish accepting";
 
 /**
  * The proposal, inside the production's frame. The memo states the request, the revision of the stage's document it names
  * and the interpreter line, then what the change would do as a redline (or, for a clarification, its readings to choose
  * from), or the refusal, expiry or decision. While it can be decided, the consequences stand beside it: what goes out of
- * date, the plan preflight on the proposed plan, Accept and Reject. `onDecided` moves the person on: an acceptance goes back
+ * date, the plan preflight on the proposed plan, Accept and Reject. A proposal whose revision was written but whose
+ * acceptance did not finish shows what that revision holds (the readings that give it, named) and only Finish accepting,
+ * or, when nothing in the proposal gives it, only the way back. `onDecided` moves the person on: an acceptance goes back
  * to the stage, a rejection redraws this proposal.
  */
 export function proposalScreen(view: StudioProposalView, productionId: string, stage: ProposalStage, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
@@ -28,14 +32,15 @@ export function proposalScreen(view: StudioProposalView, productionId: string, s
   let chosen: string | null = null;
   const draw = (): void => {
     const decidable = view.status === "proposed" || view.status === "needs_clarification";
-    root.className = decidable ? "proposal" : "proposal single";
+    const finishable = view.status === "applied" && view.applied?.completes === true;
+    root.className = decidable || finishable ? "proposal" : "proposal single";
     replaceChildren(
       root,
       h("article", { class: "memo glass-page", "aria-labelledby": "proposal-title" }, memoHead(view, stage), memoBody(view, productionId, stage, chosen, (id) => {
         chosen = id;
         draw();
       })),
-      decidable ? consequences(view, productionId, session, chosen, onDecided) : null,
+      decidable ? consequences(view, productionId, session, chosen, onDecided) : finishable ? completion(view, productionId, session, onDecided) : null,
     );
   };
   draw();
@@ -52,8 +57,9 @@ function memoHead(view: StudioProposalView, stage: ProposalStage): Child[] {
 }
 
 /**
- * The way back to the stage. On a proposal that can no longer be decided (refused, expired, accepted, rejected) it is the
- * only next action, so it is the screen's primary control; it keeps the mock's plain `a.button` style.
+ * The way back to the stage. On a proposal that can no longer be decided (refused, expired, accepted, rejected, or applied
+ * with nothing in it that can finish) it is the only next action, so it is the screen's primary control; it keeps the
+ * mock's plain `a.button` style.
  */
 function stageLink(view: StudioProposalView, productionId: string, stage: ProposalStage): HTMLElement {
   return h("p", null, h("a", { class: "button", href: view.stageLink.path, "data-primary": true }, view.stageLink.text));
@@ -101,6 +107,34 @@ function memoBody(view: StudioProposalView, productionId: string, stage: Proposa
           ),
         ),
         picked === null ? null : diffSection(picked.operations),
+      ];
+    }
+    case "applied": {
+      if (view.applied?.completes !== true) {
+        // Nothing in the proposal gives what its revision holds, so no reading is offered and nothing can finish it.
+        return h(
+          "div",
+          { class: "refusal", "data-status": "failed", role: "alert" },
+          h("p", { class: "refusal-message read" }, `${view.stageLink.text} was written for this proposal but does not match it, so accepting it cannot be finished.`),
+          stageLink(view, productionId, stage),
+        );
+      }
+      const readings = view.clarification?.readings ?? [];
+      return [
+        h("div", { class: "refusal", "data-status": "pending" }, h("p", { class: "refusal-message read" }, `${view.stageLink.text} already has this change, but accepting it did not finish.`)),
+        readings.length === 0
+          ? diffSection(view.diff)
+          : h(
+            "section",
+            { class: "readings", "aria-labelledby": "readings-title" },
+            h("h2", { id: "readings-title" }, "Readings"),
+            view.clarification === null ? null : h("p", { class: "read" }, view.clarification.question),
+            h(
+              "ol",
+              null,
+              readings.map((reading) => h("li", { class: "reading", "data-reading": reading.id }, h("p", { class: "meta" }, "Reading ", h("span", { class: "code" }, reading.id)), h("p", { class: "read" }, reading.summary), reading.operations.map(operation))),
+            ),
+          ),
       ];
     }
     default:
@@ -181,6 +215,18 @@ function consequences(view: StudioProposalView, productionId: string, session: S
     ),
     h("div", { class: "slip decide glass-pane", "aria-label": "Decision" }, accept, reject, status),
   );
+}
+
+/** A proposal whose revision was written but whose acceptance did not finish: one action, which sends a reading that revision holds. */
+function completion(view: StudioProposalView, productionId: string, session: SessionView, onDecided: (outcome: Outcome) => void): HTMLElement {
+  const status = h("p", { class: "status-line", role: "status", id: "decision-status" });
+  const readingId = view.applied?.readingId ?? undefined;
+  const finish = h("form", { "data-action": "accept", "data-reading": readingId ?? null, novalidate: true }, h("button", { class: "lit", type: "submit", "data-primary": true }, FINISH));
+  finish.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void run(() => api.acceptProposal(session.csrfToken, productionId, view.proposalId, readingId), "accepted", status, onDecided);
+  });
+  return h("div", { class: "consequences" }, h("div", { class: "slip decide glass-pane", "aria-label": "Decision" }, finish, status));
 }
 
 async function run(action: () => Promise<unknown>, outcome: Outcome, status: HTMLElement, onDecided: (outcome: Outcome) => void): Promise<void> {

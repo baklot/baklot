@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { Firestore } from "@google-cloud/firestore";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
-import { ProductionRepository } from "../src/hosted/production-state.ts";
+import { hostedActionPath, ProductionRepository } from "../src/hosted/production-state.ts";
 import type { PaidReservation, StateDatabase } from "../src/hosted/production-state.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../src/hosted/studio/production-listing.ts";
 
 const reservePaid: PaidReservation = async (tx, { accountKey, action }) => {
   tx.create(`hostedAccounts/${accountKey}/reservations/${Buffer.from(action.id).toString("base64url")}`, { action: action.id, maximum: 100 });
@@ -11,6 +12,58 @@ const reservePaid: PaidReservation = async (tx, { accountKey, action }) => {
 
 function behavior(name: string, database: () => StateDatabase): void {
   describe(name, () => {
+    test("Studio archive fences enqueue and both pending and expired claims without requiring the completion index", async () => {
+      const db = database();
+      const repo = new ProductionRepository(db, "archive-account", { maxClockSkewMs: 0, clock: () => 1_000 });
+      const state = { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" };
+      await repo.create("film", state);
+      const request = { productionId: "film", expectedRevision: 0, nextStatus: "active" as const, nextState: state, action: { id: "gate", kind: "studio.gate", paid: false, payload: null } };
+      await repo.enqueue(request);
+      const claim = await repo.claim("film", "gate", 1, "worker", "before-archive", 100);
+      expect(claim).not.toBeNull();
+      await repo.release("film", 1, claim!);
+      await db.transaction(async (tx) => {
+        tx.set(studioArchivedPath("archive-account"), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+          productionId: "film", archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: "archive-account" },
+        }] });
+      });
+      const pending = await repo.getAction("gate");
+      expect(await repo.claim("film", "gate", 1, "worker", "after-archive", 100)).toBeNull();
+      expect(await repo.getAction("gate")).toEqual(pending);
+      await expect(repo.enqueue({ ...request, expectedRevision: 1, action: { ...request.action, id: "new-gate" } })).rejects.toThrow("production archived");
+      expect(await repo.getAction("new-gate")).toBeNull();
+      expect((await repo.enqueue(request)).action.id).toBe("gate");
+      await db.transaction(async (tx) => {
+        const path = hostedActionPath("archive-account", "gate");
+        const action = await tx.get<NonNullable<typeof pending>>(path);
+        if (action === null) throw new Error("missing action");
+        tx.set(path, {
+          ...action, status: "running", owner: "old", claimId: "expired", expiresAtMs: 100,
+        });
+      });
+      const expired = await repo.getAction("gate");
+      expect(await repo.claim("film", "gate", 1, "worker", "replacement", 100)).toBeNull();
+      expect(await repo.getAction("gate")).toEqual(expired);
+      await db.transaction(async (tx) => { tx.set(studioArchivedPath("archive-account"), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }); });
+      expect(await repo.claim("film", "gate", 1, "worker", "restored", 100)).not.toBeNull();
+    });
+    test("non-Studio scheduling never consults the Studio archive", async () => {
+      const base = database();
+      const db: StateDatabase = {
+        get: base.get.bind(base), listActions: base.listActions.bind(base),
+        transaction: (body) => base.transaction((tx) => body({
+          get: <T>(path: string) => {
+            if (path === studioArchivedPath("ordinary-account")) throw new Error("unexpected archive read");
+            return tx.get<T>(path);
+          },
+          create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+        })),
+      };
+      const repo = new ProductionRepository(db, "ordinary-account", { maxClockSkewMs: 0, clock: () => 1_000 });
+      await repo.create("film", { ordinary: true });
+      await repo.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: { ordinary: true }, action: { id: "render", kind: "render", paid: false, payload: null } });
+      expect(await repo.claim("film", "render", 1, "worker", "claim", 100)).not.toBeNull();
+    });
     test("deletes commit atomically, roll back on failure, and accept missing documents", async () => {
       const db = database();
       await db.transaction(async (tx) => { tx.create("delete-tests/existing", { revision: 1 }); });

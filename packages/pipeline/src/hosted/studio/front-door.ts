@@ -252,13 +252,19 @@ export async function studioProposalView(
  address: StudioAddress,
  input: { readonly person: StudioPerson; readonly proposalId: string; readonly readingId?: string; readonly release?: StudioGateRelease | null },
 ): Promise<StudioProposalView> {
- const record = await loadStudioProposal(rt.db, address, input.proposalId);
- if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
  const previewInput = { ...input, release: input.release ?? rt.release ?? STUDIO_GATE_RELEASE };
- const preview = await studioProposalPreview(rt, address, previewInput);
- const readings = await Promise.all((preview.clarification?.readings ?? []).map(async (reading) =>
-  [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
- return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
+ for (let attempt = 0; attempt < 2; attempt++) {
+  const record = await loadStudioProposal(rt.db, address, input.proposalId);
+  if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
+  const preview = await studioProposalPreview(rt, address, previewInput);
+  const readings = await Promise.all((preview.clarification?.readings ?? []).map(async (reading) =>
+   [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
+  // An applied revision can make a reading preview fall back to the selected reading. Never label that diff as another.
+  if (!preview.validation.ok || readings.every(([id, reading]) => reading.readingId === id)) {
+   return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
+  }
+ }
+ throw new StateConflict("the proposal changed while it was being read");
 }
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */

@@ -28,10 +28,12 @@ import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, s
 import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { recordStudioChangeAnswer, studioChangeAnswerProposal, studioUnsupportedProposal, type StudioAnswerInterpreter, type StudioChangeAnswer, type StudioParsedAnswer } from "./change-answer.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { studioMoney } from "./stage-view.ts";
 import { markStudioOpenWork } from "./work-index.ts";
 
@@ -581,16 +583,12 @@ function answerOf(text: string | null, identity: Identity): AnswerCheck {
  return { ok: true, proposal: { ...part, interpreter: { kind: "hosted", provider: identity.provider, model: identity.model, parametersDigest: identity.parametersDigest, promptDigest: identity.promptDigest } } };
 }
 
-/** The proposal the server records when no typed answer can be read after the allowed attempts (L78). */
+function answerInterpreter(identity: Identity): StudioAnswerInterpreter {
+ return { kind: "hosted", provider: identity.provider, model: identity.model, parametersDigest: identity.parametersDigest, promptDigest: identity.promptDigest };
+}
+
 function unsupportedProposal(identity: Identity, detail: string): Record<string, unknown> {
- return {
-  status: "refused",
-  operations: [],
-  expectedEffects: [],
-  refusal: { code: "unsupported", detail },
-  confidence: "low",
-  interpreter: { kind: "hosted", provider: identity.provider, model: identity.model, parametersDigest: identity.parametersDigest, promptDigest: identity.promptDigest },
- };
+ return studioUnsupportedProposal(answerInterpreter(identity), detail);
 }
 
 /** The usage the answer's receipt reports, rated at list price, or null when a category is unknown or a counter is missing. */
@@ -612,12 +610,34 @@ function ensureModelVersion(outcome: InterpretationSendOutcome, priced: Priced, 
  if (typeof version === "string" && version !== priced.model.model) throw new Error(`provider model mismatch: ${version}`);
 }
 
-async function writeUsage(db: StateDatabase, accountId: string, evidence: InterpretationUsageEvidence): Promise<void> {
+async function writeUsage(db: StateDatabase, accountId: string, evidence: InterpretationUsageEvidence, guard: (tx: StateTransaction) => Promise<void>): Promise<void> {
  const path = usagePath(accountId, evidence.evidenceDigest);
  await db.transaction(async (tx) => {
+  await guard(tx);
   const existing = await tx.get<InterpretationUsageEvidence>(path);
   if (existing !== null && operationInputDigest(existing as unknown as Json) !== operationInputDigest(evidence as unknown as Json)) throw new StateConflict("usage evidence conflict");
   if (existing === null) tx.create(path, evidence as unknown as Json);
+ });
+}
+
+/** Persist only parsed output and the context manifest, while this operation and send still own the nonce. */
+async function saveAnswer(resolved: Resolved, ctx: Ctx, priced: Priced, permit: DispatchPermit, resultDigest: string | null, answer: StudioParsedAnswer): Promise<void> {
+ const input = ctx.frame.input;
+ if (input.sendClaimId === undefined) return;
+ const identity = identityOf(ctx, priced);
+ await resolved.db.transaction(async (tx) => {
+  await verifySendClaim(tx, input);
+  if (await isStudioProductionArchived(tx, ctx.address)) throw new StateConflict("production archived");
+  const current = await tx.get<ProviderOperation>(hostedOperationPath(ctx.address.accountId, permit.operationId));
+  if (current === null || current.id !== permit.operationId || current.productionId !== ctx.address.productionId
+   || current.parentActionId !== ctx.actionId || current.dispatchNonce !== permit.nonce || current.dispatchConsumed !== true
+   || current.state === "reserved" || current.state === "not_submitted"
+   || (current.resultDigest !== null && current.resultDigest !== resultDigest)) throw new StateConflict("interpretation answer nonce moved");
+  await recordStudioChangeAnswer(tx, ctx.address, {
+   format: "studio-change-answer-v1", requestId: identity.requestId, operationId: permit.operationId, nonce: permit.nonce,
+   resultDigest, context: { items: input.context.items.map(({ kind, id, digest }) => ({ kind, id, digest })), digest: input.context.digest },
+   interpreter: answerInterpreter(identity), answer,
+  });
  });
 }
 
@@ -693,13 +713,18 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   throw new StudioInterpretationRefused("submission_unknown", `operation ${operation.id} was sent and its result is not recorded; it is not sent again (${messageOf(error)})`, operation.id);
  }
  if (!outcome.ok) {
+  const detail = `the provider answered HTTP ${outcome.status}; the request may have been accepted, so its cost is unknown and the reservation stays held`;
+  await saveAnswer(resolved, ctx, priced, permit, null, { ok: false, detail });
   await operations.markUnknown(permit);
-  return { kind: "refused", operationId: operation.id, detail: `the provider answered HTTP ${outcome.status}; the request may have been accepted, so its cost is unknown and the reservation stays held` };
+  return { kind: "refused", operationId: operation.id, detail };
  }
 
  const resultDigest = sha256Of(outcome.receipt);
+ const answer = answerOf(outcome.answer, identityOf(ctx, priced));
+ await saveAnswer(resolved, ctx, priced, permit, resultDigest, answer);
  const jobId = outcome.providerResponseId ?? `receipt-${resultDigest.slice(7, 39)}`;
  const guard = async (tx: StateTransaction, current: ProviderOperation): Promise<void> => {
+  await verifySendClaim(tx, ctx.frame.input);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
   if (production === null || production.revision !== expectedRevision || current.parentActionId !== lease.actionId) throw new StateConflict("interpretation claim moved");
@@ -707,10 +732,13 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
  };
  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }), { guard });
  await operations.recordResultPendingCost(permit, resultDigest, { guard });
- const answer = answerOf(outcome.answer, identityOf(ctx, priced));
+ 
  const evidence = usageOf(outcome.receipt, priced.facts, priced.model.model, outcome.providerResponseId);
  if (evidence === null) return { kind: "answered", operationId: operation.id, settled: false, answer };
- await writeUsage(db, accountId, evidence);
+ await writeUsage(db, accountId, evidence, async (tx) => {
+  await verifySendClaim(tx, ctx.frame.input);
+  if (ctx.frame.input.sendClaimId !== undefined && await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
+ });
  await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest, { guard });
  return { kind: "answered", operationId: operation.id, settled: true, answer };
 }
@@ -723,6 +751,7 @@ async function finishAction(resolved: Resolved, ctx: Ctx, outcome: "succeeded" |
   outcome,
   result,
   nextStatus: "active",
+  guard: async (tx) => verifySendClaim(tx, ctx.frame.input),
   nextState: ctx.state,
  });
 }
@@ -790,6 +819,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
    payload: asJson({
     format: STUDIO_INTERPRET_ACTION_FORMAT,
     requestId: request.requestId,
+    ...(input.sendClaimId === undefined ? {} : { sendClaimId: input.sendClaimId }),
     logicalStepId,
     operationClass: INTERPRETATION_CLASS,
     stationId,
@@ -804,6 +834,10 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  if (lease === null) throw new StateConflict(`change request ${request.requestId} is already interpreted or in flight`);
  // The action's operation index exists before its first admission, as the generation path creates it (operation-state.ts).
  await db.transaction(async (tx) => {
+  await verifySendClaim(tx, input);
+  if (input.sendClaimId !== undefined && await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
+  const action = await tx.get<Action>(hostedActionPath(accountId, actionId));
+  assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
   const index = hostedActionOperationIndexPath(accountId, actionId);
   if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, actionId));
  });
@@ -812,6 +846,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  let ctx: Ctx = { frame, address, lease, expectedRevision: enqueued.production.revision, state: enqueued.production.state, actionId, logicalStepId, previousOperationIds: operationIds };
  let steering: readonly string[] = [];
  let readmitted = false;
+ let lastAnswer: Pick<StudioChangeAnswer, "interpreter" | "answer"> | null = null;
  const authorizeUnderLease = async (): Promise<void> => authorizeLease(resolved, ctx);
  try {
   let priced = first.priced;
@@ -831,7 +866,8 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
       if (next.priced.quote.maximumMicros > remaining) {
        await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "held", reason: "spend_refused", operationIds }));
        if (operationIds.length === 0) return { kind: "over_quote", maximumMicros: next.priced.quote.maximumMicros };
-       return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
+       if (lastAnswer === null) throw new StateConflict("the previous interpretation answer is unavailable");
+       return { kind: "proposal", proposal: studioChangeAnswerProposal(lastAnswer), operationIds: [...operationIds] };
       }
       priced = next.priced;
       run = await runAttempt(resolved, ctx, priced);
@@ -869,19 +905,20 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
    }
    // A retry needs the first operation settled: its ordinal advances only from a settled operation (operation-state.ts).
    if (attempt >= INTERPRETATION_ATTEMPT_LIMIT || !run.settled) {
-    const detail = attempt >= INTERPRETATION_ATTEMPT_LIMIT ? `the answer did not validate after ${attempt} attempts: ${run.answer.detail}` : `the answer did not validate and its usage is unsettled: ${run.answer.detail}`;
+    const detail = run.answer.detail;
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), detail), operationIds: [...operationIds] };
    }
+   lastAnswer = { interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer };
    steering = [steeringOf(run.answer.detail)];
    const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
-    return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), `the retry was held: ${next.reason}`), operationIds: [...operationIds] };
+    return { kind: "proposal", proposal: studioChangeAnswerProposal({ interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer }), operationIds: [...operationIds] };
    }
    if (input.ceilingMicros !== undefined && next.priced.quote.maximumMicros > await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds })) {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
-    return { kind: "proposal", proposal: unsupportedProposal(identityOf(ctx, priced), "the retry would exceed the quoted maximum"), operationIds: [...operationIds] };
+    return { kind: "proposal", proposal: studioChangeAnswerProposal({ interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer }), operationIds: [...operationIds] };
    }
    priced = next.priced;
   }

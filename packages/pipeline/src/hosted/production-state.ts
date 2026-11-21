@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { isStudioState } from "./studio/kind.ts";
+import { isStudioProductionArchived } from "./studio/production-listing.ts";
 
 /** Account IDs must come from the server's authenticated principal, never request data. */
 export type AccountId = string;
@@ -138,7 +140,7 @@ export class ProductionRepository {
  private readonly clock: () => number;
  private readonly skew: number;
  private readonly reservePaid: PaidReservation | undefined;
- constructor(private readonly db: StateDatabase, accountId: AccountId, options: RepositoryOptions) {
+ constructor(private readonly db: StateDatabase, private readonly accountId: AccountId, options: RepositoryOptions) {
   if (!Number.isSafeInteger(options.maxClockSkewMs) || options.maxClockSkewMs < 0) throw new Error("invalid clock skew bound");
   this.skew = options.maxClockSkewMs;
   this.clock = options.clock ?? Date.now;
@@ -181,6 +183,9 @@ export class ProductionRepository {
    }
    revision(production, request.expectedRevision);
    active(production);
+   if (isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId: request.productionId })) {
+    throw new StateConflict("production archived");
+   }
    if (request.guard !== undefined) await request.guard(tx);
    const now = this.now();
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
@@ -206,6 +211,7 @@ export class ProductionRepository {
    revision(production, expectedRevision);
    if (!action || action.productionId !== productionId) throw new StateConflict("action not found");
    active(production);
+   if (isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId })) return null;
    const now = this.now();
    if (action.status === "succeeded" || action.status === "failed") return null;
    if (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - this.skew) {

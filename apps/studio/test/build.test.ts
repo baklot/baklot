@@ -86,12 +86,33 @@ describe("studio client build", () => {
     expect(identity).toContain("assets/fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2");
     expect(identity.some((name) => name.startsWith("assets/marks/"))).toBe(true);
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
-    expect(await outputsOf(first)).toEqual([...identity, "app.css", "app.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    const outputs = await outputsOf(first);
+    const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
+    expect(outputs.filter((name) => !chunks.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
+    expect(chunks.map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
     for (const name of identity) {
       const source = await readFile(path.join(IDENTITY_ROOT, name));
       const output = await readFile(path.join(first, name));
       expect({ name, same: source.equals(output) }).toEqual({ name, same: true });
     }
+  }, BUILD_TIMEOUT_MS);
+
+  test("the archived screens load from their own file, and no eager file carries them", async () => {
+    const outputs = await outputsOf(first);
+    const lazy = outputs.filter((name) => name.startsWith("archived-"));
+    expect(lazy).toHaveLength(1);
+    const marker = "Nothing is archived.";
+    expect(await readFile(path.join(first, lazy[0]!), "utf8")).toContain(marker);
+    const eager = outputs.filter((name) => name.endsWith(".js") && name !== lazy[0] && name !== "identity.js");
+    for (const name of eager) expect({ name, carriesArchivedScreens: (await readFile(path.join(first, name), "utf8")).includes(marker) }).toEqual({ name, carriesArchivedScreens: false });
+    const loader = (await Promise.all(eager.map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
+    expect(loader).toContain(`import("./${lazy[0]}")`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("the boot fallback is a self-contained classic script", async () => {
+    const boot = await readFile(path.join(first, "boot.js"), "utf8");
+    expect(boot).toContain("The studio was updated. Reload to continue.");
+    expect(/\b(?:import|export)\b/.test(boot)).toBe(false);
   }, BUILD_TIMEOUT_MS);
 
   test("the source digest includes the bundler inputs, copied identity files, styles and shell", async () => {
@@ -100,8 +121,15 @@ describe("studio client build", () => {
     expect(built.metafile).toBeDefined();
     const inputs = Object.keys(built.metafile!.inputs).map((file) => path.resolve(file));
     expect(inputs).toContain(path.join(REPO_ROOT, "packages/core/src/studio/change-refusals-data.ts"));
+    const boot = await Bun.build({ entrypoints: [path.join(WEB_ROOT, "boot.ts")], target: "browser", format: "iife", minify: true, sourcemap: "none", metafile: true });
+    expect(boot.success).toBe(true);
+    expect(boot.metafile).toBeDefined();
+    const bootInputs = Object.keys(boot.metafile!.inputs).map((file) => path.resolve(file));
+    expect(bootInputs).toContain(path.join(WEB_ROOT, "boot.ts"));
+    expect(bootInputs).toContain(path.join(WEB_ROOT, "update-notice.ts"));
     const files = new Set([
       ...inputs,
+      ...bootInputs,
       path.join(STUDIO_APP_ROOT, "build.ts"),
       ...(await identityInputs()).map((name) => path.join(IDENTITY_ROOT, name)),
       ...(await outputsOf(WEB_ROOT)).filter((name) => /^styles\/[^/]+\.css$/.test(name)).map((name) => path.join(WEB_ROOT, name)),
@@ -177,6 +205,7 @@ describe("studio client build", () => {
     expect(shell).toContain('<link rel="icon" href="/assets/gate.svg" type="image/svg+xml">');
     expect(shell).toContain('<link rel="stylesheet" href="/identity.css">');
     expect(shell).toContain('<script src="/identity.js" defer></script>');
+    expect(shell).toContain('<script src="/boot.js" defer></script>');
     expect(shell).toContain('<header id="topbar" class="topbar glass-rail is-bar"></header>');
     expect(shell).toContain('<dialog id="dialog" aria-labelledby="dialog-title"></dialog>');
     expect(/<script(?![^>]*\bsrc=)[^>]*>/i.test(shell)).toBe(false);

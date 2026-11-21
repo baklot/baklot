@@ -6,6 +6,7 @@ import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { StudioReviewWorkFullError } from "../../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
@@ -35,6 +36,7 @@ const STATUS: Readonly<Record<string, number>> = {
 async function guarded<T>(action: () => Promise<T>): Promise<T> {
   try { return await action(); }
   catch (error) {
+    if (error instanceof StudioReviewWorkFullError) throw new HttpError(409, error.code);
     if (error instanceof StudioAccessRefused || error instanceof StudioReviewRefused || error instanceof StudioStageCallRefused
       || error instanceof StudioViewRefused || error instanceof StudioReviewMediaRefused
       || error instanceof StudioGreenlightRefused || error instanceof StudioDecisionRefused) {
@@ -66,8 +68,10 @@ async function optionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioCon
     listAgentGrants({ db: rt.db }, access.address.accountId), hasStudioPasskey(rt.db, access.person.accountId),
   ]);
   const requested = ctx.url.searchParams.get("tz") ?? "";
-  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
-    timeZone: TIME_ZONE.test(requested) ? requested : "UTC" };
+  return {
+    reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
+    timeZone: TIME_ZONE.test(requested) ? requested : "UTC"
+  };
 }
 
 function bodyOf(ctx: StudioContext, allowed: readonly string[]): Record<string, unknown> {

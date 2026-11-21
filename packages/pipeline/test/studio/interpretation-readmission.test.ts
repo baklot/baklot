@@ -9,7 +9,7 @@ import { studioChangeSendPath, type StudioChangeSendMarker } from "../../src/hos
 import { createHostedChangeInterpreter } from "../../src/hosted/studio/interpretation.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STARTER_SCRIPT } from "./fixtures/change-harness.ts";
-import { ADDRESS, MODELS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, meteredMicrosOf, newLog, providerPort, requestCounts, seed, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, MODELS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, meteredMicrosOf, newLog, providerPort, requestCounts, seed, storedActions, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 
 const input = (requestId: string) => ({ address: ADDRESS, stationId: "pages", person: PERSON, request: changeRequest(requestId), context: changeContext() });
 const pinned = { keys: ["openai"] as const, routing: { mode: "pinned" as const, pin: MODELS.openaiCheap } };
@@ -207,10 +207,14 @@ describe("quoted interpretation catalog readmission", () => {
     }
    }
   });
-  expect(await interpreter.interpret({ ...request, ceilingMicros: 100_000 })).toMatchObject({ kind: "held", reason: "spend_refused" });
+  // The stale worker must not finish an action after its send claim is replaced.
+  await expect(interpreter.interpret({ ...request, ceilingMicros: 100_000 })).rejects.toThrow("the change send claim moved");
   expect(requestCounts(fakes).paid).toBe(0);
   expect(storedOperations(db)).toEqual([]);
   expect(await db.get(path)).toMatchObject({ claimId: "claim-replacement" });
+  const actions = await storedActions(db);
+  expect(actions).toHaveLength(1);
+  expect(actions[0]).toMatchObject({ status: "running", result: null });
   await noReservation(db);
  });
 

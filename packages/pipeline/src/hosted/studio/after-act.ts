@@ -22,9 +22,11 @@ import { recoverDeclinedStudioAssetGeneration } from "./asset-generation-request
 import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 
 export type StudioAct =
   | { readonly kind: "commission" }
+  | { readonly kind: "restored" }
   | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly callId: string }
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
   | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
@@ -120,6 +122,7 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
 
 /** Advance each installed owner in order after the act's record has been written. */
 export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct): Promise<void> {
+  if (await isStudioProductionArchived(rt.db, address)) return;
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production !== null && !isStudioState(production.state) && address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) return;
   if (production !== null && (production.status === "completed" || production.status === "cancelled")) {

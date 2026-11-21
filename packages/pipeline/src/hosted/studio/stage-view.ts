@@ -52,7 +52,7 @@ import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStatio
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
-import { readStudioListedProductions } from "./production-listing.ts";
+import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -83,6 +83,7 @@ export interface StudioSpendView {
 }
 export interface StudioHomeView {
   readonly canCreate: boolean;
+  readonly archived: number;
   readonly items: readonly {
     readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
@@ -764,7 +765,10 @@ export async function readStudioProductionFrame(rt: StudioRuntime, address: Stud
 export async function readStudioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioHomeView> {
   if (person.kind !== "person" || person.accountId !== accountId) throw new StudioViewRefused("not_found", "studio production not found");
-  const index = await readStudioListedProductions(rt.db, accountId);
+  const { index, archived } = await rt.db.transaction(async (tx) => ({
+    index: await readStudioListedProductions(tx, accountId),
+    archived: (await readStudioArchived(tx, accountId)).size,
+  }));
   const items = await Promise.all(index.map(async ({ productionId }) => {
     const address = { accountId, productionId };
     return withProjection(rt, address, person, options, null, true, async (projection) => {
@@ -778,7 +782,7 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
       };
     });
   }));
-  return { items, canCreate: true };
+  return { items, canCreate: true, archived };
 }
 
 function playerDigest(made: StudioStageMade | null, pins: StudioStagePinsFence | null): string | null {

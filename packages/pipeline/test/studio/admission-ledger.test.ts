@@ -18,6 +18,7 @@ import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { ensureStudioChecks, ensureStudioLibrary, isStudioChecks, isStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { ADDRESS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 
 const ACCOUNT = "ledger-account";
@@ -162,6 +163,26 @@ class RetryingMemory implements StateDatabase {
 }
 
 describe("studio admission and lasting operation ledger", () => {
+ test("archived production permits operation replay but refuses new admissions and re-admissions", async () => {
+  const h = await harness({ count: 2 });
+  const first = await begin(h, 0);
+  await settle(h, 0, first.operation.id);
+  await h.db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+    productionId: FILM, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: ACCOUNT },
+   }] });
+  });
+  const budget = await h.budget.getProductionBudget(FILM);
+  const ledger = await readOperationLedger(h.db, ACCOUNT, FILM);
+  expect((await begin(h, 0)).operation.id).toBe(first.operation.id);
+  await expect(begin(h, 1)).rejects.toThrow("production archived");
+  await expect(h.operations.beginOperation({
+   productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, logicalStepId: "step-0", inputBindingDigest: "changed-binding",
+  })).rejects.toThrow("production archived");
+  expect(await h.budget.getProductionBudget(FILM)).toEqual(budget);
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toEqual(ledger);
+  expect(await h.budget.getReservation(hostedOperationId(FILM, "step-1", 0))).toBeNull();
+ });
  test("candidate preparation binds the created operation id and concurrent loser cannot dispatch", async () => {
   const h = await harness({ count: 2, operationClass: "model-review" });
   const models: ModelRef[] = [{ provider: "gemini", model: "first" }, { provider: "gemini", model: "second" }];
