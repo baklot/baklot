@@ -146,14 +146,14 @@ describe("studio archive holds and owner Resume", () => {
   test("preview changes require a new click; exact Resume replay has no writes", async () => {
     const db = await fixture();
     await paused(db);
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     expect(view.items).toEqual([]);
     expect(view.budget).toEqual({ spentMicros: 100_000, reservedMicros: 0, remainingMicros: 900_000 });
     await db.transaction(async (tx) => tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { ...BUDGET, limitMicros: 2_000_000, revision: 2 }));
     const stale = watched(db);
     await expect(resumeStudioProduction(runtime(stale.db), ADDRESS, OWNER, view, allowed)).rejects.toMatchObject({ code: "preview_changed" });
     expect(stale.writes).toEqual([]);
-    const fresh = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const fresh = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     const released = watched(db);
     expect(await resumeStudioProduction(runtime(released.db), ADDRESS, OWNER, fresh, allowed)).toEqual({ productionId: ADDRESS.productionId, holdId: fresh.holdId, changed: true });
     expect(released.writes).toHaveLength(2);
@@ -170,7 +170,7 @@ describe("studio archive holds and owner Resume", () => {
     const db = await fixture();
     const oldEpoch = (await readStudioWorkFence(db, ADDRESS)).epoch;
     await paused(db);
-    const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     await resumeStudioProduction(runtime(db), ADDRESS, OWNER, first, allowed);
     const stale = watched(db);
     await expect(stale.db.transaction((tx) => assertStudioWorkActive(tx, ADDRESS, oldEpoch))).rejects.toMatchObject({ name: "StudioWorkStopped" });
@@ -181,8 +181,8 @@ describe("studio archive holds and owner Resume", () => {
     await expect(resumeStudioProduction(runtime(retry.db), ADDRESS, OWNER, first, allowed)).rejects.toMatchObject({ code: "hold_changed" });
     expect(retry.writes).toEqual([]);
     expect(snapshot(db)).toEqual(before);
-    await expect(readStudioResumeView(runtime(db), ADDRESS, OTHER)).rejects.toMatchObject({ code: "not_found" });
-    await expect(resumeStudioProduction(runtime(db), ADDRESS, OWNER, await readStudioResumeView(runtime(db), ADDRESS, OWNER), async () => false)).rejects.toMatchObject({ code: "not_found" });
+    await expect(readStudioResumeView(runtime(db), ADDRESS, OTHER, allowed)).rejects.toMatchObject({ code: "not_found" });
+    await expect(resumeStudioProduction(runtime(db), ADDRESS, OWNER, await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed), async () => false)).rejects.toMatchObject({ code: "not_found" });
   });
 
   test("a crash after journal commit leaves the original token held without a retry write", async () => {
@@ -243,7 +243,7 @@ describe("studio archive holds and owner Resume", () => {
     });
     expect(entries.find((entry) => entry.address.productionId === ADDRESS.productionId)?.fence.state).toBe("paused");
     expect((await readStudioOpenWork(db)).map((entry) => entry.productionId)).toEqual([other.productionId]);
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     expect(view.refusal).toBeNull();
     expect(view.items).toContainEqual(expect.objectContaining({ kind: "continuation", cost: "no_studio_charge" }));
     await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
@@ -282,7 +282,7 @@ describe("studio archive holds and owner Resume", () => {
     expect(await deliverStudioJournalAct(runtime(held.db), address, entry.token, entry.fence.epoch)).toBe("stopped");
     expect(held.writes).toEqual([]);
     expect((await readStudioActJournal(db, address))?.entries[entry.token.key]?.tokenId).toBe(entry.token.tokenId);
-    const view = await readStudioResumeView(runtime(db), address, owner);
+    const view = await readStudioResumeView(runtime(db), address, owner, allowed);
     expect(view.refusal).toBeNull();
     expect(view.budget.remainingMicros).toBe(0);
     expect(view.items).toContainEqual(expect.objectContaining({ kind: "continuation", cost: "no_studio_charge" }));
@@ -322,7 +322,7 @@ describe("studio archive holds and owner Resume", () => {
       const prepared = await prepareStudioCompileOnlyJournals(tx, [address], studioDigest({ proposalId: "free-compile" }), NOW);
       prepared.write();
     });
-    const view = await readStudioResumeView(rt, address, owner);
+    const view = await readStudioResumeView(rt, address, owner, allowed);
     expect(view.refusal?.code).toBe("unresolved_work");
     const refused = watched(db);
     await expect(resumeStudioProduction(runtime(refused.db), address, owner, view, allowed)).rejects.toMatchObject({ code: "unresolved_work" });
@@ -385,7 +385,7 @@ describe("studio archive holds and owner Resume", () => {
       append.commit();
     });
     await paused(db);
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     expect(view.refusal).toBeNull();
     expect(view.budget.spentMicros).toBe(BUDGET.spentMicros);
     expect((await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed)).changed).toBe(true);
@@ -404,7 +404,7 @@ describe("studio archive holds and owner Resume", () => {
     });
     await paused(db);
     await setAgentExecutor(runtime(db), { accountId: ADDRESS.accountId }, { person: OWNER, executor: "studio", expectedRevision: 0 });
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     expect(view.items).toContainEqual(expect.objectContaining({ id: `agent:${work.workId}`, availability: "ready", cost: "priced_at_start" }));
     expect(view.refusal?.code).toBe("budget_unavailable");
     const refused = watched(db);

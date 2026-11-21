@@ -365,14 +365,23 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   };
 }
 
-export async function readStudioResumeView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<StudioResumeView> {
+export async function readStudioResumeView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<StudioResumeView> {
   owner(address, person);
+  if (typeof ownerFence !== "function") throw new StateConflict("invalid resume owner fence");
+  const authorize = async (tx: StateTransaction): Promise<void> => {
+    if (!await ownerFence(tx)) throw new StudioResumeRefused("not_found", "Production not found.");
+  };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
       const prepared = await prepareSnapshot(rt, address);
-      return (await rt.db.transaction((tx) => snapshotInTransaction(tx, rt, address, prepared))).view;
+      return await rt.db.transaction(async (tx) => {
+        await authorize(tx);
+        return (await snapshotInTransaction(tx, rt, address, prepared)).view;
+      });
     }
     catch (error) {
+      // Even preparation failures may expose production-specific refusal details.
+      await rt.db.transaction(authorize);
       if (error instanceof StateConflict && error.message === "resume snapshot moved") {
         if (attempt < 2) continue;
         throw refusal(address, "preview_changed");
