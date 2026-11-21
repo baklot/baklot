@@ -1,12 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
-import { afterStudioAct, type StudioAct } from "./after-act.ts";
+import type { StudioAct } from "./after-act.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { recompileStudioPlan } from "./controller.ts";
 import { assertStudioWorkActive, readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
-import { prepareStudioOpenWork, prepareStudioOpenWorkBatch } from "./work-index.ts";
 
 export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>
   | { readonly kind: "compile_only"; readonly sourceId: string };
@@ -77,6 +75,8 @@ export async function readStudioActJournal(reader: Pick<StateTransaction, "get">
 /** All reads happen here, before the producer writes its authoritative acceptance. */
 export async function prepareStudioActJournal(tx: StateTransaction, address: StudioAddress, nowMs: number, expectedEpoch?: string | null): Promise<PreparedStudioActJournal> {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid act journal time");
+  // The discovery rail imports this journal; defer it to avoid a controller initialization cycle.
+  const { prepareStudioOpenWork } = await import("./work-index.ts");
   const [before, , markOpen] = await Promise.all([
     readStudioActJournal(tx, address), assertStudioWorkActive(tx, address, expectedEpoch), prepareStudioOpenWork(tx, address, nowMs),
   ]);
@@ -141,6 +141,8 @@ export async function prepareStudioCompileOnlyJournals(
     const next: StudioActJournal | null = existing ? null : { format: "studio-act-journal-v1", entries: { ...before?.entries, [key]: entry } };
     return { address, fence: fences[i]!, before, next, token: { key, tokenId: entry.tokenId } };
   });
+  // The discovery rail imports this journal; defer it to avoid a controller initialization cycle.
+  const { prepareStudioOpenWorkBatch } = await import("./work-index.ts");
   const markOpen = await prepareStudioOpenWorkBatch(tx, staged.filter((item) => item.next !== null && item.fence.state === "active").map((item) => item.address), nowMs);
   const documents = [...staged.flatMap((item) => item.next === null ? [] : [item.next]), ...markOpen.documents];
   assertStateMutationBudget(documents);
@@ -171,10 +173,15 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
   if (!entry || entry.tokenId !== token.tokenId) return "delivered";
   if (fence.state !== "active" || (expectedEpoch !== undefined && expectedEpoch !== fence.epoch)) return "stopped";
   try {
+    // Both modules eventually import the journal; deferred imports keep their classes initialized.
     if (entry.act.kind === "compile_only") {
+      const { recompileStudioPlan } = await import("./controller.ts");
       const compiled = await recompileStudioPlan(rt.db, address, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fence.epoch });
       if (compiled.failures.length > 0) throw new StateConflict("shared production plan cannot compile");
-    } else if (await afterStudioAct(rt, address, entry.act, fence.epoch) !== "delivered") return "stopped";
+    } else {
+      const { afterStudioAct } = await import("./after-act.ts");
+      if (await afterStudioAct(rt, address, entry.act, fence.epoch) !== "delivered") return "stopped";
+    }
   } catch (error) {
     const changed = await rt.db.transaction(async (tx) => {
       const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
