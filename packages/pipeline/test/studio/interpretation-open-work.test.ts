@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker } from "../../src/hosted/studio/contract.ts";
 import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
@@ -7,7 +8,7 @@ import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availabili
 import type { StudioTextPort } from "../../src/hosted/studio/interpretation.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
-import { ADDRESS, MODELS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
+import { ADDRESS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
 
 const pinned = { keys: ["openai"] as const, routing: { mode: "pinned" as const, pin: MODELS.openaiCheap } };
 const input = (requestId: string) => ({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(requestId), context: changeContext() });
@@ -74,12 +75,16 @@ describe("interpretation open-work indexing", () => {
     const db = await seed(pinned);
     const requestId = "req-index-commit";
     await saveClaim(db, requestId, "current-claim");
+    const artifact = await readStudioArtifact(db, { ...ADDRESS, artifactId: ROUTING_TARGET });
+    if (artifact === null) throw new Error("quoted target missing");
+    const request = changeRequest(requestId, undefined, ROUTING_TARGET);
+    const quoted = { ...input(requestId), request: { ...request, target: { artifactId: ROUTING_TARGET, baseRevision: artifact.pointer.revision, baseDigest: artifact.pointer.digest } } };
     const initial = await studioProduction(db, ADDRESS);
     const probe = crashAtEnqueue(db, "after-commit");
     const fakes = fakesWith();
 
     expect(await readStudioOpenWork(db)).toEqual([]);
-    await expect(interpreterFor(probe.db, fakes).interpret({ ...input(requestId), sendClaimId: "current-claim" })).rejects.toThrow("simulated crash after enqueue commit");
+    await expect(interpreterFor(probe.db, fakes).interpret({ ...quoted, sendClaimId: "current-claim" })).rejects.toThrow("simulated crash after enqueue commit");
     expect(probe.observed).toHaveLength(1);
     expect(probe.observed[0]?.markerWritten).toBe(true);
     expect(await readStudioOpenWork(db)).toEqual([{ ...ADDRESS, sinceMs: NOW_MS, revision: 1 }]);
@@ -138,17 +143,43 @@ describe("interpretation open-work indexing", () => {
     const db = await seed(pinned);
     const probe = crashAtEnqueue(db, "after-commit");
     const fakes = fakesWith();
+    const secondEnqueue = Promise.withResolvers<void>();
+    let secondCountFinished = false;
+    let blocked = false;
+    const secondDb: StateDatabase = {
+      get: (path) => db.get(path),
+      listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        if (secondCountFinished && !blocked) {
+          blocked = true;
+          secondEnqueue.resolve();
+          await resumeSecond.promise;
+        }
+        return db.transaction(body);
+      },
+    };
     const firstCounted = Promise.withResolvers<void>();
     const secondCounted = Promise.withResolvers<void>();
     const resumeFirst = Promise.withResolvers<void>();
     const resumeSecond = Promise.withResolvers<void>();
     const first = interpreterFor(probe.db, fakes, { wrap: (port) => pauseAfterCount(port, () => firstCounted.resolve(), resumeFirst.promise) });
-    const second = interpreterFor(db, fakes, { wrap: (port) => pauseAfterCount(port, () => secondCounted.resolve(), resumeSecond.promise) });
+    const second = interpreterFor(secondDb, fakes, {
+      wrap: (port) => ({
+        ...port,
+        async count(call, options) {
+          const result = await port.count(call, options);
+          secondCountFinished = true;
+          secondCounted.resolve();
+          return result;
+        },
+      }),
+    });
     const request = input("req-index-replay");
 
     const firstCall = first.interpret(request).then(() => null, (error: unknown) => error);
     const secondCall = second.interpret(request);
     await Promise.all([firstCounted.promise, secondCounted.promise]);
+    await secondEnqueue.promise;
     resumeFirst.resolve();
     const crash = await firstCall;
     expect(crash).toBeInstanceOf(Error);

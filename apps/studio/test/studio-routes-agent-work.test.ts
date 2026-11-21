@@ -11,7 +11,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipel
 import { studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { agentWorkRoutes } from "../server/routes/agent-work.ts";
@@ -267,11 +267,20 @@ describe("who does the agent work (L-AGENTS 3.4, 5.4)", () => {
         }));
         if (saved && !injected) {
           const at = new Date().toISOString();
-          await actual.transaction(async (tx) => tx.set(studioResumeHoldPath(address), {
-            format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at,
-            archivedBy: { kind: "person", accountId: address.accountId }, source: { kind: "legacy_archive_entry" },
-            state: "released", release: { previewDigest: studioDigest("reviewed"), at, by: { kind: "person", accountId: address.accountId } }, wake: "done",
-          }));
+          const person = { kind: "person" as const, accountId: address.accountId };
+          const previewDigest = studioDigest("reviewed");
+          await actual.transaction(async (tx) => {
+            tx.set(studioResumeHoldPath(address), {
+              format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at,
+              archivedBy: person, source: { kind: "legacy_archive_entry" },
+              state: "released", release: { previewDigest, at, by: person }, wake: "done",
+            });
+            tx.set(studioResumeActPath(address, holdId), {
+              format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: person,
+              approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [],
+              agentWork: [{ workId: work.workId, inputBindingDigest: work.inputBindingDigest, executor: "studio" }],
+            });
+          });
           injected = true;
         }
         return value;

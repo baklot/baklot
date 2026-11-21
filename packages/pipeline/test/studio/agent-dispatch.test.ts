@@ -8,7 +8,7 @@ import { readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import type { StudioAgentLaunchPermit } from "../../src/hosted/studio/agent-ports.ts";
 import { ADDRESS, CLOCK_MS, OWNER, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -129,11 +129,20 @@ describe("agent work launch bookkeeping", () => {
     now = old.deadlineMs + 61_000;
     expect(await agentDispatchBlocksArchive(db, ADDRESS, now, rt.maxClockSkewMs)).toBe(false);
     const holdId = "12345678-1234-4123-8123-123456789abc";
+    const work = await readAgentWork(db, ADDRESS, workFixture.workId);
+    if (work === null) throw new Error("queued work missing");
+    const previewDigest = `sha256:${"a".repeat(64)}`;
+    const at = new Date(now).toISOString();
     await db.transaction(async (tx) => {
       tx.set(studioResumeHoldPath(ADDRESS), {
         format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER,
         source: { kind: "legacy_archive_entry" }, state: "released",
-        release: { previewDigest: `sha256:${"a".repeat(64)}`, at: new Date(now).toISOString(), by: OWNER }, wake: "done",
+        release: { previewDigest, at, by: OWNER }, wake: "done",
+      });
+      tx.set(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: OWNER,
+        approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [],
+        agentWork: [{ workId: work.workId, inputBindingDigest: work.inputBindingDigest, executor: "studio" }],
       });
     });
     const before = watched.writes();

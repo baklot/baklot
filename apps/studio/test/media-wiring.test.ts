@@ -39,27 +39,40 @@ const speech = await fakeSpeech();
 afterAll(async () => { await speech.dispose(); });
 
 
-async function world() {
+async function world(start?: (rt: StudioReviewRuntime, target: StudioMediaLaunch) => Promise<boolean>) {
   const dir = await mkdtemp(join(tmpdir(), "studio-media-wiring-")); dirs.push(dir);
   const db = new MemoryStateDatabase();
   const production: Production = { id: address.productionId, revision: 1, status: "active", state: { hostedAdmission: "studio-v1" }, updatedAtMs: now };
   await db.transaction(async (tx) => { tx.create(hostedProductionPath(address.accountId, address.productionId), production); });
-  const store = createStudioMediaStore({ db, bucket: "media-wiring", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
+  const store = createStudioMediaStore({
+    db, bucket: "media-wiring", driver: new MemoryGcsStorageDriver(), cacheDir: dir, clock: () => now,
+    probe: async (_source, _type, boundary) => {
+      if (boundary) { await boundary.authorize(); boundary.signal().throwIfAborted(); await boundary.complete?.(); }
+      return { durationSeconds: 6 };
+    },
+  });
   const program = await store.put({ ...address, unitId: "fixture", operation: "fixture" }, Buffer.from("source"), "video/mp4");
   let beforeDerive: (() => Promise<void>) | undefined;
   let launch: StudioMediaLaunch | undefined;
   const rt: StudioReviewRuntime = {
     db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null,
     media: {
-      store, jobs: { async start(target) { launch = target; return true; } }, async notify() { }, tool: {
+      store, jobs: { async start(target) { launch = target; return start ? start(rt, target) : true; } }, async notify() { }, tool: {
         async derive(input) {
-          await beforeDerive?.();
-          const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard);
-          const windows = await Promise.all(input.windows.map(async (window, index) => {
-            const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard);
-            return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
-          }));
-          return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 }, sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
+          await input.send.authorize();
+          const signal = input.send.signal();
+          try {
+            await beforeDerive?.();
+            signal.throwIfAborted();
+            const copy = await store.put(input.owner, Buffer.from("copy"), "video/mp4", input.guard, input.send);
+            const windows = await Promise.all(input.windows.map(async (window, index) => {
+              const media = await store.put(input.owner, Buffer.from(`window-${index}`), "video/mp4", input.guard, input.send);
+              return { digest: media.digest, bytes: media.bytes, start: window.start, duration: window.duration };
+            }));
+            return { kind: "review-media", sourceDigest: input.program.digest, probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 }, sound: null, copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true }, windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" } };
+          } finally {
+            await input.send.complete();
+          }
         },
         async transcribe() { throw new Error("No audio to transcribe"); },
       }
@@ -271,10 +284,9 @@ test("the stage requests a copy on opening, reuses its job on reload, then serve
 }, 120_000);
 
 test("the local launcher installs the durable continuation before it exits", async () => {
-  const w = await world();
   const done = Promise.withResolvers<void>();
-  const jobs = localMediaJobs(w.rt, async () => { done.resolve(); });
-  expect(await jobs.start(w.launch)).toBe(true);
+  const w = await world((rt, target) => localMediaJobs(rt, async () => { done.resolve(); }).start(target));
+  expect(w.requested.started).toBe(true);
   await done.promise;
   expect((await w.db.get<StudioReviewMediaState>(`${w.root}/state/current`))?.state).toBe("finished");
   expect(Object.values((await readStudioActJournal(w.db, address))!.entries).map((entry) => entry.act)).toEqual([{ kind: "media_ready", stageId: "animatic", version: 2 }]);

@@ -123,14 +123,15 @@ describe("change interpretation (IN3)", () => {
 
   test("a hold after pricing stops both enqueue and a later claim without further writes", async () => {
     for (const [boundary, state] of [["enqueue", "held"], ["claim", "held"], ["enqueue", "released"], ["claim", "released"]] as const) {
-      const base = await seed({ keys: ["openai", "gemini"] });
+      const base = await seed({ keys: ["openai"], routing: { mode: "pinned", pin: MODELS.openaiCheap } });
       const fakes = fakesWith();
       let snapshot: string | null = null;
+      let countFinished = false;
       const db: StateDatabase = {
         get: (path) => base.get(path),
         listActions: (accountId, productionId) => base.listActions(accountId, productionId),
         async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-          if (boundary === "enqueue" && snapshot === null) {
+          if (boundary === "enqueue" && countFinished && snapshot === null) {
             await installInterpretationHold(base, NEW_WORK_EPOCH, state);
             snapshot = storedText(base);
           }
@@ -148,7 +149,16 @@ describe("change interpretation (IN3)", () => {
           return result;
         },
       };
-      const interpreter = interpreterFor(db, fakes);
+      const interpreter = interpreterFor(db, fakes, {
+        wrap: (port) => ({
+          ...port,
+          async count(call, options) {
+            const result = await port.count(call, options);
+            countFinished = true;
+            return result;
+          },
+        }),
+      });
       await expect(interpreter.interpret({
         address: ADDRESS, stationId: PAGES_STATION, person: PERSON, request: changeRequest(`req-${boundary}-race`),
         context: changeContext(), workEpoch: null,
@@ -624,17 +634,28 @@ describe("change interpretation (IN3)", () => {
   test("the target moving between reservation and dispatch cancels it not_submitted and sends nothing", async () => {
     const db = await seed({ keys: ["openai", "gemini"] });
     const fakes = fakesWith();
-    const moving = interpreterFor(db, fakes, {
-      wrap: (port) => ({
-        ...port,
-        count: async (call, options) => {
-          const outcome = await port.count(call, options);
+    let moved = false;
+    const afterReservation: StateDatabase = {
+      get: (path) => db.get(path),
+      listActions: (accountId, productionId) => db.listActions(accountId, productionId),
+      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        let reserved = false;
+        const result = await db.transaction((tx) => body({
+          get: (path) => tx.get(path),
+          create: (path, value) => { if (path.includes("/reservations/")) reserved = true; tx.create(path, value); },
+          set: (path, value) => tx.set(path, value),
+          delete: (path) => tx.delete(path),
+        }));
+        if (reserved && !moved) {
+          moved = true;
           await moveTarget(db);
-          return outcome;
-        },
-      }),
-    });
+        }
+        return result;
+      },
+    };
+    const moving = interpreterFor(afterReservation, fakes);
     const result = await moving.interpret({ address: ADDRESS, stationId: PAGES_STATION, person: PERSON as never, request: changeRequest("req-moved", undefined, ROUTING_TARGET), context: changeContext() });
+    expect(moved).toBe(true);
     expect(result).toMatchObject({ kind: "held", reason: "spend_refused" });
     expect(requestCounts(fakes).paid).toBe(0);
     expect(storedOperations(db).map((op) => op.state)).toEqual(["not_submitted"]);

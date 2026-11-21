@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -21,6 +21,7 @@ import { measureStudioPage, STUDIO_VIEWPORTS, type StudioViewport } from "../pro
 import { studioRuntimeOf } from "../server/app.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { STUDIO_MAX_CLOCK_SKEW_MS } from "../server/clock.ts";
 import { fakeSpeech, type FakeSpeech } from "./fake-speech.ts";
 import { commissionBody, type LoopbackResponse } from "./support.ts";
 
@@ -187,6 +188,18 @@ async function ntscPicture(directory: string, colour = "0x404040"): Promise<Uint
 /** Sets the production's index of review jobs in progress, as the studio keeps it. */
 async function setReviewWork(productionId: string, ids: readonly string[]): Promise<void> {
   await stack.deps.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, { accountId: owner.accountId, productionId }, ids); });
+}
+
+/** The browser clock does not expire the server's launch permit. Advance both independently. */
+function steppedServerClock() {
+  const clock = stack.deps.clock;
+  const realNow = clock.now.bind(clock);
+  let offset = 0;
+  const spy = spyOn(clock, "now").mockImplementation(() => realNow() + offset);
+  return {
+    expireLaunchPermit() { offset += 30_000 + STUDIO_MAX_CLOCK_SKEW_MS + 1; },
+    restore() { spy.mockRestore(); },
+  };
 }
 
 function digestOf(bytes: Uint8Array): string {
@@ -762,25 +775,31 @@ describe("the player on real stage pages", () => {
       expect(await page.locator('.made-player .made-error [data-action="review-again"]').innerText()).toBe("Try again");
       misses.push(...await capture(page, "animatic-failed", viewport, "animatic"));
     }
+    const serverClock = steppedServerClock();
+    try {
+      serverClock.expireLaunchPermit();
 
-    // Try again asks for the copy again; the page then waits for it, and the stage read again polls the copy before it
-    // asks again.
-    holding = true;
-    gate = Promise.withResolvers<void>();
-    await page.setViewportSize(DESKTOP);
-    await visit(page, held, "animatic");
-    const log = reviewRequests(page, held);
-    const again = page.waitForResponse((response) => new URL(response.url()).pathname === `${apiRoot(held)}/stages/animatic/review-media` && response.request().method() === "POST");
-    await page.click('.made-player [data-action="review-again"]');
-    const reply = await again;
-    expect({ status: reply.status(), body: await reply.json() }).toEqual({ status: 200, body: { ids: [record], started: true } });
-    await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${PREPARING}`);
-    const tried = log.posts()[0];
-    await until(async () => log.after(tried), (names) => names.includes(`GET ${record}`), "the copy polled after Try again");
-    expect({ posts: log.posts().length, asked: log.after(tried).filter((name) => name === "POST") }).toEqual({ posts: 1, asked: [] });
-    holding = false;
-    gate.resolve();
-    expect(await settled(held, "animatic", record)).toBe("failed");
+      // Try again asks for the copy again; the page then waits for it, and the stage read again polls the copy before it
+      // asks again.
+      holding = true;
+      gate = Promise.withResolvers<void>();
+      await page.setViewportSize(DESKTOP);
+      await visit(page, held, "animatic");
+      const log = reviewRequests(page, held);
+      const again = page.waitForResponse((response) => new URL(response.url()).pathname === `${apiRoot(held)}/stages/animatic/review-media` && response.request().method() === "POST");
+      await page.click('.made-player [data-action="review-again"]');
+      const reply = await again;
+      expect({ status: reply.status(), body: await reply.json() }).toEqual({ status: 200, body: { ids: [record], started: true } });
+      await page.waitForSelector(`.made-player .made-wait p[role="status"] >> text=${PREPARING}`);
+      const tried = log.posts()[0];
+      await until(async () => log.after(tried), (names) => names.includes(`GET ${record}`), "the copy polled after Try again");
+      expect({ posts: log.posts().length, asked: log.after(tried).filter((name) => name === "POST") }).toEqual({ posts: 1, asked: [] });
+      holding = false;
+      gate.resolve();
+      expect(await settled(held, "animatic", record)).toBe("failed");
+    } finally {
+      serverClock.restore();
+    }
 
     expect(misses).toEqual([]);
     expect(browser.nonLoopbackRequests()).toEqual([]);
@@ -854,6 +873,7 @@ describe("the player on real stage pages", () => {
     // Version 1's copy runs, held at its gate; version 2's meets a retryable worker failure.
     const openFirst = hold(fixture.versions[1].digest);
     const context = await browserOf(browser).newContext();
+    const serverClock = steppedServerClock();
     try {
       const copies = await requestCopies(paired, "animatic");
       expect(copies).toHaveLength(2);
@@ -884,6 +904,7 @@ describe("the player on real stage pages", () => {
       await until(() => region.evaluate((node) => node.isConnected), (connected) => !connected, "the stage read again once the comparison copy finished");
       await until(() => waitingLine(clocked), (text) => text === WAITING_FOR_ROOM, "the line about room on the stage read again");
       expect({ failures: await clocked.locator(".made-player .made-error").count(), codes: [...new Set(await statuses(log.posts()))] }).toEqual({ failures: 0, codes: [409] });
+      serverClock.expireLaunchPermit();
       await clocked.clock.fastForward("01:00");
       await until(() => statuses(log.posts()), (codes) => codes.includes(200), "the request, with no click, once there is room");
       const accepted = (await statuses(log.posts())).indexOf(200);
@@ -897,6 +918,7 @@ describe("the player on real stage pages", () => {
       // that request names the comparison copy too, which the stage already shows as made, so only the new copy is polled.
       const openSecond = hold(pairedSecond);
       try {
+        serverClock.expireLaunchPermit();
         const sent = log.posts().length;
         await clocked.click('.made-player [data-action="review-again"]');
         await until(() => statuses(log.posts()), (codes) => codes.length > sent, "Try again with room");
@@ -919,6 +941,7 @@ describe("the player on real stage pages", () => {
       }
       await until(() => failureLine(clocked), (text) => text === failed.line, "the copy failing once its gate opens");
     } finally {
+      serverClock.restore();
       openFirst();
       await context.close();
     }
@@ -929,6 +952,7 @@ describe("the player on real stage pages", () => {
     const openFirst = hold(openingFirst);
     const openSecond = hold(openingSecond);
     const context = await browserOf(browser).newContext();
+    const serverClock = steppedServerClock();
     try {
       await setReviewWork(opening, FULL);
       expect(playerOf(await stageView(opening, "animatic"))).toMatchObject({ state: "missing", current: 2, records: [] });
@@ -972,6 +996,7 @@ describe("the player on real stage pages", () => {
 
       // After its interval it asks again, which starts the failed comparison copy again. When that copy fails again the page
       // reads the stage again, and still waits for its interval.
+      serverClock.expireLaunchPermit();
       const region = await clocked.$(".made-player");
       if (region === null) throw new Error("the made region is missing");
       await clocked.clock.fastForward("01:00");
@@ -995,6 +1020,7 @@ describe("the player on real stage pages", () => {
       await Bun.sleep(500);
       expect({ line: await waitingLine(clocked), afterStop: log.from(atStop) }).toEqual({ line: TAKING_LONGER, afterStop: [] });
     } finally {
+      serverClock.restore();
       openFirst();
       openSecond();
       await context.close();
