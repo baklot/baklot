@@ -42,7 +42,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
   const toolbar = h("div", { class: "toolbar" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
-    h("p", { class: "meta" }, "Resume makes this waiting work eligible to continue. Each paid start is quoted and checked against your limits when it starts."));
+    h("p", { class: "meta" }, "Resume makes this waiting work eligible to continue."));
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
@@ -124,9 +124,9 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
         { class: "rules" },
         ruleRow("Spent", h("span", { class: "num" }, view.amounts.spent)),
         ruleRow("Reserved for work in progress", h("span", { class: "num" }, view.amounts.reserved)),
-        ruleRow("Left to reserve at your limits", h("span", { class: "num" }, view.amounts.remaining)),
+        ruleRow("Production budget left to reserve", h("span", { class: "num" }, view.amounts.remaining)),
       ),
-      h("p", null, "Left to reserve is a limit, not a price. Work priced when it starts is quoted then, and reserved only if it fits under your limits."),
+      h("p", null, "The remaining budget is shared across the production. When a paid request starts, Studio quotes it and checks the job cap and any stage budget."),
       h("p", null, h("a", { href: limits }, "Spending limits")),
     ),
     act,

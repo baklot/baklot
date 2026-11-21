@@ -807,7 +807,8 @@ describe("Archive in the browser", () => {
       ["agent:work_2", "Script: review", "Agent work", "WaitingStarts after the work it waits for.", "Outside Studio: your connected agent's own costs"],
       ["renderer:step_1", "Shot SH071: still renderer", "Render", "BlockedBlocked before the pause. Resume does not start it.", "Priced when work starts"],
     ]);
-    expect(await page.$$eval("main .resume-page .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual(["Spent$0.40", "Reserved for work in progress$0.10", "Left to reserve at your limits$4.50"]);
+    expect(await page.$$eval("main .resume-page .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual(["Spent$0.40", "Reserved for work in progress$0.10", "Production budget left to reserve$4.50"]);
+    expect(await page.textContent('main section[aria-labelledby="resume-spend-title"] p')).toBe("The remaining budget is shared across the production. When a paid request starts, Studio quotes it and checks the job cap and any stage budget.");
     expect(await page.getAttribute('main .resume-page a[href^="/account/limits"]', "href")).toBe("/account/limits?productionId=prod_night");
     expect(await page.locator("main .paused-line").count()).toBe(0);
 
@@ -823,7 +824,7 @@ describe("Archive in the browser", () => {
     resumeStub.changed = true;
     const reads = resumeStub.reads;
     await page.click('main [data-action="resume-refresh"]');
-    await page.waitForFunction(() => document.querySelectorAll("main .resume-page .rule")[2]?.textContent === "Left to reserve at your limits$1.50");
+    await page.waitForFunction(() => document.querySelectorAll("main .resume-page .rule")[2]?.textContent === "Production budget left to reserve$1.50");
     expect([resumeStub.reads, resumeStub.posts.length]).toEqual([reads + 1, 1]);
     await page.dblclick('main [data-action="resume"]');
     await page.waitForSelector("main .page-notice[data-resumed]");

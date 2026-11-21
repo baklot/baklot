@@ -35,4 +35,12 @@
   .resume-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .paused-line { padding: 8px 16px 8px 18px; }
   .paused-line a { margin-left: 0; }
+  /* Keep the seal at the right edge, below Resume's stacked ledger instead of over its text as the page scrolls. */
+  main[data-screen="resume"] ~ .maker-seal {
+    position: relative;
+    inset: auto;
+    display: block;
+    margin: 0 calc(var(--seal-inset) + env(safe-area-inset-right, 0px)) calc(var(--seal-inset) + env(safe-area-inset-bottom, 0px)) auto;
+    transform: none;
+  }
 }
