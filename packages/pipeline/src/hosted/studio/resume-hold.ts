@@ -45,8 +45,8 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 const digest = /^sha256:[0-9a-f]{64}$/;
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 const timestamp = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
-function person(value: unknown, accountId: string): boolean {
-  return object(value) && value.kind === "person" && value.accountId === accountId;
+function person(value: unknown, accountId: string): value is StudioPerson {
+  return object(value) && Object.keys(value).sort().join(",") === "accountId,kind" && value.kind === "person" && value.accountId === accountId;
 }
 
 export function studioResumeHoldPath(address: StudioAddress): string {
@@ -59,10 +59,16 @@ export async function readStudioResumeHold(reader: Pick<StateTransaction, "get">
   if (value === null) return null;
   if (!object(value) || value.format !== STUDIO_RESUME_HOLD_FORMAT || typeof value.holdId !== "string" || !uuid.test(value.holdId)
     || !timestamp(value.archivedAt) || !person(value.archivedBy, address.accountId) || !object(value.source)
-    || (value.source.kind !== "legacy_archive_entry" && (value.source.kind !== "archive_act" || typeof value.source.id !== "string" || value.source.id.length === 0 || Buffer.byteLength(value.source.id, "utf8") > 500))
-    || (value.state !== "held" && (value.state !== "released" || !object(value.release)
-      || typeof value.release.previewDigest !== "string" || !digest.test(value.release.previewDigest)
-      || !timestamp(value.release.at) || !person(value.release.by, address.accountId) || (value.wake !== "pending" && value.wake !== "done")))) {
+    || (value.source.kind === "legacy_archive_entry"
+      ? Object.keys(value.source).join(",") !== "kind"
+      : value.source.kind !== "archive_act" || Object.keys(value.source).sort().join(",") !== "id,kind"
+        || typeof value.source.id !== "string" || value.source.id.length === 0 || Buffer.byteLength(value.source.id, "utf8") > 500)
+    || (value.state === "held"
+      ? Object.keys(value).sort().join(",") !== "archivedAt,archivedBy,format,holdId,source,state"
+      : value.state !== "released" || Object.keys(value).sort().join(",") !== "archivedAt,archivedBy,format,holdId,release,source,state,wake"
+        || !object(value.release) || Object.keys(value.release).sort().join(",") !== "at,by,previewDigest"
+        || typeof value.release.previewDigest !== "string" || !digest.test(value.release.previewDigest)
+        || !timestamp(value.release.at) || !person(value.release.by, address.accountId) || (value.wake !== "pending" && value.wake !== "done"))) {
     throw new StateConflict("invalid studio resume hold");
   }
   return value as StudioResumeHold;

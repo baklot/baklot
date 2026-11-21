@@ -1,9 +1,10 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedActionOperationIndexPath, operationInputDigest, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
+import { agentDispatchBlocksArchive } from "./agent-dispatch.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
@@ -17,6 +18,7 @@ import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
+import { readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } from "./stage-view.ts";
@@ -199,10 +201,14 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | "review_busy" | { recover: readonly string[] }> => {
-      const [index, archived, production, verifiedArchiveCoverage] = await Promise.all([
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null } | { recover: readonly string[]; epoch: string | null }> => {
+      const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
         hasVerifiedArchiveCoverage(tx, address),
+        readStudioWorkFence(tx, address).catch((error) => {
+          if (error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
+          throw error;
+        }),
       ]);
       if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
       if (archived.has(address.productionId)) return "unchanged";
@@ -215,13 +221,14 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         throw new StudioArchiveRefused("busy");
       }
       const now = nowOf(rt);
-      const [freshActions, budget, agentWork, changeSends, reviewMedia, eventPath] = await Promise.all([
+      const [freshActions, budget, agentWork, changeSends, reviewMedia, eventPath, agentDispatchBusy] = await Promise.all([
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
         changeSendObligation(tx, address, now, rt.maxClockSkewMs),
         inspectStudioReviewArchive(tx, address, now, rt.maxClockSkewMs),
         actPath(tx, address, now, "archive"),
+        agentDispatchBlocksArchive(tx, address, now, rt.maxClockSkewMs),
       ]);
       if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia.state === "not_ready") throw new StudioArchiveRefused("not_ready");
       if (changeSends.lost.length > 0) {
@@ -243,8 +250,11 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         if (error instanceof StateValueIntegrityError || error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
         throw error;
       }
-      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || changeSends.state === "busy" || activeAction) throw new StudioArchiveRefused("busy");
-      if (reviewMedia.state === "busy") return "review_busy";
+      if (!validBudget(budget) || budget.reservedMicros !== 0 || agentWork === "busy" || agentDispatchBusy || changeSends.state === "busy" || activeAction) throw new StudioArchiveRefused("busy");
+      // Re-archiving a paused production must not recover, retire, or dispatch its held work.
+      if (fence.state === "paused" && (reviewMedia.state === "busy" || reviewMedia.stale.length > 0
+        || retired.length > 0 || changeSends.clear.length > 0 || changeSends.recover.length > 0)) throw new StudioArchiveRefused("busy");
+      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch };
       if (retired.length > 0) {
         const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);
         assertStateMutationBudget(batch);
@@ -255,10 +265,10 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         abandonStudioStaleReviewWork(tx, address, reviewMedia, now, STATE_MUTATION_MAX_DOCUMENTS - 1);
         return "cleanup";
       }
-      if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16) };
+      if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16), epoch: fence.epoch };
       const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
-      // Leave room for the index, archived entry and act. Large sets are cleared in separate bounded transactions.
-      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 3) {
+      // Leave room for the index, archived entry, hold, and act.
+      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 4) {
         const batch = changeSends.clear.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
         const remaining = changeSends.clear.slice(batch.length);
         assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
@@ -267,25 +277,31 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         return "cleanup";
       }
       const at = new Date(now).toISOString();
+      const holdId = randomUUID();
+      const hold: StudioResumeHold = {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+        source: { kind: "archive_act", id: eventPath.slice(eventPath.lastIndexOf("/") + 1) }, state: "held",
+      };
       const next = new Map(archived);
-      next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person });
+      next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person, holdId });
       const document = archiveDocument(next);
-      const event = { format: "studio-archive-act-v1", act: "archive", at, by: person } as const;
-      assertStateMutationBudget([document, event, ...(changeSends.clear.length === 0 ? [] : [
+      const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId } as const;
+      assertStateMutationBudget([document, event, hold, ...(changeSends.clear.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);
       for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
       if (changeSends.clear.length > 0) writeStudioChangeSendIndex(tx, address, []);
+      tx.set(studioResumeHoldPath(address), hold);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);
       return "changed";
     });
-    if (result === "review_busy") {
+    if (typeof result === "object" && "reviewBusy" in result) {
       if (rt.media !== undefined) {
         try {
           await recoverStudioReviewWork({
             db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), media: rt.media, maxClockSkewMs: rt.maxClockSkewMs,
-          }, address);
+          }, address, result.epoch);
         } catch (error) {
           const refusal = new StudioArchiveRefused("busy");
           refusal.cause = error;
@@ -299,7 +315,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         if (attemptedRecoveries.has(requestId)) throw new StudioArchiveRefused("busy");
         attemptedRecoveries.add(requestId);
         try {
-          if (await recoverStudioChangeSend(rt, address, requestId) !== "recorded") throw new StudioArchiveRefused("busy");
+          if (await recoverStudioChangeSend(rt, address, requestId, result.epoch) !== "recorded") throw new StudioArchiveRefused("busy");
         } catch (error) {
           if (error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
           throw error;
@@ -317,7 +333,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
   }
 }
 
-/** Restoration removes the archive marker and records the act. */
+/** Restore visibility while retaining the hold. Legacy archives acquire a compatibility hold atomically. */
 export async function restoreStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   const changed = await rt.db.transaction(async (tx) => {
@@ -326,14 +342,28 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
     ]);
     if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
-    if (!archived.has(address.productionId)) return false;
+    const entry = archived.get(address.productionId);
+    if (entry === undefined) return false;
+    if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw new StudioArchiveRefused("not_ready");
+    try {
+      await readStudioWorkFence(tx, address);
+    } catch (error) {
+      if (error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
+      throw error;
+    }
     const now = nowOf(rt);
     const eventPath = await actPath(tx, address, now, "restore");
+    const holdId = entry.holdId ?? randomUUID();
+    const compatibilityHold: StudioResumeHold | null = entry.holdId === undefined ? {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: entry.archivedAt, archivedBy: entry.archivedBy,
+      source: { kind: "legacy_archive_entry" }, state: "held",
+    } : null;
     const next = new Map(archived);
     next.delete(address.productionId);
     const document = archiveDocument(next);
-    const event = { format: "studio-archive-act-v1", act: "restore", at: new Date(now).toISOString(), by: person } as const;
-    assertStateMutationBudget([document, event]);
+    const event = { format: "studio-archive-act-v1", act: "restore", at: new Date(now).toISOString(), by: person, holdId } as const;
+    assertStateMutationBudget([document, event, ...(compatibilityHold === null ? [] : [compatibilityHold])]);
+    if (compatibilityHold !== null) tx.set(studioResumeHoldPath(address), compatibilityHold);
     tx.set(studioArchivedPath(address.accountId), document);
     tx.create(eventPath, event);
     return true;
