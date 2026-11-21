@@ -1,6 +1,6 @@
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateReviewSource } from "../../../../core/src/studio/review-media.ts";
-import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { StudioRendererWaiting } from "./renderer-wait.ts";
@@ -12,8 +12,8 @@ import { advanceAgentGateWork, advanceAgentWork, closeProductionAgentWork } from
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioCommission, studioCommissionPath } from "./commission-store.ts";
-import { requestStudioReviewMedia } from "./review-media.ts";
-import { loadStageBindingSource, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
+import { requestStudioReviewMedia, studioReviewCopyHandoff } from "./review-media.ts";
+import { loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
@@ -46,40 +46,85 @@ async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: St
 /** Request only the current source named by a real pending read, fenced inside the index write. */
 async function requestCurrentCopy(rt: StudioRuntime, address: StudioAddress, input: Parameters<StudioAgentReviewSourcePort>[2], expectedEpoch: string | null): Promise<void> {
   const media = rt.media;
-  if (media === undefined || input.subject.kind !== "revision") return;
+  if (media === undefined || input.subject.kind !== "revision") throw new StateConflict("review copy handoff unavailable");
   await assertStudioWorkActive(rt.db, address, expectedEpoch);
   const subject = input.subject;
-  const [loaded, commission, commissionRaw] = await Promise.all([
-    loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address), rt.db.get(studioCommissionPath(address)),
+  const [loaded, commission, commissionRaw, pins] = await Promise.all([
+    loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address),
+    rt.db.get(studioCommissionPath(address)), readStagePinsFence(rt.db, address, input.stageId),
   ]);
   const scope = studioAgentStageScope(loaded, (await loaded.productionView()).state, commission);
   const stage = effectiveStageDefinition(loadStudioStageRegistry(), input.stageId, scope).definition;
   const binding = await stageBindingFrom(rt.db, address, loaded, stage, scope);
+  const authorize = async (tx: StateTransaction): Promise<void> => {
+    await assertStudioWorkActive(tx, address, expectedEpoch);
+    const [current, currentCommission, currentPins] = await Promise.all([
+      readStageSourceFence(tx, address, loaded.source.series?.id ?? null), tx.get(studioCommissionPath(address)),
+      readStagePinsFence(tx, address, input.stageId),
+    ]);
+    if (studioDigest(current) !== studioDigest(loaded.source) || studioDigest(currentCommission) !== studioDigest(commissionRaw) ||
+      studioDigest(currentPins) !== studioDigest(pins)) {
+      throw new StateConflict("view_changed");
+    }
+  };
   const primary = binding.artifacts.find((item) => item.artifactId === stage.artifacts.primary);
-  if (!primary || (input.version !== null && input.version !== primary.revision) ||
-    !binding.artifacts.some((item) => item.artifactId === subject.artifactId && item.revision === subject.revision && item.digest === subject.digest)) return;
+  if (!primary) throw new StateConflict("review copy source unavailable");
+  const boundSubject = binding.artifacts.find((item) => item.artifactId === subject.artifactId);
+  if ((input.version !== null && primary.revision > input.version) ||
+    (boundSubject !== undefined && boundSubject.revision > subject.revision)) {
+    // Only a newer, consistently read binding proves this request is obsolete.
+    await rt.db.transaction(authorize);
+    return;
+  }
+  if ((input.version !== null && input.version !== primary.revision) || !boundSubject ||
+    boundSubject.revision !== subject.revision || boundSubject.digest !== subject.digest) {
+    throw new StateConflict("review copy source unavailable");
+  }
   const hook = STUDIO_STAGE_MODULES[input.stageId].reviewSource;
-  if (hook === undefined) return;
+  if (hook === undefined) throw new StateConflict("review copy source unavailable");
   const source = await hook(rt, address, primary.revision, input.stageId);
   const checked = validateReviewSource(source);
   if (!checked.valid || checked.value.productionId !== address.productionId || checked.value.stageId !== input.stageId ||
-    checked.value.version !== primary.revision || !checked.value.programs.some((item) => item.digest === primary.digest)) return;
+    checked.value.version !== primary.revision || !checked.value.programs.some((item) => item.digest === primary.digest)) throw new StateConflict("review copy source unavailable");
   if (subject.artifactId !== primary.artifactId) {
     const matching = checked.value.tracks.flatMap((track) => track.items).filter((item) => item.source?.artifactId === subject.artifactId &&
       item.source.revision === subject.revision && item.source.digest === subject.digest);
     const revision = await readStudioArtifact(rt.db, { ...address, artifactId: primary.artifactId, revision: primary.revision });
     if (matching.length !== 1 || revision?.revision.digest !== primary.digest ||
-      revision.revision.inputs?.some((ref) => ref.artifactId === subject.artifactId && ref.revision === subject.revision && ref.digest === subject.digest) !== true) return;
+      revision.revision.inputs?.some((ref) => ref.artifactId === subject.artifactId && ref.revision === subject.revision && ref.digest === subject.digest) !== true) throw new StateConflict("review copy source moved");
   }
-  await requestStudioReviewMedia({ ...rt, media }, address, checked.value, null, async (tx) => {
+  const requested = await requestStudioReviewMedia({ ...rt, media }, address, checked.value, null, authorize, expectedEpoch);
+  await rt.db.transaction(async (tx) => {
+    await authorize(tx);
+    if (!await studioReviewCopyHandoff(tx, address, checked.value, requested.id)) {
+      throw new StateConflict("review copy handoff is not recoverable");
+    }
+  });
+}
+
+/** An unverified media signal is obsolete only if the same binding now names a newer version. */
+async function mediaSignalSuperseded(rt: StudioRuntime, address: StudioAddress, act: Extract<StudioAct, { kind: "media_ready" }>, expectedEpoch: string | null): Promise<boolean> {
+  const [loaded, commission, commissionRaw, pins] = await Promise.all([
+    loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address),
+    rt.db.get(studioCommissionPath(address)), readStagePinsFence(rt.db, address, act.stageId),
+  ]);
+  const scope = studioAgentStageScope(loaded, (await loaded.productionView()).state, commission);
+  const stage = effectiveStageDefinition(loadStudioStageRegistry(), act.stageId, scope).definition;
+  const binding = await stageBindingFrom(rt.db, address, loaded, stage, scope);
+  const current = binding.artifacts.find((item) => item.artifactId === stage.artifacts.primary);
+  if (!current || current.revision <= act.version) return false;
+  await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, expectedEpoch);
-    const [current, currentCommission] = await Promise.all([
+    const [source, liveCommission, currentPins] = await Promise.all([
       readStageSourceFence(tx, address, loaded.source.series?.id ?? null), tx.get(studioCommissionPath(address)),
+      readStagePinsFence(tx, address, act.stageId),
     ]);
-    if (studioDigest(current) !== studioDigest(loaded.source) || studioDigest(currentCommission) !== studioDigest(commissionRaw)) {
+    if (studioDigest(source) !== studioDigest(loaded.source) || studioDigest(liveCommission) !== studioDigest(commissionRaw) ||
+      studioDigest(currentPins) !== studioDigest(pins)) {
       throw new StateConflict("view_changed");
     }
   });
+  return true;
 }
 
 async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null): Promise<void> {
@@ -93,34 +138,42 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
     const answer = await source(runtime, target, input);
     await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     if (act.kind === "media_ready" && input.stageId === act.stageId && answer.kind === "ready" && answer.version === act.version) signalVerified = true;
-    if (answer.kind === "waiting" && signalVerified) {
-      try { await requestCurrentCopy(runtime, target, input, expectedEpoch); }
-      catch (error) {
-        if (error instanceof StudioWorkStopped) throw error;
-        if (!(error instanceof StateConflict) || error.message !== "view_changed") console.error("Review copy request failed", error instanceof Error ? error.name : typeof error);
-      }
-    }
+    if (answer.kind === "waiting" && signalVerified) await requestCurrentCopy(runtime, target, input, expectedEpoch);
+    if (answer.kind === "failed") throw new StateConflict("review copy failed");
     return answer;
   };
   const ports = reviewSource === undefined ? {} : { reviewSource };
   const work = await advanceAgentWork(rt, address, act, taskFor, ports, expectedEpoch);
   const gates = await advanceAgentGateWork(rt, address, act, taskFor, ports, expectedEpoch);
-  if (signalVerified && reviewSource !== undefined && rt.media !== undefined) {
+  if (work.incomplete !== undefined || gates.incomplete !== undefined || work.capacity !== undefined || gates.capacity !== undefined) {
+    throw new StateConflict("agent continuation is not fully handed off");
+  }
+  if (act.kind === "media_ready") {
+    const dispositions = [work.mediaDisposition, gates.mediaDisposition];
+    if (dispositions.some((disposition) => disposition === undefined || disposition === "unverified") &&
+      !await mediaSignalSuperseded(rt, address, act, expectedEpoch)) {
+      throw new StateConflict("review media event is not confirmed");
+    }
+  }
+  if (act.kind !== "media_ready" && signalVerified && reviewSource !== undefined && rt.media !== undefined) {
     const index = await readAgentWorkIndex(rt.db, address);
     const reads = await Promise.all(index.open.filter((entry) => entry.kind === "read" && (entry.state === "queued" || entry.state === "held"))
       .map((entry) => readAgentWork(rt.db, address, entry.workId)));
     for (const read of reads) {
       if (read?.subject?.kind !== "gate") continue;
-      try { await assembleAgentContext(rt, address, read, { reviewSource }, { expectedEpoch }); }
-      catch (error) {
-        if (error instanceof StudioWorkStopped) throw error;
-        console.error("Agent read preparation failed", error instanceof Error ? error.name : typeof error);
-      }
+      await assembleAgentContext(rt, address, read, { reviewSource }, { expectedEpoch });
     }
   }
-  if (work.dispatch || gates.dispatch) {
-    const result = await requestAgentWorkDispatch(rt, address, expectedEpoch);
-    if (!result.ok) throw result.error;
+  for (const result of [work, gates]) {
+    if ((result.workIds.length > 0 && result.durablyQueued !== true) ||
+      (result.dispatch && result.workIds.length === 0 && result.existingPinned !== true)) {
+      throw new StateConflict("agent continuation lacks a durable queue owner");
+    }
+  }
+  if ((work.dispatch && work.workIds.length > 0 && work.durablyQueued === true) ||
+    (gates.dispatch && gates.workIds.length > 0 && gates.durablyQueued === true)) {
+    // The pinned queue owns recovery even if this process or the launch response is lost.
+    void requestAgentWorkDispatch(rt, address, expectedEpoch);
   }
 }
 

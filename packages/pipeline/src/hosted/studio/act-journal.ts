@@ -172,6 +172,9 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
   const entry = journal?.entries[token.key];
   if (!entry || entry.tokenId !== token.tokenId) return "delivered";
   if (fence.state !== "active" || (expectedEpoch !== undefined && expectedEpoch !== fence.epoch)) return "stopped";
+  const now = (rt.clock ?? Date.now)();
+  if (!Number.isSafeInteger(now) || now < 0) throw new StateConflict("invalid act journal time");
+  if (entry.dueAtMs > now) throw new StateConflict("act journal retry not due");
   try {
     // Both modules eventually import the journal; deferred imports keep their classes initialized.
     if (entry.act.kind === "compile_only") {
@@ -188,6 +191,8 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       const saved = current?.entries[token.key];
       if (currentFence.state !== "active" || currentFence.epoch !== fence.epoch) return false;
       if (!saved || saved.tokenId !== token.tokenId) return true;
+      // A concurrent delivery may already have scheduled this same token.
+      if (saved.failures !== entry.failures || saved.dueAtMs !== entry.dueAtMs) return true;
       const failures = saved.failures + 1;
       const delay = Math.min(3_600_000, 60_000 * 2 ** Math.min(saved.failures, 6));
       const dueAtMs = (rt.clock ?? Date.now)() + delay;
