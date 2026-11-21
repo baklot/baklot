@@ -613,7 +613,18 @@ export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: Studi
 export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult>;
 export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult> {
   if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
-  const epoch = expectedEpoch === undefined ? (await assertStudioWorkActive(rt.db, address)).epoch : expectedEpoch;
+  const epoch = await rt.db.transaction(async (tx) => {
+    if (authorize !== undefined) {
+      const readOnly: StateTransaction = {
+        get: (path) => tx.get(path),
+        create: () => { throw new StateConflict("review authorization must be read-only"); },
+        set: () => { throw new StateConflict("review authorization must be read-only"); },
+        delete: () => { throw new StateConflict("review authorization must be read-only"); },
+      };
+      await authorize(readOnly);
+    }
+    return (await assertStudioWorkActive(tx, address, expectedEpoch)).epoch;
+  });
   const checked = validateReviewSource(source);
   if (!checked.valid || checked.value.productionId !== address.productionId) throw new StudioReviewMediaRefused("invalid_source", "Invalid review source");
   requireWritableProduction(await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId)), address);
@@ -1177,6 +1188,8 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     if (document?.committed !== undefined) {
       if (state.state === "running" && state.leaseUntil !== null && Date.parse(state.leaseUntil) > now) {
         if (state.runner === null || state.attempt < 1) throw new StateConflict("invalid live review recovery identity");
+        const nextWork = syncStudioReviewWork(work, id, true);
+        if (nextWork !== null) writeStudioReviewWorkIndex(tx, address, nextWork);
         return { record, state, claim: null, disposition: "busy" as const };
       }
       const attempt = state.attempt + 1;

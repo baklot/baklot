@@ -10,21 +10,30 @@ import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts
 import { artifactCacheRoots, destroyPrivateArtifactCacheRoot, GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
+import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadJsonValue, type JsonValueRef } from "../../../packages/pipeline/src/hosted/state-values.ts";
+import { studioAccessOf, studioInvitationPath, studioMemberIndexPath } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { assertStudioNoteStageAccess } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaLaunch, StudioMediaOwner, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { prepareStudioActJournal, readStudioActJournal, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
 import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { readStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { inspectStudioReviewArchive, reclaimStudioReviewStaging, recoverStudioReviewWork, requestStudioReviewMedia, StudioReviewMediaRefused, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { studioRuntimeOf } from "../server/app.ts";
+import { studioReviewRoutes } from "../server/routes/review.ts";
 import { executeStudioMediaJob, readStudioMediaJobArguments, readStudioMediaJobEnvironment } from "../server/media-job.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "../server/media-jobs.ts";
 import { isolatedReviewMediaTool } from "../server/media-tool.ts";
-import { closeServer, listenLoopback, loopbackRequest } from "./support.ts";
+import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
+import { signIn, withServer, type SignedIn } from "./agent-support.ts";
+import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 
 const address = { accountId: "acct_example", productionId: "studio-example" };
 const owner: StudioMediaOwner = { ...address, unitId: "fixture", operation: "fixture" };
@@ -149,7 +158,7 @@ describe("review media job entry", () => {
     };
   }
 
-  async function world(tool: StudioReviewRuntime["media"]["tool"] = null) {
+  async function world(tool: StudioReviewRuntime["media"]["tool"] = null, start?: (target: StudioMediaLaunch, rt: StudioReviewRuntime, driver: MemoryGcsStorageDriver, db: MemoryStateDatabase) => Promise<boolean>) {
     const dir = await mkdtemp(join(tmpdir(), "studio-media-job-test-"));
     dirs.push(dir);
     const db = new MemoryStateDatabase();
@@ -167,11 +176,93 @@ describe("review media job entry", () => {
     const source = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8")) as StudioReviewSource;
     const input: StudioReviewSource = { ...source, programs: [{ key: "DEFAULT_MEDIA", digest: program.digest, mediaType: "video/mp4" }] };
     const launches: StudioMediaLaunch[] = [];
-    const rt: StudioReviewRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, media: { store, tool, jobs: { async start(target) { launches.push(target); return true; } }, async notify() { } } };
+    const rt: StudioReviewRuntime = { db, clock: () => current, leaseMs: 30_000, maxClockSkewMs: 1000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, media: { store, tool, jobs: { async start(target) { launches.push(target); return start ? start(target, rt, driver, db) : true; } }, async notify() { } } };
     const requested = await requestStudioReviewMedia(rt, address, input, null);
     const root = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${requested.id}`;
     return { db, driver, rt, input, root, requested, launches, statePath: `${root}/state/current`, claimPath: `${root}/claim/current`, setTime(value: number) { current = value; } };
   }
+
+  async function expireCurrentLease(w: { readonly db: MemoryStateDatabase; readonly statePath: string; readonly setTime: (value: number) => void }): Promise<void> {
+    const state = await w.db.get<StudioReviewMediaState>(w.statePath);
+    const lease = state?.leaseUntil;
+    if (lease === null || lease === undefined) throw new Error("Review claim has no current lease");
+    const expiry = Date.parse(lease);
+    if (!Number.isFinite(expiry)) throw new Error("Review claim has no current lease");
+    w.setTime(expiry + 1);
+  }
+
+  test("review route checks stage visibility before disclosing a paused production", async () => {
+    const db = new MemoryStateDatabase(), deps = testDeps({ db, clock: { now: () => now } });
+    const memberId = "acct_review_scope_member";
+    const ownerSession = await signIn(deps, address.accountId), memberSession = await signIn(deps, memberId);
+    const base = studioRuntimeOf(deps);
+    const productionId = await seedStarterFixture(base, address.accountId, "Review scope", "review-scope");
+    const routeAddress = { accountId: address.accountId, productionId };
+    const production = await db.get<Production>(hostedProductionPath(address.accountId, productionId));
+    if (!production || production.state === null || typeof production.state !== "object" || Array.isArray(production.state) ||
+      typeof production.state.policyVersion !== "number") throw new Error("production policy is missing");
+    const version = production.state.policyVersion;
+    const policy = await db.get<StudioPolicySnapshot>(studioPolicyPath(address.accountId, productionId, version));
+    if (!policy) throw new Error("production policy is missing");
+    const person = { kind: "person" as const, accountId: address.accountId };
+    const plan = planStudioInvitation({
+      address: routeAddress, owner: person, ownerEmail: `${address.accountId}@example.test`, email: `${memberId}@example.test`,
+      role: "screener", accountId: memberId, policy, invitationId: "inv_route_screener", invitations: [], createdAt: new Date(now).toISOString(),
+    });
+    await db.transaction(async (tx) => {
+      tx.set(studioPolicyPath(address.accountId, productionId, version), { ...policy, memberships: plan.memberships });
+      tx.create(studioInvitationPath(routeAddress, plan.invitation.id), plan.invitation);
+      tx.create(studioMemberIndexPath(memberId), {
+        format: "studio-member-v1", productions: [{
+          ownerAccountId: address.accountId, productionId, invitationId: plan.invitation.id, role: "screener",
+        }]
+      });
+      tx.set(studioResumeHoldPath(routeAddress), hold(holdId, "held"));
+    });
+    const access = await studioAccessOf(db, { accountId: memberId, email: `${memberId}@example.test` }, productionId);
+    await expect(assertStudioNoteStageAccess(db, access, "brief")).rejects.toMatchObject({ code: "not_found" });
+    await expect(assertStudioNoteStageAccess(db, access, "screening")).resolves.toBeUndefined();
+    const writes: string[] = [];
+    const watched: StateDatabase = {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: (body) => db.transaction((tx) => body({
+        get: (path) => tx.get(path),
+        create: (path, value) => { writes.push(path); tx.create(path, value); },
+        set: (path, value) => { writes.push(path); tx.set(path, value); },
+        delete: (path) => { writes.push(path); tx.delete(path); },
+      })),
+    };
+    const dir = await mkdtemp(join(tmpdir(), "review-route-access-"));
+    dirs.push(dir);
+    const driver = new MemoryGcsStorageDriver();
+    const store = createStudioMediaStore({ db: watched, bucket: "route-access", driver, cacheDir: dir, clock: () => now, probe: async () => ({ durationSeconds: 1 }) });
+    let launches = 0;
+    const rt = { ...base, db: watched, media: { store, tool: null, jobs: { async start() { launches++; return true; } }, async notify() { } } };
+    const body = Buffer.from(JSON.stringify({ viewDigest: "sha256:test" }));
+    await withServer({ ...deps, db: watched }, [studioReviewRoutes(rt)], async (port) => {
+      const send = (session: SignedIn) => loopbackRequest(port, {
+        method: "POST", path: `/api/studio/productions/${productionId}/stages/brief/review-media`,
+        headers: {
+          origin: "http://localhost:4317", cookie: session.cookie, "x-csrf-token": session.csrf,
+          "content-type": "application/json", "content-length": String(body.length)
+        }, body,
+      });
+      const hidden = await send(memberSession), paused = await send(ownerSession);
+      expect(hidden.status).toBe(404);
+      expect(JSON.parse(hidden.body).error).toBe("not_found");
+      expect(paused.status).toBe(409);
+      expect(JSON.parse(paused.body).error).toBe("production_paused");
+      expect(writes).toEqual([]);
+      expect(launches).toBe(0);
+      expect(await driver.list("route-access", { prefix: "review-staging/", limit: 100 })).toEqual([]);
+      await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(routeAddress), hold(holdId, "released")); });
+      const active = await send(ownerSession);
+      expect(active.status).toBe(409);
+      expect(JSON.parse(active.body).error).toBe("view_changed");
+      expect(writes).toEqual([]);
+      expect(launches).toBe(0);
+    });
+  });
 
   async function committedWorld() {
     const w = await world();
@@ -234,6 +325,7 @@ describe("review media job entry", () => {
       };
       const tool = { ...w.rt.media.tool!, async derive() { transcodes++; throw new Error("recovery retranscoded"); } };
       const rt: StudioReviewRuntime = { ...w.rt, db, media: { ...w.rt.media, tool } };
+      await expireCurrentLease(w);
       expect(await executeStudioMediaJob(rt, address, w.requested.id, "recovery")).toBe(1);
       expect(injected).toBe(true);
       const firstState = await w.db.get<StudioReviewMediaState>(w.statePath);
@@ -245,6 +337,7 @@ describe("review media job entry", () => {
         expect(firstState?.state).toBe("finished");
         expect(Object.values(firstJournal!.entries).map((entry) => entry.act)).toEqual([readyAct]);
       }
+      if (firstState?.state === "running") await expireCurrentLease(w);
       expect(await executeStudioMediaJob({ ...rt, db: w.db }, address, w.requested.id, "retry")).toBe(0);
       expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("finished");
       const journal = await readStudioActJournal(w.db, address);
@@ -262,13 +355,43 @@ describe("review media job entry", () => {
       for (let index = 0; index < 32; index++) journal.append({ kind: "stage_call", stageId: "animatic", callId: `call-${index}` });
       journal.write();
     });
-    const before = await w.db.get(w.statePath), index = await readStudioReviewWorkIndex(w.db, address);
-    const journal = await readStudioActJournal(w.db, address);
+    const before = await w.db.get<StudioReviewMediaState>(w.statePath), index = await readStudioReviewWorkIndex(w.db, address);
+    const journal = await readStudioActJournal(w.db, address), claim = await w.db.get(w.claimPath);
+    let transcodes = 0;
+    const rt: StudioReviewRuntime = {
+      ...w.rt, media: {
+        ...w.rt.media, tool: {
+          ...w.rt.media.tool!, async derive() { transcodes++; throw new Error("recovery retranscoded"); },
+        }
+      }
+    };
     w.unblock();
-    expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "recovery")).toBe(1);
-    expect(await w.db.get(w.statePath)).toEqual(before);
+    await expireCurrentLease(w);
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "recovery")).toBe(1);
+    const after = await w.db.get<StudioReviewMediaState>(w.statePath);
+    expect(after).toMatchObject({ state: "running", runner: "recovery", attempt: before!.attempt + 1, outputs: null });
+    expect(await w.db.get(w.claimPath)).toEqual(claim);
     expect(await readStudioReviewWorkIndex(w.db, address)).toEqual(index);
     expect(await readStudioActJournal(w.db, address)).toEqual(journal);
+    expect(transcodes).toBe(0);
+    const proofPath = `${w.root}/promotion/${String(w.claim.generation).padStart(20, "0")}/chunks/000000`;
+    const proof = await w.db.get(proofPath);
+    expect(proof).not.toBeNull();
+    if (!journal) throw new Error("full journal missing");
+    const removed = Object.keys(journal.entries)[0]!;
+    const remaining = { ...journal.entries };
+    delete remaining[removed];
+    await w.db.transaction(async (tx) => { tx.set(studioActJournalPath(address), { ...journal, entries: remaining }); });
+    await expireCurrentLease(w);
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "recovered-after-capacity")).toBe(0);
+    expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("finished");
+    expect(await w.db.get(w.claimPath)).toEqual(claim);
+    expect(await w.db.get(proofPath)).toEqual(proof);
+    expect(await readStudioReviewWorkIndex(w.db, address)).toEqual(index.filter((id) => id !== w.requested.id));
+    const recovered = await readStudioActJournal(w.db, address);
+    for (const [key, entry] of Object.entries(remaining)) expect(recovered?.entries[key]).toEqual(entry);
+    expect(Object.values(recovered!.entries).filter((entry) => entry.act.kind === "media_ready").map((entry) => entry.act)).toEqual([readyAct]);
+    expect(transcodes).toBe(0);
   });
 
   test("a held committed review retains its staging and original continuation until a new-epoch launch", async () => {
@@ -541,24 +664,53 @@ describe("review media job entry", () => {
     expect(await readStudioActJournal(w.db, address)).toEqual(journal);
   });
 
-  test("a replaced launch attempt cannot claim even when the epoch is unchanged", async () => {
+  test("a delayed same-epoch launch retains its ticket while the replaced wire nonce cannot send", async () => {
     const w = await world();
     const old = w.launches[0]!;
     const before = await w.db.get(w.statePath), index = await readStudioReviewWorkIndex(w.db, address);
+    const oldMarker = await w.db.get<{ wireNonce: string }>(`${w.root}/launch/current`);
     w.setTime(now + 62_001);
     expect(await recoverStudioReviewWork(w.rt, address, null)).toBe(1);
     const current = w.launches.at(-1)!;
+    await current.complete?.(true);
+    const currentMarker = await w.db.get<{ wireNonce: string }>(`${w.root}/launch/current`);
     expect(current.epoch).toBeNull();
-    expect(current.attemptId).not.toBe(old.attemptId);
+    expect(current.attemptId).toBe(old.attemptId);
+    expect(currentMarker!.wireNonce).not.toBe(oldMarker!.wireNonce);
     await expect(old.authorize()).rejects.toThrow("review launch permit lost");
-    expect(await executeStudioMediaJob(w.rt, address, w.requested.id, "stale", { epoch: old.epoch, attemptId: old.attemptId })).toBe(0);
     expect(await w.db.get(w.statePath)).toEqual(before);
     expect(await w.db.get(w.claimPath)).toBeNull();
     expect(await readStudioReviewWorkIndex(w.db, address)).toEqual(index);
     expect(await journalActs(w.db)).toEqual([]);
-    const rt = { ...w.rt, media: { ...w.rt.media, tool: successfulTool(w.rt.media.store) } };
-    expect(await executeStudioMediaJob(rt, address, w.requested.id, "current", { epoch: current.epoch, attemptId: current.attemptId })).toBe(0);
+    let transcodes = 0;
+    const tool = successfulTool(w.rt.media.store);
+    const rt: StudioReviewRuntime = {
+      ...w.rt, media: {
+        ...w.rt.media, tool: {
+          ...tool, async derive(input) { transcodes++; return tool.derive(input); },
+        }
+      }
+    };
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "delayed-original", { epoch: old.epoch, attemptId: old.attemptId })).toBe(0);
+    expect(transcodes).toBe(1);
     expect(await journalActs(w.db)).toEqual([readyAct]);
+    const finished = await w.db.get(w.statePath), claim = await w.db.get(w.claimPath), journal = await readStudioActJournal(w.db, address);
+    const writes: string[] = [];
+    const db: StateDatabase = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+      transaction: (body) => w.db.transaction((tx) => body({
+        get: (path) => tx.get(path),
+        create: (path, value) => { writes.push(path); tx.create(path, value); },
+        set: (path, value) => { writes.push(path); tx.set(path, value); },
+        delete: (path) => { writes.push(path); tx.delete(path); },
+      })),
+    };
+    expect(await executeStudioMediaJob({ ...rt, db }, address, w.requested.id, "duplicate", { epoch: current.epoch, attemptId: current.attemptId })).toBe(0);
+    expect(writes).toEqual([]);
+    expect(await w.db.get(w.statePath)).toEqual(finished);
+    expect(await w.db.get(w.claimPath)).toEqual(claim);
+    expect(await readStudioActJournal(w.db, address)).toEqual(journal);
+    expect(transcodes).toBe(1);
   });
 
   for (const scenario of [
@@ -1025,6 +1177,7 @@ describe("review media job entry", () => {
     expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).not.toBe("finished");
     expect(await w.db.get(w.claimPath)).toHaveProperty("committed");
     blockPromotion = false;
+    await expireCurrentLease(w);
     expect(await executeStudioMediaJob(rt, address, w.requested.id, "recovery-execution")).toBe(0);
     expect(await journalActs(w.db)).toEqual([readyAct]);
     const journal = await readStudioActJournal(w.db, address);
@@ -1033,24 +1186,40 @@ describe("review media job entry", () => {
   });
 
   test("the local launcher starts the engine without waiting for its work", async () => {
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("local tool failed"); }, async transcribe() { throw new Error("No audio to transcribe"); } });
-    const completed = Promise.withResolvers<void>();
-    const cleaned = Promise.withResolvers<void>();
-    const transact = w.db.transaction.bind(w.db);
-    w.db.transaction = async (body) => {
-      const result = await transact(body);
-      if ((await w.db.get<StudioReviewMediaState>(w.statePath))?.state === "failed") completed.resolve();
-      return result;
-    };
-    expect(await localMediaJobs(w.rt, async () => { cleaned.resolve(); }).start(w.launches[0]!)).toBe(true);
-    await entered.promise;
-    expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("running");
-    release.resolve();
-    await completed.promise;
-    await cleaned.promise;
-    expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("failed");
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const completed = Promise.withResolvers<void>(), cleaned = Promise.withResolvers<void>();
+    let accepted = false;
+    const w = await world({
+      async derive({ send }) {
+        await send.authorize();
+        const signal = send.signal();
+        entered.resolve();
+        await release.promise;
+        signal.throwIfAborted();
+        await send.complete?.();
+        throw new Error("local tool failed");
+      },
+      async transcribe() { throw new Error("No audio to transcribe"); },
+    }, async (target, rt, _driver, db) => {
+      const statePath = `${hostedProductionPath(address.accountId, address.productionId)}/reviewMedia/${target.id}/state/current`;
+      const transact = db.transaction.bind(db);
+      db.transaction = async (body) => {
+        const result = await transact(body);
+        if ((await db.get<StudioReviewMediaState>(statePath))?.state === "failed") completed.resolve();
+        return result;
+      };
+      accepted = await localMediaJobs(rt, async () => { cleaned.resolve(); }).start(target);
+      return accepted;
+    });
+    expect(accepted).toBe(true);
+    try {
+      await entered.promise;
+      expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("running");
+      release.resolve();
+      await completed.promise;
+      await cleaned.promise;
+      expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("failed");
+    } finally { release.resolve(); }
   });
 
   test("repeated detached jobs release only their private cache roots", async () => {
@@ -1058,28 +1227,40 @@ describe("review media job entry", () => {
     dirs.push(parent);
     const canonicalParent = await realpath(parent);
     for (let index = 0; index < 2; index++) {
-      const w = await world();
-      const live = await w.rt.media.store.put(owner, Buffer.from(`live media ${index}`), "video/mp4");
       const jobRoot = join(parent, `job-${index}`);
       const canonicalRoot = join(canonicalParent, `job-${index}`);
-      const source = new GcsArtifactStore({ bucket: "media-job-test", storageDriver: w.driver, localCacheDir: jobRoot, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
-      const store = createStudioMediaStore({ db: w.db, bucket: "media-job-test", driver: w.driver, cacheDir: jobRoot, privateCacheRoot: true, probe: async () => ({ durationSeconds: 6 }) });
-      const rt = { ...w.rt, media: { ...w.rt.media, store, tool: successfulTool(store) } };
       const finished = Promise.withResolvers<void>();
-      const cleanup = async () => {
-        try {
-          await store.dispose!();
-          await source.dispose();
-          await destroyPrivateArtifactCacheRoot(jobRoot);
-        } finally { finished.resolve(); }
-      };
-      expect(artifactCacheRoots()).toContain(canonicalRoot);
-      expect(await localMediaJobs(rt, cleanup).start(w.launches[0]!)).toBe(true);
+      let accepted = false, liveDigest = "";
+      const w = await world(null, async (target, base, driver, db) => {
+        const live = await base.media.store.put(owner, Buffer.from(`live media ${index}`), "video/mp4");
+        liveDigest = live.digest;
+        const source = new GcsArtifactStore({ bucket: "media-job-test", storageDriver: driver, localCacheDir: jobRoot, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, privateCacheRoot: true });
+        const store = createStudioMediaStore({
+          db, bucket: "media-job-test", driver, cacheDir: jobRoot, privateCacheRoot: true,
+          clock: base.clock ?? Date.now, maxClockSkewMs: base.maxClockSkewMs,
+          probe: async (_source, _type, boundary) => {
+            if (boundary) { await boundary.authorize(); boundary.signal().throwIfAborted(); await boundary.complete?.(); }
+            return { durationSeconds: 6 };
+          },
+        });
+        const rt = { ...base, media: { ...base.media, store, tool: successfulTool(store) } };
+        const cleanup = async () => {
+          try {
+            await store.dispose!();
+            await source.dispose();
+            await destroyPrivateArtifactCacheRoot(jobRoot);
+          } finally { finished.resolve(); }
+        };
+        expect(artifactCacheRoots()).toContain(canonicalRoot);
+        accepted = await localMediaJobs(rt, cleanup).start(target);
+        return accepted;
+      });
+      expect(accepted).toBe(true);
       await finished.promise;
       expect((await w.db.get<StudioReviewMediaState>(w.statePath))?.state).toBe("finished");
       expect(artifactCacheRoots()).not.toContain(canonicalRoot);
       expect(existsSync(jobRoot)).toBe(false);
-      expect(await w.rt.media.store.stat(address, live.digest)).toMatchObject({ digest: live.digest });
+      expect(await w.rt.media.store.stat(address, liveDigest)).toMatchObject({ digest: liveDigest });
     }
   });
 

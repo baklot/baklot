@@ -159,7 +159,10 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), access = await accessOf(rt, ctx, session.accountId);
-          const epoch = (await assertStudioWorkActive(rt.db, access.address)).epoch;
+          const epoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const body = bodyOf(ctx, ["viewDigest"]), digest = viewDigestOf(body);
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
