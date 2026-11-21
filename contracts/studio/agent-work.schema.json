@@ -402,7 +402,7 @@
     {
       "$comment": "The runtime mirror also requires approval id, authorizedEpoch, and releaseHoldId to match.",
       "if": { "type": "object", "required": ["startedBy"], "properties": { "startedBy": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "approval" } } } } },
-      "then": { "type": "object", "required": ["authorizedEpoch", "releaseHoldId"], "properties": { "startedBy": { "type": "object", "properties": { "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }, "person": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "person" } } } } } } }
+      "then": { "type": "object", "required": ["authorizedEpoch", "releaseHoldId"], "properties": { "authorizedEpoch": { "type": "string" }, "releaseHoldId": { "type": "string" }, "startedBy": { "type": "object", "properties": { "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }, "person": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "person" } } } } } } }
     },
     {
       "$comment": "The runtime mirror also requires releaseHoldId to equal authorizedEpoch.",

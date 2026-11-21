@@ -9,7 +9,7 @@ import {
   validateStudioAgentCandidate, validateStudioAgentRead, validateStudioAgentWorkRecord,
 } from "../../src/studio/agent-work.ts";
 import { validateStudioStageDefinition } from "../../src/studio/stage.ts";
-import { readJson, type Mirror } from "./harness.ts";
+import { readJson, validatorFor, type Mirror } from "./harness.ts";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement.ts";
 
 const taskMirror: Mirror = (value) => {
@@ -29,6 +29,38 @@ runMirrorAgreement("contracts/studio/agent-candidate.schema.json", zodMirror(val
 runMirrorAgreement("contracts/studio/agent-read.schema.json", zodMirror(validateStudioAgentRead, studioAgentReadDefValidators), AGENT_READ_SCHEMA_SHA256);
 
 describe("agent contract context", () => {
+  test("approval work requires a person and a matching released hold", () => {
+    const validate = validatorFor("https://backlot.local/contracts/studio/agent-work.schema.json");
+    const legacy = readJson("contracts/studio/agent-work/valid-queued.json") as Record<string, unknown>;
+    const hold = "11111111-1111-4111-8111-111111111111";
+    const other = "22222222-2222-4222-8222-222222222222";
+    const startedBy = { ...(legacy.startedBy as Record<string, unknown>), kind: "approval", id: hold };
+    const approved = { ...legacy, startedBy, authorizedEpoch: hold, releaseHoldId: hold };
+    for (const value of [legacy, approved]) {
+      expect(validate(value)).toBe(true);
+      expect(validateStudioAgentWorkRecord(value).valid).toBe(true);
+    }
+    const { authorizedEpoch: _epoch, ...missingEpoch } = approved;
+    const { releaseHoldId: _release, ...missingRelease } = approved;
+    const invalid = [
+      { value: missingEpoch, path: "", keyword: "required" },
+      { value: missingRelease, path: "", keyword: "required" },
+      { value: { ...approved, authorizedEpoch: null }, path: "/authorizedEpoch", keyword: "type" },
+      { value: { ...approved, startedBy: { ...startedBy, id: "not-a-hold" } }, path: "/startedBy/id", keyword: "pattern" },
+      { value: { ...approved, startedBy: { ...startedBy, person: { kind: "agent", clientId: "fixture", onBehalfOf: "account_example" } } }, path: "/startedBy/person/kind", keyword: "const" },
+    ];
+    for (const { value, path, keyword } of invalid) {
+      expect(validate(value)).toBe(false);
+      expect(validate.errors?.some((error) => error.instancePath === path && error.keyword === keyword)).toBe(true);
+      expect(validateStudioAgentWorkRecord(value).valid).toBe(false);
+    }
+    // JSON Schema cannot compare sibling values; the runtime mirror enforces those equalities.
+    for (const value of [{ ...approved, authorizedEpoch: other }, { ...approved, releaseHoldId: other }]) {
+      expect(validate(value)).toBe(true);
+      expect(validateStudioAgentWorkRecord(value).valid).toBe(false);
+    }
+  });
+
   test("a charter's role must match its filename", () => {
     const value = readJson("contracts/studio/agent-charter/valid-charter.json");
     expect(validateStudioAgentCharter(value, "story-editor").valid).toBe(true);
