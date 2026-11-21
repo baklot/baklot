@@ -22,7 +22,7 @@ import { enqueueStudioGateAction, finishStudioGateAction, recompileStudioPlan, s
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
@@ -51,12 +51,12 @@ async function withTimedBrief(run: () => Promise<void>): Promise<void> {
 async function acceptBrief(db: MemoryStateDatabase): Promise<void> {
   const binding = (await readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief)).binding;
   await db.transaction(async (tx) => {
-    tx.set(studioStageCallPath(ADDRESS, "brief", "continuation-accept"), {
-      schemaVersion: 1, id: "continuation-accept", productionId: ADDRESS.productionId, stageId: "brief",
+    tx.set(studioStageCallPath(ADDRESS, "brief", "call_continuation_accept"), {
+      schemaVersion: 1, id: "call_continuation_accept", productionId: ADDRESS.productionId, stageId: "brief",
       call: "accept", binding, version: 1, noteIds: [], actor: OWNER, createdAt: new Date(CLOCK_MS).toISOString(),
     });
     tx.set(studioStageCallsHeadPath(ADDRESS, "brief"), {
-      format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", callIds: ["continuation-accept"],
+      format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", callIds: ["call_continuation_accept"],
     });
   });
 }
@@ -111,7 +111,7 @@ test("capacity keeps the original journal token and respects its retry deadline"
   const fillers = await fillAccount(db);
   let now = CLOCK_MS;
   const rt = runtimeOver(db, null, () => now);
-  const token = await append(db, { kind: "stage_call", stageId: "brief", callId: "continuation-accept" });
+  const token = await append(db, { kind: "stage_call", stageId: "brief", callId: "call_continuation_accept" });
   await expect(deliverStudioJournalAct(rt, ADDRESS, token, null)).rejects.toThrow("agent continuation is not fully handed off");
   const deferred = (await readStudioActJournal(db, ADDRESS))!.entries[token.key]!;
   expect(deferred).toMatchObject({ tokenId: token.tokenId, failures: 1, dueAtMs: CLOCK_MS + 60_000 });
@@ -132,7 +132,7 @@ test("a pinned queue hands off without waiting for the eager launch response", a
   const base = runtimeOver(db, null);
   await acceptBrief(db);
   await setAgentExecutor(base, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
-  const token = await append(db, { kind: "stage_call", stageId: "brief", callId: "continuation-accept" });
+  const token = await append(db, { kind: "stage_call", stageId: "brief", callId: "call_continuation_accept" });
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const rt: StudioRuntime = {
     ...base, workDispatcher: {
@@ -378,7 +378,7 @@ test("a media requeue lost before launch is owned by the ordinary queue rail", a
 
 test("a stopped old-epoch delivery leaves its token, deadline and failure count unchanged", async () => {
   const db = new MemoryStateDatabase();
-  const token = await append(db, { kind: "work_finished", workId: "original-work" });
+  const token = await append(db, { kind: "version", stageId: "brief", artifactId: "brief", revision: 1 });
   const before = (await readStudioActJournal(db, ADDRESS))!.entries[token.key]!;
   const holdId = "11111111-1111-4111-8111-111111111111";
   const held = {
@@ -389,7 +389,13 @@ test("a stopped old-epoch delivery leaves its token, deadline and failure count 
   await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), held));
   expect(await deliverStudioJournalAct(runtimeOver(db, null), ADDRESS, token, null)).toBe("stopped");
   expect((await readStudioActJournal(db, ADDRESS))!.entries[token.key]).toEqual(before);
-  await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), released));
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), released);
+    tx.set(studioResumeActPath(ADDRESS, holdId), {
+      format: "studio-resume-act-v2", act: "resume", holdId, ...released.release,
+      approvedHeadroomMicros: 0, journal: [token], afterWork: [], instrumentGates: [], rendererWaits: [], agentWork: [],
+    });
+  });
   expect(await deliverStudioJournalAct(runtimeOver(db, null), ADDRESS, token, null)).toBe("stopped");
   expect((await readStudioActJournal(db, ADDRESS))!.entries[token.key]).toEqual(before);
   const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
@@ -403,7 +409,7 @@ test("a stopped old-epoch delivery leaves its token, deadline and failure count 
 
 test("a hold cycle during delivery cannot acknowledge or back off the old epoch", async () => {
   const db = new MemoryStateDatabase();
-  const token = await append(db, { kind: "work_finished", workId: "crossing-work" });
+  const token = await append(db, { kind: "version", stageId: "brief", artifactId: "brief", revision: 1 });
   const before = (await readStudioActJournal(db, ADDRESS))!.entries[token.key]!;
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
@@ -419,7 +425,13 @@ test("a hold cycle during delivery cannot acknowledge or back off the old epoch"
     const pending = deliverStudioJournalAct(runtimeOver(db, null), ADDRESS, token, null);
     await entered.promise;
     await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), held));
-    await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), released));
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), released);
+      tx.set(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, ...released.release,
+        approvedHeadroomMicros: 0, journal: [token], afterWork: [], instrumentGates: [], rendererWaits: [], agentWork: [],
+      });
+    });
     resume.resolve();
     expect(await pending).toBe("stopped");
     expect((await readStudioActJournal(db, ADDRESS))!.entries[token.key]).toEqual(before);
@@ -476,7 +488,7 @@ test("overlapping failures cannot advance the same journal backoff twice", async
   const db = new MemoryStateDatabase();
   let now = CLOCK_MS, attempts = 0, failing = true;
   const rt = runtimeOver(db, null, () => now);
-  const token = await append(db, { kind: "work_finished", workId: "concurrent-work" });
+  const token = await append(db, { kind: "version", stageId: "brief", artifactId: "brief", revision: 1 });
   const bothEntered = Promise.withResolvers<void>();
   const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
   const original = steps.splice(0);

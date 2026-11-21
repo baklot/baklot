@@ -12,7 +12,7 @@ import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, 
 import { readStudioChangeAnswer, studioChangeAnswerProposal, type StudioChangeAnswer } from "./change-answer.ts";
 import { readStudioChangeSendIndex, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
-import { outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, studioProduction, StudioQuotedTargetMoved, type StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./front-door.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { STUDIO_CHANGE_REQUEST_FORMAT, STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
@@ -685,7 +685,20 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   const interpreted = await interpretOnce(rt.interpreter, {
    address, stationId: record.stageId, person: input.person,
    request: record.request, context: assembled, ceilingMicros: record.quote.maximumMicros, sendClaimId: claimId, workEpoch
+  }).catch((error: unknown) => {
+   if (error instanceof StudioQuotedTargetMoved) return error;
+   throw error;
   });
+  if (interpreted instanceof StudioQuotedTargetMoved) {
+   const cause: ChangeRefusal = { code: "expired", detail: "the target moved after the quote" };
+   const digest = assembled.digest;
+   return recordSentProposal(rt, address, record, claimId, workEpoch, target, {
+    proposal: unanswered(record.request, "expired", digest, cause),
+    context: { items: manifestOf(assembled), digest },
+    validation: { ok: false, refusal: cause },
+    operationIds: [],
+   }, interpreted);
+  }
   await assertStudioWorkActive(rt.db, address, workEpoch);
   const currentAfter = await currentOf(rt.db, address, target.artifactId);
   const moved = currentAfter === null || currentAfter.revision !== target.baseRevision;
@@ -748,7 +761,8 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
 }
 
 async function recordSentProposal(rt: StudioRuntime, address: StudioAddress, record: StudioChangeRequestRecord, claimId: string, workEpoch: string | null,
- target: { readonly artifactId: string; readonly baseRevision: number; readonly baseDigest: string }, output: Pick<StudioProposalRecord, "proposal" | "context" | "validation" | "operationIds">): Promise<StudioChangeSendResult> {
+ target: { readonly artifactId: string; readonly baseRevision: number; readonly baseDigest: string }, output: Pick<StudioProposalRecord, "proposal" | "context" | "validation" | "operationIds">,
+ movedTargetError?: StudioQuotedTargetMoved): Promise<StudioChangeSendResult> {
  const { proposal, context, validation, operationIds } = output;
  const requestId = record.request.requestId;
  const markerPath = sentPath(address, requestId);
@@ -759,6 +773,12 @@ async function recordSentProposal(rt: StudioRuntime, address: StudioAddress, rec
   if (existing !== null && "result" in existing) return existing.result;
   if (existing === null || existing.state !== "sending" || existing.claimId !== claimId) return IN_PROGRESS;
   const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, target.artifactId));
+  if (movedTargetError !== undefined) {
+   const now = (rt.clock ?? Date.now)();
+   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(existing.expiresAtMs) || existing.expiresAtMs <= now + rt.maxClockSkewMs) return IN_PROGRESS;
+   if (pointer !== null && pointer.revision === target.baseRevision && pointer.digest === target.baseDigest) throw movedTargetError;
+   if ((await readStudioChangeSendHistory(tx, address, requestId)).kind !== "unsent") throw movedTargetError;
+  }
   let finalProposal = proposal;
   let finalValidation = validation;
   if (proposal.status !== "expired" && (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest)) {

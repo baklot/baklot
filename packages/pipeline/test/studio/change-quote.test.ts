@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { acceptStudioProposal, fillProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
-import { quoteStudioChange, recoverStudioChangeSend, sendStudioChange, studioChangeRequestView, type StudioChangeRequestRecord } from "../../src/hosted/studio/change-quote.ts";
+import { quoteStudioChange, readStudioChangeSendHistory, recoverStudioChangeSend, sendStudioChange, studioChangeRequestView, type StudioChangeRequestRecord } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex, studioChangeSendIndexPath } from "../../src/hosted/studio/change-send-index.ts";
 import { BudgetRepository, productionBudgetPath, reservationPath, type Reservation } from "../../src/hosted/budget-state.ts";
 import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
@@ -12,6 +12,7 @@ import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUD
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, operationInputDigest, type OperationAdmission, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { studioChangeSendPath, studioProposalPath, type StudioChangeSendMarker, type StudioInterpretationInput, type StudioProposalRecord } from "../../src/hosted/studio/contract.ts";
+import { StudioQuotedTargetMoved } from "../../src/hosted/studio/controller-core.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -253,6 +254,41 @@ describe("interpretation quote and ceiling", () => {
   expect((await sendStudioChange(rt, address, { person: OWNER, requestId: quoted.requestId })).kind).toBe("proposal");
   expect(await readStudioChangeSendIndex(db, address)).toEqual([]);
   expect(calls).toBe(2);
+ });
+
+ test("a moved-target refusal after a paid answer preserves its history for recovery", async () => {
+  const db = await seed({ keys: ["openai", "gemini"] });
+  const fakes = fakesWith();
+  const upstream = interpreterFor(db, fakes);
+  const owner = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const base = runtimeOver(db, upstream, () => NOW_MS);
+  const productionId = await seedStarterFixture(base, owner.accountId, "Paid target race", "paid-target-race");
+  const address = { accountId: owner.accountId, productionId };
+  await new BudgetRepository(db, owner.accountId).createStationBudget(productionId, "pages", 1_000_000);
+  await db.transaction(async (tx) => {
+   tx.set(productionBudgetPath(owner.accountId, productionId), { limitMicros: 1_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
+  });
+  const quoted = await quoteStudioChange(base, address, { person: owner, stageId: "pages", artifactId: "script", baseRevision: 1, text: 'Replace "Energy storage" with "Battery storage"' });
+  if (quoted.kind !== "quoted") throw new Error("expected a quote");
+  const interpreter = {
+   ...upstream,
+   interpret: async (...args: Parameters<typeof upstream.interpret>) => {
+    await upstream.interpret(...args);
+    const content = JSON.parse(JSON.stringify(STARTER_SCRIPT).replace("Energy storage", "Battery storage")) as Json;
+    await writeStudioArtifact(db, { ...address, artifactId: "script", type: "script", baseRevision: 1, content, author: owner, origin: "change_request", proposalId: "prop_fixture", summary: "Moved after the paid answer" });
+    throw new StudioQuotedTargetMoved();
+   },
+  };
+  await expect(sendStudioChange({ ...base, interpreter }, address, { person: owner, requestId: quoted.requestId })).rejects.toBeInstanceOf(StudioQuotedTargetMoved);
+  const paid = storedOperations(db).filter((operation) => operation.productionId === productionId);
+  expect(paid).toHaveLength(1);
+  expect(requestCounts(fakes).paid).toBe(1);
+  expect(await db.transaction((tx) => readStudioChangeSendHistory(tx, address, quoted.requestId))).toMatchObject({ kind: "answered", operationIds: [paid[0]!.id] });
+  const recovered = await sendStudioChange(base, address, { person: owner, requestId: quoted.requestId });
+  expect(recovered.kind).toBe("proposal");
+  if (recovered.kind !== "proposal") throw new Error("expected recovered proposal");
+  expect(await loadStudioProposal(db, address, recovered.proposalId)).toMatchObject({ proposal: { status: "expired" }, operationIds: [paid[0]!.id] });
+  expect(requestCounts(fakes).paid).toBe(1);
  });
 
  test("archive cannot discard a paid proposal while its send is still recording after the lease expires", async () => {

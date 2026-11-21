@@ -6,7 +6,8 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { appendOperationLedgerEntry, readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Lease } from "../../src/hosted/production-state.ts";
-import { agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { agentExecutorPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioReviewedResumeAct } from "../../src/hosted/studio/resume-hold.ts";
@@ -88,6 +89,26 @@ async function previewFixture() {
 
 function snapshot(db: MemoryStateDatabase): unknown {
  return structuredClone(Reflect.get(db, "documents"));
+}
+
+async function seedOwnerRetry(db: MemoryStateDatabase, action: Action, selected: "assistant" | "studio", current: "assistant" | "studio", currentRevision: number) {
+ const binding = { id: "gate-binding" };
+ const inputBindingDigest = studioDigest({ actionId: action.id, binding });
+ const previous = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: address.productionId, kind: "read", state: "superseded", executor: null, lease: null, authorizedEpoch: null, subject: { kind: "gate", actionId: action.id }, inputBindingDigest });
+ const workId = `work_${"2".repeat(64)}`;
+ const againId = `again_${"a".repeat(32)}`;
+ const work = studioAgentWorkRecordSchema.parse({ ...previous, workId, attempt: previous.attempt + 1, authorizedEpoch: holdId, state: "running", executor: "studio", lease: { owner: "worker", claimId: "claim", epoch: 2, expiresAtMs: 100_000, workEpoch: holdId }, startedBy: { kind: "make_again", stageId: previous.stageId, id: againId, at, person: actor } });
+ const { releaseHoldId: _releaseHoldId, studioRendererSource: _source, ...base } = action;
+ await db.transaction(async (tx) => {
+  tx.set(agentWorkPath(address, previous.workId), previous);
+  tx.set(agentWorkPath(address, work.workId), work);
+  tx.set(agentExecutorPath(address.accountId), { schemaVersion: 1, revision: currentRevision, executor: current, setAt: at, setBy: actor });
+  tx.set(hostedActionPath(address.accountId, action.id), {
+   ...base, authorizedEpoch: null, kind: "studio.gate", payload: { format: "studio-gate-action-v1", authority: "agent", binding }, studioWorkId: work.workId,
+   studioWorkHandoff: { format: "studio-work-handoff-v1", workId: work.workId, previousWorkId: previous.workId, authorizedEpoch: holdId, againId, viewDigest: previewDigest, ownerAccountId: address.accountId, executor: selected, executorRevision: 1 },
+  });
+ });
+ return { previous, work };
 }
 
 describe("reviewed Resume release accounting", () => {
@@ -294,6 +315,33 @@ describe("reviewed Resume release accounting", () => {
   await expect(h.operations.beginOperation(h.request)).rejects.toThrow("quote cannot supply release provenance");
   expect(await readOperationLedger(h.db, address.accountId, address.productionId)).toEqual([]);
   expect(await h.balance()).toMatchObject({ spentMicros: 0, reservedMicros: 0 });
+ });
+
+ test("a verified owner handoff may fund a retained gate from ordinary live limits", async () => {
+  const h = await fixture({ maximum: 600_000 });
+  await seedOwnerRetry(h.db, h.action, "studio", "studio", 1);
+  const { operation } = await h.operations.beginOperation(h.request);
+  expect(operation.releaseHoldId).toBeUndefined();
+  expect(await h.balance()).toMatchObject({ spentMicros: 0, reservedMicros: 0 });
+  expect(await h.budget.getProductionBudget(address.productionId)).toMatchObject({ reservedMicros: 600_000 });
+ });
+
+ test("a changed or switched-back executor cannot spend on an old owner retry", async () => {
+  for (const [selected, current, revision] of [
+   ["assistant", "studio", 2],
+   ["studio", "assistant", 2],
+   ["studio", "studio", 3],
+  ] as const) {
+   const h = await fixture();
+   const { previous, work } = await seedOwnerRetry(h.db, h.action, selected, current, revision);
+   const actionBefore = await h.db.get(hostedActionPath(address.accountId, h.action.id));
+   await expect(h.operations.beginOperation(h.request)).rejects.toThrow("agent action release provenance unavailable");
+   expect(await h.db.get(agentWorkPath(address, previous.workId))).toEqual(previous);
+   expect(await h.db.get(agentWorkPath(address, work.workId))).toEqual(work);
+   expect(await h.db.get(hostedActionPath(address.accountId, h.action.id))).toEqual(actionBefore);
+   expect(await readOperationLedger(h.db, address.accountId, address.productionId)).toEqual([]);
+   expect(h.dispatchChecks()).toBe(0);
+  }
  });
 
  test("an external reviewed executor cannot be changed into a paid hosted executor", async () => {

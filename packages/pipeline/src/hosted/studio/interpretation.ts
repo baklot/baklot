@@ -27,7 +27,7 @@ import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from 
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { asJson, assertStudioLease, studioProduction, StudioQuotedTargetMoved, type StudioAddress } from "./controller-core.ts";
 import { recordStudioChangeAnswer, studioChangeAnswerProposal, studioUnsupportedProposal, type StudioAnswerInterpreter, type StudioChangeAnswer, type StudioParsedAnswer } from "./change-answer.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
@@ -511,7 +511,7 @@ async function verifyQuotedTarget(tx: Pick<StateTransaction, "get">, input: Inte
  const { accountId, productionId } = input.address;
  const target = input.request.target;
  const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(accountId, productionId, target.artifactId));
- if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StateConflict("the quoted change target moved");
+ if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StudioQuotedTargetMoved();
 }
 
 

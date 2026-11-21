@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { afterStudioAct, STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
+import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { studioCommissionPath } from "../../src/hosted/studio/commission-store.ts";
@@ -11,6 +12,7 @@ import { studioPinStageNote } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
 async function commissioned() {
@@ -53,27 +55,41 @@ describe("installed after-act agent step", () => {
     expect(starts).toBe(0);
   });
 
-  test("a missing or failed dispatcher leaves the same work queued for a later act", async () => {
+  test("a missing or failed eager launch leaves durable work for recovery", async () => {
     const db = await commissioned();
     const base = runtimeOver(db, null);
     await setAgentExecutor(base, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
-    await expect(afterStudioAct(base, ADDRESS, { kind: "commission" })).rejects.toThrow("agent work dispatcher is unavailable");
+    expect(await afterStudioAct(base, ADDRESS, { kind: "commission" })).toBe("delivered");
+    expect(await requestAgentWorkDispatch(base, ADDRESS, null)).toMatchObject({ ok: false, deferred: true });
     const workId = (await readAgentWorkIndex(db, ADDRESS)).open.find((entry) => entry.stageId === "brief")?.workId;
     if (!workId) throw new Error("commission work missing");
     expect((await readAgentWork(db, ADDRESS, workId))?.state).toBe("queued");
+    expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
     let calls = 0;
     let now = clock();
-    const rt = { ...base, clock: () => now, workDispatcher: { async dispatch() { if (++calls === 1) throw new Error("refused"); } } };
-    await expect(afterStudioAct(rt, ADDRESS, { kind: "commission" })).rejects.toThrow("refused");
+    const rt = {
+      ...base, clock: () => now, workDispatcher: {
+        async dispatch(_address, permit) {
+          await permit.authorize();
+          if (++calls === 1) throw new Error("refused");
+        },
+      },
+    } satisfies typeof base;
+    const refused = await requestAgentWorkDispatch(rt, ADDRESS, null);
+    expect(refused.ok).toBe(false);
+    if (refused.ok) throw new Error("failed launch was accepted");
+    expect(refused.error).toBeInstanceOf(Error);
+    expect((refused.error as Error).message).toBe("refused");
     expect((await readAgentWork(db, ADDRESS, workId))?.state).toBe("queued");
     const failed = (await readAgentWorkIndex(db, ADDRESS)).launch;
     expect(failed?.state).toBe("failed");
     if (!failed?.sendPermit) throw new Error("failed launch permit missing");
-    await expect(afterStudioAct(rt, ADDRESS, { kind: "commission" })).rejects.toThrow("production stopped or launch already pending");
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null)).toMatchObject({ ok: false, deferred: true });
     expect(calls).toBe(1);
-    now = failed.sendPermit.expiresAtMs + rt.maxClockSkewMs + 1;
-    expect(await afterStudioAct(rt, ADDRESS, { kind: "commission" })).toBe("delivered");
-    expect((await readAgentWorkIndex(db, ADDRESS)).launch?.state).toBe("requested");
+    now = Math.max(failed.nextAttemptAtMs ?? Date.parse(failed.at) + 60_000, failed.sendPermit.expiresAtMs + rt.maxClockSkewMs + 1);
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null)).toEqual({ ok: true });
+    const retried = (await readAgentWorkIndex(db, ADDRESS)).launch;
+    expect(retried).toMatchObject({ state: "requested", attemptId: failed.attemptId });
     expect((await readAgentWorkIndex(db, ADDRESS)).open.filter((entry) => entry.workId === workId)).toHaveLength(1);
     expect(calls).toBe(2);
   });

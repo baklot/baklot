@@ -46,6 +46,14 @@ export class StudioControllerRefused extends Error {
  }
 }
 
+/** The exact artifact revision bound to a quoted change is no longer current. */
+export class StudioQuotedTargetMoved extends StateConflict {
+ constructor() {
+  super("the quoted change target moved");
+  this.name = "StudioQuotedTargetMoved";
+ }
+}
+
 /** The artifact whose current revision is the production's plan pointer. */
 export const PLAN_ARTIFACT = "production-plan";
 

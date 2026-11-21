@@ -56,7 +56,7 @@ import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { deferStudioRendererWait, readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
   beginStudioGeneration,
@@ -1211,9 +1211,16 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([wait]);
     expect(await w.db.get(hostedProductionPath(ACCOUNT, PRODUCTION))).toEqual(beforeProduction);
     expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
-    await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), {
-      ...hold, state: "released", wake: "pending", release: { previewDigest: wait.inputDigest, at: NOW, by: person },
-    }));
+    await w.db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        ...hold, state: "released", wake: "pending", release: { previewDigest: wait.inputDigest, at: NOW, by: person },
+      });
+      tx.set(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest: wait.inputDigest, at: NOW, by: person,
+        approvedHeadroomMicros: 0, journal: [], afterWork: [], instrumentGates: [],
+        rendererWaits: [{ logicalStepId: wait.logicalStepId, actionId: wait.actionId, inputDigest: wait.inputDigest }], agentWork: [],
+      });
+    });
     expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: null })).toBe("stopped");
     expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: holdId })).toBe("resumed");
     expect(await resumeStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock, expectedEpoch: holdId })).toBe("busy");
