@@ -599,12 +599,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "the active control did not advance independently of the paused production");
     await activeClient.close(); activeClient = undefined;
 
-    await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
+    await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/storyboard`, { waitUntil: "load" });
     try {
-      await member.session.page.waitForSelector('main[data-screen="brief"][data-ready="true"]', { timeout: 10_000 });
+      await member.session.page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 10_000 });
     } catch (error) {
       const main = member.session.page.locator("main");
-      throw new Error(`member paused Brief unavailable at ${member.session.page.url()}: ${await main.innerText().catch(() => "no main")}`, { cause: error });
+      throw new Error(`member paused Storyboard unavailable at ${member.session.page.url()}: ${await main.innerText().catch(() => "no main")}`, { cause: error });
     }
     requireThat((await member.session.page.locator("main").innerText()).includes("Production paused")
       && await member.session.page.getByRole("link", { name: "Review waiting work" }).count() === 0,
