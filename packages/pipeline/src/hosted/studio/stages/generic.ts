@@ -16,6 +16,7 @@ import type { StageId, StudioStageDecisionHandler } from "../stage-calls.ts";
 import type { StudioMakerAvailability } from "../stage-executor.ts";
 import { studioNothingMade, type StudioBlock, type StudioLineLink, type StudioMadeBy, type StudioStageMade, type StudioStageMeasurement } from "../stage-view.ts";
 import type { StudioReads } from "../views.ts";
+import type { StudioStoredMedia } from "../media-ports.ts";
 
 export interface StudioStageContext {
   readonly rt: StudioRuntime;
@@ -60,26 +61,35 @@ export interface StudioStageModule {
   readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[] }>;
 }
 
+/** Construct the same stage source from either execution or persisted metadata. */
+export async function genericStudioReviewSource(
+  rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"],
+  stat: (address: StudioAddress, digest: string) => Promise<StudioStoredMedia | null>,
+): Promise<StudioReviewSource | null> {
+  if (!creativeStationSchema.safeParse(stageId).success) return null;
+  const definition = loadStudioStageRegistry().byId[stageId];
+  const primary = definition.artifacts.primary;
+  if (primary === null) return null;
+  const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version });
+  if (artifact === null) return null;
+  const media = await stat(address, artifact.revision.digest);
+  if (media === null || !(media.mediaType.startsWith("video/") || media.mediaType.startsWith("audio/"))) return null;
+  const picture = media.mediaType.startsWith("video/");
+  return {
+    schemaVersion: 1, productionId: address.productionId, stageId, version, label: `Version ${version}`, title: definition.label,
+    rate: null, frames: null, programs: [{ key: "DEFAULT_MEDIA", digest: media.digest, mediaType: media.mediaType }],
+    tracks: [{
+      id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
+      items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }]
+    }],
+    markers: [], joins: null,
+  };
+}
+
 export const genericStage: StudioStageModule = {
   async reviewSource(rt, address, version, stageId) {
-    if (!creativeStationSchema.safeParse(stageId).success || !("media" in rt) || !rt.media) return null;
-    const definition = loadStudioStageRegistry().byId[stageId];
-    const primary = definition.artifacts.primary;
-    if (primary === null) return null;
-    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version });
-    if (artifact === null) return null;
-    const media = await (rt as StudioReviewRuntime).media.store.stat(address, artifact.revision.digest);
-    if (media === null || !(media.mediaType.startsWith("video/") || media.mediaType.startsWith("audio/"))) return null;
-    const picture = media.mediaType.startsWith("video/");
-    return {
-      schemaVersion: 1, productionId: address.productionId, stageId, version, label: `Version ${version}`, title: definition.label,
-      rate: null, frames: null, programs: [{ key: "DEFAULT_MEDIA", digest: media.digest, mediaType: media.mediaType }],
-      tracks: [{
-        id: picture ? "V1" : "A1", kind: picture ? "Video" : "Audio", label: picture ? "Picture" : "Sound",
-        items: [{ id: primary, label: definition.label, description: null, start: 0, duration: 1, source: null }]
-      }],
-      markers: [], joins: null,
-    };
+    if (!("media" in rt) || !rt.media) return null;
+    return genericStudioReviewSource(rt, address, version, stageId, (target, digest) => (rt as StudioReviewRuntime).media.store.stat(target, digest));
   },
   async made(ctx) {
     if (ctx.artifacts.length === 0 || ctx.madeBy === null) return studioNothingMade();

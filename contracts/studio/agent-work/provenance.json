@@ -154,6 +154,15 @@
       "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
       "assumptions": ["A launch permit and runner carry their work epoch."], "dropped": [], "target": "#/$defs/index"
     },
+    "valid-retry-launch-index.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A consumed ticket retains its wire permit and retry deadline."], "dropped": [], "target": "#/$defs/index"
+    },
+    "invalid-launch-nonce.json": {
+      "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["A wire send nonce has a bounded canonical format."], "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/launch/sendPermit/nonce", "keyword": "pattern" }, "target": "#/$defs/index"
+    },
     "invalid-unpaired-launch-permit.json": {
       "class": "synthetic", "sources": ["contracts/studio/agent-work.schema.json"],
       "assumptions": ["A send permit cannot omit its epoch."], "dropped": [],

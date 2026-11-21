@@ -5,7 +5,8 @@ import type { CreativeStation } from "../../../core/src/studio/common.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production } from "../../src/hosted/production-state.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
-import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentWork, holdAgentWork, prepareAgentWorkFence, queueMakeAgain, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, queueMakeAgain, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioCommissionPath, type StudioCommissionRecord } from "../../src/hosted/studio/commission-store.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
@@ -128,6 +129,46 @@ describe("agent gate work admission", () => {
     expect<readonly string[]>((await readAgentWorkIndex(db, ADDRESS)).open.map((work) => work.workId)).toEqual(created.workIds);
   });
 
+  test("existing gate preview identifies an orphan without inventing an act", async () => {
+    const { db, gate } = await pendingGate();
+    const observed = countingWrites(db);
+    const rt = runtimeOver(observed.db, null);
+    const orphan = await prepareStudioAgentContinuation(rt, ADDRESS, null, taskFor);
+    expect(orphan.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "orphan", workId: null });
+    expect(orphan.gateOrigin).toBe("none");
+    expect(await orphan.revalidate(db)).toBe(true);
+    expect(observed.writes()).toBe(0);
+    const backed = await prepareStudioAgentContinuation(rt, ADDRESS, { kind: "commission" }, taskFor);
+    expect(backed.gateOrigin).toBe("valid");
+    expect(backed.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "assistant", operationClass: null });
+    const mediaOnly = await prepareStudioAgentContinuation(rt, ADDRESS, { kind: "media_ready", stageId: "script-review", version: 1 }, taskFor);
+    expect(mediaOnly.gateOrigin).toBe("none");
+    expect(mediaOnly.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "orphan", workId: null });
+    expect(observed.writes()).toBe(0);
+    expect((await advanceAgentGateWork(rt, ADDRESS, { kind: "commission" }, taskFor)).workIds).toHaveLength(1);
+    expect(await orphan.revalidate(db)).toBe(false);
+  });
+
+  test("gate preview binds executor revision and leaves held work blocked", async () => {
+    const { db, gate, work } = await queuedGate();
+    const rt = runtimeOver(db, null);
+    const observed = countingWrites(db);
+    const before = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(before.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "assistant", operationClass: null, workId: work.workId });
+    expect(observed.writes()).toBe(0);
+    await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    expect(await before.revalidate(db)).toBe(false);
+    const hosted = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(hosted.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "studio", operationClass: "model-review", stationId: "script-review" });
+    await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "assistant", expectedRevision: 1 });
+    const claim = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:gate", taskFor });
+    if (!claim?.lease) throw new Error("gate work was not claimed");
+    await holdAgentWork(rt, ADDRESS, { workId: work.workId, lease: claim.lease, reason: "binding_unavailable", detail: "Waiting for the bound source." });
+    const blocked = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(blocked.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "blocked", operationClass: null, workId: work.workId });
+    expect(observed.writes()).toBe(0);
+  });
+
   test("media readiness cannot invent a human origin and resumes no hold on a gate that needs no media", async () => {
     const fresh = await pendingGate();
     const event = { kind: "media_ready", stageId: "script-review", version: 1 } as const;
@@ -161,6 +202,22 @@ describe("agent gate work admission", () => {
 });
 
 describe("gate maker independence at claim and send", () => {
+  test("prospective compile skips only the future plan maker and still checks shared source provenance", async () => {
+    const { db } = await queuedGate(placedGateSource);
+    const observed = countingWrites(db);
+    const rt = runtimeOver(observed.db, null);
+    const input = { gate: "plan" as const, unit: INTENT_UNIT, stageId: "script-review" as const, role: "story-editor" as const, compiledPlanWillChange: true };
+    const before = await prepareStudioAgentGateProvenance(rt, ADDRESS, input);
+    expect(before.state).toBe("eligible");
+    expect(await before.revalidate(db)).toBe(true);
+    expect(observed.writes()).toBe(0);
+    await acceptReferenceCopy(db, "story-editor");
+    expect(await before.revalidate(db)).toBe(false);
+    const after = await prepareStudioAgentGateProvenance(rt, ADDRESS, input);
+    expect(after.state).toBe("self");
+    expect(observed.writes()).toBe(0);
+  });
+
   test("a shared maker re-accepting identical content stops a claim and a renewal", async () => {
     for (const running of [false, true]) {
       const { db, gate, work } = await queuedGate(placedGateSource);

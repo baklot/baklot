@@ -237,6 +237,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   readonly runner?: StudioAgentRunnerLease;
 }): Promise<StudioAgentContextResult> {
   const lease = work.lease;
+  if (ports.readMediaMetadata !== undefined && (lease !== null || fence !== undefined)) throw new StateConflict("metadata-only context cannot serve a claimed work item");
   const guardMedia = async (): Promise<void> => {
     // Candidate/view-only reads have no execution fence and remain available while paused.
     if (lease === null && fence === undefined) return;
@@ -574,7 +575,8 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-    if (!ports.reviewSource || !store) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+    const stat = ports.readMediaMetadata ?? (store === undefined ? undefined : store.stat.bind(store));
+    if (!ports.reviewSource || !stat) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     const seen = new Set<string>();
     const records: { readonly stageId: CreativeStation; readonly version: number; readonly digest: string }[] = [];
     let images = 0, videoBytes = 0, audioBytes = 0;
@@ -582,7 +584,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       let kind = need.kind;
       if (kind === null) {
         if (need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-        const original = await store.stat(address, need.subject.digest);
+        const original = await stat(address, need.subject.digest);
         if (!original) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         kind = original.mediaType.startsWith("image/") ? "image" : original.mediaType.startsWith("video/") ? "video" : original.mediaType.startsWith("audio/") ? "audio" : null;
         if (kind === null) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
@@ -602,7 +604,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const ref = need.subject;
         const binding = await stageBindingFrom(rt.db, address, source, definition(need.stageId), scope);
         if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-        const stored = await store.stat(address, ref.digest);
+        const stored = await stat(address, ref.digest);
         if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         if (stored.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
         add("media", identity, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, ref.digest);
@@ -625,12 +627,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const copy = studioReviewRenditionFile(outputs, copySelection, loadedItems);
         if (!copy || copy.mediaType !== `${kind}/mp4`) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
         if (kind === "audio" && copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES) {
-          const stored = await store.stat(address, copy.digest);
+          const stored = await stat(address, copy.digest);
           if (!stored || stored.digest !== copy.digest || stored.bytes !== copy.bytes || stored.mediaType !== copy.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
           const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: copySelection, ...copy };
           add("media-audio", identity, { kind: "audio", mediaType: copy.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: copySelection as unknown as Json }, copy.digest);
           mediaParts.push({ kind: "audio", rendition });
         } else {
+          if (!store) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
           const sound = await readStudioReviewSound(store, address, record, loadedItems);
           const soundEntry = item ? sound?.entries.find((entry) => entry.target.kind === "item" && entry.target.track === item.track && entry.target.id === item.id) : sound?.entries[0];
           if (!sound || !soundEntry || !outputs.sound) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
@@ -653,7 +656,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
             const strip = item ? item.strip : outputs.strip;
             const stripSelection = item ? { role: "item-strip" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "strip" as const };
             if (!strip) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
-            const stored = await store.stat(address, strip.digest);
+            const stored = await stat(address, strip.digest);
             if (!stored || stored.digest !== strip.digest || stored.bytes !== strip.bytes || stored.mediaType !== strip.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
             if (strip.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
             const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: stripSelection, digest: strip.digest, bytes: strip.bytes, mediaType: strip.mediaType };
@@ -679,7 +682,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         file = found.length === 1 ? found[0]! : null;
       }
       if (!file || (kind === "image" && file.mediaType !== "image/jpeg")) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-      const stored = await store.stat(address, file.digest);
+      const stored = await stat(address, file.digest);
       if (!stored || stored.digest !== file.digest || stored.mediaType !== file.mediaType || stored.bytes !== file.bytes || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       if (kind === "image" && (file.bytes > MAX_IMAGE || ++images > 8)) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
       if (kind === "video") videoBytes += file.bytes;

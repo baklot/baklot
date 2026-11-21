@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "f8e5559d945dbcfa607da3eed5416e799ce3f4e0324cec9bec6cfda32c3381b5";
+export const AGENT_WORK_SCHEMA_SHA256 = "74c8446cfa22f4ba0f359f4031cec6cca0f82458e54dbaf8b5c50fc38a277542";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -99,7 +99,10 @@ export const studioAgentWorkIndexSchema = z.object({
   launch: z.object({
     attemptId: z.string().regex(/^[a-f0-9]{32}$/),
     epoch: workEpochSchema.optional(),
-    sendPermit: z.object({ expiresAtMs: nonNegativeIntegerSchema }).strict().optional(),
+    sendPermit: z.object({ expiresAtMs: nonNegativeIntegerSchema, nonce: z.string().regex(/^[a-f0-9]{32}$/).optional() }).strict().optional(),
+    executorRevision: nonNegativeIntegerSchema.optional(),
+    nextAttemptAtMs: nonNegativeIntegerSchema.optional(),
+    consumed: z.boolean().optional(),
     state: z.enum(["starting", "requested", "failed"]),
     at: z.string().regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/)
       .refine((value) => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value, "must be a canonical UTC timestamp"),

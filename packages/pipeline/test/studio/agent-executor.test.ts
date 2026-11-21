@@ -66,7 +66,7 @@ function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
     },
     listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
     async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-      for (;;) {
+      for (; ;) {
         const attempt = ++attempts[name]; const start = generation;
         const writes: { path: string; value: unknown; create: boolean }[] = [];
         const reads = new Map<string, unknown>();
@@ -122,7 +122,7 @@ describe("account executor choice", () => {
     expect((await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).map((work) => work.workId)).toEqual([works[1]!.workId]);
     expect(observed.writes()).toBe(0);
     const choice = await setAgentExecutor(rt, paused, { person: OWNER, executor: "studio", expectedRevision: 0 });
-    expect(choice.queuedProductionIds).toEqual([works[1]!.productionId]);
+    expect(choice.candidates).toEqual([{ productionId: works[1]!.productionId, epoch: null }]);
     expect(observed.writes()).toBe(1);
     expect(await readAgentWork(db, paused, works[0]!.workId)).toEqual(before);
   });
@@ -136,9 +136,11 @@ describe("account executor choice", () => {
         format: STUDIO_PRODUCTION_INDEX_FORMAT,
         productions: works.slice(0, 2).map((work) => ({ productionId: work.productionId, createdAt: new Date(CLOCK_MS).toISOString() })),
       });
-      tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
-        productionId: archived.productionId, archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER,
-      }] });
+      tx.set(studioArchivedPath(ADDRESS.accountId), {
+        format: STUDIO_ARCHIVED_FORMAT, productions: [{
+          productionId: archived.productionId, archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER,
+        }]
+      });
     });
     const rt = runtimeOver(db, null);
     const before = await readAgentWork(db, archived, works[0]!.workId);
@@ -148,7 +150,7 @@ describe("account executor choice", () => {
     expect(await readAgentWork(db, archived, works[0]!.workId)).toEqual(before);
     expect((await claimAgentWork(rt, preindex, { workId: works[2]!.workId, owner: "assistant:client", taskFor }))?.state).toBe("running");
     const switched = await setAgentExecutor(rt, archived, { person: OWNER, executor: "studio", expectedRevision: 0 });
-    expect(switched.queuedProductionIds).toEqual([works[1]!.productionId]);
+    expect(switched.candidates).toEqual([{ productionId: works[1]!.productionId, epoch: null }]);
     await db.transaction(async (tx) => {
       tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [] });
     });
@@ -161,7 +163,7 @@ describe("account executor choice", () => {
     const observed = countingWrites(db); const rt = runtimeOver(observed.db, null);
     expect(await readAgentExecutor(db, ADDRESS.accountId)).toEqual({ choice: "assistant", revision: 0 });
     const changed = await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
-    expect(observed.writes()).toBe(1); expect(changed.queuedProductionIds).toHaveLength(30);
+    expect(observed.writes()).toBe(1); expect(changed.candidates).toHaveLength(30);
     expect(await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).toHaveLength(0);
     expect(await listAgentWorkForExecutor(rt, ADDRESS.accountId, "studio")).toHaveLength(200);
     const runners = new Map<string, AgentRunnerLease>();

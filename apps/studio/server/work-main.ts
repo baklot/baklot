@@ -157,7 +157,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   const { taskFor, complete } = options;
   const budget = options.budgetMs ?? WORK_BUDGET_MS;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > WORK_BUDGET_MS) throw new Error("invalid agent work budget");
-  const runner = await claimAgentRunner(rt, address, options.launch);
+  const runner = await claimAgentRunner(rt, address, options.launch, taskFor);
   if (runner === null) return;
   const started = nowOf(rt);
   let failure: { readonly error: unknown } | undefined;
@@ -205,7 +205,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
         const launch = await requestAgentWorkDispatch(rt, address, runner.workEpoch ?? null);
-        if (!launch.ok) throw launch.error;
+        if (!launch.ok && !launch.deferred) throw launch.error;
       }
     }
   } catch (error) {
@@ -279,7 +279,9 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
     const [fence, index] = await Promise.all([readStudioWorkFence(tx, address), readAgentWorkIndex(tx, address)]);
     if (fence.state !== "active") return false;
     if (launch === undefined) return fence.epoch === null;
-    return fence.epoch === launch.epoch && index.launch?.attemptId === launch.attemptId && index.launch.epoch === launch.epoch;
+    if (fence.epoch !== launch.epoch || index.launch?.attemptId !== launch.attemptId || index.launch.epoch !== launch.epoch || index.launch.consumed === true) return false;
+    const choice = await readAgentExecutor(tx, address.accountId);
+    return choice.choice === "studio" && (index.launch.executorRevision === undefined || index.launch.executorRevision === choice.revision);
   });
   if (!mayStart) return;
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);

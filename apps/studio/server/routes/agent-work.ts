@@ -62,7 +62,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const body = executorBodyOf(ctx);
         const person: StudioPerson = { kind: "person", accountId: session.accountId };
         const saved = await executorChanged(() => setAgentExecutor(rt, { accountId: session.accountId }, { person, ...body }));
-        await Promise.all(saved.queuedProductionIds.map((productionId) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId })));
+        await Promise.all(saved.candidates.map(({ productionId, epoch }) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId }, epoch, saved.revision)));
         ctx.json(200, { revision: saved.revision });
       },
     },

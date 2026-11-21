@@ -529,10 +529,14 @@
               "additionalProperties": false,
               "required": ["expiresAtMs"],
               "properties": {
-                "expiresAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+                "expiresAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+                "nonce": { "type": "string", "pattern": "^[a-f0-9]{32}$" }
               }
             },
             "attemptId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+            "executorRevision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+            "nextAttemptAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+            "consumed": { "type": "boolean" },
             "state": { "enum": ["starting", "requested", "failed"] },
             "at": {
               "type": "string",

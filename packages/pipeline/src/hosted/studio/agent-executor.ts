@@ -59,7 +59,7 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
   readonly person: StudioPerson;
   readonly executor: StudioAgentExecutorChoice;
   readonly expectedRevision: number;
-}): Promise<{ readonly revision: number; readonly queuedProductionIds: readonly string[] }> {
+}): Promise<{ readonly revision: number; readonly candidates: readonly { readonly productionId: string; readonly epoch: string | null }[] }> {
   const { accountId } = address;
   const person = principalSchema.safeParse(input.person);
   if (!person.success || person.data.kind !== "person" || person.data.accountId !== accountId) throw new StateConflict("account not found");
@@ -75,9 +75,12 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
     const listed = new Set(listing.map((entry) => entry.productionId));
     const candidates = input.executor === "studio" ? [...new Set(open.items.filter((item) => listed.has(item.productionId)).map((item) => item.productionId))] : [];
     const fences = await Promise.all(candidates.map((productionId) => readStudioWorkFence(tx, { accountId, productionId })));
-    const queuedProductionIds = candidates.filter((_, i) => fences[i]?.state === "active");
+    const activeCandidates = candidates.flatMap((productionId, i) => {
+      const fence = fences[i];
+      return fence?.state === "active" ? [{ productionId, epoch: fence.epoch }] : [];
+    });
     assertStateMutationBudget([next]);
     tx.set(agentExecutorPath(accountId), next);
-    return { revision: next.revision, queuedProductionIds };
+    return { revision: next.revision, candidates: activeCandidates };
   });
 }
