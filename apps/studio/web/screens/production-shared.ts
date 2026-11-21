@@ -31,7 +31,7 @@ function takenRow(taken: SharedTaken, view: ProductionSharedView): HTMLElement {
   return h(
     "li",
     null,
-    h("p", null, h("a", { href: assetPath(taken.asset) }, taken.name), taken.version === null ? null : ` · version ${taken.version}`, tail === "" ? null : ` · ${tail}`),
+    h("p", null, taken.link ? h("a", { href: assetPath(taken.asset) }, taken.name) : taken.name, taken.version === null ? null : ` · version ${taken.version}`, tail === "" ? null : ` · ${tail}`),
     taken.usedOn.length === 0
       ? null
       : h("p", null, "Used on ", taken.usedOn.map((stage, index) => [index === 0 ? null : ", ", h("a", { href: stagePath(view.productionId, stage.id) }, stage.label)])),
@@ -47,7 +47,12 @@ export function productionSharedScreen(frame: StudioProductionFrameView, view: P
   const groups = view.groups.filter((group) => group.assets.length > 0);
   const page = (lead: string | null, ...content: Child[]): HTMLElement =>
     h("div", { class: "frame-content assets-page" }, workspaceHead(frame, "Shared", lead), h("div", { class: "glass-pane page-list" }, where, content));
-  if (groups.length === 0) return page(null, h("p", null, `Nothing is shared with this ${view.noun} yet.`));
+  const adds = (): Child[] => [
+    h("h2", null, `This ${view.noun} adds`),
+    view.adds.length === 0 ? h("p", null, "Nothing yet.") : h("div", { class: "rules" }, view.adds.map((add) => ruleRow(add.label, add.text))),
+  ];
+  // With nothing inherited, the page keeps its one line, and still lists what the production adds of its own.
+  if (groups.length === 0) return page(null, h("p", null, `Nothing is shared with this ${view.noun} yet.`), view.adds.length === 0 ? null : adds());
 
   const continuity = view.continuity;
   const named = groups.map((group) => (continuity !== null && group.from.projectId === continuity.projectId ? `the ${continuity.kind}` : fromName(group.from)));
@@ -62,7 +67,6 @@ export function productionSharedScreen(frame: StudioProductionFrameView, view: P
       ),
       h("ul", { class: "ruled text-rows" }, group.assets.map((taken) => takenRow(taken, view))),
     ]),
-    h("h2", null, `This ${view.noun} adds`),
-    view.adds.length === 0 ? h("p", null, "Nothing yet.") : h("div", { class: "rules" }, view.adds.map((add) => ruleRow(add.label, add.text))),
+    adds(),
   );
 }

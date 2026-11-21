@@ -3,7 +3,7 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type {
-  AssetScreenView, NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedLibraryView,
+  AssetScreenView, NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedLibraryView,
 } from "./api-shared.ts";
 import type { OwnerActStep } from "./providers-api.ts";
 import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -12,7 +12,6 @@ import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSend
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
-import type { OwnerActStep } from "./providers-api.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -213,9 +212,9 @@ export const api = {
   sharedLibrary: (projectId: string, filter: { readonly kind: string | null; readonly where: string | null }) =>
     getJson<SharedLibraryView>(withFilters(`${projectPath(projectId)}/shared`, filter)),
   asset: (asset: SharedAssetAddress) => getJson<AssetScreenView>(sharedAssetPath(asset)),
-  /** Accept or send back the version that waits, on the state the page showed. */
-  callAsset: (csrfToken: string, asset: SharedAssetAddress, viewDigest: string, call: "accept" | "send_back") =>
-    postJson<unknown>(`${sharedAssetPath(asset)}/calls`, { viewDigest, call }, csrfToken),
+  /** Accept the version that waits, bound to the proposal and impact the page showed, or send it back on the page's state. */
+  callAsset: (csrfToken: string, asset: SharedAssetAddress, call: SharedAssetCallRequest) =>
+    postJson<unknown>(`${sharedAssetPath(asset)}/calls`, call, csrfToken),
   pinAssetNote: (csrfToken: string, asset: SharedAssetAddress, viewDigest: string, body: string) =>
     postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
   withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>

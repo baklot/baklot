@@ -26,12 +26,15 @@ export interface AssetScreenActions {
   readonly withdrawNote: (noteId: string) => Promise<void>;
   /** Withdraw the rights grant: the owner act prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
   readonly withdrawGrant: () => Promise<void>;
-  /** Read the asset again and draw it. */
-  readonly reload: () => Promise<void>;
+  /**
+   * Read the asset again and draw it. `kept` is what the open composer holds: the caller passes it only into that one
+   * redraw of the same page for the same signed-in owner, and drops it on a failed read, a navigation or another account.
+   */
+  readonly reload: (kept: string) => Promise<void>;
 }
 
-/** What the open composer held when the asset was read again, kept across the fresh read by the asset's address. */
-const DRAFTS = new Map<string, string>();
+/** The actions the page's parts use. A redraw keeps the composer's text without each part passing it. */
+type PageActions = Omit<AssetScreenActions, "reload"> & { readonly reload: () => Promise<void> };
 
 interface Composer {
   readonly open: boolean;
@@ -55,23 +58,13 @@ function assetPicture(picture: SharedAssetPicture, hold: string): HTMLElement {
   return figure;
 }
 
-export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null): HTMLElement {
-  const address = assetPath(view.asset);
-  const kept = DRAFTS.get(address) ?? null;
-  DRAFTS.delete(address);
-  let composer: Composer = { open: kept !== null, why: null, draft: kept ?? "" };
+export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null, kept = ""): HTMLElement {
+  let composer: Composer = { open: kept !== "", why: null, draft: kept };
 
   let notes: Node = document.createComment("notes");
   const typed = (): string => (notes instanceof HTMLElement ? notes.querySelector("textarea")?.value ?? "" : "");
-  // Every fresh read keeps what the open composer holds, so a call, a withdrawal or a changed asset loses no typed words.
-  const actions: AssetScreenActions = {
-    ...given,
-    reload: () => {
-      const draft = typed();
-      if (draft !== "") DRAFTS.set(address, draft);
-      return given.reload();
-    },
-  };
+  // A call, a withdrawal or a changed asset draws the page again; what the open composer holds goes with that redraw only.
+  const actions: PageActions = { ...given, reload: () => given.reload(typed()) };
   const drawNotes = (): void => {
     const next = notesSection(view, actions, composer, () => {
       composer = { open: false, why: null, draft: "" };
@@ -129,7 +122,7 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
 
   const page = h(
     "div",
-    { class: "studio stage-page asset-page", "data-asset": address },
+    { class: "studio stage-page asset-page", "data-asset": assetPath(view.asset) },
     head,
     callRegion(view, actions, notice, openComposer),
     notes,
@@ -147,7 +140,7 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
 }
 
 /** The call: Accept and Send back while a version waits, otherwise what was decided, Ask for a change and a grant's withdrawal. */
-function callRegion(view: AssetScreenView, actions: AssetScreenActions, notice: SharedNotice | null, openComposer: (why: string | null) => void): HTMLElement {
+function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedNotice | null, openComposer: (why: string | null) => void): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const show = (words: string): void => {
     alert.textContent = words;
@@ -227,7 +220,7 @@ function noteStamp(note: SharedAssetNote): HTMLElement {
   return h("span", { class: "stamp", "data-status": status }, word);
 }
 
-function noteCard(note: SharedAssetNote, actions: AssetScreenActions): HTMLElement {
+function noteCard(note: SharedAssetNote, actions: PageActions): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const withdraw = note.mayWithdraw ? h("button", { type: "button", class: "quiet", "data-action": "note-withdraw", "data-note-id": note.id }, "Withdraw") : null;
   if (withdraw !== null) {
@@ -255,7 +248,7 @@ function noteCard(note: SharedAssetNote, actions: AssetScreenActions): HTMLEleme
 }
 
 /** Notes, newest first, and the composer when it is open. Nothing is drawn when there are no notes and no composer. */
-function notesSection(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, close: () => void): HTMLElement | null {
+function notesSection(view: AssetScreenView, actions: PageActions, composer: Composer, close: () => void): HTMLElement | null {
   if (view.notes.length === 0 && !composer.open) return null;
   return h(
     "section",
@@ -267,7 +260,7 @@ function notesSection(view: AssetScreenView, actions: AssetScreenActions, compos
 }
 
 /** The composer. Pin note records the note on the state the page shows; a changed asset is read again with the words kept. */
-function composerForm(view: AssetScreenView, actions: AssetScreenActions, composer: Composer, close: () => void): HTMLElement {
+function composerForm(view: AssetScreenView, actions: PageActions, composer: Composer, close: () => void): HTMLElement {
   const field = h("textarea", { id: "note-field-asset", name: "note", "data-note-field": true, "aria-describedby": "note-hint-asset", maxlength: 2000 });
   field.value = composer.draft;
   const alert = h("p", { class: "call-alert", role: "alert", hidden: composer.why === null }, composer.why ?? "");

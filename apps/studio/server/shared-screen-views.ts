@@ -1,7 +1,7 @@
 import { STUDIO_PROJECT_MAX_DEPTH, studioProjectKindSchema } from "../../../packages/core/src/studio/projects.ts";
 import { studioDayMonth, studioMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioAssetView, StudioProductionSharedView, StudioProjectRow, StudioProjectView, StudioSharedAssetSummary, StudioSharedLibraryView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
-import type { StudioProductionLibraryView } from "../../../packages/pipeline/src/hosted/studio/production-library.ts";
+import type { StudioProductionLibraryItem, StudioProductionLibraryView } from "../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import type { AssetScreenView, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAsset, SharedLibraryView, SharedPlace, SharedProject } from "../web/api-shared.ts";
 
 function sharedProject(project: StudioProjectRow): SharedProject {
@@ -39,13 +39,13 @@ export function sharedLibraryScreenView(view: StudioSharedLibraryView): SharedLi
   places: view.places.map(place), parts: view.groups.map((group) => ({ place: place(group.project), assets: group.assets.map(sharedAsset) })) };
 }
 
-export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, image: AssetScreenView["image"]): AssetScreenView {
- const call: AssetScreenView["call"] = view.pending !== null ? { kind: "decide", question: view.pending.question, accept: view.pending.accept }
+export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, image: AssetScreenView["image"], accountId: string): AssetScreenView {
+ const call: AssetScreenView["call"] = view.pending !== null ? { kind: "decide", question: view.pending.question, proposalId: view.pending.proposalId, acceptDigest: view.pending.acceptDigest, accept: view.pending.accept }
   : view.assetState.kind === "sent_back" ? { kind: "sent_back", line: view.callLine }
    : { kind: "made", line: view.callLine, mayAsk: view.asset.type !== "rights" && view.assetState.kind !== "withdrawn" };
  const money = (amount: number | null): string | null => amount === null ? null : studioMoney(amount);
  return {
-  asset: view.asset, name: view.name, kindLabel: view.kind, holder: sharedProject(view.project), craft: view.craft, purpose: view.purpose,
+  accountId, asset: view.asset, name: view.name, kindLabel: view.kind, holder: sharedProject(view.project), craft: view.craft, purpose: view.purpose,
   state: view.assetState, call, madeBy: view.madeBy, blocks: view.blocks, image,
   checked: { tools: [], reads: [], empty: view.checkedEmpty, toolsEmpty: "No tool measures this.", agentsEmpty: "No agent has read this yet." }, files: [],
   versions: view.versions.map((entry) => ({ version: entry.version, day: studioDayMonth(entry.createdAt, "UTC"), summary: entry.summary })),
@@ -61,12 +61,19 @@ export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, imag
 
 export function productionSharedScreenView(view: StudioProductionSharedView): ProductionSharedView {
  return { productionId: view.productionId, partOf: view.partOf.map(sharedProject), noun: view.noun, continuity: view.continuity, released: view.released,
-  groups: view.groups.map((group) => ({ from: sharedProject(group.project), assets: group.assets.map((item) => ({ asset: item.asset, name: item.name, version: item.version, state: item.state, usedOn: item.stages.map(({ id, label }) => ({ id, label })) })) })), adds: view.adds };
+  groups: view.groups.map((group) => ({ from: sharedProject(group.project), assets: group.assets.map((item) => ({ asset: item.asset, name: item.name, version: item.version, state: item.state, usedOn: item.stages.map(({ id, label }) => ({ id, label })), link: item.link })) })), adds: view.adds };
 }
 
-export function productionLibraryScreenView(view: StudioProductionLibraryView, owner: boolean): ProductionLibraryView {
+/** The owner's rows play from the Library media route. A delegate's rows play only from the stage media URL their scoped stage view authorized. */
+export function productionLibraryScreenView(view: StudioProductionLibraryView, owner: boolean, stageUrls: ReadonlyMap<StudioProductionLibraryItem, string> = new Map()): ProductionLibraryView {
+ const urlOf = (item: StudioProductionLibraryItem): string => {
+  if (owner) return `/api/studio/productions/${encodeURIComponent(view.productionId)}/library/media/${item.media.digest.slice(7)}?${new URLSearchParams({ artifact: item.media.artifactId, revision: String(item.media.revision) })}`;
+  const url = stageUrls.get(item);
+  if (url === undefined) throw new Error("a delegate's library row has no authorized stage media URL");
+  return url;
+ };
  return { productionId: view.productionId, kinds: view.kinds.filter((kind) => kind.id !== "all"), kind: view.kind === "all" ? null : view.kind,
   items: view.items.map((item) => ({ kind: item.kind, caption: item.caption, text: item.text, details: item.details, model: item.model,
    settled: owner && item.settledMicros !== null ? studioMoney(item.settledMicros) : null, stage: item.stage === null ? null : { id: item.stage.id, label: item.stage.label },
-   media: { kind: item.media.kind, url: `/api/studio/productions/${encodeURIComponent(view.productionId)}/library/media/${item.media.digest.slice(7)}?${new URLSearchParams({ artifact: item.media.artifactId, revision: String(item.media.revision) })}` } })) };
+   media: { kind: item.media.kind, url: urlOf(item) } })) };
 }

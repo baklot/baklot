@@ -485,7 +485,7 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
  * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
  * grant is confirmed with the passkey.
  */
-async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false): Promise<void> {
+async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = ""): Promise<void> {
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
   const read = await api.asset(address).then((view) => ({ view }), (error: unknown) => {
@@ -499,9 +499,12 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   const view = read.view;
   const asset = view.asset;
   drawChrome({ place: null });
+  // Typed words ride only this redraw of this page for the owner who typed them; a read for another account drops them.
   show("asset", `${view.name} · ${view.holder.placeName}`, [screens.assetScreen(view, {
     call: async (viewDigest, call) => {
-      await sent(api.callAsset(signedIn.csrfToken, asset, viewDigest, call));
+      const shown = view.call;
+      await sent(api.callAsset(signedIn.csrfToken, asset, call === "accept" && shown.kind === "decide"
+        ? { call, viewDigest, proposalId: shown.proposalId, acceptDigest: shown.acceptDigest } : { call: "send_back", viewDigest }));
     },
     pinNote: async (viewDigest, body) => {
       await sent(api.pinAssetNote(signedIn.csrfToken, asset, viewDigest, body));
@@ -514,8 +517,8 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
       const response = await signWithPasskey(step.webAuthnChallenge);
       await sent(api.withdrawGrant(signedIn.csrfToken, asset, step.challengeId, response));
     },
-    reload: () => renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
-  })], { keepScroll: reloaded });
+    reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
+  }, null, view.accountId === signedIn.accountId ? kept : "")], { keepScroll: reloaded });
 }
 
 /** A production's own address opens it on the stage that waits. */

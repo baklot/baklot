@@ -6,6 +6,7 @@ import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio
 import { isStudioState } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import type { StudioStoredMedia } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { studioGrantedMediaFrom } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { isStudioProductionArchived } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioPlacement, readStudioProjects, studioProjectUsers } from "../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { studioAssetPath } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { readStudioAssetPictures, type StudioAssetPicture, type StudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
@@ -21,9 +22,10 @@ function accepts(picture: StudioAssetPicture, media: StudioStoredMedia | null): 
  return media !== null && (media.mediaType === "image/png" || (picture.kind === "still" && (media.mediaType === "image/webp" || media.mediaType === "image/jpeg")));
 }
 
-async function studioProductionExists(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
+/** An archived production is outside active work, so it never supplies a picture's grant context. */
+async function studioProductionActive(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
- return production !== null && isStudioState(production.state);
+ return production !== null && isStudioState(production.state) && !await isStudioProductionArchived(tx, address);
 }
 
 /** Use F4's production-addressed grant check, narrowed to the asset's exact layer. */
@@ -41,7 +43,7 @@ export async function sharedAssetImage(rt: StudioRuntime, accountId: string, vie
   const projects = await readStudioProjects(tx, accountId);
   for (const placement of studioProjectUsers(projects, view.asset.projectId)) {
    const address = { accountId, productionId: placement.productionId };
-   if (!await studioProductionExists(tx, address)) continue;
+   if (!await studioProductionActive(tx, address)) continue;
    const byDigest = new Map<string, StudioStoredMedia | null>();
    const pictures: SharedAssetPicture[] = [];
    for (const picture of view.pictures) {
@@ -73,7 +75,7 @@ export async function serveSharedAssetImage(rt: StudioRuntime, ctx: StudioContex
   };
   const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
   if (current === null || current.accountId !== session.accountId || current.email !== session.email) throw new HttpError(401, "unauthenticated");
-  if (current.standing !== "owner" || !await studioProductionExists(tx, address)) return notFound();
+  if (current.standing !== "owner" || !await studioProductionActive(tx, address)) return notFound();
   const placement = await readStudioPlacement(tx, address);
   if (placement === null || !placement.chain.some((project) => project.projectId === asset.projectId)) return notFound();
   const media = await grantedPicture(tx, address, asset, digest);

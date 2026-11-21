@@ -3,8 +3,9 @@ import { studioAssetRefSchema, type StudioAssetRef } from "../../../packages/cor
 import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { readStudioArchived } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
-import { proposeStudioSharedChange, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { proposeStudioSharedChange, readStudioAssetState, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import type { StudioAgentPrincipal } from "./agent-work-port.ts";
 import { logRequestFailure } from "./http.ts";
 import { AgentAccessLost } from "./oauth.ts";
@@ -38,8 +39,9 @@ function assetOf(value: Record<string, unknown>): StudioAssetRef | null {
  const parsed = studioAssetRefSchema.safeParse({ projectId: value.projectId, type: value.type, key: value.key });
  return parsed.success ? parsed.data : null;
 }
-/** Keyed layer documents can contain unrelated assets; expose and change only the named member or domain. */
+/** Keyed layer documents and the series bible can contain unrelated assets; expose and change only the named member, domain or Intro. */
 function scopedDocument(asset: StudioAssetRef, document: unknown): unknown {
+ if (asset.type === "series-state") return record(document) ? { intro: document.intro ?? null } : document;
  if ((asset.type !== "cast" && asset.type !== "canon") || !record(document)) return document;
  const collection = asset.type === "cast" ? "members" : "entries";
  const entries = document[collection];
@@ -48,6 +50,12 @@ function scopedDocument(asset: StudioAssetRef, document: unknown): unknown {
  return { ...document, [collection]: entries.filter(matches) };
 }
 function mergeDocument(asset: StudioAssetRef, original: unknown, submitted: unknown): Json {
+ if (asset.type === "series-state") {
+  // The agent sees and sends only the Intro; the rest of the bible is the server's, and the delta guard checks the result.
+  if (!record(original) || !record(submitted)) throw new StudioSharedRefused("invalid_document", "The shared document is invalid.");
+  if (Object.keys(submitted).some((key) => key !== "intro") || !record(submitted.intro)) throw new StudioSharedRefused("invalid_document", "The change names a different part of the document.");
+  return { ...original, intro: submitted.intro } as Json;
+ }
  if (asset.type !== "cast" && asset.type !== "canon") return submitted as Json;
  if (!record(original) || !record(submitted)) throw new StudioSharedRefused("invalid_document", "The shared document is invalid.");
  const collection = asset.type === "cast" ? "members" : "entries";
@@ -84,37 +92,53 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
   !record(args.content) || typeof args.summary !== "string" || !args.summary.trim() || [...args.summary].length > 200 ||
   !Array.isArray(args.answers) || args.answers.length > 20 || args.answers.some((answer: unknown) => !record(answer) || Object.keys(answer).some((key) => key !== "noteId" && key !== "body") || typeof answer.noteId !== "string" || !answer.noteId || typeof answer.body !== "string" || !answer.body.trim() || [...answer.body].length > 2000)
  )) return result({ error: "invalid_arguments" }, true);
- let response: CallToolResult;
+ const principal = agent.principal;
+ const accountId = principal.onBehalfOf;
+ // The read's answer is built in the final access snapshot, so an archive after the read never reaches the agent.
+ let respond: (archived: ReadonlyMap<string, unknown>) => CallToolResult;
  try {
-  const principal = agent.principal;
-  const accountId = principal.onBehalfOf;
   const view = await readStudioAssetView(rt, accountId, { kind: "person", accountId }, asset);
-  if (view.uses.length === 0 && view.pending === null) {
-   response = result({ error: "not_found" }, true);
+  const usedBy = (archived: ReadonlyMap<string, unknown>) => view.uses.filter((use) => !archived.has(use.productionId)).map(({ productionId, title }) => ({ productionId, title }));
+  // An agent works on an asset an active production uses, or one with a pending proposal. Archived productions are not active.
+  const eligible = (archived: ReadonlyMap<string, unknown>) => usedBy(archived).length > 0 || view.pending !== null;
+  if (!eligible(await readStudioArchived(rt.db, accountId))) {
+   respond = () => result({ error: "not_found" }, true);
   } else if (name === "studio_read_shared_asset") {
-   response = result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: view.uses.map(({ productionId, title }) => ({ productionId, title })), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } });
+   respond = (archived) => eligible(archived)
+    ? result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: usedBy(archived), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } })
+    : result({ error: "not_found" }, true);
   } else if (asset.type === "rights") {
-   response = result({ error: "invalid_document" }, true);
+   respond = () => result({ error: "invalid_document" }, true);
   } else {
    const artifactId = asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
+   const content = asset.type === "series-state" || args.baseRevision !== null ? mergeDocument(asset, view.document, args.content) : args.content as Json;
    const proposal = await proposeStudioSharedChange(rt, accountId, {
     asset, maker: { kind: "agent", role: asset.type === "canon" && asset.key === "music" ? "music" : roleFor[asset.type], executor: "connected", model: null, clientId: principal.clientId }, summary: args.summary as string,
-    writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content: args.baseRevision === null ? args.content as Json : mergeDocument(asset, view.document, args.content) }],
+    writes: [{ layer: { kind: "project", projectId: asset.projectId }, artifactId, type: asset.type, baseRevision: args.baseRevision as number | null, content }],
     request: null, answers: args.answers as { readonly noteId: string; readonly body: string }[],
-   }, agent.fence);
+   }, async (tx) => {
+    await agent.fence(tx);
+    // The same participation, read in the proposal's commit: an archive since the read leaves no proposal or answers.
+    if (usedBy(await readStudioArchived(tx, accountId)).length > 0) return;
+    if ((await readStudioAssetState(tx, accountId, asset)).pending === null) throw new StudioSharedRefused("not_found", "Asset not found.");
+   });
    return result({ proposalId: proposal.proposalId, assetPath: studioAssetPath(asset) });
   }
  } catch (error) {
   if (error instanceof AgentAccessLost) return result({ error: "invalid_token" }, true);
-  if (error instanceof StudioSharedRefused) response = result({ error: error.code }, true);
-  else {
+  if (error instanceof StudioSharedRefused) {
+   const refused = result({ error: error.code }, true);
+   respond = () => refused;
+  } else {
    logRequestFailure("POST", `/mcp ${name}`, error);
-   response = result({ error: "internal_error" }, true);
+   respond = () => result({ error: "internal_error" }, true);
   }
  }
  try {
-  await rt.db.transaction((tx) => agent.fence(tx));
-  return response;
+  return await rt.db.transaction(async (tx) => {
+   await agent.fence(tx);
+   return respond(await readStudioArchived(tx, accountId));
+  });
  } catch (error) {
   if (error instanceof AgentAccessLost) return result({ error: "invalid_token" }, true);
   logRequestFailure("POST", `/mcp ${name}`, error);
