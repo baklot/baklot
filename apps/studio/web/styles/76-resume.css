@@ -25,6 +25,8 @@
 .resume-page .held-when { display: grid; justify-items: start; gap: 4px; }
 .resume-page .held-when > span:not(.stamp) { font-size: var(--size-meta); color: var(--ink-2); }
 .resume-page .call-alert { margin: 0; }
+/* What Resume lets continue and what can still wait after it read as two paragraphs, at the list's own 16px. */
+.resume-page .resume-act > .meta { margin-top: 16px; }
 
 /* ---- Narrow widths: the held table stacks as every ledger does at 640px ------------------------------------------------ */
 @media (max-width: 640px) {

@@ -847,7 +847,7 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
       paused: document.querySelectorAll("main .paused-line").length,
-    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Open it", open: "/studio/prod_night", paused: 0 });
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Other work can wait behind a held check until then, and a step you approved can need another Resume if work you authorized is still running. Open it", open: "/studio/prod_night", paused: 0 });
     expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
 
     // A production that is not paused has nothing to resume.
@@ -1246,7 +1246,7 @@ describe("Pause in the browser", () => {
         stamp: list?.querySelector(".held-count .stamp")?.getAttribute("data-status") ?? null,
         rows: list?.querySelectorAll(".held-table tbody tr").length ?? 0,
         notice: document.querySelectorAll("main [data-already-paused]").length,
-        act: document.querySelector("main .resume-act .meta")?.textContent ?? null,
+        act: Array.from(document.querySelectorAll("main .resume-act .meta"), (paragraph) => paragraph.textContent ?? ""),
       };
     })).toEqual({
       order: ["heading", "count", "work"],
@@ -1254,7 +1254,10 @@ describe("Pause in the browser", () => {
       stamp: "waiting_human",
       rows: 4,
       notice: 0,
-      act: "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
+      act: [
+        "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
+        "While a check waits for your next Resume, other work on this production can wait behind it until then, including work you approved, generation, locks and replans. A step you approved can also need another Resume if work you already authorized is still running.",
+      ],
     });
     expect([resumeStub.reads, resumeStub.posts]).toEqual([1, []]);
     // Paused, every page of the production says so; the hold keeps the follow-on, so no line and no row mark count it.
