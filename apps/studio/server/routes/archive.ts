@@ -8,7 +8,7 @@ import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/sta
 import type { StudioResumePage, StudioResumeReply } from "../../web/api.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { studioOwnerActOptions } from "../limits.ts";
-import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
+import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const HOLD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const PREVIEW_DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -89,9 +89,16 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx, { members: true });
         if (session.standing !== "owner") throw new HttpError(404, "not_found");
+        const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+        if (token === undefined) throw new HttpError(401, "unauthenticated");
         const productionId = productionIdOf(ctx);
+        const address = { accountId: session.accountId, productionId };
+        const person = { kind: "person" as const, accountId: session.accountId };
+        const ownerFence = studioOwnerActOptions(ctx.deps, token).ownerFence;
+        if (ownerFence === undefined) throw new Error("the owner fence is missing");
         try {
-          const view = await readStudioResumeView(rt, { accountId: session.accountId, productionId }, { kind: "person", accountId: session.accountId });
+          const view = await readStudioResumeView(rt, address, person,
+            (tx: StateTransaction) => ownerFence(tx, session.accountId, person));
           const page: StudioResumePage = {
             ...view,
             amounts: { spent: studioMoney(view.budget.spentMicros), reserved: studioMoney(view.budget.reservedMicros), remaining: studioMoney(view.budget.remainingMicros) },
