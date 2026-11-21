@@ -41,8 +41,8 @@ function checkedIndex(value: StudioOpenWorkIndex | null): StudioOpenWorkIndex {
  return value;
 }
 
-/** Called before any other write in the enqueue transaction. */
-export async function markStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<void> {
+/** Read the discovery index before any writes; the returned closure performs only writes. */
+export async function prepareStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<() => void> {
  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid open work time");
  const key = workKey(address);
  const stored = await tx.get<StudioOpenWorkIndex>(INDEX_PATH);
@@ -54,10 +54,18 @@ export async function markStudioOpenWork(tx: StateTransaction, address: StudioAd
  if (!Number.isSafeInteger(revision)) throw new StateConflict("open work revision overflow");
  const entry: StudioOpenWorkEntry = { ...address, sinceMs: previous?.sinceMs ?? nowMs, revision };
  const next: StudioOpenWorkIndex = { format: "studio-open-work-v1", entries: { ...index.entries, [key]: entry } };
- assertStateMutationBudget([next, entry]);
- if (stored === null) tx.create(INDEX_PATH, next); else tx.set(INDEX_PATH, next);
- tx.set(memberPath(key, "entries"), entry);
- tx.set(memberPath(key, "revisions"), { revision });
+ assertStateMutationBudget([next, entry, { revision }]);
+ return () => {
+  if (stored === null) tx.create(INDEX_PATH, next); else tx.set(INDEX_PATH, next);
+  tx.set(memberPath(key, "entries"), entry);
+  tx.set(memberPath(key, "revisions"), { revision });
+ };
+}
+
+/** Called before any other write in the enqueue transaction. */
+export async function markStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<void> {
+ const write = await prepareStudioOpenWork(tx, address, nowMs);
+ write();
 }
 
 /** The index is a discovery hint; every sweep checks the underlying actions and operations. */

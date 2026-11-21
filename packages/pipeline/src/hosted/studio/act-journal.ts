@@ -1,0 +1,103 @@
+import { randomUUID } from "node:crypto";
+import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
+import { assertStateMutationBudget } from "../state-values.ts";
+import type { StudioAct } from "./after-act.ts";
+import { studioDigest } from "./contract.ts";
+import type { StudioAddress } from "./controller-core.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
+import { prepareStudioOpenWork } from "./work-index.ts";
+
+export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>;
+export interface StudioActToken { readonly key: string; readonly tokenId: string }
+export interface StudioJournalEntry extends StudioActToken {
+  readonly act: StudioJournalAct;
+  readonly dueAtMs: number;
+  readonly failures: number;
+}
+export interface StudioActJournal {
+  readonly format: "studio-act-journal-v1";
+  readonly entries: Readonly<Record<string, StudioJournalEntry>>;
+}
+export interface PreparedStudioActJournal {
+  /** Stage the actual committed act; duplicate identities retain their original token. */
+  append(act: StudioJournalAct): StudioActToken;
+  /** Write the staged journal and discovery index without performing any reads. */
+  write(): void;
+}
+const LIMIT = 32;
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+export function studioActJournalPath(address: StudioAddress): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/acts`;
+}
+
+function validAct(value: unknown): value is StudioJournalAct {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const act = value as Record<string, unknown>;
+  const id = (item: unknown) => typeof item === "string" && item.length > 0 && Buffer.byteLength(item, "utf8") <= 500;
+  const station = () => id(act.stageId);
+  switch (act.kind) {
+    case "stage_call": return station() && id(act.callId) && Object.keys(act).length === 3;
+    case "decision": return station() && Array.isArray(act.decisionIds) && act.decisionIds.length > 0 && act.decisionIds.every(id) && Object.keys(act).length === 3;
+    case "version": return station() && id(act.artifactId) && Number.isSafeInteger(act.revision) && (act.revision as number) > 0 && Object.keys(act).length === 4;
+    case "proposal_accepted": return id(act.proposalId) && Object.keys(act).length === 2;
+    case "plan_assessed": return id(act.actionId) && Object.keys(act).length === 2;
+    case "make_again": return station() && id(act.workId) && Object.keys(act).length === 3;
+    case "work_finished": return id(act.workId) && Object.keys(act).length === 2;
+    case "media_ready": return station() && Number.isSafeInteger(act.version) && (act.version as number) > 0 && Object.keys(act).length === 3;
+    default: return false;
+  }
+}
+
+/** Refuse malformed journals, rather than silently losing an accepted continuation. */
+export async function readStudioActJournal(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioActJournal | null> {
+  const value = await reader.get<unknown>(studioActJournalPath(address));
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value) || value === null) throw new StateConflict("invalid act journal");
+  const journal = value as StudioActJournal;
+  if (journal.format !== "studio-act-journal-v1" || Object.keys(journal).sort().join(",") !== "entries,format"
+    || !journal.entries || typeof journal.entries !== "object" || Array.isArray(journal.entries) || Object.keys(journal.entries).length > LIMIT) {
+    throw new StateConflict("invalid act journal");
+  }
+  for (const [key, entry] of Object.entries(journal.entries)) {
+    if (!entry || Object.keys(entry).sort().join(",") !== "act,dueAtMs,failures,key,tokenId" || entry.key !== key
+      || !validAct(entry.act) || studioDigest(entry.act) !== key || typeof entry.tokenId !== "string" || !uuid.test(entry.tokenId)
+      || !Number.isSafeInteger(entry.dueAtMs) || entry.dueAtMs < 0 || !Number.isSafeInteger(entry.failures) || entry.failures < 0) {
+      throw new StateConflict("invalid act journal entry");
+    }
+  }
+  return journal;
+}
+
+/** All reads happen here, before the producer writes its authoritative acceptance. */
+export async function prepareStudioActJournal(tx: StateTransaction, address: StudioAddress, nowMs: number, expectedEpoch?: string | null): Promise<PreparedStudioActJournal> {
+  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid act journal time");
+  const [before, , markOpen] = await Promise.all([
+    readStudioActJournal(tx, address), assertStudioWorkActive(tx, address, expectedEpoch), prepareStudioOpenWork(tx, address, nowMs),
+  ]);
+  const entries: Record<string, StudioJournalEntry> = { ...before?.entries };
+  let changed = false;
+  let written = false;
+  return {
+    append(act) {
+      if (written || !validAct(act)) throw new StateConflict("invalid act journal append");
+      const key = studioDigest(act);
+      const existing = entries[key];
+      if (existing) return { key, tokenId: existing.tokenId };
+      if (Object.keys(entries).length >= LIMIT) throw new StateConflict("act journal full");
+      const entry = { key, tokenId: randomUUID(), act, dueAtMs: nowMs, failures: 0 } satisfies StudioJournalEntry;
+      entries[key] = entry;
+      changed = true;
+      return { key, tokenId: entry.tokenId };
+    },
+    write() {
+      if (written) throw new StateConflict("act journal already written");
+      written = true;
+      if (!changed) return;
+      const next = { format: "studio-act-journal-v1", entries } satisfies StudioActJournal;
+      assertStateMutationBudget([next]);
+      markOpen();
+      if (before === null) tx.create(studioActJournalPath(address), next); else tx.set(studioActJournalPath(address), next);
+    },
+  };
+}
