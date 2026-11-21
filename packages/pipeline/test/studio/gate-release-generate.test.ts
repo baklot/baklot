@@ -255,20 +255,17 @@ describe("the shared implementation files (B5, lead decision)", () => {
   }
  });
 
- test("journal and discovery leaf changes remain in the instrument source digests without a release-data cycle", () => {
-  const files = [
-   ["packages/pipeline/src/hosted/studio/act.ts", "export type StudioAct"],
-   ["packages/pipeline/src/hosted/studio/act-journal-store.ts", "export interface StudioJournalEntry"],
-   ["packages/pipeline/src/hosted/studio/open-work-index.ts", "export interface StudioOpenWorkEntry"],
-  ] as const;
-  for (const [file, phrase] of files) {
-   const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
-   expect(owners.length).toBeGreaterThan(0);
-   const moved = buildGateRelease(withChangedByte(file, phrase));
-   for (const id of owners) {
-    expect(Object.keys(importClosure(INSTRUMENT_MODULES[id]!, readRepo))).not.toContain(DATA_PATH);
-    expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
-   }
+ test("an executed board dependency contributes to each owning instrument without a release-data cycle", () => {
+  // board-index.ts calls graph.ts:studioArtifactCurrency when a study and its contract exist.
+  const file = "packages/pipeline/src/hosted/studio/graph.ts";
+  const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+  expect(owners).toContain("board-index");
+  const moved = buildGateRelease(withChangedByte(file, "export function studioArtifactCurrency"));
+  for (const id of IMPLEMENTED) {
+   const closure = importClosure(INSTRUMENT_MODULES[id]!, readRepo);
+   expect(Object.keys(closure)).not.toContain(DATA_PATH);
+   if (owners.includes(id)) expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
   }
  });
 });
