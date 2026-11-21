@@ -1,13 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
-import type { StudioAct } from "./after-act.ts";
-import { studioDigest } from "./contract.ts";
+import { afterStudioAct, type StudioAct } from "./after-act.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
-import { prepareStudioOpenWork } from "./work-index.ts";
+import { recompileStudioPlan } from "./controller.ts";
+import { assertStudioWorkActive, readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
+import { prepareStudioOpenWork, prepareStudioOpenWorkBatch } from "./work-index.ts";
 
-export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>;
+export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>
+  | { readonly kind: "compile_only"; readonly sourceId: string };
 export interface StudioActToken { readonly key: string; readonly tokenId: string }
 export interface StudioJournalEntry extends StudioActToken {
   readonly act: StudioJournalAct;
@@ -21,6 +23,8 @@ export interface StudioActJournal {
 export interface PreparedStudioActJournal {
   /** Stage the actual committed act; duplicate identities retain their original token. */
   append(act: StudioJournalAct): StudioActToken;
+  /** Include these exact values with the producer's documents in its mutation-budget check. */
+  mutationDocuments(): readonly unknown[];
   /** Write the staged journal and discovery index without performing any reads. */
   write(): void;
 }
@@ -45,6 +49,7 @@ function validAct(value: unknown): value is StudioJournalAct {
     case "make_again": return station() && id(act.workId) && Object.keys(act).length === 3;
     case "work_finished": return id(act.workId) && Object.keys(act).length === 2;
     case "media_ready": return station() && Number.isSafeInteger(act.version) && (act.version as number) > 0 && Object.keys(act).length === 3;
+    case "compile_only": return typeof act.sourceId === "string" && /^sha256:[0-9a-f]{64}$/.test(act.sourceId) && Object.keys(act).length === 2;
     default: return false;
   }
 }
@@ -90,6 +95,9 @@ export async function prepareStudioActJournal(tx: StateTransaction, address: Stu
       changed = true;
       return { key, tokenId: entry.tokenId };
     },
+    mutationDocuments() {
+      return changed ? [{ format: "studio-act-journal-v1", entries } satisfies StudioActJournal, ...markOpen.documents] : [];
+    },
     write() {
       if (written) throw new StateConflict("act journal already written");
       written = true;
@@ -100,4 +108,103 @@ export async function prepareStudioActJournal(tx: StateTransaction, address: Stu
       if (before === null) tx.create(studioActJournalPath(address), next); else tx.set(studioActJournalPath(address), next);
     },
   };
+}
+
+export interface PreparedStudioCompileOnlyJournals {
+  readonly entries: readonly { readonly address: StudioAddress; readonly token: StudioActToken; readonly fence: StudioWorkFence }[];
+  mutationDocuments(): readonly unknown[];
+  write(): void;
+}
+
+/**
+ * A shared acceptance records each affected production's compile before the
+ * acceptance commits, including held productions. The source ID binds the
+ * complete shared asset and accepted proposal, not a synthetic stage act.
+ */
+export async function prepareStudioCompileOnlyJournals(
+  tx: StateTransaction, addresses: readonly StudioAddress[], sourceId: string, nowMs: number,
+): Promise<PreparedStudioCompileOnlyJournals> {
+  if (!/^sha256:[0-9a-f]{64}$/.test(sourceId) || !Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid shared compile continuation");
+  const unique = [...new Map(addresses.map((address) => [JSON.stringify([address.accountId, address.productionId]), address])).values()];
+  if (unique.some((address) => address.accountId !== unique[0]?.accountId)) throw new StateConflict("shared compile crosses accounts");
+  const [fences, journals] = await Promise.all([
+    Promise.all(unique.map((address) => readStudioWorkFence(tx, address))),
+    Promise.all(unique.map((address) => readStudioActJournal(tx, address))),
+  ]);
+  const act = { kind: "compile_only", sourceId } as const;
+  const key = studioDigest(act);
+  const staged = unique.map((address, i) => {
+    const before = journals[i] ?? null;
+    const existing = before?.entries[key];
+    if (!existing && Object.keys(before?.entries ?? {}).length >= LIMIT) throw new StateConflict("act journal full");
+    const entry: StudioJournalEntry = existing ?? { key, tokenId: randomUUID(), act, dueAtMs: nowMs, failures: 0 };
+    const next: StudioActJournal | null = existing ? null : { format: "studio-act-journal-v1", entries: { ...before?.entries, [key]: entry } };
+    return { address, fence: fences[i]!, before, next, token: { key, tokenId: entry.tokenId } };
+  });
+  const markOpen = await prepareStudioOpenWorkBatch(tx, staged.filter((item) => item.next !== null && item.fence.state === "active").map((item) => item.address), nowMs);
+  const documents = [...staged.flatMap((item) => item.next === null ? [] : [item.next]), ...markOpen.documents];
+  assertStateMutationBudget(documents);
+  let written = false;
+  return {
+    entries: staged.map(({ address, token, fence }) => ({ address, token, fence })),
+    mutationDocuments() { return documents; },
+    write() {
+      if (written) throw new StateConflict("compile journals already written");
+      written = true;
+      for (const item of staged) {
+        if (item.next === null) continue;
+        const path = studioActJournalPath(item.address);
+        if (item.before === null) tx.create(path, item.next); else tx.set(path, item.next);
+      }
+      markOpen();
+    },
+  };
+}
+
+/**
+ * Deliver the original act and acknowledge only its exact token under the same
+ * active epoch. A stopped attempt does not alter its deadline or failure count.
+ */
+export async function deliverStudioJournalAct(rt: StudioRuntime, address: StudioAddress, token: StudioActToken, expectedEpoch?: string | null): Promise<"delivered" | "stopped"> {
+  const [journal, fence] = await Promise.all([readStudioActJournal(rt.db, address), readStudioWorkFence(rt.db, address)]);
+  const entry = journal?.entries[token.key];
+  if (!entry || entry.tokenId !== token.tokenId) return "delivered";
+  if (fence.state !== "active" || (expectedEpoch !== undefined && expectedEpoch !== fence.epoch)) return "stopped";
+  try {
+    if (entry.act.kind === "compile_only") {
+      await recompileStudioPlan(rt.db, address, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fence.epoch });
+    } else if (await afterStudioAct(rt, address, entry.act, fence.epoch) !== "delivered") return "stopped";
+  } catch (error) {
+    const changed = await rt.db.transaction(async (tx) => {
+      const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
+      const saved = current?.entries[token.key];
+      if (currentFence.state !== "active" || currentFence.epoch !== fence.epoch) return false;
+      if (!saved || saved.tokenId !== token.tokenId) return true;
+      const failures = saved.failures + 1;
+      const delay = Math.min(3_600_000, 60_000 * 2 ** Math.min(saved.failures, 6));
+      const dueAtMs = (rt.clock ?? Date.now)() + delay;
+      if (!Number.isSafeInteger(failures) || !Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("act journal retry overflow");
+      const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, failures, dueAtMs } } } satisfies StudioActJournal;
+      assertStateMutationBudget([next]);
+      tx.set(studioActJournalPath(address), next);
+      return true;
+    });
+    if (!changed) return "stopped";
+    throw error;
+  }
+  return rt.db.transaction(async (tx) => {
+    const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
+    if (currentFence.state !== "active" || currentFence.epoch !== fence.epoch) return "stopped";
+    const saved = current?.entries[token.key];
+    if (!saved || saved.tokenId !== token.tokenId) return "delivered";
+    const entries = { ...current!.entries };
+    delete entries[token.key];
+    if (Object.keys(entries).length === 0) tx.delete(studioActJournalPath(address));
+    else {
+      const next = { format: "studio-act-journal-v1", entries } satisfies StudioActJournal;
+      assertStateMutationBudget([next]);
+      tx.set(studioActJournalPath(address), next);
+    }
+    return "delivered";
+  });
 }

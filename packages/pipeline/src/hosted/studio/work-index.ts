@@ -1,14 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
+import type { StudioAgentWorkIndex } from "../../../../core/src/studio/agent-work.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { readOperationLedger } from "../operation-ledger.ts";
 import { prepareOperationIndexTransition } from "../operation-index.ts";
 import { hostedOperationPath, OperationRepository, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
-import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
-import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
+import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
+import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
+import { readStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { readAgentExecutor } from "./agent-executor.ts";
+import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
+import { assertStudioWorkActive, readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath, StudioWorkStopped, type StudioWorkFence } from "./resume-hold.ts";
 
 export interface StudioOpenWorkEntry extends StudioAddress {
  readonly sinceMs: number;
@@ -41,25 +46,42 @@ function checkedIndex(value: StudioOpenWorkIndex | null): StudioOpenWorkIndex {
  return value;
 }
 
-/** Read the discovery index before any writes; the returned closure performs only writes. */
-export async function prepareStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<() => void> {
+/** Read the discovery index once and prepare a single merged write for all addresses. */
+export async function prepareStudioOpenWorkBatch(tx: StateTransaction, addresses: readonly StudioAddress[], nowMs: number = Date.now()): Promise<(() => void) & { readonly documents: readonly unknown[] }> {
  if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid open work time");
- const key = workKey(address);
+ const unique = new Map<string, StudioAddress>();
+ for (const address of addresses) unique.set(workKey(address), { accountId: address.accountId, productionId: address.productionId });
+ if (unique.size === 0) return Object.assign(() => { }, { documents: [] as readonly unknown[] });
  const stored = await tx.get<StudioOpenWorkIndex>(INDEX_PATH);
- const previousRevision = await tx.get<{ revision: number }>(memberPath(key, "revisions"));
  const index = checkedIndex(stored);
- const previous = index.entries[key];
- if (previousRevision !== null && (!Number.isSafeInteger(previousRevision.revision) || previousRevision.revision < 1)) throw new StateConflict("invalid open work revision");
- const revision = Math.max(previous?.revision ?? 0, previousRevision?.revision ?? 0) + 1;
- if (!Number.isSafeInteger(revision)) throw new StateConflict("open work revision overflow");
- const entry: StudioOpenWorkEntry = { ...address, sinceMs: previous?.sinceMs ?? nowMs, revision };
- const next: StudioOpenWorkIndex = { format: "studio-open-work-v1", entries: { ...index.entries, [key]: entry } };
- assertStateMutationBudget([next, entry, { revision }]);
- return () => {
+ const items = [...unique.entries()];
+ const revisions = await Promise.all(items.map(([key]) => tx.get<{ revision: number }>(memberPath(key, "revisions"))));
+ const entries: Record<string, StudioOpenWorkEntry> = { ...index.entries };
+ const writes = items.map(([key, address], position) => {
+  const previousRevision = revisions[position];
+  if (previousRevision !== null && previousRevision !== undefined && (!Number.isSafeInteger(previousRevision.revision) || previousRevision.revision < 1)) throw new StateConflict("invalid open work revision");
+  const previous = index.entries[key];
+  const revision = Math.max(previous?.revision ?? 0, previousRevision?.revision ?? 0) + 1;
+  if (!Number.isSafeInteger(revision)) throw new StateConflict("open work revision overflow");
+  const entry: StudioOpenWorkEntry = { ...address, sinceMs: previous?.sinceMs ?? nowMs, revision };
+  entries[key] = entry;
+  return { key, entry, revision: { revision } };
+ });
+ const next: StudioOpenWorkIndex = { format: "studio-open-work-v1", entries };
+ const documents: readonly unknown[] = [next, ...writes.flatMap(({ entry, revision }) => [entry, revision])];
+ assertStateMutationBudget(documents);
+ return Object.assign(() => {
   if (stored === null) tx.create(INDEX_PATH, next); else tx.set(INDEX_PATH, next);
-  tx.set(memberPath(key, "entries"), entry);
-  tx.set(memberPath(key, "revisions"), { revision });
- };
+  for (const { key, entry, revision } of writes) {
+   tx.set(memberPath(key, "entries"), entry);
+   tx.set(memberPath(key, "revisions"), revision);
+  }
+ }, { documents });
+}
+
+/** Read the discovery index before any writes; the returned closure performs only writes. */
+export async function prepareStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<(() => void) & { readonly documents: readonly unknown[] }> {
+ return prepareStudioOpenWorkBatch(tx, [address], nowMs);
 }
 
 /** Called before any other write in the enqueue transaction. */
@@ -74,7 +96,9 @@ export async function readStudioOpenWork(db: StateDatabase): Promise<readonly St
 }
 
 /** Remove only the unchanged entry after an outside-transaction check of all outstanding work. */
-export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddress): Promise<boolean> {
+export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddress, expectedEpoch?: string | null): Promise<boolean> {
+ const workFence = await readStudioWorkFence(db, address);
+ if (workFence.state !== "active" || (expectedEpoch !== undefined && expectedEpoch !== workFence.epoch)) return false;
  const key = workKey(address);
  const before = checkedIndex(await db.get<StudioOpenWorkIndex>(INDEX_PATH)).entries[key];
  if (before === undefined) return false;
@@ -90,15 +114,18 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (OPEN_STATES[operation.state]) return false;
  }
  return db.transaction(async (tx) => {
-  const stored = await tx.get<StudioOpenWorkIndex>(INDEX_PATH);
-  const currentProduction = await tx.get<Production>(productionPath);
-  const obligations = await readAfterWork(tx, address);
+  const [stored, currentProduction, obligations, journal, fence, hold] = await Promise.all([
+   tx.get<StudioOpenWorkIndex>(INDEX_PATH), tx.get<Production>(productionPath), readStudioAfterWork(tx, address),
+   readStudioActJournal(tx, address), readStudioWorkFence(tx, address), readStudioResumeHold(tx, address),
+  ]);
   const rendererWait = currentProduction && !terminalProduction(currentProduction) ? await readStudioRendererWait(tx, address) : [];
   const index = checkedIndex(stored);
   const current = index.entries[key];
-  if (current === undefined || current.revision !== before.revision) return false;
+  if (fence.state !== "active" || fence.epoch !== workFence.epoch || current === undefined || current.revision !== before.revision) return false;
   if (!currentProduction || (terminal && currentProduction.status !== "completed" && currentProduction.status !== "cancelled")) return false;
   if (obligations && Object.keys(obligations.obligations).length > 0) return false;
+  if (journal && Object.keys(journal.entries).length > 0) return false;
+  if (hold?.state === "released" && hold.wake === "pending") return false;
   if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
   const entries = { ...index.entries };
   delete entries[key];
@@ -120,12 +147,15 @@ export interface StudioWorkRuntime {
  readonly workerId: string;
  readonly leaseMs: number;
  readonly releaseKey: string;
- stepMedia(address: StudioAddress, actionId: string, untilMs: number): Promise<StudioWorkStep>;
- stepGeneration(address: StudioAddress, actionId: string, untilMs: number): Promise<StudioWorkStep>;
- afterWork(address: StudioAddress, actionId: string): Promise<void>;
+ stepMedia(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
+ stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
+ afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null): Promise<"delivered" | "stopped">;
+ deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped">;
+ resumeGates?(address: StudioAddress, expectedEpoch: string | null): Promise<void>;
+ dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: boolean }>;
  reconcileUnknown(address: StudioAddress, operation: ProviderOperation, guard: (tx: StateTransaction) => Promise<void>, saved: StudioOxenReconcileState, save: (next: StudioOxenReconcileState) => Promise<void>, deadlines: { readonly admissionUntilMs: number; readonly claimUntilMs: number }): Promise<StudioReconcileResult>;
- settle(address: StudioAddress): Promise<number>;
- resumeRendererWait?(address: StudioAddress, entry: StudioRendererWaitEntry): Promise<StudioRendererResume>;
+ settle(address: StudioAddress, expectedEpoch?: string | null): Promise<number>;
+ resumeRendererWait?(address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null): Promise<StudioRendererResume>;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
  accountsPage?(after: string | null, limit: number): Promise<readonly string[]>;
@@ -183,12 +213,12 @@ function deadline(rt: StudioWorkRuntime, budgetMs: number): number {
  return now + budgetMs;
 }
 
-interface AfterWorkObligation {
+export interface AfterWorkObligation {
  readonly tokenId: string;
  readonly dueAtMs: number;
  readonly failures: number;
 }
-interface AfterWorkIndex {
+export interface AfterWorkIndex {
  readonly format: "studio-after-work-v3";
  readonly obligations: Readonly<Record<string, AfterWorkObligation>>;
 }
@@ -196,7 +226,7 @@ const AFTER_WORK_LIMIT = 32;
 const AFTER_WORK_RETRY_MS = 60_000;
 const AFTER_WORK_RETRY_MAX_MS = 3_600_000;
 
-async function readAfterWork(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<AfterWorkIndex | null> {
+export async function readStudioAfterWork(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<AfterWorkIndex | null> {
  const value = await reader.get<AfterWorkIndex>(`${hostedProductionPath(address.accountId, address.productionId)}/studioWork/afterWork`);
  if (value === null) return null;
  if (value.format !== "studio-after-work-v3" || Object.keys(value).sort().join(",") !== "format,obligations" ||
@@ -220,10 +250,11 @@ function writeAfterWork(tx: StateTransaction, address: StudioAddress, before: Af
 }
 
 /** Reusing the same action's token lets a losing overlapping step erase nothing. */
-async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard?: (tx: StateTransaction) => Promise<void>): Promise<string | null> {
+async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, expectedEpoch: string | null, guard?: (tx: StateTransaction) => Promise<void>): Promise<string | null> {
  if (!actionId || Buffer.byteLength(actionId, "utf8") > 500) throw new StateConflict("invalid after-work action");
  return rt.db.transaction(async (tx) => {
-  const before = await readAfterWork(tx, address);
+  const [before, fence] = await Promise.all([readStudioAfterWork(tx, address), readStudioWorkFence(tx, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return null;
   const now = rt.clock();
   if (now >= untilMs) return null;
   const existing = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
@@ -244,13 +275,19 @@ async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseM
 /** Arm the same durable completion obligation used by the sweep, under the caller's live action fence. */
 export async function armStudioActionAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard: (tx: StateTransaction) => Promise<void>): Promise<void> {
  if (typeof guard !== "function") throw new StateConflict("after-work guard missing");
- if (await armAfterWork(rt, address, actionId, untilMs, guard) === null) throw new StateConflict("after-work deadline reached");
+ const fence = await assertStudioWorkActive(rt.db, address);
+ if (await armAfterWork(rt, address, actionId, untilMs, fence.epoch, guard) === null) {
+  await assertStudioWorkActive(rt.db, address, fence.epoch);
+  throw new StateConflict("after-work deadline reached");
+ }
 }
 
-async function removeAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, when: "terminal" | "missing"): Promise<boolean> {
+async function removeAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, when: "terminal" | "missing", expectedEpoch: string | null): Promise<boolean> {
  return rt.db.transaction(async (tx) => {
-  const before = await readAfterWork(tx, address);
-  const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+  const [before, action, fence] = await Promise.all([
+   readStudioAfterWork(tx, address), tx.get<Action>(hostedActionPath(address.accountId, actionId)), readStudioWorkFence(tx, address),
+  ]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return false;
   const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
   if (!obligation || obligation.tokenId !== tokenId) return false;
   const matches = action !== null && action.id === actionId && action.productionId === address.productionId;
@@ -273,13 +310,15 @@ interface AbandonedAfterWorkObservation {
 }
 
 /** Retire only the same unfinished action under the same terminal production snapshot. */
-async function retireAbandonedAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, observed: AbandonedAfterWorkObservation): Promise<boolean> {
+async function retireAbandonedAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, observed: AbandonedAfterWorkObservation, expectedEpoch: string | null): Promise<boolean> {
  return rt.db.transaction(async (tx) => {
-  const before = await readAfterWork(tx, address);
-  const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
-  const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const [before, action, production, fence] = await Promise.all([
+   readStudioAfterWork(tx, address), tx.get<Action>(hostedActionPath(address.accountId, actionId)),
+   tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)), readStudioWorkFence(tx, address),
+  ]);
   const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
-  if (!obligation || obligation.tokenId !== tokenId || !production || observed.productionId !== address.productionId ||
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch ||
+   !obligation || obligation.tokenId !== tokenId || !production || observed.productionId !== address.productionId ||
    production.id !== observed.productionId || production.status !== observed.productionStatus ||
    !terminalProduction(production) || production.revision !== observed.productionRevision ||
    !action || action.id !== actionId || action.productionId !== address.productionId ||
@@ -291,10 +330,12 @@ async function retireAbandonedAfterWork(rt: StudioWorkRuntime, address: StudioAd
  });
 }
 
-async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, failure: boolean): Promise<void> {
+async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, failure: boolean, expectedEpoch: string | null): Promise<void> {
  await rt.db.transaction(async (tx) => {
-  const before = await readAfterWork(tx, address);
-  const action = failure ? null : await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+  const [before, action, fence] = await Promise.all([
+   readStudioAfterWork(tx, address), failure ? Promise.resolve(null) : tx.get<Action>(hostedActionPath(address.accountId, actionId)), readStudioWorkFence(tx, address),
+  ]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return;
   const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
   if (!obligation || obligation.tokenId !== tokenId) return;
   if (!failure && (!action || action.id !== actionId || action.productionId !== address.productionId || (action.status !== "pending" && action.status !== "running"))) return;
@@ -306,29 +347,35 @@ async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
  });
 }
 
-async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string): Promise<void> {
- try { await rt.afterWork(address, actionId); }
- catch (error) { await deferAfterWork(rt, address, actionId, tokenId, true); throw error; }
- await removeAfterWork(rt, address, actionId, tokenId, "terminal");
+async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, expectedEpoch: string | null): Promise<void> {
+ try {
+  if (await rt.afterWork(address, actionId, expectedEpoch) === "stopped") return;
+ } catch (error) {
+  if (error instanceof StudioWorkStopped) return;
+  await deferAfterWork(rt, address, actionId, tokenId, true, expectedEpoch);
+  throw error;
+ }
+ await removeAfterWork(rt, address, actionId, tokenId, "terminal", expectedEpoch);
 }
 
-async function recoverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number): Promise<void> {
- const saved = await readAfterWork(rt.db, address);
+async function recoverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, expectedEpoch: string | null): Promise<void> {
+ const saved = await readStudioAfterWork(rt.db, address);
  const entries = Object.entries(saved?.obligations ?? {}).sort(([a, x], [b, y]) => x.dueAtMs - y.dueAtMs || a.localeCompare(b));
  const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  for (const [actionId, obligation] of entries) {
   if (rt.clock() >= untilMs) return;
   if (obligation.dueAtMs > rt.clock()) continue;
+  await assertStudioWorkActive(rt.db, address, expectedEpoch);
   const action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
-  if (!action || action.id !== actionId || action.productionId !== address.productionId) await removeAfterWork(rt, address, actionId, obligation.tokenId, "missing");
+  if (!action || action.id !== actionId || action.productionId !== address.productionId) await removeAfterWork(rt, address, actionId, obligation.tokenId, "missing", expectedEpoch);
   else if (action.status === "pending" || action.status === "running") {
    if (production && (production.status === "completed" || production.status === "cancelled")) {
     await retireAbandonedAfterWork(rt, address, actionId, obligation.tokenId, {
      productionId: production.id, productionRevision: production.revision, productionStatus: production.status, actionStatus: action.status, actionEpoch: action.epoch,
-    });
-   } else await deferAfterWork(rt, address, actionId, obligation.tokenId, false);
+    }, expectedEpoch);
+   } else await deferAfterWork(rt, address, actionId, obligation.tokenId, false, expectedEpoch);
   }
-  else await deliverAfterWork(rt, address, actionId, obligation.tokenId);
+  else await deliverAfterWork(rt, address, actionId, obligation.tokenId, expectedEpoch);
  }
 }
 
@@ -407,15 +454,16 @@ async function reconcileTerminalReservations(rt: StudioWorkRuntime, address: Stu
 }
 
 /** Reclaim only the non-paid interpreter action, then fence each reservation on that claim. */
-async function reconcileInterpretation(rt: StudioWorkRuntime, address: StudioAddress, action: Action, untilMs: number): Promise<number> {
+async function reconcileInterpretation(rt: StudioWorkRuntime, address: StudioAddress, action: Action, untilMs: number, expectedEpoch: string | null): Promise<number> {
  if (action.kind !== STUDIO_INTERPRET_ACTION_KIND || action.paid || action.status !== "running" ||
   action.expiresAtMs === null || action.expiresAtMs > rt.clock() - rt.maxClockSkewMs || rt.clock() >= untilMs) return 0;
  const repository = new ProductionRepository(rt.db, address.accountId, { clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs });
  const production = await repository.getProduction(address.productionId);
  if (!production || terminalProduction(production) || rt.clock() >= untilMs) return 0;
- const lease = await repository.claim(address.productionId, action.id, production.revision, rt.workerId, randomUUID(), rt.leaseMs);
+ const lease = await repository.claim(address.productionId, action.id, production.revision, rt.workerId, randomUUID(), rt.leaseMs, expectedEpoch);
  if (!lease) return 0;
  const guard: RecoveryGuard = async (tx, operation) => {
+  await assertStudioWorkActive(tx, address, expectedEpoch);
   const current = await tx.get<Action>(hostedActionPath(address.accountId, action.id));
   const film = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   assertStudioLease(current, lease, address.productionId, rt.clock(), rt.maxClockSkewMs);
@@ -434,14 +482,14 @@ async function reconcileInterpretation(rt: StudioWorkRuntime, address: StudioAdd
   }
  }
  if (rt.clock() >= untilMs) return released;
- const tokenId = await armAfterWork(rt, address, action.id, untilMs);
+ const tokenId = await armAfterWork(rt, address, action.id, untilMs, expectedEpoch);
  if (tokenId === null) return released;
  await repository.finish({
   productionId: address.productionId, expectedRevision: production.revision, lease, outcome: "failed",
   result: { outcome: "error", message: mayHaveBeenSent ? "A request may have been sent. Check its cost before trying again." : "The request stopped before it was sent." },
   nextStatus: production.status === "awaiting_review" ? "awaiting_review" : "active", nextState: production.state,
  });
- await deliverAfterWork(rt, address, action.id, tokenId);
+ await deliverAfterWork(rt, address, action.id, tokenId, expectedEpoch);
  return released;
 }
 
@@ -501,7 +549,7 @@ async function readReconcile(reader: Pick<StateTransaction, "get">, path: string
  return current;
 }
 
-async function reconcileOxen(rt: StudioWorkRuntime, address: StudioAddress, operation: ProviderOperation, untilMs: number): Promise<void> {
+async function reconcileOxen(rt: StudioWorkRuntime, address: StudioAddress, operation: ProviderOperation, untilMs: number, expectedEpoch: string | null): Promise<void> {
  if ((operation.endpointId ?? operation.provider) !== "oxen.video" || rt.clock() >= untilMs) return;
  const operationPath = hostedOperationPath(address.accountId, operation.id);
  const path = `${operationPath}/studioReconcile/current`;
@@ -539,6 +587,7 @@ async function reconcileOxen(rt: StudioWorkRuntime, address: StudioAddress, oper
  if (!claim) return;
  let authorized = false;
  const guard = async (tx: StateTransaction): Promise<void> => {
+  await assertStudioWorkActive(tx, address, expectedEpoch);
   const current = await tx.get<ProviderOperation>(operationPath);
   const saved = await readReconcile(tx, path);
   const parent = await tx.get<Action>(hostedActionPath(address.accountId, claim.operation.parentActionId));
@@ -689,12 +738,14 @@ async function moveCursor(rt: StudioWorkRuntime, expected: ReleaseCursor, next: 
 
 type RefreshOutcome = "done" | "pending" | "success" | "failure";
 
-async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
+async function recordRefresh(rt: StudioWorkRuntime, expected: ReleaseCursor, address: StudioAddress, outcome: RefreshOutcome, expectedEpoch: string | null): Promise<{ readonly cursor: ReleaseCursor; readonly refreshed: boolean } | null> {
  const path = releasePath(rt.releaseKey);
  const markerPath = `${hostedProductionPath(address.accountId, address.productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
  return rt.db.transaction(async (tx) => {
   const stored = await tx.get<StoredReleaseCursor>(path);
   const marker = checkedMarker(await tx.get<RefreshMarker>(markerPath));
+  const fence = await readStudioWorkFence(tx, address);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) outcome = "pending";
   const cursor = refreshCursor(stored, rt.releaseKey);
   if (!sameCursor(cursor, expected) || cursor.current?.accountId !== address.accountId) return null;
   if (cursor.current.productionAfter !== null && address.productionId <= cursor.current.productionAfter) throw new StateConflict("release cursor cannot move backward");
@@ -785,8 +836,12 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
     const address = { accountId, productionId };
     const markerPath = `${hostedProductionPath(accountId, productionId)}/releaseRefresh/${rt.releaseKey.slice(7)}`;
     let marker: RefreshMarker | null;
-    try { marker = checkedMarker(await rt.db.get<RefreshMarker>(markerPath)); }
-    catch {
+    let workFence: StudioWorkFence;
+    try {
+     const [rawMarker, fence] = await Promise.all([rt.db.get<RefreshMarker>(markerPath), readStudioWorkFence(rt.db, address)]);
+     marker = checkedMarker(rawMarker);
+     workFence = fence;
+    } catch {
      rt.log(`studio release refresh failed: ${productionId}`);
      failed++;
      const next = await moveCursor(rt, cursor, { ...cursor, current: { accountId, productionAfter: productionId }, pending: cursor.pending + 1 });
@@ -795,15 +850,22 @@ export async function refreshStudioReleases(rt: StudioWorkRuntime, options: { re
      continue;
     }
     let outcome: RefreshOutcome;
-    if (marker?.state === "done") outcome = "done";
+    if (workFence.state !== "active") outcome = "pending";
+    else if (marker?.state === "done") outcome = "done";
     else if ((marker?.state === "running" && marker.untilMs > rt.clock() - rt.maxClockSkewMs) ||
      (marker?.state === "failed" && marker.format === "studio-release-refresh-marker-v2" && marker.nextAtMs > rt.clock())) outcome = "pending";
     else {
      if (rt.clock() >= options.untilMs) return { state: "partial", refreshed, failed };
-     try { await rt.refreshChecks(rt.db, address); outcome = "success"; }
-     catch { failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
+     try {
+      const scoped = await fenceStudioWorkDatabase(rt.db, address, workFence.epoch);
+      await rt.refreshChecks(scoped.db, address);
+      outcome = "success";
+     } catch (error) {
+      if (error instanceof StudioWorkStopped) outcome = "pending";
+      else { failed++; outcome = "failure"; rt.log(`studio release refresh failed: ${productionId}`); }
+     }
     }
-    const recorded = await recordRefresh(rt, cursor, address, outcome);
+    const recorded = await recordRefresh(rt, cursor, address, outcome, workFence.epoch);
     if (!recorded) { moved = true; break; }
     cursor = recorded.cursor;
     if (recorded.refreshed) refreshed++;
@@ -836,71 +898,168 @@ interface WorkCounts {
  orphansRemoved: number;
 }
 
+/** Replay only journaled identities. The journal owns token acknowledgement and failure backoff. */
+async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
+ if (!rt.deliverJournalAct) return;
+ const journal = await readStudioActJournal(rt.db, address);
+ const entries = Object.values(journal?.entries ?? {}).sort((a, b) => a.dueAtMs - b.dueAtMs || a.key.localeCompare(b.key));
+ for (const entry of entries) {
+  if (rt.clock() >= untilMs) return;
+  if (entry.dueAtMs > rt.clock()) continue;
+  await assertStudioWorkActive(rt.db, address, epoch);
+  if (await rt.deliverJournalAct(address, { key: entry.key, tokenId: entry.tokenId }, epoch) === "stopped") return;
+ }
+}
+
+const WAKE_LAUNCH_RETRY_MS = 60_000;
+
+/** An expired running lease follows today's executor just like unclaimed queued work. */
+async function hasHostedWakeWork(reader: Pick<StateTransaction, "get">, address: StudioAddress, index: StudioAgentWorkIndex, choice: "assistant" | "studio", now: number, skew: number): Promise<boolean> {
+ if (choice === "studio" && index.open.some((entry) => entry.state === "queued")) return true;
+ for (const entry of index.open) {
+  if (entry.state !== "running") continue;
+  const work = await readAgentWork(reader, address, entry.workId);
+  if (!work || work.state !== "running" || work.lease === null) throw new StateConflict("agent work index moved");
+  if (work.lease.expiresAtMs <= now - skew && effectiveAgentExecutor(work, choice, now, skew) === "studio") return true;
+ }
+ return false;
+}
+
+/** Release only hands existing work to its ordinary consumers; it never invents an act. */
+async function handoffResumeWake(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
+ const hold = await readStudioResumeHold(rt.db, address);
+ if (hold?.state !== "released" || hold.wake !== "pending" || hold.holdId !== epoch) return;
+ await assertStudioWorkActive(rt.db, address, epoch);
+ const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
+ const hasInstrumentGate = actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND &&
+  (action.payload as { readonly authority?: unknown } | null)?.authority === "instrument");
+ if (hasInstrumentGate) {
+  if (!rt.resumeGates || rt.clock() >= untilMs) return;
+  await rt.resumeGates(address, epoch);
+ }
+ await assertStudioWorkActive(rt.db, address, epoch);
+ const [index, executor] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId)]);
+ const queued = await hasHostedWakeWork(rt.db, address, index, executor.choice, rt.clock(), rt.maxClockSkewMs);
+ const runnerActive = index.runner !== null && (index.runner.workEpoch ?? null) === epoch &&
+  index.runner.expiresAtMs > rt.clock() + rt.maxClockSkewMs;
+ if (queued && !runnerActive) {
+  if (!rt.dispatchAgentWork || rt.clock() >= untilMs) return;
+  const lastAttempt = index.launch ? Date.parse(index.launch.at) : 0;
+  const permitExpiry = index.launch?.sendPermit?.expiresAtMs ?? 0;
+  if (index.launch && rt.clock() < Math.max(lastAttempt + WAKE_LAUNCH_RETRY_MS, permitExpiry + rt.maxClockSkewMs)) return;
+  await rt.dispatchAgentWork(address, epoch);
+  // A request or lost response is not a runner claim. Keep the wake until one is observed.
+  return;
+ }
+ await rt.db.transaction(async (tx) => {
+  const [current, fence, liveIndex, liveExecutor] = await Promise.all([
+   readStudioResumeHold(tx, address), readStudioWorkFence(tx, address), readAgentWorkIndex(tx, address), readAgentExecutor(tx, address.accountId),
+  ]);
+  if (fence.state !== "active" || fence.epoch !== epoch || current?.state !== "released" || current.holdId !== epoch || current.wake !== "pending") return;
+  const liveQueued = await hasHostedWakeWork(tx, address, liveIndex, liveExecutor.choice, rt.clock(), rt.maxClockSkewMs);
+  const liveRunner = liveIndex.runner !== null && (liveIndex.runner.workEpoch ?? null) === epoch &&
+   liveIndex.runner.expiresAtMs > rt.clock() + rt.maxClockSkewMs;
+  if (liveQueued && !liveRunner) return;
+  const next = { ...current, wake: "done" as const };
+  assertStateMutationBudget([next]);
+  tx.set(studioResumeHoldPath(address), next);
+ });
+}
+
 async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, counts: WorkCounts): Promise<void> {
  // Index entries also carry their own revision; it must never select an artifact revision.
  address = { accountId: address.accountId, productionId: address.productionId };
  counts.productions++;
- let failed = false;
- const reportFailure = () => { failed = true; rt.log(`studio work failed: ${address.productionId}`); };
- try { await recoverAfterWork(rt, address, untilMs); } catch { reportFailure(); }
+ let epoch: string | null;
  try {
+  const fenced = await fenceStudioWorkDatabase(rt.db, address);
+  epoch = fenced.epoch;
+  rt = { ...rt, db: fenced.db };
+ } catch (error) {
+  if (error instanceof StudioWorkStopped) return;
+  rt.log(`studio work failed: ${address.productionId}`);
+  return;
+ }
+ let failed = false;
+ const reportFailure = (error: unknown): boolean => {
+  if (error instanceof StudioWorkStopped) return true;
+  failed = true;
+  rt.log(`studio work failed: ${address.productionId}`);
+  return false;
+ };
+ try {
+  await recoverJournal(rt, address, untilMs, epoch);
+  await recoverAfterWork(rt, address, untilMs, epoch);
+ } catch (error) { if (reportFailure(error)) return; }
+ try {
+  await assertStudioWorkActive(rt.db, address, epoch);
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production) throw new StateConflict("work production unavailable");
   if (!terminalProduction(production) && rt.resumeRendererWait) {
    for (const entry of await readStudioRendererWait(rt.db, address)) {
     if (rt.clock() >= untilMs) break;
     if (entry.nextAtMs > rt.clock()) continue;
-    const outcome = await rt.resumeRendererWait(address, entry);
-    if (outcome === "stale") await dropStudioRendererWait(rt.db, address, entry);
-    else if (outcome === "deferred") await deferStudioRendererWait(rt.db, address, entry, rt.clock() + 3_600_000);
+    await assertStudioWorkActive(rt.db, address, epoch);
+    const outcome = await rt.resumeRendererWait(address, entry, epoch);
+    if (outcome === "stopped") return;
+    if (outcome === "stale") await dropStudioRendererWait(rt.db, address, entry, epoch);
+    else if (outcome === "deferred") await deferStudioRendererWait(rt.db, address, entry, rt.clock() + 3_600_000, epoch);
    }
   }
   if (!terminalProduction(production)) {
    for (let n = 0; n < WORK_STEP_LIMIT && rt.clock() < untilMs; n++) {
+    await assertStudioWorkActive(rt.db, address, epoch);
     const due = (await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId))
      .filter((action) => (action.kind === STUDIO_MEDIA_ACTION_KIND || action.kind === STUDIO_GENERATE_ACTION_KIND) &&
       (action.status === "pending" || (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs <= rt.clock() - rt.maxClockSkewMs)))
      .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id))[0];
     if (!due || rt.clock() >= untilMs) break;
-    const tokenId = await armAfterWork(rt, address, due.id, untilMs);
+    const tokenId = await armAfterWork(rt, address, due.id, untilMs, epoch);
     if (tokenId === null) break;
+    await assertStudioWorkActive(rt.db, address, epoch);
     counts.steps++;
     const result = due.kind === STUDIO_MEDIA_ACTION_KIND
-     ? await rt.stepMedia(address, due.id, untilMs)
-     : await rt.stepGeneration(address, due.id, untilMs);
-    if (result === "finished" || result === "held") await deliverAfterWork(rt, address, due.id, tokenId);
+     ? await rt.stepMedia(address, due.id, untilMs, epoch)
+     : await rt.stepGeneration(address, due.id, untilMs, epoch);
+    if (result === "finished" || result === "held") await deliverAfterWork(rt, address, due.id, tokenId, epoch);
     else break;
    }
   }
- } catch { reportFailure(); }
+ } catch (error) { if (reportFailure(error)) return; }
 
  if (rt.clock() < untilMs) {
   try {
+   await assertStudioWorkActive(rt.db, address, epoch);
    counts.released += await reconcileTerminalReservations(rt, address, await operationsOf(rt.db, address), untilMs);
    const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
    for (const action of actions) {
     if (rt.clock() >= untilMs) break;
-    counts.released += await reconcileInterpretation(rt, address, action, untilMs);
+    counts.released += await reconcileInterpretation(rt, address, action, untilMs, epoch);
    }
-  } catch { reportFailure(); }
+  } catch (error) { if (reportFailure(error)) return; }
  }
  if (rt.clock() < untilMs) {
   try {
+   await assertStudioWorkActive(rt.db, address, epoch);
    for (const operation of await operationsOf(rt.db, address)) {
     if (rt.clock() >= untilMs) break;
-    await reconcileOxen(rt, address, operation, untilMs);
+    await reconcileOxen(rt, address, operation, untilMs, epoch);
    }
-  } catch { reportFailure(); }
+  } catch (error) { if (reportFailure(error)) return; }
  }
  if (rt.clock() < untilMs) {
   try {
-   const settled = await rt.settle(address);
+   await assertStudioWorkActive(rt.db, address, epoch);
+   const settled = await rt.settle(address, epoch);
    if (!Number.isSafeInteger(settled) || settled < 0) throw new StateConflict("invalid settlement count");
    counts.settled += settled;
-  } catch { reportFailure(); }
+  } catch (error) { if (reportFailure(error)) return; }
  }
  if (!failed && rt.clock() < untilMs) {
-  try { await clearStudioOpenWork(rt.db, address); } catch { reportFailure(); }
+  try {
+   await handoffResumeWake(rt, address, untilMs, epoch);
+   await clearStudioOpenWork(rt.db, address, epoch);
+  } catch (error) { reportFailure(error); }
  }
 }
 
