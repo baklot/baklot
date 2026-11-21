@@ -20,7 +20,9 @@ import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
-import { deliverStudioJournalAct, prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { studioReleaseScope } from "./resume-hold.ts";
+import { deliverStudioJournalAct } from "./act-journal.ts";
+import { prepareStudioActJournal, studioWorkOrigin, type StudioActToken } from "./act-journal-store.ts";
 
 const RESULT = { no_concerns: "pass", concern: "fail", inconclusive: "env_blocked" } as const;
 export function newAgentReadId(): string { return `read_${randomBytes(16).toString("hex")}`; }
