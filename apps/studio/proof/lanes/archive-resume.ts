@@ -44,9 +44,10 @@ import { syntheticPng } from "../../../../packages/providers/test/wire-fakes/png
 export const name = "archive-resume";
 const OWNER = "archive-owner@baklot.test";
 const FOREIGN = "archive-foreign@baklot.test";
+const ACTIVE_OWNER = "archive-active@baklot.test";
 const SETTLED_OWNER = "archive-settled@baklot.test";
 const GATE_OWNER = "archive-gate@baklot.test";
-const PROOF_ACCOUNTS = [OWNER, FOREIGN, SETTLED_OWNER, GATE_OWNER] as const;
+const PROOF_ACCOUNTS = [OWNER, FOREIGN, ACTIVE_OWNER, SETTLED_OWNER, GATE_OWNER] as const;
 const GATE_PRODUCTION_ID = "studio-resume-gate-proof";
 const TITLE = "F3 archive and resume";
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
@@ -357,10 +358,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let local: StudioLocalStack | undefined;
   let owner: BrowserSession | undefined;
   let foreign: BrowserSession | undefined;
+  let activeOwner: BrowserSession | undefined;
   let settledOwner: BrowserSession | undefined;
   let gateOwner: BrowserSession | undefined;
   let member: InvitedReviewer | undefined;
   let client: Client | undefined;
+  let activeClient: Client | undefined;
   let jobs = 0;
   let renders = 0;
   let hostedExecutions = 0;
@@ -403,7 +406,10 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await clickAccept(page, `F3 seeded production ${F3_PRODUCTION_ID} Brief`);
     await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
     member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers }, "approver");
-    const controlProductionId = await starterControl(page, local, F3_ACCOUNT_ID, "Active control", true);
+    activeOwner = await openBrowserSession();
+    const activeAccountId = await signIn(activeOwner, local, ACTIVE_OWNER);
+    requireThat(activeAccountId !== F3_ACCOUNT_ID, "the active control did not get its own account");
+    const controlProductionId = await starterControl(activeOwner.page, local, activeAccountId, "Active control", true);
     const legacyProductionId = await createControl(page, local.origin, "Legacy liability control");
     const legacyAddress = { accountId: F3_ACCOUNT_ID, productionId: legacyProductionId };
     const legacyRoot = `/api/studio/productions/${encodeURIComponent(legacyProductionId)}`;
@@ -426,7 +432,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat((await page.locator("main").innerText()).includes("Some earlier work could not be verified"), "the browser did not show the legacy-work refusal");
     settledOwner = await openBrowserSession();
     const settledAccountId = await signIn(settledOwner, local, SETTLED_OWNER);
-    requireThat(settledAccountId !== F3_ACCOUNT_ID, "the settled control did not get a separate account");
+    requireThat(settledAccountId !== F3_ACCOUNT_ID && settledAccountId !== activeAccountId, "the settled control did not get a separate account");
     const settledProductionId = await proveConnectedSettled(db, local, settledOwner.page, settledAccountId);
     requireThat(settledProductionId !== controlProductionId && settledProductionId !== legacyProductionId, "the settled control reused another production");
 
@@ -441,6 +447,18 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       }
     });
     client = await openProofMcp(connected);
+    const activePage = activeOwner.page;
+    const activeConnected = await connectProofAgent({
+      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
+        await activePage.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
+        await activePage.goto(authorizeUrl, { waitUntil: "load" });
+        await activePage.waitForSelector('main[data-screen="consent"][data-ready="true"]');
+        const callback = activePage.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
+        await activePage.click('[data-consent] button[data-action="allow"]');
+        return (await callback).url();
+      },
+    });
+    activeClient = await openProofMcp(activeConnected);
     const initialList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: F3_PRODUCTION_ID } }));
     const items = initialList.items;
     requireThat(Array.isArray(items), "Brief did not make connected work visible");
@@ -456,9 +474,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "the connected claim was not recorded");
     clockOffsetMs = Math.max(0, claimedBeforePause.lease.expiresAtMs + 1_001 - Date.now());
     requireThat(local.deps.clock.now() >= claimedBeforePause.lease.expiresAtMs + 1_000, "the connected claim did not pass the skew boundary");
-    const controlList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: controlProductionId } }));
-    requireThat(Array.isArray(controlList.items) && controlList.items.length > 0, "the active control has no connected work");
-    const controlWorkId: unknown = Reflect.get(controlList.items[0] as object, "workId");
+    const controlList = toolBody(await activeClient.callTool({ name: "studio_work_list", arguments: { productionId: controlProductionId } }));
+    requireThat(Array.isArray(controlList.items), "the active control has no connected work list");
+    const controlWork = controlList.items.find((item: unknown) => typeof item === "object" && item !== null
+      && Reflect.get(item, "stageId") === "audience" && Reflect.get(item, "kind") === "make");
+    requireThat(controlWork !== undefined && controlWork !== null && typeof controlWork === "object", "the active control has no Audience make");
+    const controlWorkId: unknown = Reflect.get(controlWork, "workId");
     requireThat(typeof controlWorkId === "string" && controlWorkId !== workId, "the active control has no distinct work identity");
 
     // Keep a second accepted act in the journal while an earlier queued claim races the archive.
@@ -534,11 +555,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const vaultMaster = local.deps.vaultMaster;
     const port = local.port;
     await client.close(); client = undefined;
+    await activeClient.close(); activeClient = undefined;
     const firstVendorRefused = local.vendor.refused();
     await local.close();
     local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
     Object.assign(local.deps.clock, { now: localClock });
     client = await openProofMcp(connected);
+    activeClient = await openProofMcp(activeConnected);
     const studio = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: { async dispatch() { jobs++; } } };
     const jobRuntime = { ...studio, agentExecutor: { async run() { hostedExecutions++; } } };
     const jobOptions = { taskFor: () => null, complete: async () => { throw new Error("a stopped worker attempted completion"); }, budgetMs: 1_000 };
@@ -567,12 +590,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     }, "paused worker and connected tools");
 
     const controlMark = db.mark();
-    const controlClaim = await client.callTool({ name: "studio_work_read", arguments: { workId: controlWorkId } });
+    const controlClaim = await activeClient.callTool({ name: "studio_work_read", arguments: { workId: controlWorkId } });
     requireThat(controlClaim.isError !== true && toolBody(controlClaim).workId === controlWorkId, "the active production could not claim its connected work");
     const controlWrites = db.writesSince(controlMark);
-    requireThat(controlWrites.some((write) => write.path.startsWith(hostedProductionPath(F3_ACCOUNT_ID, controlProductionId)))
-      && controlWrites.every((write) => !write.path.startsWith(hostedProductionPath(F3_ACCOUNT_ID, F3_PRODUCTION_ID))),
+    requireThat(controlWrites.some((write) => write.path.startsWith(hostedProductionPath(activeAccountId, controlProductionId)))
+      && controlWrites.every((write) => !write.path.startsWith(`hostedAccounts/${hostedAccountKey(F3_ACCOUNT_ID)}/`)),
       "the active control did not advance independently of the paused production");
+    await activeClient.close(); activeClient = undefined;
 
     await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
     await member.session.page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
@@ -797,12 +821,12 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "launch recovery reached or was refused by a vendor");
     gateOwner = await openBrowserSession();
     const gateAccountId = await signIn(gateOwner, local, GATE_OWNER);
-    requireThat(gateAccountId !== F3_ACCOUNT_ID && gateAccountId !== settledAccountId, "the gate control did not get a separate account");
+    requireThat(gateAccountId !== F3_ACCOUNT_ID && gateAccountId !== settledAccountId && gateAccountId !== activeAccountId, "the gate control did not get a separate account");
     requireThat(![F3_PRODUCTION_ID, controlProductionId, legacyProductionId, settledProductionId].includes(GATE_PRODUCTION_ID),
       "the gate control reused another production");
     await proveReviewedGate(db, local, gateOwner.page, gateAccountId);
     const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests(),
-    ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests()];
+    ...activeOwner.nonLoopbackRequests(), ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");
     return [
       "archive: unready refused; browser archive wrote membership, hold and act; Restore wrote membership and act, replay wrote nothing",
@@ -821,7 +845,9 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     ];
   } finally {
     await client?.close().catch(() => undefined);
+    await activeClient?.close().catch(() => undefined);
     await member?.session.close().catch(() => undefined);
+    await activeOwner?.close().catch(() => undefined);
     await settledOwner?.close().catch(() => undefined);
     await gateOwner?.close().catch(() => undefined);
     await foreign?.close().catch(() => undefined);
