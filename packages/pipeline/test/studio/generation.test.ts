@@ -55,7 +55,7 @@ import { studioInstrumentCost } from "../../src/hosted/studio/control-standing.t
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
+import { deferStudioRendererWait, readStudioRendererWait, StudioRendererWaiting, studioRendererWaitPath, STUDIO_RENDERER_WAIT_FORMAT } from "../../src/hosted/studio/renderer-wait.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import {
@@ -64,6 +64,7 @@ import {
   enqueueStudioGeneration,
   executeStudioGeneration,
   loadStudioGenerationContext,
+  prepareStudioRendererWait,
   resumeStudioRendererWait,
   type StudioGenerationClaim,
   type StudioGenerationContext,
@@ -1106,6 +1107,79 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(completed.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1" });
     expect(await attemptsOf(w.db)).toMatchObject([{ mode: "transform", n: 1, outcome: "held" }, { mode: "transform", n: 1, outcome: "result" }]);
     expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
+  });
+
+  test("a held renderer preview uses current inputs and deadline without rendering, writing, or reading media", async () => {
+    const w = await world(), holdId = randomUUID(), person = { kind: "person" as const, accountId: ACCOUNT };
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const original = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    expect(await deferStudioRendererWait(w.db, ADDRESS, original, CLOCK_MS + 100, null)).toBe(true);
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: NOW, archivedBy: person,
+      source: { kind: "archive_act", id: "archive-renderer-preview" }, state: "held",
+    }));
+    let writes = 0, now = CLOCK_MS;
+    const readOnly: StateDatabase = {
+      get: (path) => w.db.get(path),
+      listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+      transaction: (body) => w.db.transaction((tx) => body({
+        get: tx.get,
+        create() { writes++; throw new Error("preview wrote"); },
+        set() { writes++; throw new Error("preview wrote"); },
+        delete() { writes++; throw new Error("preview wrote"); },
+      })),
+    };
+    const put = spyOn(w.runtime.artifacts, "put"), get = spyOn(w.runtime.artifacts, "get");
+    const verify = spyOn(w.runtime.artifacts, "verify"), render = spyOn(renderer, "render");
+    try {
+      const options = { release: w.seeded.release, clock: () => now };
+      const waiting = await prepareStudioRendererWait(readOnly, ADDRESS, wait, options);
+      expect(waiting.availability).toBe("waiting");
+      expect(waiting.evidence.some((item) => item.path === hostedActionPath(ACCOUNT, wait.actionId))).toBe(true);
+      expect(await waiting.revalidate(w.db)).toBe(true);
+      now += 100;
+      expect(await waiting.revalidate(w.db)).toBe(false);
+      const ready = await prepareStudioRendererWait(readOnly, ADDRESS, wait, options);
+      expect(ready.availability).toBe("ready");
+      expect(await ready.revalidate(w.db)).toBe(true);
+      expect(writes).toBe(0);
+      expect(put).not.toHaveBeenCalled();
+      expect(get).not.toHaveBeenCalled();
+      expect(verify).not.toHaveBeenCalled();
+      expect(render).not.toHaveBeenCalled();
+      expect(await readStudioRendererWait(w.db, ADDRESS)).toEqual([wait]);
+      expect(await w.db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).toEqual([]);
+      const actionPath = hostedActionPath(ACCOUNT, wait.actionId);
+      await w.db.transaction(async (tx) => {
+        const current = await tx.get<Action>(actionPath);
+        if (!current) throw new Error("missing renderer action");
+        tx.set(actionPath, { ...current, result: { outcome: "held", reason: "different", detail: "mismatch" } });
+      });
+      expect(await ready.revalidate(w.db)).toBe(false);
+      expect((await prepareStudioRendererWait(readOnly, ADDRESS, wait, options)).availability).toBe("unresolved");
+    } finally {
+      put.mockRestore(); get.mockRestore(); verify.mockRestore(); render.mockRestore();
+    }
+  });
+
+  test("a renderer preview waits for another outstanding action and blocks terminal productions", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: undefined });
+    const wait = (await readStudioRendererWait(w.db, ADDRESS))[0]!;
+    const before = await prepareStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock });
+    expect(before.availability).toBe("ready");
+    await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    expect(await before.revalidate(w.db)).toBe(false);
+    expect((await prepareStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock })).availability).toBe("waiting");
+    await w.db.transaction(async (tx) => {
+      const path = hostedProductionPath(ACCOUNT, PRODUCTION), production = await tx.get<Production>(path);
+      if (!production) throw new Error("missing production");
+      tx.set(path, { ...production, status: "completed" });
+    });
+    expect((await prepareStudioRendererWait(w.db, ADDRESS, wait, { release: w.seeded.release, clock })).availability).toBe("blocked");
   });
 
   test("a pause at renderer enqueue preserves the wait until the new epoch resumes it once", async () => {

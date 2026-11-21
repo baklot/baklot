@@ -37,7 +37,7 @@ import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studi
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { advanceStudio } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
+import { resumeStudioInstrumentGates } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
@@ -846,9 +846,9 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   afterWork: (address, actionId, expectedEpoch) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
-  async resumeGates(address, expectedEpoch) {
-   await advanceStudio(db, address, {
-    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, clock,
+  async resumeGates(address, gates, expectedEpoch, untilMs) {
+   await resumeStudioInstrumentGates(db, address, gates, {
+    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, clock, untilMs,
     release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch,
    });
   },

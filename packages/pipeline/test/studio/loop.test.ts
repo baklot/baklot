@@ -1,20 +1,25 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { ProductionRepository, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
+import { ProductionRepository, hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { INTENT_UNIT, studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { advanceStudio, refreshStudioChecks, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { advanceStudio, prepareStudioIntentContinuation, refreshStudioChecks, resumeStudioInstrumentGates, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioLayerArtifact, SERIES_BIBLE_ID, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
-import { STUDIO_STARTER, seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { STUDIO_STARTER, seedStudioStarter, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound } from "../../src/hosted/studio/plan-assessment.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight } from "../../src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { markStudioOpenWork, nudgeStudioWork, readStudioOpenWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 
 /**
  * Phase D slice B6: the studio loop and its executor, on the starter (the production the create screen makes) in
@@ -406,5 +411,169 @@ describe("refreshStudioChecks", () => {
     expect(await readStudioHead(db, ADDRESS)).toEqual(beforeHead);
     expect(await db.get(hostedProductionPath(ACCOUNT, PRODUCTION))).toEqual(beforeProduction);
     expect(await outstanding(db)).toEqual([]);
+  });
+});
+
+describe("intent continuation preview", () => {
+  test("a production without an engine, existing plan, or compilable plan cannot create intent gates", async () => {
+    now = START_MS;
+    const db = new MemoryStateDatabase();
+    await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 0, policy: studioStarterPolicy(PRODUCTION, PERSON, new Date(now).toISOString()) }, { clock });
+    const writes: string[] = [];
+    let measurements = 0;
+    const runtime: StudioRuntime = {
+      db: recording(db, writes), clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS,
+      isProven, interpreter: null, agentReadiness: fixedAgentReadiness(),
+      measure: { async measure() { measurements++; return { unavailable: "not called" }; } },
+    };
+    const preview = await prepareStudioIntentContinuation(runtime, ADDRESS);
+    expect(preview.state).toBe("none");
+    expect(preview.compiler).toMatchObject({ compiledDigest: null, effectiveDigest: null, pointer: null, willChange: false });
+    expect(preview.gates).toEqual([]);
+    expect(measurements).toBe(0);
+    expect(writes).toEqual([]);
+    expect(await preview.revalidate(db)).toBe(true);
+    await db.transaction(async (tx) => {
+      const path = hostedProductionPath(ACCOUNT, PRODUCTION), production = await tx.get<Production>(path);
+      if (!production) throw new Error("missing production");
+      tx.set(path, { ...production, revision: production.revision + 1 });
+    });
+    expect(await preview.revalidate(db)).toBe(false);
+  });
+
+  for (const compileFirst of [false, true]) {
+    test(`the ${compileFirst ? "existing" : "prospective"} compiled plan identifies the actual agent gate scope`, async () => {
+      now = START_MS;
+      const db = await seededStarter();
+      if (compileFirst) {
+        await recompileStudioPlan(db, ADDRESS, { clock });
+        await startStudioIntent(db, ADDRESS, { clock });
+      }
+      const writes: string[] = [];
+      const runtime: StudioRuntime = {
+        db: recording(db, writes), clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, release: STUDIO_GATE_RELEASE,
+        isProven, interpreter: null, agentReadiness: fixedAgentReadiness(),
+      };
+      const preview = await prepareStudioIntentContinuation(runtime, ADDRESS);
+      expect(preview.state).toBe("possible");
+      expect(preview.compiler?.willChange).toBe(!compileFirst);
+      expect(preview.gates).toContainEqual({ gate: "plan", stationId: "script-review", role: "story-editor", operationClass: "model-review" });
+      expect(writes).toEqual([]);
+      expect(await preview.revalidate(db)).toBe(true);
+      await reviseScript(db, "The compiler input changed after the preview.");
+      expect(await preview.revalidate(db)).toBe(false);
+    });
+  }
+});
+
+describe("reviewed Resume wake", () => {
+  test("a live gate stays pending, then runs after expiry without running an unreviewed judged gate", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const reviewed = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+    const otherId = `${reviewed.action.id}-unreviewed`;
+    const other: Action = {
+      ...reviewed.action, id: otherId, fingerprint: "unreviewed-judged-fingerprint",
+      payload: { ...(reviewed.action.payload as Record<string, Json>), cost: "judged" },
+    };
+    const holdId = randomUUID(), previewDigest = studioDigest("reviewed wake");
+    const person = { kind: "person" as const, accountId: ACCOUNT }, at = new Date(clock()).toISOString();
+    await db.transaction(async (tx) => {
+      await markStudioOpenWork(tx, ADDRESS, clock());
+      tx.create(hostedActionPath(ACCOUNT, otherId), other);
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+        source: { kind: "archive_act", id: `archive-${holdId}` }, state: "released",
+        release: { previewDigest, at, by: person }, wake: "pending",
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v1", act: "resume", holdId, previewDigest, at, by: person,
+        instrumentGates: [{ actionId: reviewed.action.id, fingerprint: reviewed.action.fingerprint }],
+      });
+    });
+    const beforeHead = await readStudioHead(db, ADDRESS);
+    expect((await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).map((item) => item.id).sort()).toEqual([reviewed.action.id, otherId].sort());
+    const runner = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock });
+    const lease = await runner.claim(PRODUCTION, reviewed.action.id, reviewed.production.revision, "busy-gate", "busy-claim", LEASE_MS, holdId);
+    expect(lease).not.toBeNull();
+    const rt: StudioWorkRuntime = {
+      db, clock, maxClockSkewMs: SKEW_MS, workerId: "wake-sweep", leaseMs: LEASE_MS,
+      releaseKey: studioDigest(STUDIO_GATE_RELEASE),
+      async stepMedia() { return "nothing"; },
+      async stepGeneration() { return "nothing"; },
+      async afterWork() { return "delivered"; },
+      async reconcileUnknown() { return "held"; },
+      async settle() { return 0; },
+      async resumeGates(address, gates, expectedEpoch, untilMs) {
+        await resumeStudioInstrumentGates(db, address, gates, { ...RUNTIME, expectedEpoch, untilMs });
+      },
+      async productions() { return []; },
+      log() { },
+    };
+    await nudgeStudioWork(rt, ADDRESS, { budgetMs: 10_000 });
+    expect(await db.get<StudioResumeHold>(studioResumeHoldPath(ADDRESS))).toMatchObject({ wake: "pending" });
+    expect((await actionOf(db, reviewed.action.id)).status).toBe("running");
+    expect(await readStudioOpenWork(db)).toHaveLength(1);
+    now = lease!.expiresAtMs + SKEW_MS;
+    await nudgeStudioWork(rt, ADDRESS, { budgetMs: 10_000 });
+    expect((await actionOf(db, reviewed.action.id)).status).toBe("succeeded");
+    expect(await actionOf(db, otherId)).toEqual(other);
+    expect(await db.get<StudioResumeHold>(studioResumeHoldPath(ADDRESS))).toMatchObject({ wake: "done" });
+    expect((await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).map((item) => item.id)).toEqual([otherId]);
+    const afterHead = await readStudioHead(db, ADDRESS);
+    expect({ revision: afterHead?.planRevision, digest: afterHead?.planDigest }).toEqual({ revision: beforeHead?.planRevision, digest: beforeHead?.planDigest });
+  });
+
+  test("a moved binding finishes without advancing a newer compiled plan", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const reviewed = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+    await reviseScript(db, "The input moved before the reviewed gate could run.");
+    expect((await recompileStudioPlan(db, ADDRESS, { clock })).changed).toBe(true);
+    const before = await readStudioHead(db, ADDRESS);
+    const holdId = randomUUID(), previewDigest = studioDigest("changed binding"), at = new Date(clock()).toISOString();
+    const person = { kind: "person" as const, accountId: ACCOUNT };
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+        source: { kind: "archive_act", id: `archive-${holdId}` }, state: "released",
+        release: { previewDigest, at, by: person }, wake: "pending",
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v1", act: "resume", holdId, previewDigest, at, by: person,
+        instrumentGates: [{ actionId: reviewed.action.id, fingerprint: reviewed.action.fingerprint }],
+      });
+    });
+    await resumeStudioInstrumentGates(db, ADDRESS, [{ actionId: reviewed.action.id, fingerprint: reviewed.action.fingerprint }],
+      { ...RUNTIME, expectedEpoch: holdId, untilMs: now + 10_000 });
+    const done = await actionOf(db, reviewed.action.id);
+    expect(done.status).toBe("succeeded");
+    expect(resultOf(done).detail.startsWith("binding_moved")).toBe(true);
+    const after = await readStudioHead(db, ADDRESS);
+    expect({ revision: after?.planRevision, digest: after?.planDigest }).toEqual({ revision: before?.planRevision, digest: before?.planDigest });
+  });
+
+  test("a stale wake cannot claim a reviewed gate after another hold cycle", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const reviewed = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, OPTIONS);
+    const oldEpoch = randomUUID(), newEpoch = randomUUID(), at = new Date(clock()).toISOString();
+    const person = { kind: "person" as const, accountId: ACCOUNT };
+    await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId: newEpoch, archivedAt: at, archivedBy: person,
+      source: { kind: "archive_act", id: `archive-${newEpoch}` }, state: "released",
+      release: { previewDigest: studioDigest("new release"), at, by: person }, wake: "pending",
+    }));
+    await expect(resumeStudioInstrumentGates(db, ADDRESS,
+      [{ actionId: reviewed.action.id, fingerprint: reviewed.action.fingerprint }],
+      { ...RUNTIME, expectedEpoch: oldEpoch, untilMs: now + 10_000 },
+    )).rejects.toThrow();
+    expect(await actionOf(db, reviewed.action.id)).toEqual(reviewed.action);
   });
 });

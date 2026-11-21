@@ -67,7 +67,7 @@ import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type St
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
-import { compileStudioPlan, type StudioCompileDocument } from "./plan-compile.ts";
+import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
@@ -366,6 +366,16 @@ function consumedByCompiledPlan(state: StudioBindingState, plan: ProductionPlanV
  return result.length === 0 ? undefined : result;
 }
 
+/** Select and compile the exact contract inputs used by the intent loop. */
+export function compileStudioPlanFromState(state: StudioBindingState): StudioPlanCompileResult {
+ const documents: StudioCompileDocument[] = [];
+ for (const artifact of state.artifacts.values()) {
+  if (!(STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type) || artifact.content === null) continue;
+  documents.push({ artifactId: artifact.artifactId, type: artifact.type, revision: artifact.revision, digest: artifact.digest, content: artifact.content });
+ }
+ return compileStudioPlan(documents);
+}
+
 /**
  * Compiles the current contract documents into plan v3. When the plan compiles and its digest differs from the pointer,
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
@@ -375,12 +385,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
  const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
- const documents: StudioCompileDocument[] = [];
- for (const artifact of state.artifacts.values()) {
-  if (!(STUDIO_COMPILED_CONTRACT_TYPES as readonly string[]).includes(artifact.type) || artifact.content === null) continue;
-  documents.push({ artifactId: artifact.artifactId, type: artifact.type, revision: artifact.revision, digest: artifact.digest, content: artifact.content });
- }
- const compiled = compileStudioPlan(documents);
+ const compiled = compileStudioPlanFromState(state);
  if (!compiled.ok) return { changed: false, pointer, failures: compiled.failures };
  if (pointer !== null && pointer.digest === compiled.digest) return { changed: false, pointer, failures: [] };
 
@@ -721,7 +726,7 @@ function gatePayloadOf(action: Action, productionId: string): StudioGateActionPa
  * before anything is published, so it writes nothing. The transaction re-checks the production revision, the lease and the
  * head's run, and re-plans when the pointer moved.
  */
-export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence; readonly within?: (tx: StateTransaction) => Promise<void> }): Promise<StudioGateFinished> {
+export async function finishStudioGateAction(db: StateDatabase, address: StudioAddress, finish: StudioGateFinish, options: StudioLeaseOptions & { readonly fence?: StudioCommitFence; readonly within?: (tx: StateTransaction) => Promise<void>; readonly preservePlanOnFinish?: boolean }): Promise<StudioGateFinished> {
  const { lease, expectedRevision, outcome } = finish;
  db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  await assertStudioWorkActive(db, address, lease.workEpoch ?? null);
@@ -797,8 +802,10 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   if (pointer === null) throw new StudioControllerRefused("no production-plan to finish onto", ["production-plan has no revision"]);
   const runRef = await verifyPublishedJsonValueByDigest(tx, scope, "studio-run", published.digest);
 
-  const replanned = pointer.revision !== current.planRevision || pointer.digest !== current.planDigest;
-  const engine: Engine = { planRevision: pointer.revision, planDigest: pointer.digest };
+  // A Resume wake may finish its reviewed binding, but must not replan as a side effect.
+  const activePlan = options.preservePlanOnFinish ? { revision: current.planRevision, digest: current.planDigest } : pointer;
+  const replanned = activePlan.revision !== current.planRevision || activePlan.digest !== current.planDigest;
+  const engine: Engine = { planRevision: activePlan.revision, planDigest: activePlan.digest };
   const revision = production.revision + 1;
   const prepared = await prepareHistoryAppend(tx, {
    scope,
@@ -816,11 +823,11 @@ export async function finishStudioGateAction(db: StateDatabase, address: StudioA
   });
   const doneAction: Action = { ...action, status: "succeeded", result: asJson(outcome), owner: null, claimId: null, expiresAtMs: null, updatedAtMs: at };
   const nextProduction: Production = { ...production, revision, state: stateWithEngine(production, engine), updatedAtMs: at };
-  const nextHead: StudioControllerHead = { ...current, productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef };
+  const nextHead: StudioControllerHead = { ...current, productionRevision: revision, planRevision: activePlan.revision, planDigest: activePlan.digest, runRef };
   if (options.within !== undefined) await options.within(tx);
   tx.set(productionPath, nextProduction);
   tx.set(actionPath, doneAction);
-  prepared.commit({ productionRevision: revision, planRevision: pointer.revision, planDigest: pointer.digest, runRef: asJson(runRef) });
+  prepared.commit({ productionRevision: revision, planRevision: activePlan.revision, planDigest: activePlan.digest, runRef: asJson(runRef) });
   assertStateMutationBudget(writes.map((write) => write.kind === "delete" ? null : write.value));
   for (const write of writes) {
    if (write.kind === "create") store.create(write.path, write.value);

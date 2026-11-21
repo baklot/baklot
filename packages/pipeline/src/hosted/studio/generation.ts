@@ -321,40 +321,125 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  return { actionId, payload, production: enqueued.production };
 }
 
+type RendererWaitDisposition = "ready" | "busy" | "deferred" | "stale" | "unresolved";
+
+/** The same pre-enqueue selection serves the owner preview and the actual consumer. */
+async function inspectStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, release: StudioGateRelease): Promise<RendererWaitDisposition> {
+ const waits = await readStudioRendererWaitDocument(db, address);
+ if (!sameStudioRendererWaitEntry(waits?.steps[entry.logicalStepId], entry)) return "busy";
+ const production = await db.get<Production>(productionPathOf(address));
+ if (production === null || production.id !== address.productionId || !Number.isSafeInteger(production.revision) || production.revision < 0
+  || !["active", "awaiting_review", "completed", "cancelled"].includes(production.status)) return "unresolved";
+ if (production.status === "completed" || production.status === "cancelled") return "stale";
+ if (production.status !== "active") return "deferred";
+ const action = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
+ if (action === null || action.id !== entry.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GENERATE_ACTION_KIND) return "unresolved";
+ if (action.status === "pending" || action.status === "running") return "busy";
+ if (action.status !== "succeeded") return "unresolved";
+ const result = action.result as unknown as StudioGenerationOutcome | null;
+ const raw = action.payload as unknown as StudioGenerateActionPayload | null;
+ if (raw === null || typeof raw !== "object" || raw.format !== STUDIO_GENERATE_ACTION_FORMAT || result === null || typeof result !== "object"
+  || result.outcome !== "held" || result.reason !== "renderer_unavailable"
+  || raw.mode !== "transform" || raw.logicalStepId !== entry.logicalStepId || raw.unitId !== entry.unitId
+  || raw.shotId !== entry.shotId || raw.artifact !== entry.artifact || raw.attempt !== entry.attempt || raw.inputDigest !== entry.inputDigest) return "unresolved";
+ if (await readStudioHead(db, address) === null) return "deferred";
+ const context = await loadStudioGenerationContext(db, address, release);
+ const { state, run, review, evaluation, head } = context;
+ const pointer = await readStudioPlanPointer(db, address);
+ if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) return "busy";
+ if ((await outstandingStudioActions(db, address)).length > 0) return "busy";
+ if (!runHasUnit(run, entry.unitId) || entry.unitId !== shotUnit(entry.shotId).id) return "stale";
+ if (!state.plan.ok) return "deferred";
+ const shot = state.plan.plan.shots.find((item) => item.id === entry.shotId);
+ if (shot === undefined || shot.stillSource === "generated") return "stale";
+ if (entry.artifact === "shot-still" && gatePassed(evaluation, entry.unitId, "still")) return "stale";
+ const kind = entry.artifact === "shot-still" ? "still" : "take";
+ if (entry.logicalStepId !== `shot/${entry.shotId}/${kind}/${entry.attempt}` || nextAttemptNumber(state, run, kind, entry.shotId) !== entry.attempt) return "stale";
+ const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: entry.shotId });
+ const input = kind === "still" ? attempts.still.inputDigest : attempts.take.inputDigest;
+ if (input === null) return "deferred";
+ if (input !== entry.inputDigest) return "stale";
+ if (!intentPassed(evaluation)) return "deferred";
+ // A missing operation referenced by this shot is contradictory, not evidence
+ // that the operation was safely absent.
+ for (const attempt of run.attempts ?? []) {
+  if (attempt.unitId !== entry.unitId || attempt.operationId === null) continue;
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, attempt.operationId));
+  if (operation === null || operation.id !== attempt.operationId || operation.productionId !== address.productionId) return "unresolved";
+  if (operation.state === "unknown") return "deferred";
+ }
+ return "ready";
+}
+
+export interface StudioRendererWaitProjection {
+ readonly availability: "ready" | "waiting" | "blocked" | "unresolved";
+ readonly evidence: readonly { readonly path: string; readonly digest: string }[];
+ revalidate(reader: Pick<StateTransaction, "get">): Promise<boolean>;
+}
+
+/** Hydrate the consumer's selector without writing, running a renderer, or reading media bytes. */
+export async function prepareStudioRendererWait(
+ source: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry,
+ options: { readonly release: StudioGateRelease; readonly clock?: () => number },
+): Promise<StudioRendererWaitProjection> {
+ const observed = new Map<string, string>();
+ const remember = <T>(path: string, value: T | null): T | null => {
+  const digest = studioDigest(value);
+  const previous = observed.get(path);
+  if (previous !== undefined && previous !== digest) throw new StateConflict("renderer preview moved");
+  observed.set(path, digest);
+  return value;
+ };
+ const db: StateDatabase = {
+  async get<T>(path: string) { return remember(path, await source.get<T>(path)); },
+  async listActions(accountKey, productionId) {
+   if (accountKey !== hostedAccountKey(address.accountId) || productionId !== address.productionId) throw new StateConflict("renderer preview scope changed");
+   await db.get<Production>(productionPathOf(address));
+   const actions = await source.listActions(accountKey, productionId);
+   for (const action of actions) {
+    if (action.productionId !== address.productionId || studioDigest(await db.get<Action>(hostedActionPath(address.accountId, action.id))) !== studioDigest(action)) throw new StateConflict("renderer preview moved");
+   }
+   await db.get<Production>(productionPathOf(address));
+   return actions;
+  },
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => source.transaction((tx) => body({
+   get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   create() { throw new StateConflict("renderer preview cannot write"); },
+   set() { throw new StateConflict("renderer preview cannot write"); },
+   delete() { throw new StateConflict("renderer preview cannot write"); },
+  })),
+ };
+ const now = (options.clock ?? Date.now)();
+ if (!Number.isSafeInteger(now) || now < 0) throw new StateConflict("invalid renderer preview clock");
+ let disposition: RendererWaitDisposition;
+ try { disposition = await inspectStudioRendererWait(db, address, entry, options.release); }
+ catch (error) {
+  if (error instanceof StateConflict && error.message === "renderer preview moved") throw error;
+  disposition = "unresolved";
+ }
+ const due = now >= entry.nextAtMs;
+ const availability = disposition === "ready" ? due ? "ready" : "waiting"
+  : disposition === "busy" || disposition === "deferred" ? "waiting"
+   : disposition === "stale" ? "blocked" : "unresolved";
+ const evidence = [...observed].map(([path, digest]) => ({ path, digest })).sort((a, b) => a.path.localeCompare(b.path));
+ return {
+  availability, evidence,
+  async revalidate(reader) {
+   const current = (options.clock ?? Date.now)();
+   if (!Number.isSafeInteger(current) || current < 0 || (current >= entry.nextAtMs) !== due) return false;
+   for (const item of evidence) if (studioDigest(await reader.get(item.path)) !== item.digest) return false;
+   return true;
+  },
+ };
+}
+
 /** Resume only the exact held transform after rechecking its live production and input. */
 export async function resumeStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, options: { readonly release: StudioGateRelease; readonly clock?: () => number; readonly expectedEpoch?: string | null }): Promise<StudioRendererResume> {
  const workFence = await readStudioWorkFence(db, address);
  if (workFence.state !== "active" || (options.expectedEpoch !== undefined && options.expectedEpoch !== workFence.epoch)) return "stopped";
  const resumeResult = await (async (): Promise<StudioRendererResume> => {
-  const waits = await readStudioRendererWaitDocument(db, address);
-  if (!sameStudioRendererWaitEntry(waits?.steps[entry.logicalStepId], entry)) return "busy";
-  const production = await db.get<Production>(productionPathOf(address));
-  if (production === null || production.status === "completed" || production.status === "cancelled") return "stale";
-  if (production.status !== "active") return "deferred";
-  const action = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
-  if (action === null || action.productionId !== address.productionId || action.kind !== STUDIO_GENERATE_ACTION_KIND) return "stale";
-  if (action.status === "pending" || action.status === "running") return "busy";
-  const result = action.result as unknown as StudioGenerationOutcome | null;
-  const original = payloadOf(action, address.productionId);
-  if (action.status !== "succeeded" || result?.outcome !== "held" || result.reason !== "renderer_unavailable" || original.mode !== "transform" || original.logicalStepId !== entry.logicalStepId || original.unitId !== entry.unitId || original.shotId !== entry.shotId || original.artifact !== entry.artifact || original.attempt !== entry.attempt || original.inputDigest !== entry.inputDigest) return "stale";
-  if (await readStudioHead(db, address) === null) return "deferred";
-  const context = await loadStudioGenerationContext(db, address, options.release);
-  const { state, run, review, evaluation, head } = context;
-  const pointer = await readStudioPlanPointer(db, address);
-  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) return "busy";
-  if ((await outstandingStudioActions(db, address)).length > 0) return "busy";
-  if (!runHasUnit(run, entry.unitId) || entry.unitId !== shotUnit(entry.shotId).id) return "stale";
-  if (!state.plan.ok) return "deferred";
-  const shot = state.plan.plan.shots.find((item) => item.id === entry.shotId);
-  if (shot === undefined || shot.stillSource === "generated") return "stale";
-  if (entry.artifact === "shot-still" && gatePassed(evaluation, entry.unitId, "still")) return "stale";
-  const kind = entry.artifact === "shot-still" ? "still" : "take";
-  if (entry.logicalStepId !== `shot/${entry.shotId}/${kind}/${entry.attempt}` || nextAttemptNumber(state, run, kind, entry.shotId) !== entry.attempt) return "stale";
-  const attempts = studioShotAttempts({ state, run, review, policy: state.policy, shotId: entry.shotId });
-  const input = kind === "still" ? attempts.still.inputDigest : attempts.take.inputDigest;
-  if (input === null) return "deferred";
-  if (input !== entry.inputDigest) return "stale";
-  if (!intentPassed(evaluation) || await unknownOperationOf(db, address.accountId, run, entry.unitId) !== null) return "deferred";
+  const disposition = await inspectStudioRendererWait(db, address, entry, options.release);
+  if (disposition !== "ready") return disposition === "unresolved" ? "busy" : disposition;
   try {
    await enqueueStudioGenerationWithWait(db, address, { shotId: entry.shotId, artifact: entry.artifact }, options, entry, workFence.epoch);
    return "resumed";
