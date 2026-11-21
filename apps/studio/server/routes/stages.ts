@@ -7,6 +7,7 @@ import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../..
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioArchivedView } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { StudioRoundRefused } from "../../../../packages/pipeline/src/hosted/studio/rounds.ts";
 import {
@@ -143,8 +144,8 @@ function candidateOf(body: Record<string, unknown>): { readonly candidateId: str
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
   const fields = value as Record<string, unknown>;
   if (Object.keys(fields).some((key) => key !== "candidateId" && key !== "viewDigest") ||
-      typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
-      typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
+    typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
+    typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
   return { candidateId: fields["candidateId"], viewDigest: fields["viewDigest"] };
 }
 
@@ -252,9 +253,10 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "candidate"]);
           const candidate = candidateOf(body);
-          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), ...(candidate === undefined ? {} : { candidate }) };
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), expectedEpoch, ...(candidate === undefined ? {} : { candidate }) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);

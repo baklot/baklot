@@ -23,7 +23,7 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
@@ -517,14 +517,19 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+ if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
+ const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
+  if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
+  throw error;
+ });
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view);
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
  if (await isStudioProductionArchived(rt.db, address)) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(rt.db, address);
  const callId = nextId("call"); const now = nowOf(rt); const createdAt = iso(now);
  return rt.db.transaction(async function recordStageCallMutation(tx) {
   if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+  await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);

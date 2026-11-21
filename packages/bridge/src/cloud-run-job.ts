@@ -4,6 +4,7 @@ const JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z
 const CLOUD_RUN_ORIGIN = "https://run.googleapis.com";
 
 export interface StudioCloudRunSendPermit {
+  /** Absolute sender cutoff after accounting for the configured clock skew. */
   readonly deadlineMs: number;
   /** Re-read the persisted permit and its work fence. Throw to refuse the send. */
   readonly authorize: () => Promise<void>;
@@ -45,6 +46,20 @@ export async function startStudioCloudRunJob(config: StudioCloudRunJobConfig, jo
     throw new Error("Cloud Run access token unavailable");
   }
   if (typeof token !== "string" || token.trim() === "" || /[\r\n]/.test(token)) throw new Error("Cloud Run access token unavailable");
+  const url = `${origin.origin}/v2/${job}:run`;
+  const body = (() => {
+    try {
+      return JSON.stringify({ overrides: { containerOverrides: [{ args }], taskCount: 1, timeout: `${config.taskTimeoutSeconds}s` } });
+    } catch {
+      throw new Error("Cloud Run job request failed");
+    }
+  })();
+  const request = {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body,
+    redirect: "error" as const,
+  };
 
   // The persisted permit prevents Archive from committing during this bounded send.
   // Check it only after credential acquisition, which may itself take arbitrarily long.
@@ -67,13 +82,7 @@ export async function startStudioCloudRunJob(config: StudioCloudRunJobConfig, jo
 
   let response: Response;
   try {
-    response = await (config.fetch ?? fetch)(`${origin.origin}/v2/${job}:run`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ overrides: { containerOverrides: [{ args }], taskCount: 1, timeout: `${config.taskTimeoutSeconds}s` } }),
-      redirect: "error",
-      ...(signal === undefined ? {} : { signal }),
-    });
+    response = await (config.fetch ?? fetch)(url, { ...request, ...(signal === undefined ? {} : { signal }) });
   } catch {
     throw new Error("Cloud Run job request failed");
   }

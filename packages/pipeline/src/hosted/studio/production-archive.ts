@@ -19,6 +19,7 @@ import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type St
 import { readStudioLedger } from "./provider-views.ts";
 import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
 import { readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
+import { studioSendPermitsBlockArchive } from "./send-permit.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } from "./stage-view.ts";
@@ -178,8 +179,10 @@ async function abandonedPendingChange(tx: StateTransaction, address: StudioAddre
     const current = await readActionOperationIndexInTransaction(tx, address.accountId, address.productionId, action.id);
     if (current.count !== current.stateCounts.not_submitted) return null;
   }
-  return { ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
-    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" } };
+  return {
+    ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null,
+    updatedAtMs: Math.max(now, action.updatedAtMs), result: { outcome: "superseded", reason: "change_claim_replaced" }
+  };
 }
 
 async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioAddress): Promise<boolean> {
@@ -197,7 +200,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
   const productionPath = hostedProductionPath(address.accountId, address.productionId);
   let movedAttempts = 0;
   const attemptedRecoveries = new Set<string>();
-  for (;;) {
+  for (; ;) {
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
@@ -221,7 +224,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         throw new StudioArchiveRefused("busy");
       }
       const now = nowOf(rt);
-      const [freshActions, budget, agentWork, changeSends, reviewMedia, eventPath, agentDispatchBusy] = await Promise.all([
+      const [freshActions, budget, agentWork, changeSends, reviewMedia, eventPath, agentDispatchBusy, sendPermitsBusy] = await Promise.all([
         Promise.all(actions.map((action) => tx.get<Action>(hostedActionPath(address.accountId, action.id)))),
         tx.get<unknown>(productionBudgetPath(address.accountId, address.productionId)),
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
@@ -229,8 +232,13 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         inspectStudioReviewArchive(tx, address, now, rt.maxClockSkewMs),
         actPath(tx, address, now, "archive"),
         agentDispatchBlocksArchive(tx, address, now, rt.maxClockSkewMs),
+        studioSendPermitsBlockArchive(tx, address, now, rt.maxClockSkewMs).catch((error) => {
+          if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
+          throw error;
+        }),
       ]);
       if (agentWork === "not_ready" || changeSends.state === "not_ready" || reviewMedia.state === "not_ready") throw new StudioArchiveRefused("not_ready");
+      if (sendPermitsBusy) throw new StudioArchiveRefused("busy");
       if (changeSends.lost.length > 0) {
         const lost = [...changeSends.lost].sort((a, b) => a.requestId.localeCompare(b.requestId))[0]!;
         const path = `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(lost.stageId)}/requests/${encodeURIComponent(lost.requestId)}`;

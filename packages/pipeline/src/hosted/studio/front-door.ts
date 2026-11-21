@@ -78,8 +78,11 @@ export async function studioStageView(rt: StudioRuntime, address: StudioAddress,
 export interface StudioStageCallInput {
  readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string;
  readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
+ readonly expectedEpoch?: string | null;
 }
 export async function studioStageCall(rt: StudioRuntime, address: StudioAddress, input: StudioStageCallInput, options: StudioStageViewOptions): Promise<{ readonly callId: string | null }> {
+ if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
+ const expectedEpoch = (await assertStudioWorkActive(rt.db, address, input.expectedEpoch)).epoch;
  const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
@@ -88,7 +91,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
   if (agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("view_changed", "the candidate changed");
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
-  const candidate = { person: input.person, ...input.candidate, ...(ports === undefined ? {} : { ports }) };
+  const candidate = { person: input.person, ...input.candidate, expectedEpoch, ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);
@@ -100,7 +103,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   return { callId: null };
  }
  const recorded = await recordStageCall(rt, address, {
-  person: input.person, call: input.call, clientViewDigest: input.viewDigest, view,
+  person: input.person, call: input.call, clientViewDigest: input.viewDigest, view, expectedEpoch,
   guard: async (tx) => {
    const current = await readStageAgentState(tx, address, input.stageId);
    if (current.candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for a call");
@@ -378,7 +381,7 @@ export async function studioRecordStageDecision(rt: StudioRuntime, address: Stud
  const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
  const binding = challenge?.candidateBinding;
  if (input.candidate === undefined ? binding !== undefined : binding?.stageId !== input.stageId ||
-   binding?.candidateId !== input.candidate.candidateId || binding?.viewDigest !== input.candidate.viewDigest) {
+  binding?.candidateId !== input.candidate.candidateId || binding?.viewDigest !== input.candidate.viewDigest) {
   throw new StudioStageCallRefused("view_changed", "the decision was prepared for a different candidate");
  }
  let candidateWrites: StudioDecisionWritePreparation | undefined;

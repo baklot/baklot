@@ -314,8 +314,8 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
   return { candidate, work, head, callsHead, notesHead, notesSourceHead, notesSourceRecords, previousCandidate, stageIds, inputHeads, source, binding, notes, viewDigest, workEpoch };
 }
 
-async function activeCandidateViewState(rt: StudioRuntime, address: StudioAddress, candidateId: string, ports?: StudioAgentWorkPorts): Promise<CandidateViewState> {
-  const fence = await assertStudioWorkActive(rt.db, address);
+async function activeCandidateViewState(rt: StudioRuntime, address: StudioAddress, candidateId: string, ports?: StudioAgentWorkPorts, expectedEpoch?: string | null): Promise<CandidateViewState> {
+  const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
   return candidateViewState(rt, address, candidateId, ports, fence.epoch);
 }
 
@@ -361,11 +361,11 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
   };
 }
 
-type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts };
+type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null };
 
 async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
-  const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports);
+  const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
   await assertStudioWorkActive(rt.db, address, state.workEpoch);
   if (state.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate view moved");
   assertStageNotesCanAccept(state.notes);
@@ -501,9 +501,9 @@ export async function prepareStudioAgentCandidateSendBack(rt: StudioRuntime, add
   };
 }
 /** The person's send-back and the candidate state change are one stage-call transaction. */
-export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts }): Promise<{ readonly callId: string; readonly token: StudioActToken; readonly epoch: string | null }> {
+export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput): Promise<{ readonly callId: string; readonly token: StudioActToken; readonly epoch: string | null }> {
   requirePerson(address, input.person);
-  const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports);
+  const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
   if (state.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate view moved");
   if (loadStudioStageRegistry().byId[state.candidate.stageId].decision !== null) throw new StudioStageCallRefused("passkey_required", "this stage needs its human decision");
   const noteIds = assertStageNotesCanSendBack(state.notes, studioCandidateTargetDigest(state.candidate));
