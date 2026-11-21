@@ -12,6 +12,7 @@ import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.
 import { TEST_READINESS } from "../archive-readiness-fixture.ts";
 import { installLegacyUnknownFixture } from "../archive-legacy-fixture.ts";
 import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
+import { seedLocalStarterProduction } from "../local-starter.ts";
 import { addVirtualPasskey, inviteAndSignIn, type InvitedReviewer } from "../review-helpers.ts";
 import type { LaneStack } from "../lanes.ts";
 import { seedF3, F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
@@ -43,11 +44,44 @@ import { syntheticPng } from "../../../../packages/providers/test/wire-fakes/png
 export const name = "archive-resume";
 const OWNER = "archive-owner@baklot.test";
 const FOREIGN = "archive-foreign@baklot.test";
+const SETTLED_OWNER = "archive-settled@baklot.test";
+const GATE_OWNER = "archive-gate@baklot.test";
+const PROOF_ACCOUNTS = [OWNER, FOREIGN, SETTLED_OWNER, GATE_OWNER] as const;
+const GATE_PRODUCTION_ID = "studio-resume-gate-proof";
 const TITLE = "F3 archive and resume";
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
+}
+
+/** The ready stage is already rendered. Capture its actual state if its decision is missing or disabled. */
+async function clickAccept(page: Page, label: string): Promise<void> {
+  try {
+    const button = page.locator('main[data-ready="true"] button[data-action="accept"]');
+    const count = await button.count();
+    if (count !== 1) throw new Error(`expected one Accept control, found ${count}`);
+    if (!await button.isVisible() || await button.isDisabled()) throw new Error("the Accept control is hidden or disabled");
+    await button.click({ timeout: 10_000 });
+  } catch (error) {
+    const screen = await page.evaluate(() => {
+      const main = document.querySelector("main");
+      const call = main?.querySelector(".stage-call");
+      return {
+        url: location.href,
+        screen: main?.getAttribute("data-screen") ?? null,
+        ready: main?.getAttribute("data-ready") ?? null,
+        text: main instanceof HTMLElement ? main.innerText.slice(0, 6_000) : main?.textContent ?? null,
+        call: call instanceof HTMLElement ? call.innerText : call?.textContent ?? null,
+        controls: Array.from(main?.querySelectorAll("button") ?? []).map((button) => ({
+          text: button.textContent?.trim() ?? "",
+          action: button.getAttribute("data-action"),
+          disabled: button.disabled,
+        })),
+      };
+    }).catch(() => ({ url: page.url(), screen: null, ready: null, text: null, call: null, controls: [] }));
+    throw new Error(`${label}: could not click Accept; ${JSON.stringify(screen)}`, { cause: error });
+  }
 }
 
 async function within<T>(work: Promise<T>, label: string): Promise<T> {
@@ -126,7 +160,7 @@ async function archiveFromHome(page: Page, origin: string): Promise<Answer> {
   return { status: reply.status(), body: await reply.json() as Record<string, unknown>, cache: reply.headers()["cache-control"] ?? null };
 }
 
-async function createControl(page: Page, origin: string, title: string, accept: boolean): Promise<string> {
+async function createControl(page: Page, origin: string, title: string): Promise<string> {
   await page.goto(`${origin}/studio/new`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
   await page.fill("#new-title", title);
@@ -137,16 +171,25 @@ async function createControl(page: Page, origin: string, title: string, accept: 
   const productionId = decodeURIComponent(new URL(page.url()).pathname.split("/")[2] ?? "");
   requireThat(productionId !== "" && productionId !== F3_PRODUCTION_ID, "control did not create a separate production");
   await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
+  return productionId;
+}
+
+/** Each account gets its own existing in-memory starter, with its real Brief and ordinary browser routes. */
+async function starterControl(page: Page, local: StudioLocalStack, accountId: string, title: string, accept: boolean): Promise<string> {
+  const productionId = await seedLocalStarterProduction(local, accountId, title);
+  requireThat(productionId !== F3_PRODUCTION_ID, `${title} did not create a separate production`);
+  await page.goto(`${local.origin}/studio/${encodeURIComponent(productionId)}/brief`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
   if (accept) {
-    await page.click('button[data-action="accept"]');
+    await clickAccept(page, `${title} starter Brief`);
     await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
   }
   return productionId;
 }
 
-async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page): Promise<void> {
-  const productionId = await createControl(page, local.origin, "Connected settled control", false);
-  const target = { accountId: F3_ACCOUNT_ID, productionId };
+async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page, accountId: string): Promise<string> {
+  const productionId = await starterControl(page, local, accountId, "Connected settled control", false);
+  const target = { accountId, productionId };
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
   await installSettledMeteredFixture(db, target, local.deps.clock.now());
   await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(target), TEST_READINESS); });
@@ -159,7 +202,8 @@ async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLoc
     const journalPath = studioActJournalPath(target);
     barrier = db.pauseAfterCommit((writes) => writes.some((write) => write.path === journalPath && write.kind !== "delete"));
     const response = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/stages/brief/calls`);
-    await page.click('button[data-action="accept"]');
+    void response.catch(() => undefined);
+    await clickAccept(page, `Connected settled control ${productionId} Brief`);
     await within(barrier.reached, "connected Brief acceptance");
     const journal = await readStudioActJournal(db, target);
     const accepted = Object.values(journal?.entries ?? {}).find((entry) => entry.act.kind === "stage_call" && entry.act.stageId === "brief");
@@ -179,14 +223,15 @@ async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLoc
     const released = await browserRequest(second, "POST", `${root}/resume`, { holdId: view.holdId, previewDigest: view.previewDigest });
     requireThat(released.status === 200 && released.body.changed === true && local.vendor.served() === vendorBefore,
       "the connected-only settled case did not release without a vendor quote");
+    return productionId;
   } finally {
     barrier?.release();
     await second.close();
   }
 }
 
-async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page): Promise<void> {
-  const target = { accountId: F3_ACCOUNT_ID, productionId: "studio-resume-gate-proof" };
+async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page, accountId: string): Promise<void> {
+  const target = { accountId, productionId: GATE_PRODUCTION_ID };
   const person = { kind: "person" as const, accountId: target.accountId };
   const now = () => local.deps.clock.now();
   const options = { clock: now, maxClockSkewMs: 1_000 };
@@ -242,7 +287,7 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   const agentGate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
   await page.goto(`${local.origin}/studio/${target.productionId}/brief`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
-  await page.click('button[data-action="accept"]');
+  await clickAccept(page, `Reviewed gate control ${target.productionId} Brief`);
   await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
   const index = await readAgentWorkIndex(db, target);
   const works = await Promise.all(index.open.map((entry) => readAgentWork(db, target, entry.workId)));
@@ -312,6 +357,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let local: StudioLocalStack | undefined;
   let owner: BrowserSession | undefined;
   let foreign: BrowserSession | undefined;
+  let settledOwner: BrowserSession | undefined;
+  let gateOwner: BrowserSession | undefined;
   let member: InvitedReviewer | undefined;
   let client: Client | undefined;
   let jobs = 0;
@@ -332,7 +379,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const waits = await readStudioRendererWait(db, address);
     requireThat(waits.length === 1, "the local production has no single backed renderer wait");
 
-    local = await startStudioLocalStack({ db, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    local = await startStudioLocalStack({ db, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
     Object.assign(local.deps.clock, { now: localClock });
     stack.providers.setAddress(address);
     owner = await openBrowserSession();
@@ -353,11 +400,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     // Accepting Brief through the browser creates real connected work to race and later claim.
     await page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
-    await page.click('button[data-action="accept"]');
+    await clickAccept(page, `F3 seeded production ${F3_PRODUCTION_ID} Brief`);
     await page.waitForFunction(() => document.querySelector(".stage-call")?.textContent?.includes("You accepted this on") === true);
     member = await inviteAndSignIn({ local, session: owner, accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID, providers: stack.providers }, "approver");
-    const controlProductionId = await createControl(page, local.origin, "Active control", true);
-    const legacyProductionId = await createControl(page, local.origin, "Legacy liability control", false);
+    const controlProductionId = await starterControl(page, local, F3_ACCOUNT_ID, "Active control", true);
+    const legacyProductionId = await createControl(page, local.origin, "Legacy liability control");
     const legacyAddress = { accountId: F3_ACCOUNT_ID, productionId: legacyProductionId };
     const legacyRoot = `/api/studio/productions/${encodeURIComponent(legacyProductionId)}`;
     await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(legacyAddress), TEST_READINESS); });
@@ -377,7 +424,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await page.goto(`${local.origin}/studio/${legacyProductionId}/resume`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
     requireThat((await page.locator("main").innerText()).includes("Some earlier work could not be verified"), "the browser did not show the legacy-work refusal");
-    await proveConnectedSettled(db, local, page);
+    settledOwner = await openBrowserSession();
+    const settledAccountId = await signIn(settledOwner, local, SETTLED_OWNER);
+    requireThat(settledAccountId !== F3_ACCOUNT_ID, "the settled control did not get a separate account");
+    const settledProductionId = await proveConnectedSettled(db, local, settledOwner.page, settledAccountId);
+    requireThat(settledProductionId !== controlProductionId && settledProductionId !== legacyProductionId, "the settled control reused another production");
 
     const connected = await connectProofAgent({
       origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
@@ -485,7 +536,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await client.close(); client = undefined;
     const firstVendorRefused = local.vendor.refused();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
     Object.assign(local.deps.clock, { now: localClock });
     client = await openProofMcp(connected);
     const studio = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: { async dispatch() { jobs++; } } };
@@ -702,7 +753,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const secondVendorRefused = local.vendor.refused();
     const secondVendorServed = local.vendor.served();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: [OWNER, FOREIGN], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
     Object.assign(local.deps.clock, { now: localClock });
     const restarted = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
     const retryWorker = studioWorkRuntime(local.deps, restarted, { log: () => undefined });
@@ -744,8 +795,14 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     }, "duplicate delayed job");
     requireThat(secondVendorRefused === 0 && local.vendor.refused() === 0 && local.vendor.served() === 0 && secondVendorServed === vendorStart,
       "launch recovery reached or was refused by a vendor");
-    await proveReviewedGate(db, local, archivePage);
-    const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests()];
+    gateOwner = await openBrowserSession();
+    const gateAccountId = await signIn(gateOwner, local, GATE_OWNER);
+    requireThat(gateAccountId !== F3_ACCOUNT_ID && gateAccountId !== settledAccountId, "the gate control did not get a separate account");
+    requireThat(![F3_PRODUCTION_ID, controlProductionId, legacyProductionId, settledProductionId].includes(GATE_PRODUCTION_ID),
+      "the gate control reused another production");
+    await proveReviewedGate(db, local, gateOwner.page, gateAccountId);
+    const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests(),
+    ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");
     return [
       "archive: unready refused; browser archive wrote membership, hold and act; Restore wrote membership and act, replay wrote nothing",
@@ -765,6 +822,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   } finally {
     await client?.close().catch(() => undefined);
     await member?.session.close().catch(() => undefined);
+    await settledOwner?.close().catch(() => undefined);
+    await gateOwner?.close().catch(() => undefined);
     await foreign?.close().catch(() => undefined);
     await owner?.close().catch(() => undefined);
     await local?.close().catch(() => undefined);
