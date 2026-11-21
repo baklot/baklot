@@ -25,6 +25,8 @@ export interface StudioBoundedSendPermit {
   authorize(): Promise<void>;
   /** Sample the clock after authorization, immediately before opening the request. */
   signal(): AbortSignal;
+  /** Remove this one-wire permit only after the transport has conclusively closed. */
+  complete(): Promise<void>;
 }
 export interface StudioSendPermitInput {
   readonly kind: StudioSendKind;
@@ -94,9 +96,11 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
     assertStateMutationBudget([next]);
     if (index === null) tx.create(studioSendPermitsPath(address), next); else tx.set(studioSendPermitsPath(address), next);
   });
+  let authorized = false, signalled = false, completed = false;
   return {
     id, epoch: input.expectedEpoch, expiresAtMs, safeCutoffMs, now,
     async authorize() {
+      if (completed) throw new StateConflict("send permit already completed");
       await rt.db.transaction(async (tx) => {
         const [index, fence] = await Promise.all([readIndex(tx, address), readStudioWorkFence(tx, address)]);
         const entry = index?.entries[id];
@@ -108,14 +112,35 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
       });
       const current = now();
       checkedTime(current, skew);
-      if (current >= safeCutoffMs) throw new StateConflict("send permit expired");
+      if (current >= safeCutoffMs || completed) throw new StateConflict("send permit expired");
+      authorized = true;
     },
     signal() {
+      if (!authorized || signalled || completed) throw new StateConflict("send permit must authorize exactly one wire request");
       const current = now();
       checkedTime(current, skew);
       const remaining = safeCutoffMs - current;
       if (!Number.isSafeInteger(remaining) || remaining <= 0 || remaining > 2_147_483_647) throw new StateConflict("send permit expired");
+      signalled = true;
       return AbortSignal.timeout(remaining);
+    },
+    async complete() {
+      if (!signalled || completed) throw new StateConflict("send permit has no completed wire request");
+      completed = true;
+      await rt.db.transaction(async (tx) => {
+        const [index, fence] = await Promise.all([readIndex(tx, address), readStudioWorkFence(tx, address)]);
+        const entry = index?.entries[id];
+        if (fence.state !== "active" || fence.epoch !== input.expectedEpoch || !entry || entry.kind !== input.kind
+          || entry.epoch !== input.expectedEpoch || entry.subjectDigest !== subjectDigest || entry.expiresAtMs !== expiresAtMs) return;
+        const entries = { ...index!.entries };
+        delete entries[id];
+        if (Object.keys(entries).length === 0) tx.delete(studioSendPermitsPath(address));
+        else {
+          const next = { format: "studio-send-permits-v1", entries } satisfies StudioSendIndex;
+          assertStateMutationBudget([next]);
+          tx.set(studioSendPermitsPath(address), next);
+        }
+      });
     },
   };
 }

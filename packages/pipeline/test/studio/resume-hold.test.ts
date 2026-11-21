@@ -1,9 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
-import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
+import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
+import { productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
+import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
+import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { deliverStudioJournalAct, prepareStudioActJournal, prepareStudioCompileOnlyJournals, readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
@@ -45,16 +51,18 @@ function snapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
 }
 function watched(db: StateDatabase): { readonly db: StateDatabase; readonly writes: string[] } {
   const writes: string[] = [];
-  return { writes, db: {
-    get: <T>(path: string) => db.get<T>(path),
-    listActions: (account, production) => db.listActions(account, production),
-    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
-      get: <V>(path: string) => tx.get<V>(path),
-      create: (path, value) => { writes.push(path); tx.create(path, value); },
-      set: (path, value) => { writes.push(path); tx.set(path, value); },
-      delete: (path) => { writes.push(path); tx.delete(path); },
-    })),
-  } };
+  return {
+    writes, db: {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        create: (path, value) => { writes.push(path); tx.create(path, value); },
+        set: (path, value) => { writes.push(path); tx.set(path, value); },
+        delete: (path) => { writes.push(path); tx.delete(path); },
+      })),
+    }
+  };
 }
 
 async function paused(db: MemoryStateDatabase): Promise<void> {
@@ -219,10 +227,12 @@ describe("studio archive holds and owner Resume", () => {
     const other = { ...ADDRESS, productionId: "active-peer" };
     await db.transaction(async (tx) => {
       tx.create(hostedProductionPath(other.accountId, other.productionId), { id: other.productionId, revision: 1, status: "active", state: { format: "test" }, updatedAtMs: NOW } satisfies Production);
-      tx.set(studioIndexPath(ADDRESS.accountId), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
-        { productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() },
-        { productionId: other.productionId, createdAt: new Date(NOW).toISOString() },
-      ] });
+      tx.set(studioIndexPath(ADDRESS.accountId), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
+          { productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() },
+          { productionId: other.productionId, createdAt: new Date(NOW).toISOString() },
+        ]
+      });
     });
     const sourceId = studioDigest({ asset: "shared test asset", proposalId: "another-accepted-proposal" });
     const entries = await db.transaction(async (tx) => {
@@ -307,5 +317,53 @@ describe("studio archive holds and owner Resume", () => {
     expect(duplicate).toEqual(token);
     expect(observed.writes).toEqual([]);
     expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toMatchObject({ tokenId: token.tokenId, dueAtMs: NOW, failures: 0 });
+  });
+
+  test("a settled metered debit is included in spend rather than treated as an open liability", async () => {
+    const db = await fixture();
+    const operationId = "settled-metered", accounting = { schema: 1 as const, basis: "metered_list_price" as const, provisionalMicros: 45_000 };
+    const operation: ProviderOperation = {
+      id: operationId, productionId: ADDRESS.productionId, parentActionId: "prior-action", logicalStepId: "prior-step", inputBindingDigest: "binding",
+      provider: "fixture", model: "fixture", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 50_000,
+      state: "settled", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: "result",
+      costEvidenceDigest: "usage-evidence", actualMicros: null, accounting, createdAtMs: NOW - 2_000,
+    };
+    const reservation: Reservation = {
+      actionId: operationId, productionId: ADDRESS.productionId, maximumMicros: 50_000, status: "settled",
+      actualMicros: null, settlementEvidence: "usage-evidence", accounting, productionOnly: true,
+    };
+    await db.transaction(async (tx) => {
+      const append = await appendOperationLedgerEntry(tx, ADDRESS.accountId, ADDRESS.productionId,
+        { operationId, actionId: "prior-action", operationClass: "agent-authoring", stationId: null, createdAtMs: NOW - 2_000 });
+      tx.create(hostedOperationPath(ADDRESS.accountId, operationId), operation);
+      tx.create(reservationPath(ADDRESS.accountId, operationId), reservation);
+      append.commit();
+    });
+    await paused(db);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    expect(view.refusal).toBeNull();
+    expect(view.budget.spentMicros).toBe(BUDGET.spentMicros);
+    expect((await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed)).changed).toBe(true);
+  });
+
+  test("an expired connected claim follows the current hosted executor and its cap", async () => {
+    const db = await fixture();
+    const work = studioAgentWorkRecordSchema.parse({
+      ...workFixture, productionId: ADDRESS.productionId, startedBy: { ...workFixture.startedBy, person: OWNER },
+      state: "running", executor: "assistant", lease: { owner: "old-runner", claimId: "old-claim", epoch: 1, expiresAtMs: NOW - 10_000 },
+    });
+    await db.transaction(async (tx) => {
+      tx.create(agentWorkPath(ADDRESS, work.workId), work);
+      tx.create(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [{ workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state }] });
+      tx.create(agentWorkOpenPath(ADDRESS.accountId), { ...emptyAgentWorkOpen(), items: [{ productionId: ADDRESS.productionId, workId: work.workId }] });
+    });
+    await paused(db);
+    await setAgentExecutor(runtime(db), { accountId: ADDRESS.accountId }, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER);
+    expect(view.items).toContainEqual(expect.objectContaining({ id: `agent:${work.workId}`, availability: "ready", cost: "priced_at_start" }));
+    expect(view.refusal?.code).toBe("budget_unavailable");
+    const refused = watched(db);
+    await expect(resumeStudioProduction(runtime(refused.db), ADDRESS, OWNER, view, allowed)).rejects.toMatchObject({ code: "budget_unavailable" });
+    expect(refused.writes).toEqual([]);
   });
 });

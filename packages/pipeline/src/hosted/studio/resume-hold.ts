@@ -12,14 +12,25 @@ export type StudioResumeHold = {
   readonly archivedBy: StudioPerson;
   readonly source: { readonly kind: "archive_act"; readonly id: string } | { readonly kind: "legacy_archive_entry" };
 } & (
-  | { readonly state: "held" }
-  | { readonly state: "released"; readonly release: { readonly previewDigest: string; readonly at: string; readonly by: StudioPerson }; readonly wake: "pending" | "done" }
-);
+    | { readonly state: "held" }
+    | { readonly state: "released"; readonly release: { readonly previewDigest: string; readonly at: string; readonly by: StudioPerson }; readonly wake: "pending" | "done" }
+  );
 
 export interface StudioWorkFence {
   readonly state: "active" | "archived" | "paused";
   /** Null identifies a production with no hold history. */
   readonly epoch: string | null;
+}
+
+export interface StudioResumeGate { readonly actionId: string; readonly fingerprint: string }
+export interface StudioResumeAct {
+  readonly format: "studio-resume-act-v1";
+  readonly act: "resume";
+  readonly holdId: string;
+  readonly previewDigest: string;
+  readonly at: string;
+  readonly by: StudioPerson;
+  readonly instrumentGates: readonly StudioResumeGate[];
 }
 
 export interface StudioResumeItem {
@@ -53,6 +64,31 @@ export function studioResumeHoldPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/resumeHold`;
 }
 
+export function studioResumeActPath(address: StudioAddress, holdId: string): string {
+  if (!uuid.test(holdId)) throw new StateConflict("invalid resume hold id");
+  return `${hostedProductionPath(address.accountId, address.productionId)}/archiveActs/resume-${holdId}`;
+}
+
+/** Missing or malformed wake manifests never authorize a fresh scan for gates. */
+export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">, address: StudioAddress, holdId: string): Promise<StudioResumeAct | null> {
+  const value = await reader.get<unknown>(studioResumeActPath(address, holdId));
+  if (value === null) return null;
+  if (!object(value) || value.format !== "studio-resume-act-v1" || value.act !== "resume" || value.holdId !== holdId
+    || typeof value.previewDigest !== "string" || !digest.test(value.previewDigest) || !timestamp(value.at) || !person(value.by, address.accountId)
+    || Object.keys(value).sort().join(",") !== "act,at,by,format,holdId,instrumentGates,previewDigest"
+    || !Array.isArray(value.instrumentGates) || value.instrumentGates.length > 32) throw new StateConflict("invalid resume wake manifest");
+  let previous = "";
+  for (const gate of value.instrumentGates) {
+    if (!object(gate) || Object.keys(gate).sort().join(",") !== "actionId,fingerprint" || typeof gate.actionId !== "string"
+      || gate.actionId.length === 0 || Buffer.byteLength(gate.actionId, "utf8") > 500 || gate.actionId <= previous
+      || typeof gate.fingerprint !== "string" || gate.fingerprint.length === 0 || Buffer.byteLength(gate.fingerprint, "utf8") > 500) {
+      throw new StateConflict("invalid resume wake manifest");
+    }
+    previous = gate.actionId;
+  }
+  return value as unknown as StudioResumeAct;
+}
+
 /** Invalid persisted pause metadata is never treated as permission to work. */
 export async function readStudioResumeHold(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioResumeHold | null> {
   const value = await reader.get<unknown>(studioResumeHoldPath(address));
@@ -62,13 +98,13 @@ export async function readStudioResumeHold(reader: Pick<StateTransaction, "get">
     || (value.source.kind === "legacy_archive_entry"
       ? Object.keys(value.source).join(",") !== "kind"
       : value.source.kind !== "archive_act" || Object.keys(value.source).sort().join(",") !== "id,kind"
-        || typeof value.source.id !== "string" || value.source.id.length === 0 || Buffer.byteLength(value.source.id, "utf8") > 500)
+      || typeof value.source.id !== "string" || value.source.id.length === 0 || Buffer.byteLength(value.source.id, "utf8") > 500)
     || (value.state === "held"
       ? Object.keys(value).sort().join(",") !== "archivedAt,archivedBy,format,holdId,source,state"
       : value.state !== "released" || Object.keys(value).sort().join(",") !== "archivedAt,archivedBy,format,holdId,release,source,state,wake"
-        || !object(value.release) || Object.keys(value.release).sort().join(",") !== "at,by,previewDigest"
-        || typeof value.release.previewDigest !== "string" || !digest.test(value.release.previewDigest)
-        || !timestamp(value.release.at) || !person(value.release.by, address.accountId) || (value.wake !== "pending" && value.wake !== "done"))) {
+      || !object(value.release) || Object.keys(value.release).sort().join(",") !== "at,by,previewDigest"
+      || typeof value.release.previewDigest !== "string" || !digest.test(value.release.previewDigest)
+      || !timestamp(value.release.at) || !person(value.release.by, address.accountId) || (value.wake !== "pending" && value.wake !== "done"))) {
     throw new StateConflict("invalid studio resume hold");
   }
   return value as StudioResumeHold;
