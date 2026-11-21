@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import type { Page, Request as BrowserRequest } from "playwright";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { isLoopbackHost } from "../../server/config.ts";
@@ -6,6 +7,7 @@ import { studioRuntimeOf } from "../../server/app.ts";
 import { studioWorkRuntime } from "../../server/runtime.ts";
 import { runProductionWork } from "../../server/work-main.ts";
 import { writeIdentity } from "../../server/identity.ts";
+import { studioVault } from "../../server/vault.ts";
 import { connectProofAgent, openProofMcp, PROOF_AGENT_REDIRECT_URI, type FetchLike } from "../agent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
@@ -15,7 +17,7 @@ import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
 import { seedLocalStarterProduction } from "../local-starter.ts";
 import { addVirtualPasskey, inviteAndSignIn, type InvitedReviewer } from "../review-helpers.ts";
 import type { LaneStack } from "../lanes.ts";
-import { seedF3, F3_ACCOUNT_ID, F3_PRODUCTION_ID } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
+import { seedF3, F3_ACCOUNT_ID, F3_PRODUCTION_ID, F3_SEED_CONSTANTS } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { claimAction, clock, lockIntent, runtimeOf } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { studioChangeSendReadinessPath } from "../../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
@@ -368,6 +370,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let renders = 0;
   let hostedExecutions = 0;
   try {
+    // F3's pipeline-only credential stubs are not vault records. Install sealed,
+    // local-only fixture credentials before seeding so the real account UI can read them.
+    const fixtureMaster = randomBytes(32);
+    const fixtureVault = studioVault({ db, vaultMaster: fixtureMaster });
+    for (const provider of F3_SEED_CONSTANTS.CREDENTIAL_PROVIDERS) {
+      await fixtureVault.save({ accountId: F3_ACCOUNT_ID }, provider, `local-proof-${provider}`);
+    }
     // The existing F3 test fixture uses this account id. The real email-code sign-in opens its browser session.
     await db.transaction(async (tx) => { writeIdentity(tx, OWNER, F3_ACCOUNT_ID, Date.now()); });
     const seeded = await seedF3(db, { clock, generatedTakeFrames: 120, ownerAccountId: F3_ACCOUNT_ID });
@@ -382,7 +391,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const waits = await readStudioRendererWait(db, address);
     requireThat(waits.length === 1, "the local production has no single backed renderer wait");
 
-    local = await startStudioLocalStack({ db, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
+    local = await startStudioLocalStack({ db, vaultMaster: fixtureMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates });
     Object.assign(local.deps.clock, { now: localClock });
     stack.providers.setAddress(address);
     owner = await openBrowserSession();
