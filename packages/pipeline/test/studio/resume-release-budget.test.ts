@@ -326,6 +326,26 @@ describe("reviewed Resume release accounting", () => {
   expect(await h.budget.getProductionBudget(address.productionId)).toMatchObject({ reservedMicros: 600_000 });
  });
 
+ test("a later reviewed release supersedes an earlier owner-retry handoff", async () => {
+  const h = await fixture();
+  const { work } = await seedOwnerRetry(h.db, h.action, "studio", "studio", 1);
+  const oldHold = "22222222-2222-4222-8222-222222222222";
+  await h.db.transaction(async (tx) => {
+   const path = hostedActionPath(address.accountId, h.action.id);
+   const action = await tx.get<Action>(path);
+   if (!action?.studioWorkHandoff) throw new Error("missing owner handoff");
+   tx.set(agentWorkPath(address, work.workId), { ...work, authorizedEpoch: oldHold });
+   tx.set(path, { ...action, studioWorkHandoff: { ...action.studioWorkHandoff, authorizedEpoch: oldHold } });
+   tx.set(studioResumeActPath(address, holdId), { ...h.act, agentWork: [{ workId: work.workId, inputBindingDigest: work.inputBindingDigest, executor: "studio" }] });
+   tx.set(agentExecutorPath(address.accountId), { schemaVersion: 1, revision: 3, executor: "studio", setAt: at, setBy: actor });
+  });
+  const repository = new ProductionRepository(h.db, address.accountId, { clock: () => 1_000, maxClockSkewMs: 0 });
+  expect(await repository.claim(address.productionId, h.action.id, 0, "worker", "claim", 60_000, holdId)).not.toBeNull();
+  const { operation } = await h.operations.beginOperation(h.request);
+  expect(operation.releaseHoldId).toBe(holdId);
+  expect(await h.balance()).toMatchObject({ spentMicros: 0, reservedMicros: 300_000 });
+ });
+
  test("a changed or switched-back executor cannot spend on an old owner retry", async () => {
   for (const [selected, current, revision] of [
    ["assistant", "studio", 2],
