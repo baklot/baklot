@@ -53,7 +53,8 @@ const FOREIGN = "archive-foreign@baklot.test";
 const ACTIVE_OWNER = "archive-active@baklot.test";
 const SETTLED_OWNER = "archive-settled@baklot.test";
 const GATE_OWNER = "archive-gate@baklot.test";
-const PROOF_ACCOUNTS = [OWNER, FOREIGN, ACTIVE_OWNER, SETTLED_OWNER, GATE_OWNER] as const;
+const JOURNAL_OWNER = "archive-journal-gate@baklot.test";
+const PROOF_ACCOUNTS = [OWNER, FOREIGN, ACTIVE_OWNER, SETTLED_OWNER, GATE_OWNER, JOURNAL_OWNER] as const;
 const GATE_PRODUCTION_ID = "studio-resume-gate-proof";
 const TITLE = "F3 archive and resume";
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
@@ -436,6 +437,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   let activeOwner: BrowserSession | undefined;
   let settledOwner: BrowserSession | undefined;
   let gateOwner: BrowserSession | undefined;
+  let journalOwner: BrowserSession | undefined;
   let member: InvitedReviewer | undefined;
   let client: Client | undefined;
   let activeClient: Client | undefined;
@@ -941,9 +943,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat(![F3_PRODUCTION_ID, controlProductionId, legacyProductionId, settledProductionId].includes(GATE_PRODUCTION_ID),
       "the gate control reused another production");
     await proveReviewedGate(db, local, gateOwner.page, gateAccountId);
-    await proveReviewedJournalGate(db, local, gateOwner.page, gateAccountId);
+    // Each starter has one account-scoped series. A separate account avoids mixing the two control productions.
+    journalOwner = await openBrowserSession();
+    const journalAccountId = await signIn(journalOwner, local, JOURNAL_OWNER);
+    requireThat(![F3_ACCOUNT_ID, settledAccountId, activeAccountId, gateAccountId].includes(journalAccountId), "the journal gate control did not get a separate account");
+    await proveReviewedJournalGate(db, local, journalOwner.page, journalAccountId);
     const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests(),
-    ...activeOwner.nonLoopbackRequests(), ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests()];
+    ...activeOwner.nonLoopbackRequests(), ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests(), ...journalOwner.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");
     return [
       "archive: unready refused; browser archive wrote membership, hold and act; Restore wrote membership and act, replay wrote nothing",
@@ -967,6 +973,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await activeOwner?.close().catch(() => undefined);
     await settledOwner?.close().catch(() => undefined);
     await gateOwner?.close().catch(() => undefined);
+    await journalOwner?.close().catch(() => undefined);
     await foreign?.close().catch(() => undefined);
     await owner?.close().catch(() => undefined);
     await local?.close().catch(() => undefined);
