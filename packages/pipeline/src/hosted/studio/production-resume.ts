@@ -20,7 +20,7 @@ import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioRendererWait } from "./renderer-wait.ts";
-import { STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
+import { STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeAct, readStudioResumeBalance, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import { prepareStudioOpenWork, readStudioAfterWork } from "./work-index.ts";
@@ -197,6 +197,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   ]);
   let unresolved = budget.reservedMicros > 0;
   let ledgerSpent = 0, ledgerReserved = 0;
+  const releaseTotals = new Map<string, { spentMicros: number; reservedMicros: number }>();
   for (let i = 0; i < ledger.length; i++) {
     const entry = ledger[i]!, operation = operations[i], reservation = reservations[i];
     if (!operation || operation.id !== entry.operationId || operation.productionId !== address.productionId || operation.parentActionId !== entry.actionId
@@ -209,11 +210,32 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       const amount = ledgerAmounts(reservation);
       ledgerSpent += amount.spentMicros;
       ledgerReserved += amount.reservedMicros;
+      const releaseId = (reservation as Reservation & { releaseHoldId?: string }).releaseHoldId;
+      if (releaseId !== (operation as ProviderOperation & { releaseHoldId?: string }).releaseHoldId) unresolved = true;
+      if (releaseId !== undefined) {
+        const total = releaseTotals.get(releaseId) ?? { spentMicros: 0, reservedMicros: 0 };
+        total.spentMicros += amount.spentMicros;
+        total.reservedMicros += amount.reservedMicros;
+        if (!Number.isSafeInteger(total.spentMicros) || !Number.isSafeInteger(total.reservedMicros)) unresolved = true;
+        releaseTotals.set(releaseId, total);
+      }
       if (!Number.isSafeInteger(ledgerSpent) || !Number.isSafeInteger(ledgerReserved)) unresolved = true;
     } catch { unresolved = true; continue; }
     if ((operation.state !== "settled" && operation.state !== "not_submitted") || reservation.status !== "settled") unresolved = true;
   }
   if (ledgerSpent > budget.spentMicros || ledgerReserved > budget.reservedMicros) unresolved = true;
+  const priorReleaseBalances: { holdId: string; balance: StudioResumeBalance | null; actDigest: string | null }[] = [];
+  for (const [holdId, total] of [...releaseTotals.entries()].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+    try {
+      const [act, balance] = await Promise.all([readStudioResumeAct(tx, address, holdId), readStudioResumeBalance(tx, address, holdId)]);
+      priorReleaseBalances.push({ holdId, balance, actDigest: act === null ? null : studioDigest(act) });
+      if (act?.format !== "studio-resume-act-v2" || balance === null || balance.approvedHeadroomMicros !== act.approvedHeadroomMicros
+        || balance.reservedMicros !== 0 || total.reservedMicros !== 0 || balance.spentMicros !== total.spentMicros) unresolved = true;
+    } catch {
+      priorReleaseBalances.push({ holdId, balance: null, actDigest: null });
+      unresolved = true;
+    }
+  }
   const now = (rt.clock ?? Date.now)(), skew = rt.maxClockSkewMs;
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime()) || !Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid resume clock");
   const accountIds = new Set(accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId));
@@ -384,7 +406,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const budgetView = { spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, remainingMicros: room(budget) };
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
-    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, measureInstalled: rt.measure !== undefined, reason,
+    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, measureInstalled: rt.measure !== undefined, reason,
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
