@@ -193,8 +193,15 @@ export async function recordStudioRights(db: StateDatabase, accountId: string, l
 
 /** Read every layer from one snapshot, including each grant's current withdrawal. */
 export async function listStudioRights(db: StateDatabase, accountId: string, layers: readonly StudioWriteLayer[]): Promise<RightsRecord[]> {
+ return (await listStudioRightsByLayer(db, accountId, layers)).map((entry) => entry.record);
+}
+
+export interface StudioLayeredRightsRecord { readonly layer: StudioWriteLayer; readonly record: RightsRecord }
+
+/** The same snapshot as listStudioRights, keeping the layer each record is held at. */
+export async function listStudioRightsByLayer(db: StateDatabase, accountId: string, layers: readonly StudioWriteLayer[]): Promise<StudioLayeredRightsRecord[]> {
  return db.transaction(async (tx) => {
-  const records: RightsRecord[] = [];
+  const records: StudioLayeredRightsRecord[] = [];
   const seen = new Set<string>();
   for (const layer of layers) {
    const indexPath = studioRightsIndexPath(accountId, layer);
@@ -204,9 +211,21 @@ export async function listStudioRights(db: StateDatabase, accountId: string, lay
    for (const id of index.recordIds) {
     const record = await readStudioRightsRecord(tx, accountId, layer, id);
     if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
-    records.push(record);
+    records.push({ layer, record });
    }
   }
   return records;
  });
+}
+
+/**
+ * The grant a recorded use cites, among the records of one production's layers: exactly one grant with that id, and
+ * of the use's kind and subject. A duplicate id anywhere in those layers credits no grant. A withdrawn grant still resolves.
+ */
+export function studioRightsCitedGrant(records: readonly StudioLayeredRightsRecord[], use: RightsRecord): StudioLayeredRightsRecord | null {
+ if (use.cites === null) return null;
+ const named = records.filter((entry) => entry.record.cites === null && entry.record.useId === use.cites);
+ if (named.length !== 1) return null;
+ const grant = named[0]!;
+ return grant.record.kind === use.kind && grant.record.subject === use.subject ? grant : null;
 }

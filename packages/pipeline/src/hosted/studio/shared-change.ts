@@ -6,11 +6,12 @@ import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import { validateSharedProposal, validateSharedProposalDecision, type SharedProposal, type SharedProposalDecision } from "../../../../core/src/studio/shared-proposal.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { validateAssetNote, validateAssetNoteAnswer, validateAssetNoteWithdrawal, type AssetNote, type AssetNoteAnswer, type AssetNoteWithdrawal } from "../../../../core/src/studio/asset-note.ts";
+import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, StudioArtifactRefused } from "./artifact-store.ts";
 import { studioAfterChange, studioStaleOf, type StudioStaleItem } from "./change.ts";
-import { studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
@@ -19,7 +20,9 @@ import { matchStudioArtifactId } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { listStudioRights, studioRightsCover } from "./rights-ledger.ts";
 import { prepareStudioLayerRefusals, readStudioLayerArtifact, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayer, type StudioLayerWrite, type StudioWriteLayer } from "./scope-store.ts";
+import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "./shared-proposal-write.ts";
+import { readStudioArchived } from "./production-listing.ts";
 import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -104,26 +107,29 @@ async function notesOf(reader: Pick<StateDatabase, "get">, root: string, asset: 
 }
 export interface StudioAssetState {
  readonly viewDigest: string; readonly pending: SharedProposal | null; readonly decision: SharedProposalDecision | null;
+ /** The proposal the latest decision sent back, for the owner's history only. It is never current content. */
+ readonly sentBack: SharedProposal | null;
  readonly notes: readonly StudioAssetNoteState[];
 }
 /** Reads the exact asset state used by the call and note writers. */
-export async function readStudioAssetState(db: StateDatabase, accountId: string, asset: StudioAssetRef): Promise<StudioAssetState> {
+export async function readStudioAssetState(db: Pick<StateDatabase, "get">, accountId: string, asset: StudioAssetRef): Promise<StudioAssetState> {
  const root = await rootFor(db, accountId, asset);
  const ids = assertIndex(await db.get(proposalIndex(root, asset)), "proposalIds");
  const decisions: SharedProposalDecision[] = [];
  let pending: SharedProposal | null = null;
  let latest: SharedProposalDecision | null = null;
+ let decided: SharedProposal | null = null;
  for (const proposalId of ids) {
   const proposal = await proposalOf(db, root, asset, proposalId);
   const decision = await decisionOf(db, root, proposalId);
   if (decision === null) pending = proposal;
-  else { decisions.push(decision); latest = decision; }
+  else { decisions.push(decision); latest = decision; decided = proposal; }
  }
  const notes = await notesOf(db, root, asset, decisions);
  const type = asset.type === "rights" ? null : asset.type;
  const index = type === null ? null : await db.get(studioLayerArtifactIndexPath(accountId, layerOf(asset), type));
  const viewDigest = studioDigest({ asset, pointers: index, pending: pending?.proposalId ?? null, decision: latest?.outcome ?? null, openNotes: notes.filter((item) => item.state === "open" || item.state === "sent").map((item) => item.note.id) });
- return { viewDigest, pending, decision: latest, notes };
+ return { viewDigest, pending, decision: latest, sentBack: latest?.outcome === "sent_back" ? decided : null, notes };
 }
 
 export type SharedWriteInput =
@@ -141,6 +147,8 @@ export type SharedProposalInput = {
  readonly writes: readonly SharedWriteInput[]; readonly request: SharedProposal["request"];
  readonly answers?: readonly { readonly noteId: string; readonly body: string }[];
 };
+
+export type StudioSharedChangeFence = (tx: Pick<StateTransaction, "get">) => Promise<void>;
 
 /** Stores a proposed batch and its immutable published values. A conflict is retained for the preview. */
 async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, guard?: (tx: StateTransaction) => Promise<void>): Promise<{ readonly proposalId: string }> {
@@ -181,6 +189,7 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
    if (sharedAssetDefinitionOf(write.type)?.merge !== "one_layer" || current?.content === null || current === null || destination === undefined || destination.remove === true || !same(normalize(current.content), normalize(destination.content))) throw new StudioSharedRefused("invalid_document", "A shared removal needs an identical document at its inherited layer.");
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current.pointer.digest, remove: true });
   } else {
+   // Immutable values can be staged before the guard; the proposal transaction controls their authoritative use.
    const published = await publishJsonValue(rt.db, scopeFor(accountId, write.layer), "studio-document", write.content);
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current?.pointer.digest ?? null, after: published.digest });
   }
@@ -209,24 +218,30 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
    if (!note.valid || !same(note.value.asset, input.asset) || existing !== null || withdrawn !== null || !answer.valid) throw new StudioSharedRefused("invalid_document", "A note cannot be answered.");
    answerRecords.push({ path: answerPath(root, reply.noteId), answer: answer.value });
   }
+  const assetIndex = await prepareStudioSharedAssetIndex(tx, accountId, input.asset);
   const next = { proposalIds: [...ids, proposalId] };
-  assertStateMutationBudget([proposal.value, next, ...answerRecords.map((item) => item.answer)]);
+  assertStateMutationBudget([proposal.value, next, ...(assetIndex.value === null ? [] : [assetIndex.value]), ...answerRecords.map((item) => item.answer)]);
   tx.create(proposalPath(root, proposalId), proposal.value);
   if (old === null) tx.create(indexPath, next); else tx.set(indexPath, next);
+  assetIndex.commit();
   for (const answer of answerRecords) tx.create(answer.path, answer.answer);
  });
  return { proposalId };
 }
 
-export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput): Promise<{ readonly proposalId: string }> {
+export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, fence?: StudioSharedChangeFence): Promise<{ readonly proposalId: string }> {
+ if (input.maker.kind === "agent" && input.maker.executor === "connected" && fence === undefined) throw new Error("A connected agent proposal requires an access fence.");
  if (input.maker.kind === "system") throw new StudioSharedRefused("invalid_document", "The proposal does not validate.");
- return proposeSharedChange(rt, accountId, input);
+ return proposeSharedChange(rt, accountId, input, fence);
 }
 
+/** Why Accept is unavailable: a rule the layer writer would refuse, or a write target that is archived. */
+export interface StudioSharedBlocker { readonly kind: "layer" | "lifecycle"; readonly reason: string }
 export interface StudioSharedPreview {
- readonly productions: readonly { readonly productionId: string; readonly title: string; readonly href: string; readonly version: number; readonly stale: readonly StudioStaleItem[]; readonly stages: readonly StageLink[]; readonly greenlightVoided: boolean; readonly keepsWork: boolean; readonly asksAgain: readonly StageLink[] }[];
+ readonly productions: readonly { readonly productionId: string; readonly title: string; readonly href: string; readonly version: number; readonly binding: string; readonly stale: readonly StudioStaleItem[]; readonly stages: readonly StageLink[]; readonly greenlightVoided: boolean; readonly keepsWork: boolean; readonly asksAgain: readonly StageLink[] }[];
  readonly released: readonly { readonly productionId: string; readonly title: string; readonly version: number }[];
  readonly blocked: readonly { readonly productionId: string; readonly title: string; readonly name: string }[];
+ readonly blockers: readonly StudioSharedBlocker[];
  readonly lines: readonly string[];
 }
 async function writeValues(db: StateDatabase, accountId: string, proposal: SharedProposal, author: StudioPerson): Promise<StudioLayerWrite[]> {
@@ -276,35 +291,68 @@ function overlaps(type: ArtifactType, shared: Json, own: Json): string[] {
  return left.filter(object).filter((entry) => keys.has(entry[definition.key!])).map((entry) => typeof entry.name === "string" && type === "cast" ? entry.name : String(entry[definition.key!]));
 }
 async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposal: SharedProposal): Promise<StudioSharedPreview> {
+ // A stored proposal names exact bases. A moved target cannot be simulated as an accept.
+ for (const write of proposal.writes) {
+  const path = write.layer.kind === "production"
+   ? studioArtifactPointerPath(accountId, write.layer.productionId, write.artifactId)
+   : studioLayerArtifactPointerPath(accountId, write.layer, write.artifactId);
+  const pointer = await rt.db.get<StudioPointer>(path);
+  if (pointer !== null && (!validateStudioPointer(pointer).valid || pointer.artifactId !== write.artifactId || pointer.type !== write.type)) {
+   throw new StateValueIntegrityError("invalid artifact pointer");
+  }
+  if ((pointer?.revision ?? null) !== write.baseRevision || (pointer?.digest ?? null) !== write.baseDigest) {
+   const reason = "The document changed.";
+   return { productions: [], released: [], blocked: [], blockers: [{ kind: "layer", reason }], lines: [reason] };
+  }
+ }
  const projects = await readStudioProjects(rt.db, accountId);
  const layer = layerOf(asset);
  const author: StudioPerson = { kind: "person", accountId };
  const writes = await writeValues(rt.db, accountId, proposal, author);
  const users = new Set(studioProjectUsers(projects, layer.projectId).map((placement) => placement.productionId));
  for (const write of writes) if (write.layer.kind === "production") users.add(write.layer.productionId);
+ // The layer writer's own rules run before the simulation below, which assumes a batch the writer would accept.
+ const structural = await prepareStudioLayerRefusals(rt.db, accountId, writes);
+ const archived = await readStudioArchived(rt.db, accountId);
  const productions: StudioSharedPreview["productions"][number][] = [];
  const released: StudioSharedPreview["released"][number][] = [];
  const blocked: StudioSharedPreview["blocked"][number][] = [];
+ const blockers: StudioSharedBlocker[] = structural.failures.map((failure) => ({ kind: "layer" as const, reason: failure.reason }));
  const observations: string[] = [];
  const version = (proposal.writes.find((write) => same(write.layer, layer))?.baseRevision ?? 0) + 1;
  for (const productionId of [...users].sort()) {
   const address = { accountId, productionId };
   const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
   const ownWrite = writes.some((write) => write.layer.kind === "production" && write.layer.productionId === productionId);
-  if (production === null || production.status === "cancelled") {
-   if (ownWrite) throw new StudioSharedRefused("view_changed", "A production changed. Reload and try again.");
+  if (production === null) {
+   if (ownWrite) blockers.push({ kind: "lifecycle", reason: "Production not found." });
    continue;
   }
-  if (ownWrite && (production.status !== "active" && production.status !== "awaiting_review")) throw new StudioSharedRefused("view_changed", "A production changed. Reload and try again.");
   const title = await productionTitle(rt.db, address);
+  // An archived production keeps its documents, placement and collisions, but takes no part in a change until it is restored.
+  if (archived.has(productionId)) {
+   if (ownWrite) blockers.push({ kind: "lifecycle", reason: `${title} is archived. Restore it before you accept this change.` });
+   continue;
+  }
+  if (production.status === "cancelled") {
+   if (ownWrite) blockers.push({ kind: "lifecycle", reason: "This production cannot share its own document." });
+   continue;
+  }
   const currentLayers = await loadStudioLayers(rt.db, address);
-  if (ownWrite && currentLayers.freeze !== null) throw new StudioSharedRefused("view_changed", "A production was released. Reload and try again.");
+  const inProgress = production.status === "active" || production.status === "awaiting_review";
+  if (ownWrite && (currentLayers.freeze !== null || !inProgress)) {
+   blockers.push({
+    kind: "lifecycle", reason: currentLayers.freeze !== null || production.status === "completed"
+     ? "A released production keeps its existing documents." : "This production cannot share its own document."
+   });
+   continue;
+  }
   if (currentLayers.freeze !== null) {
    const frozen = currentLayers.freeze.layers.find((entry) => same(entry.layer, layer) && entry.type === asset.type);
    released.push({ productionId, title, version: frozen?.revision ?? 0 });
    continue;
   }
-  if (production.status !== "active" && production.status !== "awaiting_review") continue;
+  if (!inProgress) continue;
   const own = await loadStudioArtifacts(rt.db, address);
   const placement = studioPlacementOf(projects, productionId);
   const chain = placement === null ? [] : studioProjectChain(projects, placement.projectId);
@@ -319,7 +367,7 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
     for (const name of overlaps(shared.type, shared.content, content)) blocked.push({ productionId, title, name });
    }
   }
-  if (blocked.some((item) => item.productionId === productionId)) continue;
+  if (blocked.some((item) => item.productionId === productionId) || blockers.some((item) => item.kind === "layer")) continue;
   const before = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   const override = { writes: relevant };
   const layers = await loadStudioLayers(rt.db, address, override);
@@ -351,12 +399,8 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
    const calls = await readStageCalls(rt.db, address, stage.id);
    if (calls.at(-1)?.call === "accept") asksAgain.push({ id: stage.id, label: stage.label });
   }
-  productions.push({ productionId, title, href: `/studio/${encodeURIComponent(productionId)}`, version, stale, stages: studioSharedStageLinks(stale), greenlightVoided: stale.some((item) => item.kind === "decision"), keepsWork: own.some((item) => item.type === "shot-still" || item.type === "take"), asksAgain });
- }
- const structural = await prepareStudioLayerRefusals(rt.db, accountId, writes);
- if (structural.failures.length > 0 && blocked.length === 0) {
-  const first = structural.failures[0]!;
-  throw new StudioSharedRefused("blocked", first.reason);
+  const binding = studioDigest([...before.artifacts.values()].map(({ artifactId, revision, digest }) => [artifactId, revision, digest]).sort((left, right) => String(left[0]).localeCompare(String(right[0]))));
+  productions.push({ productionId, title, href: `/studio/${encodeURIComponent(productionId)}`, version, binding, stale, stages: studioSharedStageLinks(stale), greenlightVoided: stale.some((item) => item.kind === "decision"), keepsWork: own.some((item) => item.type === "shot-still" || item.type === "take"), asksAgain });
  }
  const lines: string[] = [];
  lines.push(...observations);
@@ -398,17 +442,47 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
   const next = users.size + 1;
   lines.push(next === series.plannedEpisodes ? `Episode ${next} starts with version ${version}.` : `Episodes ${next} to ${series.plannedEpisodes} start with version ${version}.`);
  }
- if (productions.length === 0 && released.length === 0 && blocked.length === 0) lines.push("Nothing has been made with it yet, so nothing goes out of date.");
+ const excluded = [...users].some((productionId) => archived.has(productionId));
+ if (productions.length === 0 && released.length === 0 && blocked.length === 0 && blockers.length === 0 && !excluded) lines.push("Nothing has been made with it yet, so nothing goes out of date.");
  for (const item of blocked) lines.push(`${item.title} sets ${item.name} itself. Change it there first.`);
- return { productions, released, blocked, lines };
+ for (const blocker of blockers) if (!lines.includes(blocker.reason)) lines.push(blocker.reason);
+ return { productions, released, blocked, blockers, lines };
 }
 export async function studioSharedPreview(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposalId: string): Promise<StudioSharedPreview> {
  const root = await rootFor(rt.db, accountId, asset);
  const proposal = await proposalOf(rt.db, root, asset, proposalId);
  return previewOf(rt, accountId, asset, proposal);
 }
-/** Capture every mutable read that produced a preview and verify it in the accept transaction. */
-function observePreview(db: StateDatabase): { readonly reader: StateDatabase; readonly assertCurrent: (tx: StateTransaction) => Promise<void> } {
+/** Why the preview refuses Accept, as the owner reads it. */
+export function studioSharedBlockedReason(preview: StudioSharedPreview): string | null {
+ if (preview.blockers.length > 0) return preview.blockers[0]!.reason;
+ if (preview.blocked.length > 0) return preview.lines.at(-1) ?? "This change is blocked.";
+ return null;
+}
+/** Binds Accept to what the owner was shown: the proposal, the asset state and the impact, never the clock. */
+function acceptDigestOf(accountId: string, asset: StudioAssetRef, state: StudioAssetState, proposal: SharedProposal, preview: StudioSharedPreview): string {
+ const sorted = <T>(items: readonly T[]): T[] => [...items].sort((left, right) => canonicalStateJson(left).localeCompare(canonicalStateJson(right)));
+ return studioDigest({
+  accountId, asset, proposalId: proposal.proposalId, writes: proposal.writes, state: state.viewDigest,
+  productions: sorted(preview.productions.map((item) => ({
+   productionId: item.productionId, title: item.title, version: item.version, binding: item.binding, stale: sorted(item.stale),
+   stages: sorted(item.stages.map((stage) => stage.id)), greenlightVoided: item.greenlightVoided, keepsWork: item.keepsWork, asksAgain: sorted(item.asksAgain.map((stage) => stage.id)),
+  }))),
+  released: sorted(preview.released), blocked: sorted(preview.blocked), blockers: sorted(preview.blockers), lines: sorted(preview.lines),
+ });
+}
+export interface StudioSharedCall {
+ readonly proposalId: string; readonly viewDigest: string; readonly acceptDigest: string; readonly preview: StudioSharedPreview;
+}
+/** The waiting call the owner sees. Accept rebuilds it with the same builder before it writes. */
+export async function readStudioSharedCall(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, state?: StudioAssetState): Promise<StudioSharedCall | null> {
+ const current = state ?? await readStudioAssetState(rt.db, accountId, asset);
+ if (current.pending === null) return null;
+ const preview = await previewOf(rt, accountId, asset, current.pending);
+ return { proposalId: current.pending.proposalId, viewDigest: current.viewDigest, acceptDigest: acceptDigestOf(accountId, asset, current, current.pending, preview), preview };
+}
+/** Replay a projection's mutable reads in the transaction that authorizes its response or write. */
+export function observeStudioSharedReads(db: StateDatabase): { readonly reader: StateDatabase; readonly assertCurrent: StudioSharedChangeFence } {
  const values = new Map<string, string>();
  let moved = false;
  const record = <T>(path: string, value: T | null): T | null => {
@@ -439,18 +513,29 @@ async function finishSharedPlans(rt: StudioRuntime, accountId: string, asset: St
  const projects = await readStudioProjects(rt.db, accountId);
  const users = new Set(studioProjectUsers(projects, asset.projectId).map((placement) => placement.productionId));
  for (const write of proposal.writes) if (write.layer.kind === "production") users.add(write.layer.productionId);
+ const archived = await readStudioArchived(rt.db, accountId);
+ let failed: { readonly error: unknown } | null = null;
  for (const productionId of users) {
+  if (archived.has(productionId)) continue;
   const address = { accountId, productionId };
-  const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
-  if (production === null || (production.status !== "active" && production.status !== "awaiting_review")) continue;
-  if ((await loadStudioLayers(rt.db, address)).freeze !== null) continue;
-  await recompileStudioPlan(rt.db, address, rt.clock === undefined ? {} : { clock: rt.clock });
+  try {
+   const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+   if (production === null || (production.status !== "active" && production.status !== "awaiting_review")) continue;
+   if ((await loadStudioLayers(rt.db, address)).freeze !== null) continue;
+   // This recompiles the derived plan only. Work, acts and decisions stay with the production's own controller.
+   await recompileStudioPlan(rt.db, address, rt.clock === undefined ? {} : { clock: rt.clock });
+  } catch (error) {
+   // Archive can win after the read above; the writer then refuses that production alone, and later ones still recompile.
+   if (error instanceof StateConflict && error.message === "production archived") continue;
+   failed ??= { error };
+  }
  }
+ if (failed !== null) throw failed.error;
 }
 
 
 /** Accepts exactly the displayed proposal in the layer writer's atomic batch. */
-export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string }): Promise<{ readonly revisions: readonly ArtifactRef[] }> {
+export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string; readonly acceptDigest: string }): Promise<{ readonly revisions: readonly ArtifactRef[] }> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
  const existing = await decisionOf(rt.db, root, input.proposalId);
@@ -459,13 +544,15 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
   await finishSharedPlans(rt, accountId, input.asset, await proposalOf(rt.db, root, input.asset, input.proposalId));
   return { revisions: existing.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
  }
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  if (state.pending?.proposalId !== input.proposalId) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
  if (state.notes.some((item) => item.state === "open" || item.state === "sent")) throw new StudioSharedRefused("notes_open", "Each open note needs an answer, or withdraw it, before you accept.");
  const preview = await previewOf({ ...rt, db: observed.reader }, accountId, input.asset, state.pending);
- if (preview.blocked.length > 0) throw new StudioSharedRefused("blocked", preview.lines.at(-1)!);
+ if (acceptDigestOf(accountId, input.asset, state, state.pending, preview) !== input.acceptDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
+ const reason = studioSharedBlockedReason(preview);
+ if (reason !== null) throw new StudioSharedRefused("blocked", reason);
  const writes = await writeValues(rt.db, accountId, state.pending, person);
  const rootIndex = await rt.db.get(proposalIndex(root, input.asset));
  const rootNotes = await rt.db.get(noteIndex(root, input.asset));
@@ -499,7 +586,7 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
 export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string }): Promise<void> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  if (state.pending?.proposalId !== input.proposalId) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
@@ -517,7 +604,7 @@ export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId:
 export async function pinStudioAssetNote(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly viewDigest: string; readonly body: string }): Promise<{ readonly noteId: string }> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const noteId = id("note");
@@ -568,7 +655,10 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
  const stage = loadStudioStageRegistry().byId[input.stageId];
  const artifactId = stage?.artifacts.primary;
  if (artifactId === null || artifactId === undefined || !["cast", "canon", "references", "direction-book"].includes(artifactId)) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
+ // The archive is read through the fenced reader, so an archive before the commit leaves no proposal behind.
+ const archived = await readStudioArchived(observed.reader, address.accountId);
+ if (archived.has(address.productionId)) throw new StudioSharedRefused("not_found", "Production not found.");
  const view = await readStudioStageView({ ...rt, db: observed.reader }, address, person, input.stageId, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  if (view.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const projects = await readStudioProjects(rt.db, address.accountId);
@@ -609,6 +699,7 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
  const writes: SharedWriteInput[] = [{ layer, artifactId, type: own.revision.type, baseRevision: shared?.pointer.revision ?? null, content: sharedContent }];
  const users = [...studioProjectUsers(projects, layer.projectId)].sort((left, right) => Number(right.productionId === address.productionId) - Number(left.productionId === address.productionId));
  for (const user of users) {
+  if (archived.has(user.productionId)) continue;
   const userAddress = { accountId: address.accountId, productionId: user.productionId };
   const lifecycle = await observed.reader.get<Production>(hostedProductionPath(address.accountId, user.productionId));
   if (lifecycle === null || (lifecycle.status !== "active" && lifecycle.status !== "awaiting_review") || (await loadStudioLayers(observed.reader, userAddress)).freeze !== null) {

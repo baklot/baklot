@@ -71,8 +71,10 @@ describe("tools and techniques views", () => {
       } else expect(view.detail.licence).toBeNull();
     }
     const remotion = studioToolView("remotion", { registry, stages });
-    expect(remotion?.facts.find((fact) => fact.label === "Commercial work")?.value)
-      .toBe("Not confirmed. A company licence is needed unless Baklot qualifies for Remotion's free licence.");
+    expect(registry.tools.byId.remotion?.commercialUse).toMatchObject({
+      value: "conditional", met: true, condition: "Jason confirmed Baklot qualifies for Remotion's free licence as a for-profit organization with up to three employees.",
+    });
+    expect(remotion?.facts.find((fact) => fact.label === "Commercial work")?.value).toBe("Allowed");
     expect(studioToolView("product-measure", { registry, stages })?.techniques.map((item) => item.name)).toContain("Stage the real product");
     expect(studioToolView("__proto__", { registry, stages })).toBeNull();
     expect(studioToolView("missing", { registry, stages })).toBeNull();
@@ -99,7 +101,9 @@ describe("tools and techniques views", () => {
       expect(view.title).toBe(technique.name);
       expect(view.lead).toBe(technique.sentence);
       expect(view.tag).toBe(technique.kind === "tools_only" ? "Tools only" : "Tools and a model");
-      expect(view.availability).toBe(technique.implementation === null ? "The studio cannot use this technique yet." : null);
+      expect(view.availability).toBe(technique.implementation === null
+        ? technique.id === "compose-the-intro" ? "This technique waits for the assembly service." : "The studio cannot use this technique yet."
+        : null);
       expect(view.stepsTitle).toBe("How it works");
       expect(view.guaranteesTitle).toBe("What it guarantees");
       expect(view.stagesTitle).toBe("Where the studio uses it");
@@ -133,6 +137,19 @@ describe("tools and techniques views", () => {
     expect(studioTechniqueView("stage-real-product", { registry, stages })?.steps[3]?.line).toBe("You decide.");
     expect(studioTechniqueView("missing", { registry, stages })).toBeNull();
     expect(studioTechniqueView("constructor", { registry, stages })).toBeNull();
+  });
+
+  test("the assembly hold applies only while compose-the-intro lacks an implementation", () => {
+    const compose = registry.byId["compose-the-intro"]!;
+    expect(compose.implementation).toBeNull();
+    expect(studioTechniqueView(compose.id, { registry, stages })?.availability).toBe("This technique waits for the assembly service.");
+    const implemented = { ...compose, implementation: registry.byId.turntable!.implementation };
+    const withImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: implemented } };
+    expect(studioTechniqueView(compose.id, { registry: withImplementation, stages })?.availability).toBeNull();
+    expect(studioTechniqueView("place-the-mark", { registry, stages })?.availability).toBe("The studio cannot use this technique yet.");
+    expect(registry.byId["place-the-mark"]?.implementation).toBeNull();
+    expect(studioTechniqueView("place-the-mark", { registry, stages })?.stages).toContain("the shared library");
+    expect(studioTechniqueView("turntable", { registry, stages })?.stages).toContain("the shared library");
   });
 
   test("admission is guaranteed without a control, but a substituted checker is pending", () => {

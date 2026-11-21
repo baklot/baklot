@@ -6,7 +6,7 @@ import { StateValueIntegrityError } from "../state-values.ts";
 import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, studioMemberProductions, type StudioAccess, type StudioViewer } from "./access.ts";
 import { isStudioMediaAnchor } from "./anchors.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { studioDigest, type StudioRuntime } from "./contract.ts";
+import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
 import { studioMediaUrl } from "./media-store.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
 import { studioReviewTargetUrl } from "./review-timeline.ts";
@@ -663,34 +663,30 @@ async function checkAccess(rt: StudioRuntime, access: StudioAccess): Promise<voi
   await rt.db.transaction((tx) => assertStudioAccessCurrent(tx, access));
 }
 
-/** Reject an authorization or production binding that moved while the view was assembled. */
-async function finishScopedRead(rt: StudioRuntime, access: StudioAccess,
-  source: StudioStageSourceFence, noteHeads: ReadonlyMap<StageId, unknown>,
-  callHeads: ReadonlyMap<StageId, unknown> = new Map(),
-  mediaFences: readonly { readonly stageId: StageId; readonly version: number; readonly read: StudioReviewMediaRead | null }[] = []): Promise<void> {
+type ScopeReader = Pick<StateDatabase, "get">;
+type ReviewMediaFence = { readonly stageId: StageId; readonly version: number; readonly read: StudioReviewMediaRead | null };
+
+/** The source checks for a scoped view can run inside its caller's response transaction. */
+async function assertScopedReadCurrent(reader: ScopeReader, address: StudioAccess["address"], source: StudioStageSourceFence,
+  noteHeads?: ReadonlyMap<StageId, unknown>, callHeads?: ReadonlyMap<StageId, unknown>, mediaFences?: readonly ReviewMediaFence[]): Promise<void> {
+  const moved = () => new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+  const current = await readStageSourceFence(reader, address, source.series?.id ?? null);
+  if (studioDigest(current) !== studioDigest(source)) throw moved();
+  if (noteHeads !== undefined) for (const [stageId, head] of noteHeads) {
+    if (studioDigest(await readStageNotesHead(reader, address, stageId)) !== studioDigest(head)) throw moved();
+  }
+  if (callHeads !== undefined) for (const [stageId, head] of callHeads) {
+    if (studioDigest(await readStageCallsHead(reader, address, stageId)) !== studioDigest(head)) throw moved();
+  }
+  if (mediaFences !== undefined) for (const item of mediaFences) {
+    if (studioDigest(await studioReviewMediaFrom(reader, address, item.stageId, item.version)) !== studioDigest(item.read)) throw moved();
+  }
+}
+
+async function finishScopedRead(rt: StudioRuntime, access: StudioAccess, assertCurrent: (reader: ScopeReader) => Promise<void>): Promise<void> {
   await rt.db.transaction(async (tx) => {
     await assertStudioAccessCurrent(tx, access);
-    const current = await readStageSourceFence(tx, access.address, source.series?.id ?? null);
-    if (studioDigest(current) !== studioDigest(source)) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-    for (const [stageId, head] of noteHeads) {
-      if (studioDigest(await readStageNotesHead(tx, access.address, stageId)) !== studioDigest(head)) {
-        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-      }
-    }
-    for (const [stageId, head] of callHeads) {
-      if (studioDigest(await readStageCallsHead(tx, access.address, stageId)) !== studioDigest(head)) {
-        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-      }
-    }
-    const snapshot: StateDatabase = {
-      get: tx.get.bind(tx), transaction: (body) => body(tx),
-      listActions: async () => { throw new Error("actions are not read by the media fence"); },
-    };
-    for (const item of mediaFences) {
-      if (studioDigest(await studioReviewMediaFor(snapshot, access.address, item.stageId, item.version)) !== studioDigest(item.read)) {
-        throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
-      }
-    }
+    await assertCurrent(tx);
   });
 }
 
@@ -709,7 +705,7 @@ async function scopedFrame(rt: StudioRuntime, access: StudioAccess, options: Stu
   });
   const result = scopeStudioFrame(frame, access.viewer, studioVisibleStages(registry, access.viewer, shownFor(registry, access, review)),
     restrictedReviewStages(registry, access as StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> }, review));
-  await finishScopedRead(rt, access, source.source, new Map());
+  await finishScopedRead(rt, access, (reader) => assertScopedReadCurrent(reader, access.address, source.source));
   return result;
 }
 
@@ -750,7 +746,7 @@ export async function readScopedStudioHome(rt: StudioRuntime,
       if (brief !== null && !brief.valid) throw new StateValueIntegrityError("the production brief is invalid");
       const waiting = frame.phases.flatMap((phase) => phase.stages).find((stage) => stage.id === frame.waiting);
       if (waiting === undefined) continue;
-      await finishScopedRead(rt, access, source.source, new Map());
+      await finishScopedRead(rt, access, (reader) => assertScopedReadCurrent(reader, access.address, source.source));
       shared.push({
         access, item: {
           productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
@@ -777,8 +773,16 @@ export async function readScopedStudioHome(rt: StudioRuntime,
   return { ...scopeStudioHome(session.standing === "owner", own?.items ?? [], authorized), ...(own === null ? {} : { archived: own.archived }) };
 }
 
+/** A member view and the source check that its consumer runs in the final access snapshot. */
+export interface StudioScopedMemberStageRead {
+  readonly view: StudioMemberStageView;
+  readonly assertCurrent: (reader: ScopeReader) => Promise<void>;
+}
+
+type MemberStageRead = StudioScopedMemberStageRead & { readonly handlerDigest: string | null };
+
 async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> },
-  stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string | null }> {
+  stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<MemberStageRead> {
   await checkAccess(rt, access);
   const agentGrants = await ownerAgentGrants(access.address.accountId);
   const options = { ...scopedStudioTimelineOptions(rt, access, personOptions), includeCandidate: false, reads: { ...personOptions.reads, agentGrants } };
@@ -808,7 +812,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(rt.db, address, stageId, calls));
   const heads = new Map<StageId, unknown>([[stageId, notesHead]]);
   const callHeads = new Map<StageId, unknown>([[stageId, callsHead]]);
-  const mediaFences: { stageId: StageId; version: number; read: StudioReviewMediaRead | null }[] = [];
+  const mediaFences: ReviewMediaFence[] = [];
   const primary = definition.artifacts.primary;
   const versions = await Promise.all(stage.versions.map(async (version) => primary === null ? null
     : readStudioArtifact(rt.db, { ...address, artifactId: primary, revision: version.version })));
@@ -887,13 +891,30 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
     versionAuthors, callActor, memberDecision, hasPasskey: options.hasPasskey,
     madeAuthor: current?.revision.author ?? null, timeZone: options.timeZone, restrictedStages: restrictedReviewStages(registry, access, review)
   });
-  await finishScopedRead(rt, access, source.source, heads, callHeads, mediaFences);
-  return { view, handlerDigest: memberDecision?.viewDigest ?? null };
+  const reviewHead = studioDigest(review.head);
+  const assertCurrent = async (reader: ScopeReader): Promise<void> => {
+    if (studioDigest(await reader.get(studioReviewHeadPath(address.accountId, address.productionId))) !== reviewHead) {
+      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+    }
+    await assertScopedReadCurrent(reader, address, source.source, heads, callHeads, mediaFences);
+  };
+  return { view, assertCurrent, handlerDigest: memberDecision?.viewDigest ?? null };
+}
+
+/** Pair this projection with assertStudioAccessCurrent and assertCurrent in the same response transaction. */
+export async function readScopedStudioMemberStage(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
+  options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioScopedMemberStageRead> {
+  if (access.viewer.kind !== "member") throw new StudioAccessRefused();
+  return memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants);
 }
 
 export async function readScopedStudioStageView(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
   options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioStageView | StudioMemberStageView> {
-  if (access.viewer.kind === "member") return (await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants)).view;
+  if (access.viewer.kind === "member") {
+    const result = await readScopedStudioMemberStage(rt, access, stageId, options, ownerAgentGrants);
+    await finishScopedRead(rt, access, result.assertCurrent);
+    return result.view;
+  }
   await checkAccess(rt, access);
   const view = await readStudioStageView(rt, access.address, access.person, stageId, options);
   await checkAccess(rt, access);
@@ -905,6 +926,7 @@ export async function assertStudioMemberDecisionCurrent(rt: StudioRuntime, acces
   presentedDigest: string, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<string> {
   if (access.viewer.kind !== "member") throw new StudioAccessRefused();
   const result = await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants);
+  await finishScopedRead(rt, access, result.assertCurrent);
   if (result.view.viewDigest !== presentedDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
   if (result.handlerDigest === null) throw new StudioStageCallRefused("not_eligible", "this stage has no decision handler");
   return result.handlerDigest;

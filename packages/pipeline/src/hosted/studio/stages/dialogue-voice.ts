@@ -13,12 +13,10 @@ export const stage: StudioStageModule = {
   if (content === undefined || madeBy === null) return studioNothingMade();
   const direction = validateVoiceDirection(content);
   if (!direction.valid) throw new StateValueIntegrityError("the voice direction does not match its document schema");
-  const [scriptArtifact, castArtifact] = await Promise.all([
-   readStudioArtifact(rt.db, { ...address, artifactId: "script" }),
-   readStudioArtifact(rt.db, { ...address, artifactId: "cast" }),
-  ]);
+  const scriptArtifact = await readStudioArtifact(rt.db, { ...address, artifactId: "script" });
+  const castArtifact = ctx.binding.artifacts.get("cast");
   const script = scriptArtifact === null ? null : validateScript(scriptArtifact.content);
-  const cast = castArtifact === null ? null : validateCast(castArtifact.content);
+  const cast = castArtifact?.content == null ? null : validateCast(castArtifact.content);
   if (script !== null && !script.valid) throw new StateValueIntegrityError("the script does not match its document schema");
   if (cast !== null && !cast.valid) throw new StateValueIntegrityError("the cast does not match its document schema");
   const positions = new Map(script?.valid ? script.value.lines.map((line, index) => [line.id, index + 1] as const) : []);

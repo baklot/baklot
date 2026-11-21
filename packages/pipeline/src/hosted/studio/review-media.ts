@@ -1823,8 +1823,13 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
 
 /** Only media actually present in this viewer's stage projection may be served. */
 export function studioViewMediaDigests(view: Pick<StudioStageView, "made">): ReadonlySet<string> {
-  const digests = new Set<string>();
-  const add = (ref: StudioMediaRef | null) => { if (ref !== null) digests.add(ref.digest); };
+  return new Set(studioViewMediaRefs(view).map((ref) => ref.digest));
+}
+
+/** Every exact media ref in this viewer's stage projection: artifact, revision, digest and its authorized stage URL. */
+export function studioViewMediaRefs(view: Pick<StudioStageView, "made">): readonly StudioMediaRef[] {
+  const refs: StudioMediaRef[] = [];
+  const add = (ref: StudioMediaRef | null) => { if (ref !== null) refs.push(ref); };
   const board = (cards: readonly { readonly sketch: StudioMediaRef | null }[]) => { for (const card of cards) add(card.sketch); };
   const made = view.made;
   if (made.kind === "player") {
@@ -1873,5 +1878,5 @@ export function studioViewMediaDigests(view: Pick<StudioStageView, "made">): Rea
       }
     }
   }
-  return digests;
+  return refs;
 }

@@ -272,7 +272,7 @@ export function creationRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
     if ((isCreateRefusal(error.code) || error.code === "invalid_input" || error.code === "conflict") && message !== "") return message;
-    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this request. Reload the page and try again.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return REQUEST_REFUSED;
   }
   return CREATE_FAILED;
 }
@@ -282,6 +282,9 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 
 /** What an invited member reads where a page or an action is the production owner's alone (`not_an_owner`). */
 export const NOT_AN_OWNER = "This is for the production's owner.";
+
+/** What a write refused for its CSRF token or its origin says: the page is read again before the write is sent again. */
+export const REQUEST_REFUSED = "The studio refused this request. Reload the page and try again.";
 
 /**
  * What a refused stage call or note says (section 7.5): the front door's refusals, and a decision handler's own refusals

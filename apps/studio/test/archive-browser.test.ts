@@ -351,7 +351,7 @@ async function nextRevision(source: string, target: string): Promise<void> {
     renamed.set(file.path, next);
     await rename(path.join(target, file.path), path.join(target, next));
   }
-  expect([...renamed.keys()].map((name) => name.split("-")[0]).sort()).toEqual(["archived", "main"]);
+  expect(new Set([...renamed.keys()].map((name) => name.split("-")[0]))).toEqual(new Set(["archived", "main", "shared"]));
   const files: { path: string; sha256: string }[] = [];
   for (const file of provenance.files) {
     const name = renamed.get(file.path) ?? file.path;
@@ -415,7 +415,7 @@ afterAll(async () => {
   try {
     await session?.close();
   } finally {
-    await closeServer(server);
+    if (server !== undefined) await closeServer(server);
     await rm(work, { recursive: true, force: true });
   }
 });
