@@ -5,7 +5,7 @@ import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StudioAgentHoldMedia } from "../../../../core/src/studio/agent-work.ts";
 import { hostedActionId } from "../controller.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
-import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateTransaction } from "../production-state.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
@@ -20,7 +20,7 @@ import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, 
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, type StudioModelCallRequest, type StudioModelCallResult, type StudioModelPort } from "./model-call.ts";
 import { readStudioPolicy } from "./production.ts";
-import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
 import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
 import { markStudioOpenWork } from "./open-work-index.ts";
 
@@ -43,6 +43,22 @@ interface AgentActionPayload {
 
 type Transition = { readonly workId: string; readonly lease: AgentWorkLease; readonly runner: AgentRunnerLease };
 class AgentMediaUnavailable extends Error { }
+/** Only a never-claimed, unlinked instrument omitted from this release is inert. */
+function unreviewedHeldInstrument(action: Action, address: StudioAddress, epoch: string, release: StudioReviewedResumeAct): boolean {
+  const payload = action.payload as Partial<StudioGateActionPayload> | null;
+  return action.productionId === address.productionId && action.kind === STUDIO_GATE_ACTION_KIND && action.paid === false
+    && action.status === "pending" && action.epoch === 0 && action.owner === null && action.claimId === null && action.expiresAtMs === null
+    && (action.workEpoch ?? null) === null && action.result === null && action.studioWorkId === undefined && action.studioWorkHandoff === undefined
+    && action.authorizedEpoch === epoch && action.releaseHoldId === epoch
+    && payload !== null && payload.format === STUDIO_GATE_ACTION_FORMAT && payload.authority === "instrument"
+    && (payload.cost === "free" || payload.cost === "judged")
+    && !release.instrumentGates.some((item) => item.actionId === action.id)
+    && !(release.approvalReads?.some((item) => item.actionId === action.id) ?? false);
+}
+
+class HeldFollowOnChanged extends StateConflict {
+  constructor() { super("held follow-on changed"); }
+}
 const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/${attempt}`;
 const actionIdOf = (address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string => hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
 
@@ -156,6 +172,17 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         let actionLease: Lease | null = null;
         let actionClosed = false;
         let createdAction = false;
+        let ignoredHeld: { readonly epoch: string; readonly releaseDigest: string; readonly actions: readonly Action[] } | null = null;
+        const assertIgnoredHeld = async (tx: StateTransaction): Promise<void> => {
+          if (ignoredHeld === null) return;
+          const release = await readStudioReviewedRelease(tx, address, ignoredHeld.epoch);
+          if (release === null || studioDigest(release) !== ignoredHeld.releaseDigest) throw new HeldFollowOnChanged();
+          for (const prior of ignoredHeld.actions) {
+            const current = await tx.get<Action>(hostedActionPath(address.accountId, prior.id));
+            if (!current || current.id !== prior.id || studioDigest(current) !== studioDigest(prior)
+              || !unreviewedHeldInstrument(current, address, ignoredHeld.epoch, release)) throw new HeldFollowOnChanged();
+          }
+        };
         const close = async (outcome: string, release = false): Promise<void> => {
           if (createdAction && actionLease === null) {
             const production = await studioProduction(rt.db, address);
@@ -200,12 +227,24 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
             }
           }
+          let production = await studioProduction(rt.db, address);
           const outstanding = await outstandingStudioActions(rt.db, address);
-          if (outstanding.some((action) => action.id !== actionId)) {
+          const others = outstanding.filter((item) => item.id !== actionId);
+          if (others.length > 0) {
+            const epoch = lease.workEpoch ?? null;
+            const directRetry = gate && epoch !== null && work.startedBy.kind === "make_again"
+              && work.authorizedEpoch === epoch && work.releaseHoldId === undefined;
+            const release = directRetry && epoch !== null ? await readStudioReviewedRelease(rt.db, address, epoch) : null;
+            if (!release || epoch === null || !others.every((item) => unreviewedHeldInstrument(item, address, epoch, release))) {
+              await releaseAgentWorkClaim(rt, address, transition);
+              return null;
+            }
+            ignoredHeld = { epoch, releaseDigest: studioDigest(release), actions: others };
+          }
+          if ((await studioProduction(rt.db, address)).revision !== production.revision) {
             await releaseAgentWorkClaim(rt, address, transition);
             return null;
           }
-          let production = await studioProduction(rt.db, address);
           if (!gate && action === null) {
             const preEnqueueFence = await prepareAgentWorkFence(rt, address, work.workId);
             const releaseScope = studioReleaseScope(work, lease.workEpoch ?? null);
@@ -266,7 +305,18 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               if (currentAction.studioWorkId === undefined) tx.set(path, { ...currentAction, studioWorkId: currentWork.workId });
             });
           }
-          actionLease = await repository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
+          const claimDb: StateDatabase = ignoredHeld === null ? rt.db : {
+            get: rt.db.get.bind(rt.db),
+            listActions: rt.db.listActions.bind(rt.db),
+            transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => rt.db.transaction(async (tx) => {
+              await assertIgnoredHeld(tx);
+              return body(tx);
+            }),
+          };
+          const claimRepository = ignoredHeld === null ? repository : new ProductionRepository(claimDb, address.accountId, {
+            ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
+          });
+          actionLease = await claimRepository.claim(address.productionId, actionId, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
           if (actionLease === null) {
             await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
             await releaseAgentWorkClaim(rt, address, transition);
@@ -315,11 +365,11 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
           const baseRequest: StudioModelCallRequest = { operationClass, stationId: work.stageId, pin, instructions: instructions.text, parts: assembled.parts, schema: asJson(instructions.answerSchema), maxOutputTokens: instructions.maxOutputTokens };
           const readInput: StudioModelCallOptions["readInput"] = async (...args) => {
             try {
-              await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner));
+              await rt.db.transaction(async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); });
               return await options.readInput(...args);
             }
             catch (error) {
-              if (error instanceof StudioWorkStopped) throw error;
+              if (error instanceof StudioWorkStopped || error instanceof HeldFollowOnChanged) throw error;
               if (error instanceof StateConflict && (error.message.includes("lease") || error.message.includes("revision") || error.message === "binding_moved")) throw error;
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
@@ -338,7 +388,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               answer = await callStudioModel(rt.db, address, { lease: actionLease, expectedRevision: production.revision }, request, options.port, {
                 logicalStepId: stepOf(work, attempt), keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}),
                 commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
-                callerGuard: async (tx) => { await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
+                callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
               });
               answerDigest = studioDigest(answer.answer);
             } catch (error) {
@@ -391,6 +441,11 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         } catch (error) {
           if (error instanceof StudioWorkStopped) throw error;
           await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
+          if (error instanceof HeldFollowOnChanged) {
+            await close("held_follow_on_changed", true);
+            await releaseAgentWorkClaim(rt, address, transition);
+            return null;
+          }
           if (error instanceof StateConflict && (error.message === "binding_moved" || error.message === "production revision conflict" || error.message === "view_changed" || error.message === "production revision or status conflict" || error.message === "studio artifacts or reviews moved during admission" || error.message === "studio artifacts or reviews moved after admission")) return moved();
           await close("error");
           throw error;
