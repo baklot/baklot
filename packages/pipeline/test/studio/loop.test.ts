@@ -821,4 +821,49 @@ describe("reviewed free intent bindings", () => {
     expect(writes).toEqual([]);
     expect((await replanStudioProduction(db, ADDRESS, { clock, reviewedReplan: reviewed })).head).toMatchObject({ planRevision: target.revision, planDigest: target.digest });
   });
+
+  test("a reviewed gate can finish before the named replan and a second root sees it satisfied", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const head = await readStudioHead(db, ADDRESS);
+    const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument", cost: "free" }, OPTIONS);
+    await reviseScript(db, "A contract change after the earlier plan gate.");
+    const runtime: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
+    const compiler = (await prepareStudioIntentContinuation(runtime, ADDRESS)).compiler;
+    if (!head || !compiler?.willChange || !compiler.pointer || !compiler.inputDigest || !compiler.compiledDigest) throw new Error("replan fixture is not prospective");
+    const target = { revision: compiler.pointer.revision + 1, digest: compiler.compiledDigest };
+    const roots = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, now, null);
+      const first = journal.append({ kind: "plan_assessed", actionId: "first-root" });
+      const second = journal.append({ kind: "plan_assessed", actionId: "second-root" });
+      journal.write();
+      return [first, second].sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+    });
+    const holdId = randomUUID(), previewDigest = studioDigest("two reviewed roots"), at = new Date(clock()).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON, source: { kind: "archive_act", id: `archive-${holdId}` },
+        state: "released", wake: "pending", release: { previewDigest, at, by: PERSON },
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: PERSON, approvedHeadroomMicros: 0,
+        journal: roots, afterWork: [], rendererWaits: [], agentWork: [],
+        instrumentGates: [{ actionId: gate.action.id, fingerprint: gate.action.fingerprint }],
+        intent: {
+          compile: { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest },
+          start: null, replan: { from: { planRevision: head.planRevision, planDigest: head.planDigest }, to: target },
+        },
+      });
+    });
+    const release = await readStudioReviewedRelease(db, ADDRESS, holdId);
+    if (!release) throw new Error("release missing");
+    const first = await advanceStudio(db, ADDRESS, { ...RUNTIME, expectedEpoch: holdId, scope: { release, source: { kind: "journal", ...roots[0]! } } });
+    expect(first.actions).toContainEqual(expect.objectContaining({ actionId: gate.action.id, step: "finished" }));
+    expect(await readStudioHead(db, ADDRESS)).toMatchObject({ planRevision: target.revision, planDigest: target.digest });
+    const writes: string[] = [];
+    await advanceStudio(recording(db, writes), ADDRESS, { ...RUNTIME, expectedEpoch: holdId, scope: { release, source: { kind: "journal", ...roots[1]! } } });
+    expect(writes).toEqual([]);
+  });
 });
