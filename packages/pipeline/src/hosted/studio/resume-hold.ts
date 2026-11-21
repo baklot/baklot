@@ -220,7 +220,7 @@ export async function readStudioReviewedRelease(reader: Pick<StateTransaction, "
  * A later explicit release supersedes an earlier one, but only its manifest
  * may authorize a retained record.
  */
-export function studioReleaseScope(record: { readonly authorizedEpoch?: string | null; readonly releaseHoldId?: string }, epoch: string | null): string | null {
+export function studioReleaseScope(record: { readonly authorizedEpoch?: string | null | undefined; readonly releaseHoldId?: string | undefined }, epoch: string | null): string | null {
   if (record.authorizedEpoch !== undefined && record.authorizedEpoch !== null && !uuid.test(record.authorizedEpoch)) throw new StateConflict("invalid work authorization epoch");
   if (record.releaseHoldId !== undefined && (!uuid.test(record.releaseHoldId) || record.releaseHoldId !== record.authorizedEpoch)) throw new StateConflict("invalid work release provenance");
   if (epoch === null) {
