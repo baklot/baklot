@@ -12,7 +12,7 @@ import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendC
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { studioContinuationCounts } from "./follow-on.ts";
+import { readStudioContinuationState, readStudioHeldRoots, type StudioHeldRoots } from "./follow-on.ts";
 import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
@@ -20,7 +20,7 @@ import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
-import { readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
+import { readStudioResumeHold, readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "./send-permit.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -196,6 +196,62 @@ async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioA
   }
 }
 
+const objectRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+const heldToken = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const heldJournalKey = /^sha256:[0-9a-f]{64}$/;
+
+function capturedRoots(value: unknown): StudioHeldRoots | null {
+  if (!objectRecord(value) || Object.keys(value).sort().join(",") !== "afterWork,journal"
+    || !Array.isArray(value.journal) || value.journal.length > 32 || !Array.isArray(value.afterWork) || value.afterWork.length > 32) return null;
+  const journal: { key: string; tokenId: string }[] = [], afterWork: { actionId: string; tokenId: string }[] = [];
+  for (const entry of value.journal) {
+    if (!objectRecord(entry) || Object.keys(entry).sort().join(",") !== "key,tokenId" || typeof entry.key !== "string"
+      || !heldJournalKey.test(entry.key) || typeof entry.tokenId !== "string" || !heldToken.test(entry.tokenId)
+      || (journal.length > 0 && journal[journal.length - 1]!.key >= entry.key)) return null;
+    journal.push({ key: entry.key, tokenId: entry.tokenId });
+  }
+  for (const entry of value.afterWork) {
+    if (!objectRecord(entry) || Object.keys(entry).sort().join(",") !== "actionId,tokenId" || typeof entry.actionId !== "string"
+      || entry.actionId.length === 0 || Buffer.byteLength(entry.actionId, "utf8") > 500
+      || typeof entry.tokenId !== "string" || !heldToken.test(entry.tokenId)
+      || (afterWork.length > 0 && afterWork[afterWork.length - 1]!.actionId >= entry.actionId)) return null;
+    afterWork.push({ actionId: entry.actionId, tokenId: entry.tokenId });
+  }
+  return { journal, afterWork };
+}
+
+/** Only identities captured by this hold, still present with the same tokens, contribute to the display. */
+async function readCapturedHeldRoots(reader: Pick<StateTransaction, "get">, address: StudioAddress, holdId: string | null): Promise<StudioHeldRoots | null> {
+  if (holdId === null) return null;
+  const hold = await readStudioResumeHold(reader, address);
+  if (hold === null || hold.state !== "held" || hold.holdId !== holdId || hold.source.kind === "legacy_archive_entry") return null;
+  const act = hold.source.kind === "pause_act" ? "pause" : "archive";
+  if (!new RegExp(`^\\d+-${act}-[a-f0-9]{32}$`).test(hold.source.id)) return null;
+  const event = await reader.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/archiveActs/${hold.source.id}`);
+  if (!objectRecord(event) || event.format !== `studio-${act}-act-v1` || event.act !== act || event.holdId !== holdId) return null;
+  const roots = capturedRoots(event.followOn);
+  if (roots === null) return null;
+  const [{ readStudioActJournal }, { readStudioAfterWork }] = await Promise.all([import("./act-journal-store.ts"), import("./work-index.ts")]);
+  const [journal, afterWork] = await Promise.all([readStudioActJournal(reader, address), readStudioAfterWork(reader, address)]);
+  return {
+    journal: roots.journal.filter((entry) => journal?.entries[entry.key]?.tokenId === entry.tokenId),
+    afterWork: roots.afterWork.filter((entry) => afterWork?.obligations[entry.actionId]?.tokenId === entry.tokenId),
+  };
+}
+
+/** Display-only follow-on count; legacy, moved or unverifiable holds have no count. */
+export async function readStudioHoldFollowOn(db: StateDatabase, address: StudioAddress, holdId: string): Promise<number> {
+  try {
+    return await db.transaction(async (tx) => {
+      const roots = await readCapturedHeldRoots(tx, address, holdId);
+      return roots === null ? 0 : roots.journal.length + roots.afterWork.length;
+    });
+  } catch (error) {
+    if (error instanceof StateConflict || error instanceof StateValueIntegrityError) return 0;
+    throw error;
+  }
+}
+
 /** The production revision fences new actions; fresh action documents fence claims and reclaims. */
 export async function archiveStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
   return holdStudioProduction(rt, address, person, "archive");
@@ -229,15 +285,16 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       if (act === "pause" && fence.state === "paused") return "unchanged";
       if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
       if (!verifiedArchiveCoverage) throw new StudioArchiveRefused("not_ready");
+      let followOn: StudioHeldRoots | undefined;
       if (act === "pause") {
-        let deliverable: number;
         try {
-          ({ deliverable } = await studioContinuationCounts(tx, address));
+          const continuation = await readStudioContinuationState(tx, address);
+          if (continuation.deliverable > 0) throw new StudioArchiveRefused("busy");
+          followOn = continuation.roots;
         } catch (error) {
           if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
           throw error;
         }
-        if (deliverable > 0) throw new StudioArchiveRefused("busy");
       }
       if (!Number.isSafeInteger(before.revision) || before.revision < 0 || !Number.isSafeInteger(production.revision) || production.revision < 0) {
         throw new StudioArchiveRefused("busy");
@@ -314,7 +371,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
           format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
           source: { kind: "pause_act", id: eventPath.slice(eventPath.lastIndexOf("/") + 1) }, state: "held",
         };
-        const event = { format: "studio-pause-act-v1", act: "pause", at, by: person, holdId } as const;
+        const event = { format: "studio-pause-act-v1", act: "pause", at, by: person, holdId, followOn: followOn! } as const;
         const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
         try {
           assertStateMutationBudget([hold, event, ...retired, ...reviewWrites.map((write) => write.value),
@@ -355,6 +412,11 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         writeStudioChangeSendIndex(tx, address, remaining);
         return "cleanup";
       }
+      try {
+        followOn = fence.state === "paused" ? await readCapturedHeldRoots(tx, address, fence.epoch) ?? undefined : await readStudioHeldRoots(tx, address);
+      } catch (error) {
+        if (!(error instanceof StateConflict) && !(error instanceof StateValueIntegrityError)) throw error;
+      }
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {
@@ -364,7 +426,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       const next = new Map(archived);
       next.set(address.productionId, { productionId: address.productionId, archivedAt: at, archivedBy: person, holdId });
       const document = archiveDocument(next);
-      const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId } as const;
+      const event = { format: "studio-archive-act-v1", act: "archive", at, by: person, holdId, ...(followOn === undefined ? {} : { followOn }) } as const;
       assertStateMutationBudget([document, event, hold, ...(changeSends.clear.length === 0 ? [] : [
         { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
       ])]);

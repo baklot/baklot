@@ -1,7 +1,7 @@
 import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import {
-  archiveStudioProduction, pauseStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused,
+  archiveStudioProduction, pauseStudioProduction, readStudioArchivedView, readStudioHoldFollowOn, restoreStudioProduction, StudioArchiveRefused,
 } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction, StudioResumeRefused } from "../../../../packages/pipeline/src/hosted/studio/production-resume.ts";
 import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -107,8 +107,9 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         try {
           const view = await readStudioResumeView(rt, address, person,
             (tx: StateTransaction) => ownerFence(tx, session.accountId, person));
-          const page: StudioResumePage = {
+          const page: StudioResumePage & { readonly followOn: number } = {
             ...view,
+            followOn: await readStudioHoldFollowOn(rt.db, address, view.holdId),
             amounts: { spent: studioMoney(view.budget.spentMicros), reserved: studioMoney(view.budget.reservedMicros), remaining: studioMoney(view.budget.remainingMicros) },
           };
           ctx.json(200, page);
