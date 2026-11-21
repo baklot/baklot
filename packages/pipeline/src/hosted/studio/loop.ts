@@ -41,6 +41,7 @@ import {
  studioDigest,
  studioUnitOf,
  type StudioBindingState,
+ type StudioCompileFailure,
  type StudioGateActionPayload,
  type StudioGateBindingResult,
  type StudioGateOutcome,
@@ -177,7 +178,7 @@ export function studioAgentGates(): readonly string[] {
 
 export interface StudioIntentContinuationProjection {
  readonly state: "none" | "possible" | "unresolved";
- readonly compiler: { readonly compiledDigest: string | null; readonly effectiveDigest: string | null; readonly pointer: { readonly revision: number; readonly digest: string } | null; readonly willChange: boolean; readonly inputDigest: string | null } | null;
+ readonly compiler: { readonly compiledDigest: string | null; readonly effectiveDigest: string | null; readonly pointer: { readonly revision: number; readonly digest: string } | null; readonly willChange: boolean; readonly inputDigest: string | null; readonly inputFailures: readonly string[]; readonly failures: readonly StudioCompileFailure[]; readonly placed: boolean; readonly sharedEditable: boolean; readonly inputsChanged: boolean | null } | null;
  readonly gates: readonly { readonly gate: string; readonly stationId: CreativeStation; readonly role: string; readonly operationClass: "model-review" }[];
  readonly evidence: readonly { readonly path: string; readonly digest: string }[];
  revalidate(reader: Pick<StateTransaction, "get">): Promise<boolean>;
@@ -235,10 +236,15 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
    const pointer = await readStudioPlanPointer(db, address);
    const compiledPlanWillChange = compiled.ok && compiled.digest !== effectivePlan?.digest;
    const inputs = compiledPlanWillChange ? studioArtifactInputDigest(binding, "production-plan") : null;
+   const currency = !compiled.ok && pointer !== null ? studioArtifactCurrency(binding, "production-plan") : null;
    compiler = {
     compiledDigest: compiled.ok ? compiled.digest : null, effectiveDigest: effectivePlan?.digest ?? null,
     pointer: pointer === null ? null : { revision: pointer.revision, digest: pointer.digest },
     willChange: compiledPlanWillChange, inputDigest: inputs !== null && inputs.ok ? inputs.digest : null,
+    inputFailures: inputs !== null && !inputs.ok ? [...inputs.reasons] : [],
+    failures: compiled.ok ? [] : [...compiled.failures], placed: binding.layers !== undefined,
+    sharedEditable: binding.layers !== undefined && binding.layers.freeze === null,
+    inputsChanged: currency !== null && currency.recorded !== null && currency.recomputed !== null ? currency.recorded !== currency.recomputed : null,
    };
    if (inputs !== null && !inputs.ok) state = "unresolved";
    else if (!isStudioStarted(production) && pointer === null && !compiledPlanWillChange) state = "none";

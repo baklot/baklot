@@ -13,7 +13,7 @@ import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-work.ts";
 import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
-import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
@@ -47,7 +47,7 @@ function owner(address: StudioAddress, person: StudioPerson): void {
 function limitsLink(address: StudioAddress): readonly { readonly text: string; readonly path: string }[] {
   return [{ text: "Review limits", path: `/account/limits?${new URLSearchParams({ productionId: address.productionId })}` }];
 }
-function refusal(address: StudioAddress, code: StudioResumeRefusalCode): StudioResumeRefused {
+function refusal(address: StudioAddress, code: StudioResumeRefusalCode, message?: string): StudioResumeRefused {
   const messages: Record<StudioResumeRefusalCode, string> = {
     archived: "Restore this production before reviewing its waiting work.",
     not_paused: "This production is not paused.",
@@ -61,7 +61,7 @@ function refusal(address: StudioAddress, code: StudioResumeRefusalCode): StudioR
     : code === "hold_changed" || code === "preview_changed"
       ? [{ text: "Review waiting work", path: `${productionPath}/resume` }]
       : [{ text: "Open the production", path: productionPath }];
-  return new StudioResumeRefused(code, messages[code], links);
+  return new StudioResumeRefused(code, message ?? messages[code], links);
 }
 function validBudget(value: unknown): value is Budget {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -109,7 +109,7 @@ interface PreparedResumeSnapshot {
   readonly gateProjection: StudioAgentContinuationPreview | null;
   readonly waitDigest: string;
   readonly rendererEffects: readonly { readonly key: string; readonly projection: StudioRendererWaitProjection }[];
-  readonly intentProjection: StudioIntentContinuationProjection | null;
+  readonly intentProjection: StudioIntentContinuationProjection;
   readonly afterWorkDigest: string;
 }
 
@@ -122,7 +122,7 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     || new Set(actions.map((action) => action.id)).size !== actions.length) throw refusal(address, "unresolved_work");
   const journal = await readStudioActJournal(rt.db, address);
   const acts = Object.values(journal?.entries ?? {}).filter((entry) =>
-    entry.act.kind !== "compile_only" && entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed");
+    entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed");
   const agentEffects: { key: string; projection: StudioAgentContinuationPreview }[] = [];
   const hasAgentGate = actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND
     && typeof action.payload === "object" && action.payload !== null && !Array.isArray(action.payload) && action.payload.authority === "agent");
@@ -150,12 +150,14 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     }
   }
   const afterWork = await readStudioAfterWork(rt.db, address);
-  const hasContinuation = Object.keys(journal?.entries ?? {}).length > 0 || Object.keys(afterWork?.obligations ?? {}).length > 0;
-  let intentProjection: StudioIntentContinuationProjection | null = null;
-  if (hasContinuation) {
-    // Intent advancement imports the journal graph; defer its read-only selector to avoid an initialization cycle.
-    const { prepareStudioIntentContinuation } = await import("./loop.ts");
+  // Intent advancement imports the journal graph; defer its read-only selector to avoid an initialization cycle.
+  const { prepareStudioIntentContinuation } = await import("./loop.ts");
+  let intentProjection: StudioIntentContinuationProjection;
+  try {
     intentProjection = await prepareStudioIntentContinuation(rt, address);
+  } catch (error) {
+    if (error instanceof StateConflict && error.message === "intent preview moved") throw new StateConflict("resume snapshot moved");
+    throw error;
   }
   return {
     production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects,
@@ -184,7 +186,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (studioDigest(waits) !== prepared.waitDigest) throw new StateConflict("resume snapshot moved");
   for (const item of prepared.rendererEffects) if (!await item.projection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (studioDigest(afterWork) !== prepared.afterWorkDigest) throw new StateConflict("resume snapshot moved");
-  if (prepared.intentProjection !== null && !await prepared.intentProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
+  if (!await prepared.intentProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (!validBudget(budget)) throw refusal(address, "budget_unavailable");
   if (rawTitle === null) throw refusal(address, "unresolved_work");
   let title: string;
@@ -301,38 +303,54 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     });
   }
   const continuationScopes: { operationClass: OperationClass; stationId: string }[] = [];
-  const intentRunning = Object.values(journal?.entries ?? {}).some((entry) => entry.act.kind !== "compile_only") || obligationIds.length > 0;
+  const continuing = Object.keys(journal?.entries ?? {}).length > 0 || obligationIds.length > 0;
   const intent: { compile: StudioResumeIntent["compile"]; start: StudioResumeIntent["start"]; replan: StudioResumeIntent["replan"] } = { compile: null, start: null, replan: null };
   const projection = prepared.intentProjection;
-  if (projection !== null && production.status !== "completed" && production.status !== "cancelled") {
+  let planFailures: readonly StudioCompileFailure[] | null = null;
+  let planUpdateFailures: readonly string[] | null = null;
+  let planSharedEditable = false;
+  let planInputsChanged: boolean | null | undefined;
+  let savedPlanUnverified = false;
+  if (production.status !== "completed" && production.status !== "cancelled") {
     const compiler = projection.compiler;
-    if ((intentRunning && projection.state === "unresolved") || compiler === null || compiler.compiledDigest === null
-      || compiler.effectiveDigest !== (compiler.pointer?.digest ?? null)) unresolved = true;
+    const settled = compiler !== null && compiler.effectiveDigest === (compiler.pointer?.digest ?? null);
+    const update: StudioResumeIntent["compile"] = compiler !== null && settled && compiler.willChange
+      && compiler.compiledDigest !== null && compiler.inputDigest !== null && compiler.compiledDigest !== compiler.pointer?.digest
+      && Number.isSafeInteger((compiler.pointer?.revision ?? 0) + 1)
+      ? { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest }
+      : null;
+    if (!settled && (plan !== null || (compiler !== null && compiler.effectiveDigest !== null))) {
+      savedPlanUnverified = true;
+      unresolved = true;
+    } else if (settled && compiler !== null && compiler.compiledDigest === null && (continuing || compiler.pointer !== null)) {
+      planFailures = compiler.failures;
+      planSharedEditable = compiler.sharedEditable;
+      if (compiler.pointer !== null) planInputsChanged = compiler.inputsChanged;
+      if (projection.state === "unresolved") unresolved = true;
+    } else if (compiler !== null && settled && compiler.willChange && update === null && (continuing || compiler.pointer !== null)) {
+      planSharedEditable = compiler.sharedEditable;
+      planUpdateFailures = compiler.inputFailures.length > 0 ? compiler.inputFailures
+        : !Number.isSafeInteger((compiler.pointer?.revision ?? 0) + 1) ? ["the plan revision cannot be advanced"]
+          : ["the required plan input digest could not be established"];
+    } else if (!continuing) intent.compile = update;
+    else if (projection.state === "unresolved" || !settled || compiler === null || compiler.compiledDigest === null
+      || (compiler.willChange && update === null)) unresolved = true;
     else {
-      let target = compiler.pointer;
-      if (compiler.willChange) {
-        if (compiler.inputDigest === null || compiler.effectiveDigest !== (compiler.pointer?.digest ?? null)
-          || !Number.isSafeInteger((compiler.pointer?.revision ?? 0) + 1) || compiler.compiledDigest === compiler.pointer?.digest) unresolved = true;
-        else {
-          intent.compile = { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest };
-          target = { revision: (compiler.pointer?.revision ?? 0) + 1, digest: compiler.compiledDigest };
+      intent.compile = update;
+      const target = update === null ? compiler.pointer : { revision: (compiler.pointer?.revision ?? 0) + 1, digest: update.compiledDigest };
+      const rawState = production.state;
+      const engine = record(rawState) ? rawState.engine : undefined;
+      if (engine === null) {
+        if (head !== null) unresolved = true;
+        else if (target !== null) intent.start = { plan: target };
+      } else if (record(engine) && record(head)
+        && typeof head.planRevision === "number" && Number.isSafeInteger(head.planRevision) && head.planRevision > 0
+        && typeof head.planDigest === "string" && digest.test(head.planDigest)
+        && engine.planRevision === head.planRevision && engine.planDigest === head.planDigest) {
+        if (target !== null && (head.planRevision !== target.revision || head.planDigest !== target.digest)) {
+          intent.replan = { from: { planRevision: head.planRevision, planDigest: head.planDigest }, to: target };
         }
-      }
-      if (intentRunning) {
-        const rawState = production.state;
-        const engine = record(rawState) ? rawState.engine : undefined;
-        if (engine === null) {
-          if (head !== null) unresolved = true;
-          else if (target !== null) intent.start = { plan: target };
-        } else if (record(engine) && record(head)
-          && typeof head.planRevision === "number" && Number.isSafeInteger(head.planRevision) && head.planRevision > 0
-          && typeof head.planDigest === "string" && digest.test(head.planDigest)
-          && engine.planRevision === head.planRevision && engine.planDigest === head.planDigest) {
-          if (target !== null && (head.planRevision !== target.revision || head.planDigest !== target.digest)) {
-            intent.replan = { from: { planRevision: head.planRevision, planDigest: head.planDigest }, to: target };
-          }
-        } else unresolved = true;
-      }
+      } else unresolved = true;
     }
   }
   if (intent.compile !== null) rows.push({ stageId: null, operationClass: null, item: { id: "intent:compile", kind: "continuation", label: "Update the production plan", availability: "ready", cost: "no_studio_charge" } });
@@ -340,9 +358,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (intent.replan !== null) rows.push({ stageId: null, operationClass: null, item: { id: "intent:replan", kind: "continuation", label: "Re-plan onto the updated plan", availability: actions.some((action) => action?.status === "pending" || action?.status === "running") ? "waiting" : "ready", cost: "no_studio_charge" } });
   for (const entry of Object.values(journal?.entries ?? {})) {
     const stageId = "stageId" in entry.act ? entry.act.stageId : null;
-    const compileOnly = entry.act.kind === "compile_only";
     const projection = prepared.agentEffects.find((item) => item.key === entry.key)?.projection;
-    const hasAgentStep = entry.act.kind !== "compile_only" && entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed";
+    const hasAgentStep = entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed";
     if (hasAgentStep && (projection === undefined || projection.gateOrigin === "unresolved")) unresolved = true;
     const releasable = projection?.effects.filter((effect) => effect.state === "ready" || effect.state === "waiting") ?? [];
     if (releasable.some((effect) => effect.executor === null)) unresolved = true;
@@ -350,16 +367,16 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       if (effect.operationClass === null || effect.stationId === null) unresolved = true;
       else continuationScopes.push({ operationClass: effect.operationClass, stationId: effect.stationId });
     }
-    const intent = compileOnly ? null : prepared.intentProjection;
-    if (!compileOnly && (intent === null || intent.state === "unresolved")) unresolved = true;
-    const potentialGates = projection?.gateOrigin === "valid" && intent?.state === "possible" ? intent.gates : [];
+    const intent = prepared.intentProjection;
+    if (intent.state === "unresolved") unresolved = true;
+    const potentialGates = projection?.gateOrigin === "valid" && intent.state === "possible" ? intent.gates : [];
     if (executor.choice === "studio") for (const gate of potentialGates) continuationScopes.push({ operationClass: gate.operationClass, stationId: gate.stationId });
     const paid = releasable.some((effect) => effect.executor === "studio") || (potentialGates.length > 0 && executor.choice === "studio");
     const external = !paid && (releasable.some((effect) => effect.executor === "assistant") || (potentialGates.length > 0 && executor.choice === "assistant"));
     rows.push({
       stageId, operationClass: null, item: {
         id: `continuation:${entry.key}`, kind: "continuation",
-        label: compileOnly ? "Update the production plan" : `${stageLabel(stageId)}: continue accepted work`,
+        label: `${stageLabel(stageId)}: continue accepted work`,
         availability: releasable.length > 0 && releasable.every((effect) => effect.state === "waiting") ? "waiting" : "ready",
         cost: paid ? "priced_at_start" : external ? "external" : "no_studio_charge"
       }
@@ -371,7 +388,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (!action || action.id !== id || action.productionId !== address.productionId || typeof action.fingerprint !== "string"
       || action.fingerprint.length === 0 || Buffer.byteLength(action.fingerprint, "utf8") > 500) { unresolved = true; continue; }
     approvedAfterWork.push({ actionId: id, tokenId: afterWork!.obligations[id]!.tokenId, fingerprint: action.fingerprint });
-    if (prepared.intentProjection === null || prepared.intentProjection.state === "unresolved") unresolved = true;
+    if (prepared.intentProjection.state === "unresolved") unresolved = true;
     rows.push({ stageId: null, operationClass: null, item: { id: `after-work:${id}`, kind: "continuation", label: "Continue finished work", availability: action.status === "succeeded" || action.status === "failed" ? "ready" : "waiting", cost: "no_studio_charge" } });
   }
   const instrumentGates: StudioResumeGate[] = [];
@@ -478,7 +495,31 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   };
   if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
     || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
-  const reason: StudioResumeRefusalCode | null = unresolved ? "unresolved_work" : unavailable ? "budget_unavailable" : null;
+  const reason: StudioResumeRefusalCode | null = unresolved || planFailures !== null || planUpdateFailures !== null ? "unresolved_work" : unavailable ? "budget_unavailable" : null;
+  const planMessage = planFailures === null ? undefined : (() => {
+    const details = planFailures.slice(0, 3).map((failure) =>
+      `${failure.artifactId ?? failure.field}: ${failure.reason}${failure.artifactId === undefined ? "" : ` (${failure.field})`}`).join("; ");
+    const more = planFailures.length > 3 ? `; and ${planFailures.length - 3} more` : "";
+    const recovery = planSharedEditable
+      ? "The plan blocker clears when it compiles. While it is paused, its own documents cannot be changed, but the documents it shares with its projects still can."
+      : "The plan blocker clears when it compiles, and while it is paused its documents cannot be changed.";
+    const comparison = planInputsChanged === null
+      ? " The saved plan's recorded inputs could not be compared with the current documents."
+      : planInputsChanged === true ? " The saved plan's inputs differ from the current documents."
+        : planInputsChanged === false ? " The current inputs match the saved plan, but compilation still fails." : "";
+    return `${title}'s plan does not compile${continuing ? ", so its waiting work cannot continue" : ""}: ${details || "the compiler returned no details"}${more}.${comparison} ${recovery} Archiving keeps its waiting work held, but may be blocked by other work or readiness checks.${unresolved ? " Some other earlier work also could not be verified." : ""}`;
+  })();
+  const planUpdateMessage = planUpdateFailures === null ? undefined : (() => {
+    const details = planUpdateFailures.slice(0, 3).join("; ");
+    const more = planUpdateFailures.length > 3 ? `; and ${planUpdateFailures.length - 3} more` : "";
+    const recovery = planSharedEditable
+      ? "While it is paused, its own documents cannot be changed, but the documents it shares with its projects still can."
+      : "While it is paused, its documents cannot be changed.";
+    return `${title}'s plan update cannot be prepared: ${details}${more}. ${recovery} Archiving keeps its waiting work held, but may be blocked by other work or readiness checks.${unresolved ? " Some other earlier work also could not be verified." : ""}`;
+  })();
+  const unverifiedPlanMessage = savedPlanUnverified
+    ? `${title}'s saved plan or its current documents could not be verified. The saved plan's inputs could not be compared with its current documents. While it is paused, its own documents cannot be changed. Archiving keeps its waiting work held, but may be blocked by other work or readiness checks.`
+    : undefined;
   const items = rows.map((row) => row.item);
   const budgetView = { spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, remainingMicros: room(budget) };
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
@@ -487,14 +528,14 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
-    intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, compiler: prepared.intentProjection.compiler, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
+    intentProjection: { state: prepared.intentProjection.state, compiler: prepared.intentProjection.compiler, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
   })));
   return {
     hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, executor, agentIndex, accountOpen, agentRecords,
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
-      refusal: reason === null ? null : { code: reason, message: refusal(address, reason).message }
+      refusal: reason === null ? null : { code: reason, message: refusal(address, reason, planMessage ?? planUpdateMessage ?? unverifiedPlanMessage).message }
     }
   };
 }
@@ -551,7 +592,7 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       if (prepared === null) throw refusal(address, "preview_changed");
       const current = await snapshotInTransaction(tx, rt, address, prepared);
       if (current.view.previewDigest !== input.previewDigest) throw refusal(address, "preview_changed");
-      if (current.view.refusal !== null) throw refusal(address, current.view.refusal.code);
+      if (current.view.refusal !== null) throw refusal(address, current.view.refusal.code, current.view.refusal.message);
       const now = (rt.clock ?? Date.now)();
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new StateConflict("invalid resume clock");
       const eventPath = studioResumeActPath(address, hold.holdId);
@@ -589,6 +630,10 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       return { productionId: address.productionId, holdId: hold.holdId, changed: true };
     });
   } catch (error) {
+    // Preparation can fail before the committing transaction has checked the owner's current standing.
+    await rt.db.transaction(async (tx) => {
+      if (!await ownerFence(tx)) throw new StudioResumeRefused("not_found", "Production not found.");
+    });
     if (error instanceof StudioResumeRefused) throw error;
     if (error instanceof StateConflict && error.message === "resume snapshot moved") throw refusal(address, "preview_changed");
     if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw refusal(address, "unresolved_work");
