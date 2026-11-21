@@ -1199,7 +1199,7 @@ describe("paid change recovery fences", () => {
   const rt = runtimeOver(db, null, clock);
   const view = await studioChangeRequestView(runtimeOver(db, interpreterFor(db, fakes), clock), address, { person: owner, requestId });
   expect(view).toMatchObject({ answerUnavailable: true, canCloseLoss: true,
-   lossWarning: "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again." });
+   lossWarning: "The original worker may still hold the answer. Stopping prevents it from saving that answer. The request will not be sent again." });
   expect(view.readyLine).toContain("The provider response was not saved. The original worker may still finish.");
   expect(view.readyLine).toContain("listed-rate estimate, not a final bill");
   if (operation.accounting?.basis !== "metered_list_price") throw new Error("expected a provisional list-price settlement");
