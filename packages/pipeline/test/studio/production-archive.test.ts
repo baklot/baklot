@@ -18,7 +18,8 @@ import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/op
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS } from "../../src/hosted/state-values.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
-import { agentWorkIndexPath, agentWorkPath, emptyAgentWorkIndex, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
+import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
+import { listAgentWorkForExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, renewAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { quoteStudioChange, sendStudioChange, type StudioChangeSendResult } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex, studioChangeSendIndexPath, studioChangeSendReadinessPath, STUDIO_CHANGE_SEND_READINESS_FORMAT } from "../../src/hosted/studio/change-send-index.ts";
@@ -71,12 +72,13 @@ function action(id: string, overrides: Partial<Action> = {}): Action {
     status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: NOW - 10_000, updatedAtMs: NOW - 10_000, result: null, ...overrides
   };
 }
-function observed(db: StateDatabase): { db: StateDatabase; writes: { path: string; kind: string; value?: unknown }[]; reads: string[] } {
+function observed(db: StateDatabase): { db: StateDatabase; writes: { path: string; kind: string; value?: unknown }[]; reads: string[]; directReads: string[] } {
   const writes: { path: string; kind: string; value?: unknown }[] = [];
   const reads: string[] = [];
+  const directReads: string[] = [];
   return {
-    writes, reads, db: {
-      get: <T>(path: string) => { reads.push(path); return db.get<T>(path); },
+    writes, reads, directReads, db: {
+      get: <T>(path: string) => { reads.push(path); directReads.push(path); return db.get<T>(path); },
       listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
         get: <V>(path: string) => { reads.push(path); return tx.get<V>(path); },
@@ -122,6 +124,11 @@ async function records(db: StateDatabase): Promise<unknown[]> {
     productionBudgetPath(ACCOUNT, ADDRESS.productionId), hostedActionPath(ACCOUNT, spentAction), hostedOperationPath(ACCOUNT, operationId),
     reservationPath(ACCOUNT, operationId), operationLedgerHeadPath(ACCOUNT, ADDRESS.productionId), operationLedgerPagePath(ACCOUNT, ADDRESS.productionId, 0)]
     .map((path) => db.get(path)));
+}
+function storeSnapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
+  const documents: unknown = Reflect.get(db, "documents");
+  if (!(documents instanceof Map)) throw new Error("no document map");
+  return structuredClone(documents);
 }
 async function seedAction(db: StateDatabase, value: Action): Promise<void> {
   await db.transaction(async (tx) => { tx.create(hostedActionPath(ACCOUNT, value.id), value); });
@@ -1431,7 +1438,7 @@ describe("production archive", () => {
     expect(await isStudioProductionArchived(db, address)).toBe(true);
   });
 
-  test("a real commissioned production exposes its actual form and restore runs the real after-act", async () => {
+  test("restore records the act without starting queued work, including on replay", async () => {
     const db = new MemoryStateDatabase(); const rt = runtime(db);
     const result = await createStudioProduction(rt, {
       accountId: ACCOUNT, person: OWNER, title: "The actual commission", createToken: "archive-commission",
@@ -1439,28 +1446,59 @@ describe("production archive", () => {
       choice: { client: { projectId: "own" }, part: null }
     });
     const address = { accountId: ACCOUNT, productionId: result.productionId };
+    const queued = studioAgentWorkRecordSchema.parse({
+      ...workFixture, workId: `work_${"f".repeat(64)}`, productionId: address.productionId,
+      stageId: "brief", role: "producer", kind: "make", executor: null,
+      startedBy: { kind: "commission", stageId: "brief", id: address.productionId, at: new Date(NOW).toISOString(), person: OWNER },
+    });
+    await db.transaction(async (tx) => {
+      const [index, open] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, ACCOUNT)]);
+      const entry = { workId: queued.workId, stageId: queued.stageId, kind: queued.kind, executor: queued.executor, state: queued.state };
+      tx.set(agentWorkIndexPath(address), { ...index, open: [...index.open, entry] });
+      tx.set(agentWorkOpenPath(ACCOUNT), { ...open, items: [...open.items, { productionId: address.productionId, workId: queued.workId }] });
+      tx.set(agentWorkPath(address, queued.workId), queued);
+    });
+    expect((await setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 })).queuedProductionIds).toContain(address.productionId);
+    expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((work) => work.workId)).toContain(queued.workId);
+
+    const expectNoOp = async () => {
+      const watched = observed(db);
+      const dispatches: string[] = [];
+      const watchedRuntime = { ...runtime(watched.db), workDispatcher: { async dispatch(target: typeof address) { dispatches.push(target.productionId); } } };
+      const before = storeSnapshot(db);
+      expect(await restoreStudioProduction(watchedRuntime, address, OWNER)).toEqual({ changed: false });
+      expect(storeSnapshot(db)).toEqual(before);
+      expect(watched.writes).toEqual([]);
+      expect(watched.directReads).toEqual([]);
+      expect(dispatches).toEqual([]);
+    };
+
+    await expectNoOp();
     await seedReadiness(db, address);
     expect(await archiveStudioProduction(rt, address, OWNER)).toEqual({ changed: true });
     const archive = await readStudioArchivedView(rt, ACCOUNT, OWNER);
     expect(archive.items).toHaveLength(1);
     expect(archive.items[0]).toMatchObject({ productionId: address.productionId, title: "The actual commission", formWord: "Commercial", spend: { spentMicros: 0 } });
-    let failAfterCommit = true;
-    const interrupted: StateDatabase = {
-      get: <T>(path: string) => {
-        if (failAfterCommit && path === hostedProductionPath(address.accountId, address.productionId)) {
-          failAfterCommit = false;
-          return Promise.reject(new Error("advancement interrupted"));
-        }
-        return db.get<T>(path);
-      },
-      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
-      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
-    };
-    const watched = observed(interrupted);
-    await expect(restoreStudioProduction(runtime(watched.db), address, OWNER)).rejects.toThrow("advancement interrupted");
+
+    const before = storeSnapshot(db);
+    const watched = observed(db);
+    const dispatches: string[] = [];
+    const watchedRuntime = { ...runtime(watched.db), workDispatcher: { async dispatch(target: typeof address) { dispatches.push(target.productionId); } } };
+    expect(await restoreStudioProduction(watchedRuntime, address, OWNER)).toEqual({ changed: true });
     expect((await readStudioArchived(db, ACCOUNT)).size).toBe(0);
-    expect(await restoreStudioProduction(runtime(watched.db), address, OWNER)).toEqual({ changed: false });
-    expect(watched.writes.filter((write) => write.kind === "create" && write.path.includes("/archiveActs/"))).toHaveLength(1);
-    expect(watched.reads).toContain(agentWorkIndexPath(address));
+    expect(watched.writes).toHaveLength(2);
+    expect(watched.writes[0]).toMatchObject({ kind: "set", path: studioArchivedPath(ACCOUNT) });
+    const acts = watched.writes.filter((write) => write.kind === "create" && write.path.includes("/archiveActs/"));
+    expect(acts).toHaveLength(1);
+    expect(acts[0]!.value).toMatchObject({ act: "restore", by: OWNER });
+    expect(watched.directReads).toEqual([]);
+    expect(dispatches).toEqual([]);
+    const after = storeSnapshot(db);
+    before.delete(studioArchivedPath(ACCOUNT));
+    after.delete(studioArchivedPath(ACCOUNT));
+    after.delete(acts[0]!.path);
+    expect(after).toEqual(before);
+    expect(await db.get(agentWorkPath(address, queued.workId))).toEqual(queued);
+    await expectNoOp();
   });
 });
