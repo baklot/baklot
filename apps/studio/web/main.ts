@@ -489,19 +489,22 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
-  const read = await api.asset(address).then((view) => ({ view }), (error: unknown) => {
-    if (error instanceof ApiError && error.status === 404) return { missing: sharedRefusal(error) };
+  const read = await api.asset(address, signedIn.csrfToken).then((view) => ({ view }), (error: unknown) => {
+    if (error instanceof ApiError) {
+      if (error.status === 404) return { missing: sharedRefusal(error) };
+      if (error.status === 403 && error.code === "csrf_refused") return { sessionChanged: true };
+    }
     throw error;
   });
   if (context.signal.aborted || session !== signedIn) return;
   if ("missing" in read) return showMessage(read.missing);
-  const view = read.view;
-  if (view.accountId !== signedIn.accountId) {
-    // A changed cookie invalidates the earlier response as well as its draft and write token.
+  if ("sessionChanged" in read || read.view.accountId !== signedIn.accountId) {
+    // A changed session invalidates the earlier response as well as its draft and write token.
     if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
     checked = false;
     return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false));
   }
+  const view = read.view;
   const screens = await sharedScreens(context);
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;

@@ -183,6 +183,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
    method: "GET", path: "/api/studio/projects/:projectId/shared/:type/:key",
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
+    // A browser redraw names its session. Refuse the old marker before reading material for a new cookie.
+    const marker = ctx.headers["x-csrf-token"];
+    if (marker !== undefined && marker !== session.csrfToken) throw new HttpError(403, "csrf_refused");
     await guarded(async () => {
      const view = await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx));
      const [hasPasskey, image] = await Promise.all([hasStudioPasskey(rt.db, session.accountId), sharedAssetImage(rt, session.accountId, view)]);

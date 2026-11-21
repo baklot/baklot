@@ -211,7 +211,7 @@ export const api = {
   /** A client's shared library under its Kind and Where filters; a null filter is All. */
   sharedLibrary: (projectId: string, filter: { readonly kind: string | null; readonly where: string | null }) =>
     getJson<SharedLibraryView>(withFilters(`${projectPath(projectId)}/shared`, filter)),
-  asset: (asset: SharedAssetAddress) => getJson<AssetScreenView>(sharedAssetPath(asset)),
+  asset: (asset: SharedAssetAddress, csrfToken: string) => getJson<AssetScreenView>(sharedAssetPath(asset), csrfToken),
   /** Accept the version that waits, bound to the proposal and impact the page showed, or send it back on the page's state. */
   callAsset: (csrfToken: string, asset: SharedAssetAddress, call: SharedAssetCallRequest) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/calls`, call, csrfToken),
@@ -304,8 +304,10 @@ function withFilters(path: string, filters: Readonly<Record<string, string | nul
   return search === "" ? path : `${path}?${search}`;
 }
 
-export async function getJson<T>(path: string): Promise<T> {
-  const response = await fetch(path, { headers: { accept: "application/json" }, credentials: "same-origin" });
+export async function getJson<T>(path: string, csrfToken?: string): Promise<T> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (csrfToken !== undefined) headers["x-csrf-token"] = csrfToken;
+  const response = await fetch(path, { headers, credentials: "same-origin" });
   return answer<T>(response);
 }
 

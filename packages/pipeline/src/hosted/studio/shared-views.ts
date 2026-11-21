@@ -741,7 +741,8 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   pending: state.pending === null || call === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question, accept: { enabled: why === null, why }, ifYouAccept: call.preview.lines, acceptDigest: call.acceptDigest },
   notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state,
    answer: item.answer === null ? null : { author: item.answer.author.kind === "agent" ? "Agent" : item.answer.author.kind === "person" ? "You" : "Studio", body: item.answer.body, createdAt: item.answer.createdAt },
-   mayWithdraw: item.state === "open" && item.note.author.accountId === accountId })),
+   mayWithdraw: item.answer === null && item.withdrawal === null && item.note.author.accountId === accountId
+  })),
   versions, uses, value, callLine, viewDigest: state.viewDigest
  };
 }

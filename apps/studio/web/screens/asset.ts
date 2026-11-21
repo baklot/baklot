@@ -27,8 +27,8 @@ export interface AssetScreenActions {
   /** Withdraw the rights grant: the owner act prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
   readonly withdrawGrant: () => Promise<void>;
   /**
-   * Read the asset again and draw it. `kept` is what the open composer holds: the caller passes it only into that one
-   * redraw of the same page for the same signed-in owner, and drops it on a failed read, a navigation or another account.
+   * Read the asset again and draw it. `kept` is what the open composer holds. It rides one redraw of this page
+   * in the same browser session and is discarded on a failed read, navigation or a session change.
    */
   readonly reload: (kept: string) => Promise<void>;
 }

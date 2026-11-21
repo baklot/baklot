@@ -6,11 +6,12 @@ import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import { validateSharedProposal, validateSharedProposalDecision, type SharedProposal, type SharedProposalDecision } from "../../../../core/src/studio/shared-proposal.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { validateAssetNote, validateAssetNoteAnswer, validateAssetNoteWithdrawal, type AssetNote, type AssetNoteAnswer, type AssetNoteWithdrawal } from "../../../../core/src/studio/asset-note.ts";
+import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, StudioArtifactRefused } from "./artifact-store.ts";
 import { studioAfterChange, studioStaleOf, type StudioStaleItem } from "./change.ts";
-import { studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
@@ -290,6 +291,20 @@ function overlaps(type: ArtifactType, shared: Json, own: Json): string[] {
  return left.filter(object).filter((entry) => keys.has(entry[definition.key!])).map((entry) => typeof entry.name === "string" && type === "cast" ? entry.name : String(entry[definition.key!]));
 }
 async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAssetRef, proposal: SharedProposal): Promise<StudioSharedPreview> {
+ // A stored proposal names exact bases. A moved target cannot be simulated as an accept.
+ for (const write of proposal.writes) {
+  const path = write.layer.kind === "production"
+   ? studioArtifactPointerPath(accountId, write.layer.productionId, write.artifactId)
+   : studioLayerArtifactPointerPath(accountId, write.layer, write.artifactId);
+  const pointer = await rt.db.get<StudioPointer>(path);
+  if (pointer !== null && (!validateStudioPointer(pointer).valid || pointer.artifactId !== write.artifactId || pointer.type !== write.type)) {
+   throw new StateValueIntegrityError("invalid artifact pointer");
+  }
+  if ((pointer?.revision ?? null) !== write.baseRevision || (pointer?.digest ?? null) !== write.baseDigest) {
+   const reason = "The document changed.";
+   return { productions: [], released: [], blocked: [], blockers: [{ kind: "layer", reason }], lines: [reason] };
+  }
+ }
  const projects = await readStudioProjects(rt.db, accountId);
  const layer = layerOf(asset);
  const author: StudioPerson = { kind: "person", accountId };
