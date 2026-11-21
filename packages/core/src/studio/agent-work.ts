@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "74c8446cfa22f4ba0f359f4031cec6cca0f82458e54dbaf8b5c50fc38a277542";
+export const AGENT_WORK_SCHEMA_SHA256 = "d9cfc277d33cdb6e49b0dc2e51242c62aceee928f6270980a107dad89ea2819d";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -63,6 +63,10 @@ export const studioAgentWorkRecordSchema = z.object({
   noteIds: z.array(nonEmptyStringSchema),
   notesStageId: creativeStationSchema.nullable(),
   inputBindingDigest: digestSchema,
+  /** Epoch in which this work was created; absent on legacy records. */
+  authorizedEpoch: workEpochSchema.optional(),
+  /** Release whose replay created this work; creation-only. */
+  releaseHoldId: workEpochSchema.unwrap().optional(),
   instructionsDigest: digestSchema.nullable(),
   contextDigest: digestSchema.nullable(),
   context: studioAgentContextSchema.nullable(),
@@ -79,6 +83,7 @@ export const studioAgentWorkRecordSchema = z.object({
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((work, ctx) => {
+  if (work.releaseHoldId !== undefined && work.releaseHoldId !== work.authorizedEpoch) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["releaseHoldId"], message: "must match the creation authorization epoch" });
   if (work.connectedFailures === 2 && work.state !== "unusable" && work.state !== "superseded") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["state"], message: "two connected failures require unusable or superseded work" });
   if (work.state === "queued" && (work.executor !== null || work.lease !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
   if (work.state === "running" && (work.executor === null || work.lease === null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["lease"], message: "running work names its claimant" });
