@@ -1670,7 +1670,7 @@ function modelLoopback(fake: FetchImpl, provider: "openai" | "gemini", processin
    const url = new URL(request.url);
    requests.push({ method: request.method, path: url.pathname });
    const body = request.method === "GET" || request.method === "DELETE" ? undefined : new Uint8Array(await request.arrayBuffer());
-   const response = await fake(`https://${host}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, body });
+   const response = await fake(`https://${host}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, ...(body === undefined ? {} : { body }) });
    if (processing && request.method === "POST" && url.pathname.startsWith("/upload/v1beta/files/fake-") && response.ok) {
     const data = await response.json() as { file: { state: string } };
     data.file.state = "PROCESSING";

@@ -1463,7 +1463,7 @@ describe("production archive", () => {
       tx.set(agentWorkOpenPath(ACCOUNT), { ...open, items: [...open.items, { productionId: address.productionId, workId: queued.workId }] });
       tx.set(agentWorkPath(address, queued.workId), queued);
     });
-    expect((await setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 })).queuedProductionIds).toContain(address.productionId);
+    expect((await setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 })).candidates).toContainEqual({ productionId: address.productionId, epoch: null });
     expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((work) => work.workId)).toContain(queued.workId);
 
     const expectNoOp = async () => {

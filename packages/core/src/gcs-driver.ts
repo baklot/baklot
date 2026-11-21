@@ -365,7 +365,7 @@ export class FileSystemGcsStorageDriver implements GcsStorageDriver {
 export class CloudGcsStorageDriver implements GcsStorageDriver {
  private readonly storage: Storage;
 
- constructor(storage?: Storage, private readonly bounded: { readonly getAccessToken?: () => Promise<string | null>; readonly fetch?: typeof fetch; readonly origin?: string } = {}) {
+ constructor(storage?: Storage, private readonly bounded: { readonly getAccessToken?: () => Promise<string | null>; readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>; readonly origin?: string } = {}) {
   this.storage = storage ?? new Storage();
  }
 

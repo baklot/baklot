@@ -9,12 +9,15 @@ import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import type { GcsSendBoundary } from "../../core/src/gcs-driver.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import { IsolatedMediaClient } from "../src/isolated-media.ts";
+import type { ReviewMediaOutcome } from "../src/inspection/review-media.ts";
+import { isServerHttp2Stream } from "../inspection-worker/server.ts";
 
 describe("review decoder send fence", () => {
  test("derive, transcription and output probe reauthorize after delayed IAM before HTTP/2", async () => {
   const dir = await mkdtemp(join(tmpdir(), "review-wire-hold-")), server = createServer();
   let requests = 0;
   server.on("stream", (stream) => {
+   if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
    requests++;
    stream.on("error", () => { });
    stream.respond({ ":status": 400, "content-type": "text/plain" });
@@ -52,7 +55,7 @@ describe("review decoder send fence", () => {
   try {
    const store = new FileSystemArtifactStore(dir), source = await store.put(Buffer.from("source"), "audio/mpeg");
    const payload = Buffer.from("encoded audio"), outputDigest = `sha256:${createHash("sha256").update(payload).digest("hex")}` as ArtifactDigest;
-   const outcome = {
+   const outcome: ReviewMediaOutcome = {
     kind: "review-media", sourceDigest: source.digest,
     probe: { frames: 25, rate: 25, width: null, height: null, audio: true, durationSeconds: 1 },
     sound: { durationUs: 1_000_000, loudness: { integratedLufs: -23.5, loudnessRangeLu: 2.1, truePeakDbtp: -6.2 } },
@@ -63,6 +66,7 @@ describe("review decoder send fence", () => {
    prefix.writeUInt32BE(json.length); file.writeUInt32BE(name.length); name.copy(file, 4); file.writeBigUInt64BE(BigInt(payload.length), 4 + name.length);
    let requests = 0, authorizations = 0, signals = 0, completed = 0;
    server.on("stream", (stream) => {
+    if (!isServerHttp2Stream(stream)) throw new Error("Not an HTTP/2 server stream");
     requests++; stream.on("error", () => { }); stream.on("data", () => { });
     stream.on("end", () => { stream.respond({ ":status": 200, "content-type": "application/octet-stream" }); stream.end(Buffer.concat([prefix, json, file, payload])); });
    });

@@ -594,7 +594,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       if (seen.has(key)) continue;
       seen.add(key);
       await guardMedia();
-      const reviewRuntime = rt.media && store !== rawStore ? { ...rt, media: { ...rt.media, store } } : rt;
+      const reviewRuntime = rt.media && store !== undefined && store !== rawStore ? { ...rt, media: { ...rt.media, store } } : rt;
       const review = await ports.reviewSource(reviewRuntime, address, { stageId: need.stageId, subject: need.subject, version: null });
       const held = (detail: string, version: number | null, failure: StudioAgentHoldMedia["failure"] = null): StudioAgentContextResult => ({ kind: "held", reason: "binding_unavailable", detail, media: { stageId: need.stageId, version, failure } });
       if (review.kind === "waiting") return held(STUDIO_AGENT_REVIEW_NOT_READY, null);

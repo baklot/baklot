@@ -453,7 +453,7 @@ describe("studio review media engine", () => {
     w.setTime(INITIAL_TIME + 62_001);
     const resumed = await requestStudioReviewMedia(w.rt, ADDRESS, w.source, null);
     expect(resumed.started).toBe(true);
-    expect(w.starts).toEqual([pending[0]]);
+    expect(w.starts).toEqual([pending[0]!]);
   });
 
   test("a full send index defers a claimed review without consuming its attempt", async () => {
