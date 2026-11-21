@@ -12,6 +12,7 @@ import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendC
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { studioContinuationCounts } from "./follow-on.ts";
 import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
@@ -82,7 +83,7 @@ function archiveDocument(entries: ReadonlyMap<string, StudioArchivedEntry>): { f
 }
 
 /** Collision-resistant and checked in the committing transaction; acts are never overwritten. */
-async function actPath(tx: StateTransaction, address: StudioAddress, now: number, act: "archive" | "restore"): Promise<string> {
+async function actPath(tx: StateTransaction, address: StudioAddress, now: number, act: "archive" | "restore" | "pause"): Promise<string> {
   const prefix = `${hostedProductionPath(address.accountId, address.productionId)}/archiveActs/${now}-${act}`;
   for (let attempt = 0; attempt < 8; attempt++) {
     const path = `${prefix}-${randomBytes(16).toString("hex")}`;
@@ -197,6 +198,15 @@ async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioA
 
 /** The production revision fences new actions; fresh action documents fence claims and reclaims. */
 export async function archiveStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
+  return holdStudioProduction(rt, address, person, "archive");
+}
+
+/** Pause keeps the production visible and waits for explicit owner Resume. */
+export async function pauseStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
+  return holdStudioProduction(rt, address, person, "pause");
+}
+
+async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, act: "archive" | "pause"): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   const productionPath = hostedProductionPath(address.accountId, address.productionId);
   let movedAttempts = 0;
@@ -216,8 +226,19 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
       ]);
       if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
       if (archived.has(address.productionId)) return "unchanged";
+      if (act === "pause" && fence.state === "paused") return "unchanged";
       if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
       if (!verifiedArchiveCoverage) throw new StudioArchiveRefused("not_ready");
+      if (act === "pause") {
+        let deliverable: number;
+        try {
+          ({ deliverable } = await studioContinuationCounts(tx, address));
+        } catch (error) {
+          if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
+          throw error;
+        }
+        if (deliverable > 0) throw new StudioArchiveRefused("busy");
+      }
       if (!Number.isSafeInteger(before.revision) || before.revision < 0 || !Number.isSafeInteger(production.revision) || production.revision < 0) {
         throw new StudioArchiveRefused("busy");
       }
@@ -232,7 +253,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
         agentWorkObligation(tx, address, now, rt.maxClockSkewMs),
         changeSendObligation(tx, address, now, rt.maxClockSkewMs),
         inspectStudioReviewArchive(tx, address, now, rt.maxClockSkewMs),
-        actPath(tx, address, now, "archive"),
+        actPath(tx, address, now, act),
         agentDispatchBlocksArchive(tx, address, now, rt.maxClockSkewMs),
         studioSendPermitsBlockArchive(tx, address, now, rt.maxClockSkewMs).catch((error) => {
           if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
@@ -264,6 +285,54 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
       // Re-archiving a paused production must not recover, retire, or dispatch its held work.
       if (fence.state === "paused" && (reviewMedia.state === "busy" || reviewMedia.stale.length > 0
         || retired.length > 0 || changeSends.clear.length > 0 || changeSends.recover.length > 0)) throw new StudioArchiveRefused("busy");
+      if (act === "pause") {
+        // Unlike Archive's recovery loop, a refused Pause must not commit housekeeping or start recovery.
+        if (reviewMedia.state === "busy" || changeSends.recover.length > 0) throw new StudioArchiveRefused("busy");
+        const documentCount = 2 + retired.length
+          + (reviewMedia.stale.length === 0 ? 0 : reviewMedia.stale.length + 1)
+          + (changeSends.clear.length === 0 ? 0 : changeSends.clear.length + 1);
+        if (documentCount > STATE_MUTATION_MAX_DOCUMENTS) throw new StudioArchiveRefused("busy");
+
+        const reviewWrites: { path: string; value: unknown }[] = [];
+        if (reviewMedia.stale.length > 0) {
+          const staged: StateTransaction = {
+            get: <T>(path: string) => tx.get<T>(path),
+            create: () => { throw new StateConflict("unexpected review cleanup create"); },
+            set: <T>(path: string, value: T) => { reviewWrites.push({ path, value }); },
+            delete: () => { throw new StateConflict("unexpected review cleanup delete"); },
+          };
+          try {
+            abandonStudioStaleReviewWork(staged, address, reviewMedia, now, reviewMedia.stale.length);
+          } catch (error) {
+            if (error instanceof StateConflict || error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
+            throw error;
+          }
+        }
+        const at = new Date(now).toISOString();
+        const holdId = randomUUID();
+        const hold: StudioResumeHold = {
+          format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+          source: { kind: "pause_act", id: eventPath.slice(eventPath.lastIndexOf("/") + 1) }, state: "held",
+        };
+        const event = { format: "studio-pause-act-v1", act: "pause", at, by: person, holdId } as const;
+        const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
+        try {
+          assertStateMutationBudget([hold, event, ...retired, ...reviewWrites.map((write) => write.value),
+            ...(changeSends.clear.length === 0 ? [] : [
+              { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: [] }, ...changeSends.clear.map(() => idle),
+            ])]);
+        } catch (error) {
+          if (error instanceof StateValueIntegrityError) throw new StudioArchiveRefused("not_ready");
+          throw error;
+        }
+        for (const action of retired) tx.set(hostedActionPath(address.accountId, action.id), action);
+        for (const write of reviewWrites) tx.set(write.path, write.value);
+        for (const requestId of changeSends.clear) tx.set(studioChangeSendPath(address.accountId, address.productionId, requestId), idle);
+        if (changeSends.clear.length > 0) writeStudioChangeSendIndex(tx, address, []);
+        tx.set(studioResumeHoldPath(address), hold);
+        tx.create(eventPath, event);
+        return "changed";
+      }
       if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch };
       if (retired.length > 0) {
         const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);

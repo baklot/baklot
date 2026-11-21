@@ -13,7 +13,7 @@ export type StudioResumeHold = {
   readonly holdId: string;
   readonly archivedAt: string;
   readonly archivedBy: StudioPerson;
-  readonly source: { readonly kind: "archive_act"; readonly id: string } | { readonly kind: "legacy_archive_entry" };
+  readonly source: { readonly kind: "archive_act" | "pause_act"; readonly id: string } | { readonly kind: "legacy_archive_entry" };
 } & (
     | { readonly state: "held" }
     | { readonly state: "released"; readonly release: { readonly previewDigest: string; readonly at: string; readonly by: StudioPerson }; readonly wake: "pending" | "done" }
@@ -161,7 +161,7 @@ export async function readStudioResumeHold(reader: Pick<StateTransaction, "get">
     || !timestamp(value.archivedAt) || !person(value.archivedBy, address.accountId) || !object(value.source)
     || (value.source.kind === "legacy_archive_entry"
       ? Object.keys(value.source).join(",") !== "kind"
-      : value.source.kind !== "archive_act" || Object.keys(value.source).sort().join(",") !== "id,kind"
+      : (value.source.kind !== "archive_act" && value.source.kind !== "pause_act") || Object.keys(value.source).sort().join(",") !== "id,kind"
       || typeof value.source.id !== "string" || value.source.id.length === 0 || Buffer.byteLength(value.source.id, "utf8") > 500)
     || (value.state === "held"
       ? Object.keys(value).sort().join(",") !== "archivedAt,archivedBy,format,holdId,source,state"

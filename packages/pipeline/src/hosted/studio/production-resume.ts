@@ -48,7 +48,7 @@ function refusal(address: StudioAddress, code: StudioResumeRefusalCode): StudioR
   const messages: Record<StudioResumeRefusalCode, string> = {
     archived: "Restore this production before reviewing its waiting work.",
     not_paused: "This production is not paused.",
-    hold_changed: "The production was archived again. Review its waiting work before resuming.",
+    hold_changed: "The production's hold changed. Review its waiting work before resuming.",
     preview_changed: "Waiting work or limits changed. Review the updated information before resuming.",
     budget_unavailable: "The current Studio limits do not allow this work to start.",
     unresolved_work: "Some earlier work could not be verified. Resolve it before resuming.",

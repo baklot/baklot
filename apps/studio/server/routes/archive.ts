@@ -1,7 +1,7 @@
 import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import {
-  archiveStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused,
+  archiveStudioProduction, pauseStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused,
 } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction, StudioResumeRefused } from "../../../../packages/pipeline/src/hosted/studio/production-resume.ts";
 import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -59,7 +59,7 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         ctx.json(200, await readStudioArchivedView(rt, session.accountId, { kind: "person", accountId: session.accountId }));
       },
     },
-    ...(["archive", "restore"] as const).map((act) => ({
+    ...(["archive", "restore", "pause"] as const).map((act) => ({
       method: "POST" as const,
       path: `/api/studio/productions/:id/${act}`,
       bearerRefusalStatus: 401 as const,
@@ -71,14 +71,22 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         const address = { accountId: session.accountId, productionId };
         const person = { kind: "person" as const, accountId: session.accountId };
         try {
-          if (act === "archive") await archiveStudioProduction(rt, address, person);
-          else await restoreStudioProduction(rt, address, person);
-          ctx.json(200, { productionId, archived: act === "archive" });
+          if (act === "pause") {
+            const result = await pauseStudioProduction(rt, address, person);
+            ctx.json(200, { productionId, paused: true, changed: result.changed });
+          } else {
+            if (act === "archive") await archiveStudioProduction(rt, address, person);
+            else await restoreStudioProduction(rt, address, person);
+            ctx.json(200, { productionId, archived: act === "archive" });
+          }
         } catch (error) {
           if (!(error instanceof StudioArchiveRefused)) throw error;
           if (error.code === "not_found") throw new HttpError(404, "not_found");
           // A refusal that names where to resolve it (a request whose answer was not saved) carries its links.
-          ctx.json(409, { error: error.code, message: error.message, ...(error.links === undefined ? {} : { links: error.links }) });
+          const message = act !== "pause" || error.links !== undefined ? error.message
+            : error.code === "busy" ? "The production isn't ready to pause."
+              : "Pause is unavailable right now.";
+          ctx.json(409, { error: error.code, message, ...(error.links === undefined ? {} : { links: error.links }) });
         }
       },
     })),

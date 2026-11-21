@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash, randomUUID } from "node:crypto";
 import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
@@ -6,23 +7,25 @@ import { productionBudgetPath, reservationPath, type Budget, type Reservation } 
 import { appendOperationLedgerEntry } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedAccountKey, hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { deliverStudioJournalAct, prepareStudioActJournal, prepareStudioCompileOnlyJournals, readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { STATE_MUTATION_MAX_DOCUMENTS } from "../../src/hosted/state-values.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { deliverStudioJournalAct, prepareStudioActJournal, prepareStudioCompileOnlyJournals, readStudioActJournal, studioActJournalPath } from "../../src/hosted/studio/act-journal.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
-import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
-import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioChangeSendIndexPath, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { PLAN_ARTIFACT, readStudioPlanPointer } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
-import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
-import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT } from "../../src/hosted/studio/production-listing.ts";
+import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath, STUDIO_ARCHIVED_FORMAT } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath } from "../../src/hosted/studio/review-media-index.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
-import { readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { armStudioActionAfterWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
@@ -74,6 +77,376 @@ async function paused(db: MemoryStateDatabase): Promise<void> {
   await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
   await restoreStudioProduction(runtime(db), ADDRESS, OWNER);
 }
+
+describe("owner Pause", () => {
+  test("pauses a listed production, records one immutable act, and leaves Resume to the owner", async () => {
+    const db = await fixture();
+    const recorded = watched(db);
+    expect(await pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).toEqual({ changed: true });
+    const hold = await readStudioResumeHold(db, ADDRESS);
+    if (hold === null || hold.source.kind !== "pause_act") throw new Error("pause hold missing");
+    expect(hold.state).toBe("held");
+    expect(hold.archivedBy).toEqual(OWNER);
+    expect(await readStudioWorkFence(db, ADDRESS)).toEqual({ state: "paused", epoch: hold.holdId });
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
+    expect((await readStudioListedProductions(db, ADDRESS.accountId)).map((item) => item.productionId)).toContain(ADDRESS.productionId);
+    const eventPath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/archiveActs/${hold.source.id}`;
+    expect(hold.source.id).toMatch(new RegExp(`^${NOW}-pause-[0-9a-f]{32}$`));
+    expect(await db.get(eventPath)).toEqual({
+      format: "studio-pause-act-v1", act: "pause", at: new Date(NOW).toISOString(), by: OWNER, holdId: hold.holdId,
+    });
+    expect(recorded.writes).toEqual([studioResumeHoldPath(ADDRESS), eventPath]);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    expect(view).toMatchObject({ holdId: hold.holdId, items: [], refusal: null });
+    expect(await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed)).toMatchObject({ holdId: hold.holdId, changed: true });
+    expect(await readStudioWorkFence(db, ADDRESS)).toEqual({ state: "active", epoch: hold.holdId });
+  });
+
+  test("non-owners, an already held production and an archived production cause no writes", async () => {
+    const db = await fixture();
+    const denied = watched(db);
+    const before = snapshot(db);
+    await expect(pauseStudioProduction(runtime(denied.db), ADDRESS, OTHER)).rejects.toMatchObject({ code: "not_found" });
+    expect(denied.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+    const held = watched(db);
+    const heldBefore = snapshot(db);
+    expect(await pauseStudioProduction(runtime(held.db), ADDRESS, OWNER)).toEqual({ changed: false });
+    expect(held.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(heldBefore);
+    const heldWithoutCutover = runtimeWithFixedReadiness({ db: held.db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+    expect(await pauseStudioProduction(heldWithoutCutover, ADDRESS, OWNER)).toEqual({ changed: false });
+    expect(held.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(heldBefore);
+
+    const archivedDb = await fixture();
+    await archiveStudioProduction(runtime(archivedDb), ADDRESS, OWNER);
+    const archived = watched(archivedDb);
+    const archivedBefore = snapshot(archivedDb);
+    expect(await pauseStudioProduction(runtime(archived.db), ADDRESS, OWNER)).toEqual({ changed: false });
+    expect(archived.writes).toEqual([]);
+    expect(snapshot(archivedDb)).toEqual(archivedBefore);
+  });
+
+  test("concurrent Pause requests create one hold and one act", async () => {
+    const db = await fixture();
+    const recorded = watched(db);
+    const rt = runtime(recorded.db);
+    const outcomes = await Promise.all([
+      pauseStudioProduction(rt, ADDRESS, OWNER), pauseStudioProduction(rt, ADDRESS, OWNER),
+    ]);
+    expect(outcomes.filter((outcome) => outcome.changed)).toHaveLength(1);
+    expect(outcomes.filter((outcome) => !outcome.changed)).toHaveLength(1);
+    expect(recorded.writes.filter((path) => path === studioResumeHoldPath(ADDRESS))).toHaveLength(1);
+    expect(recorded.writes.filter((path) => path.includes("/archiveActs/"))).toHaveLength(1);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "held", source: { kind: "pause_act" } });
+  });
+
+  test("requires the same v2 coverage and hold-writer boundary as Archive", async () => {
+    for (const missing of ["coverage", "cutover"] as const) {
+      const db = await fixture();
+      if (missing === "coverage") await db.transaction(async (tx) => tx.delete(studioChangeSendReadinessPath(ADDRESS)));
+      const recorded = watched(db);
+      const rt = missing === "cutover"
+        ? runtimeWithFixedReadiness({ db: recorded.db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null })
+        : runtime(recorded.db);
+      const before = snapshot(db);
+      await expect(pauseStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+      expect(recorded.writes).toEqual([]);
+      expect(snapshot(db)).toEqual(before);
+    }
+  });
+
+  test("a live action lease or reserved budget refuses Pause without writes", async () => {
+    for (const busy of ["lease", "reserved"] as const) {
+      const db = await fixture();
+      await db.transaction(async (tx) => {
+        if (busy === "reserved") {
+          tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { ...BUDGET, reservedMicros: 1 });
+        } else {
+          const action: Action = {
+            id: "live-gate", productionId: ADDRESS.productionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: {},
+            fingerprint: "live-gate", status: "running", epoch: 1, owner: "worker", claimId: "claim", expiresAtMs: NOW + 60_000,
+            createdAtMs: NOW, updatedAtMs: NOW, result: null,
+          };
+          tx.create(hostedActionPath(ADDRESS.accountId, action.id), action);
+        }
+      });
+      const before = snapshot(db);
+      const recorded = watched(db);
+      await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+      expect(recorded.writes).toEqual([]);
+      expect(snapshot(db)).toEqual(before);
+    }
+  });
+
+  test("an ordinary journal entry and a deliverable after-work obligation each refuse Pause without writes", async () => {
+    for (const kind of ["journal", "after-work"] as const) {
+      const db = await fixture();
+      if (kind === "journal") {
+        await db.transaction(async (tx) => {
+          const journal = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
+          journal.append({ kind: "stage_call", stageId: "brief", callId: "ordinary-call" });
+          journal.write();
+        });
+      } else {
+        const action: Action = {
+          id: "finished-action", productionId: ADDRESS.productionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: {},
+          fingerprint: "finished-action", status: "succeeded", epoch: 1, owner: null, claimId: null, expiresAtMs: null,
+          createdAtMs: NOW, updatedAtMs: NOW, result: null,
+        };
+        await db.transaction(async (tx) => tx.create(hostedActionPath(ADDRESS.accountId, action.id), action));
+        await armStudioActionAfterWork({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000 },
+          ADDRESS, action.id, NOW + 10_000, async () => { });
+      }
+      // A refused Pause must not first clear this otherwise recoverable expired marker.
+      await db.transaction(async (tx) => {
+        tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: ["old-marker"] });
+        tx.set(studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, "old-marker"), {
+          format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000,
+        });
+      });
+      const before = snapshot(db);
+      const recorded = watched(db);
+      await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+      expect(recorded.writes).toEqual([]);
+      expect(snapshot(db)).toEqual(before);
+    }
+  });
+
+  test("a reviewed retained continuation still awaiting delivery refuses a new Pause", async () => {
+    const db = await fixture();
+    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+    const token = await db.transaction(async (tx) => {
+      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS], studioDigest("reviewed-continuation"), NOW);
+      prepared.write();
+      return prepared.entries[0]!.token;
+    });
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    expect(view.refusal).toBeNull();
+    expect(view.items).toContainEqual(expect.objectContaining({ id: `continuation:${token.key}` }));
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    const before = snapshot(db);
+    const recorded = watched(db);
+    await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+  });
+
+  test("a released epoch can be paused again with a new hold for pending or done wake", async () => {
+    for (const wake of ["pending", "done"] as const) {
+      const db = await fixture();
+      await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+      const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+      await resumeStudioProduction(runtime(db), ADDRESS, OWNER, first, allowed);
+      const released = await readStudioResumeHold(db, ADDRESS);
+      if (released === null || released.state !== "released") throw new Error("release missing");
+      await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { ...released, wake }));
+      const priorAct = await readStudioResumeAct(db, ADDRESS, first.holdId);
+      expect(await pauseStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      const hold = await readStudioResumeHold(db, ADDRESS);
+      expect(hold).toMatchObject({ state: "held", source: { kind: "pause_act" } });
+      expect(hold?.holdId).not.toBe(first.holdId);
+      expect(await readStudioResumeAct(db, ADDRESS, first.holdId)).toEqual(priorAct);
+      const stale = watched(db);
+      await expect(resumeStudioProduction(runtime(stale.db), ADDRESS, OWNER, first, allowed)).rejects.toMatchObject({
+        code: "hold_changed", message: "The production's hold changed. Review its waiting work before resuming.",
+      });
+      expect(stale.writes).toEqual([]);
+      expect(await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed)).toMatchObject({ holdId: hold?.holdId, refusal: null });
+    }
+  });
+
+  test("a late held root can be paused and the next Resume binds its exact token", async () => {
+    const db = await fixture();
+    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+    const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, first, allowed);
+    const act = { kind: "compile_only" as const, sourceId: studioDigest("late-held-continuation") };
+    const key = studioDigest(act);
+    const tokenId = randomUUID();
+    await db.transaction(async (tx) => tx.set(studioActJournalPath(ADDRESS), {
+      format: "studio-act-journal-v1",
+      entries: { [key]: { key, tokenId, act, dueAtMs: NOW, failures: 0, authorizedEpoch: null } },
+    }));
+    expect(await pauseStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    const second = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    expect(second.refusal).toBeNull();
+    expect(second.items).toContainEqual(expect.objectContaining({ id: `continuation:${key}`, cost: "no_studio_charge" }));
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, second, allowed);
+    expect(await readStudioResumeAct(db, ADDRESS, second.holdId)).toMatchObject({ journal: [{ key, tokenId }] });
+  });
+
+  test("safe expired-marker cleanup and the Pause act commit or roll back together", async () => {
+    const db = await fixture();
+    const requestId = "pause-expired";
+    const marker = studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, requestId);
+    await db.transaction(async (tx) => {
+      tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: [requestId] });
+      tx.set(marker, { format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000 });
+    });
+    const before = snapshot(db);
+    const failing = wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        set: (path, value) => tx.set(path, value),
+        delete: (path) => tx.delete(path),
+        create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("pause act failed"); tx.create(path, value); },
+      })),
+    });
+    await expect(pauseStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("pause act failed");
+    expect(snapshot(db)).toEqual(before);
+    expect(await pauseStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await db.get(marker)).toEqual({ format: "studio-change-request-sent-v1", state: "idle" });
+    expect(await db.get(studioChangeSendIndexPath(ADDRESS))).toEqual({ format: "studio-change-send-index-v1", requestIds: [] });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "held", source: { kind: "pause_act" } });
+  });
+
+  test("stale unlaunched review cleanup commits atomically with Pause", async () => {
+    const db = await fixture();
+    const digest = `sha256:${"b".repeat(64)}`;
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
+    const old = new Date(NOW - 120_000).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+      tx.set(root, {
+        schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "animatic", version: 1,
+        sourceDigest: digest, profile: "review-h264-v1", requestedAt: old, requestedBy: null
+      });
+      tx.set(studioReviewWorkStatePath(ADDRESS, id), {
+        schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: old, outputs: null, failure: null,
+      });
+      tx.set(`${root}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", phase: "uploading", token: "simulated-upload" });
+      tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: ["review-and-change"] });
+      tx.set(studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, "review-and-change"), {
+        format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000,
+      });
+    });
+    const before = snapshot(db);
+    const failing = wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        set: (path, value) => tx.set(path, value),
+        delete: (path) => tx.delete(path),
+        create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("pause act failed"); tx.create(path, value); },
+      })),
+    });
+    await expect(pauseStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("pause act failed");
+    expect(snapshot(db)).toEqual(before);
+    const recorded = watched(db);
+    expect(await pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+    expect(await db.get(studioReviewWorkStatePath(ADDRESS, id))).toMatchObject({
+      state: "failed", failure: { code: "worker_unavailable" },
+    });
+    expect(await db.get(studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, "review-and-change")))
+      .toEqual({ format: "studio-change-request-sent-v1", state: "idle" });
+    expect(await db.get(studioChangeSendIndexPath(ADDRESS))).toEqual({ format: "studio-change-send-index-v1", requestIds: [] });
+    expect(recorded.writes).toContain(studioReviewWorkStatePath(ADDRESS, id));
+    expect(recorded.writes).toContain(studioReviewWorkIndexPath(ADDRESS));
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "held", source: { kind: "pause_act" } });
+  });
+
+  test("fresh review work blocks Pause without recovery or writes", async () => {
+    const db = await fixture();
+    const digest = `sha256:${"c".repeat(64)}`;
+    const id = `rm_${createHash("sha256").update(`review-h264-v1\n${digest}`).digest("hex").slice(0, 40)}`;
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
+    const at = new Date(NOW).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+      tx.set(root, {
+        schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "animatic", version: 1,
+        sourceDigest: digest, profile: "review-h264-v1", requestedAt: at, requestedBy: null
+      });
+      tx.set(studioReviewWorkStatePath(ADDRESS, id), {
+        schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: at, outputs: null, failure: null,
+      });
+      tx.set(`${root}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", phase: "uploading", token: "simulated-upload" });
+    });
+    const before = snapshot(db);
+    const recorded = watched(db);
+    await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+  });
+
+  test("a Pause whose required cleanup cannot fit atomically refuses without a partial batch", async () => {
+    const db = await fixture();
+    const requestIds = Array.from({ length: STATE_MUTATION_MAX_DOCUMENTS - 2 }, (_, index) => `old-${index}`);
+    await db.transaction(async (tx) => {
+      tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds });
+      for (const requestId of requestIds) tx.set(studioChangeSendPath(ADDRESS.accountId, ADDRESS.productionId, requestId), {
+        format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000,
+      });
+    });
+    const before = snapshot(db);
+    const recorded = watched(db);
+    await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+  });
+
+  test("a continuation arriving after action listing is rechecked in the Pause transaction", async () => {
+    const db = await fixture();
+    let afterInsertion: Map<unknown, unknown> | undefined;
+    const racing = wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
+      listActions: async (account, production) => {
+        const actions = await db.listActions(account, production);
+        await db.transaction(async (tx) => {
+          const journal = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
+          journal.append({ kind: "stage_call", stageId: "brief", callId: "racing-call" });
+          journal.write();
+        });
+        afterInsertion = snapshot(db);
+        return actions;
+      },
+    });
+    const recorded = watched(racing);
+    await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+    expect(afterInsertion).toBeDefined();
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(afterInsertion);
+  });
+
+  test("an unverifiable continuation journal fails closed without changing the production", async () => {
+    const db = await fixture();
+    await db.transaction(async (tx) => tx.set(studioActJournalPath(ADDRESS), { format: "invalid", entries: {} }));
+    const before = snapshot(db);
+    const recorded = watched(db);
+    await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+  });
+
+  test("malformed pause sources never authorize a hold", async () => {
+    const db = await fixture();
+    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+    const valid = await readStudioResumeHold(db, ADDRESS);
+    if (valid === null) throw new Error("pause hold missing");
+    for (const source of [
+      { kind: "pause_act" }, { kind: "pause_act", id: "" }, { kind: "pause_act", id: "valid", extra: true },
+      { kind: "pause_act", id: 42 }, { kind: "pause_act", id: "x".repeat(501) }, { kind: "other", id: "valid" },
+    ]) {
+      await db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { ...valid, source }));
+      await expect(readStudioResumeHold(db, ADDRESS)).rejects.toMatchObject({ name: "StateConflict" });
+      const before = snapshot(db);
+      const recorded = watched(db);
+      await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+      expect(recorded.writes).toEqual([]);
+      expect(snapshot(db)).toEqual(before);
+    }
+  });
+});
 
 describe("studio archive holds and owner Resume", () => {
   test("archive writes the hold and membership atomically, and restore leaves the hold in place", async () => {

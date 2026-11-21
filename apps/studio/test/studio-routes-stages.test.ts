@@ -97,7 +97,7 @@ describe("studio stage routes", () => {
     const oldFrame = await send(stack, "GET", root, { cookie: session.cookie });
     expect(oldFrame.status).toBe(200);
     const before = storedText(db);
-    for (const act of ["archive", "restore"]) {
+    for (const act of ["archive", "restore", "pause"]) {
       refused(await send(stack, "POST", `${root}/${act}`, { ...session, origin: "https://elsewhere.example", json: {} }), 403, "origin_refused");
       refused(await send(stack, "POST", `${root}/${act}`, { ...session, csrf: "wrong", json: {} }), 403, "csrf_refused");
       refused(await send(stack, "POST", `${root}/${act}`, { ...member, json: {} }), 404, "not_found");
@@ -126,19 +126,46 @@ describe("studio stage routes", () => {
     expect(cutoverRefusal.status).toBe(409);
     expect(jsonOf(cutoverRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
     expect(storedText(db)).toBe(beforeCutoverRefusal);
+    const pauseWithoutCutover = await send(withoutCutover, "POST", `${root}/pause`, { ...withoutCutoverSession, json: {} });
+    expect(pauseWithoutCutover.status).toBe(409);
+    expect(jsonOf(pauseWithoutCutover)).toEqual({ error: "not_ready", message: "Pause is unavailable right now." });
+    expect(storedText(db)).toBe(beforeCutoverRefusal);
+    for (const json of [[], { unexpected: true }, "pause"]) {
+      refused(await send(stack, "POST", `${root}/pause`, { ...session, json }), 400, "invalid_body");
+      expect(storedText(db)).toBe(beforeCutoverRefusal);
+    }
 
     const budgetPath = productionBudgetPath(session.accountId, productionId);
     const original = await db.get<Record<string, unknown>>(budgetPath);
     if (original === null) throw new Error("production budget missing");
     await db.transaction(async (tx) => { tx.set(budgetPath, { ...original, reservedMicros: 1 }); });
+    const beforeBusyPause = storedText(db);
+    const busyPause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(busyPause.status).toBe(409);
+    expect(jsonOf(busyPause)).toEqual({ error: "busy", message: "The production isn't ready to pause." });
+    expect(storedText(db)).toBe(beforeBusyPause);
     const busy = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
     expect(busy.status).toBe(409);
     expect(jsonOf(busy)).toEqual({ error: "busy", message: STUDIO_ARCHIVE_BUSY });
     await db.transaction(async (tx) => { tx.set(budgetPath, original); });
+    const pause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(pause.status).toBe(200);
+    expect(jsonOf(pause)).toEqual({ productionId, paused: true, changed: true });
+    const afterPause = storedText(db);
+    const repeatedPause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(repeatedPause.status).toBe(200);
+    expect(jsonOf(repeatedPause)).toEqual({ productionId, paused: true, changed: false });
+    expect(storedText(db)).toBe(afterPause);
+    expect((await send(stack, "GET", root, { cookie: session.cookie })).status).toBe(200);
+    expect((await send(stack, "GET", `${root}/resume`, { cookie: session.cookie })).status).toBe(200);
     const archived = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
     expect(archived.status).toBe(200);
     expect(jsonOf(archived)).toEqual({ productionId, archived: true });
     const beforeRestoreRefusal = storedText(db);
+    const archivedPause = await send(withoutCutover, "POST", `${root}/pause`, { ...withoutCutoverSession, json: {} });
+    expect(archivedPause.status).toBe(200);
+    expect(jsonOf(archivedPause)).toEqual({ productionId, paused: true, changed: false });
+    expect(storedText(db)).toBe(beforeRestoreRefusal);
     const restoreRefusal = await send(withoutCutover, "POST", `${root}/restore`, { ...withoutCutoverSession, json: {} });
     expect(restoreRefusal.status).toBe(409);
     expect(jsonOf(restoreRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
