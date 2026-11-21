@@ -215,7 +215,7 @@ export function studioTechniqueView(id: string, options: StudioToolViewOptions =
   const controls = options.controls ?? { isRegistered: () => false, isArmed: () => false };
   return {
     title: technique.name, lead: technique.sentence, tag: tag(technique.kind),
-    availability: technique.implementation === null ? "The studio cannot use this technique yet." : null,
+    availability: technique.implementation === null ? technique.id === "compose-the-intro" ? "This technique waits for the assembly service." : "The studio cannot use this technique yet." : null,
     stepsTitle: "How it works",
     steps: technique.steps.map((step) => {
       if (step.person) return { line: "You decide.", links: [] };

@@ -19,6 +19,7 @@ import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
 import { studioInvitationRoutes } from "./routes/invitations.ts";
+import { studioSharedRoutes } from "./routes/shared.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
 import { operatorProofRoutes } from "./operator-proof.ts";
@@ -115,8 +116,9 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     studioReviewRoutes(runtime),
     studioMediaRoutes(runtime),
     studioInvitationRoutes(runtime),
+    studioSharedRoutes(runtime),
     oauthRoutes,
-    mcpRoutes(agentWork),
+    mcpRoutes(agentWork, runtime),
     operatorProofRoutes(deps.proof),
     studioWorkRoutes(studioWorkMountOf(deps, runtime)),
     providerRoutes(deps),

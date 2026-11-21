@@ -7,7 +7,7 @@ import { providersApi } from "./providers-api.ts";
 import { NOT_AN_OWNER } from "./refusals.ts";
 import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
-import { notesCallsScreen } from "./review/notes-calls.ts";
+import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
@@ -19,6 +19,7 @@ import { limitsScreen } from "./screens/limits.ts";
 import { modelScreen } from "./screens/model.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
+import type { ProjectScreenActions } from "./screens/project.ts";
 import { providerScreen, type KeyNotice } from "./screens/provider.ts";
 import { providersScreen } from "./screens/providers.ts";
 import { proposalScreen } from "./screens/proposal.ts";
@@ -30,8 +31,11 @@ import { studioScreen, type StudioNotice } from "./screens/studio.ts";
 import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
+import { sharedRefusal } from "./shared-refusals.ts";
+import { loadSharedStyles } from "./shared-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
+import { signWithPasskey } from "./webauthn.ts";
 
 const topbar = requireElement("topbar");
 const main = requireElement("main");
@@ -59,6 +63,9 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/tools": (context) => guarded(context, renderTools),
   "/tools/:tool": (context) => guarded(context, renderTool),
   "/techniques/:technique": (context) => guarded(context, renderTechnique),
+  "/projects/:projectId": (context) => guarded(context, renderProject),
+  "/projects/:projectId/shared": (context) => guarded(context, renderSharedLibrary),
+  "/projects/:projectId/shared/:type/:key": (context) => guarded(context, (_context, signedIn) => renderAsset(context, signedIn)),
   "/studio": (context) => guarded(context, renderStudio),
   "/studio/new": (context) => guarded(context, renderNew),
   "/studio/archived": (context) => guarded(context, renderArchived),
@@ -68,6 +75,8 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/invite": (context) => guarded(context, renderInvite),
   "/studio/:productionId/models-spend": (context) => guarded(context, (_context, signedIn) => renderSpend(context, signedIn)),
   "/studio/:productionId/operations": (context) => guarded(context, renderActivity),
+  "/studio/:productionId/shared": (context) => guarded(context, renderProductionShared),
+  "/studio/:productionId/library": (context) => guarded(context, renderProductionLibrary),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
   "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
@@ -144,6 +153,20 @@ async function failed(error: unknown, signal?: AbortSignal): Promise<void> {
   if (error instanceof ApiError && error.status === 404) return showMessage("This production is not in your studio.");
   if (error instanceof ApiError && error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) return showMessage("The studio refused this request.");
   showMessage("The studio could not be reached. Reload to try again.");
+}
+
+/**
+ * A write a page sends. A lapsed session goes to sign-in and an invited member is told the page is the owner's: both leave
+ * the page, so the page hears nothing back and its write never settles. Any other refusal is the page's to say.
+ */
+async function sent<T>(write: Promise<T>): Promise<T> {
+  try {
+    return await write;
+  } catch (error) {
+    if (!(error instanceof ApiError && (error.status === 401 || (error.status === 403 && error.code === "not_an_owner")))) throw error;
+    await failed(error);
+    return new Promise<T>(() => undefined);
+  }
 }
 
 function show(name: string, title: string, nodes: Node[], options: { keepScroll?: boolean } = {}): void {
@@ -327,11 +350,22 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
   const view = await api.studioHome();
   if (context.signal.aborted) return;
+  if (view.grouping !== undefined) {
+    const styled = await loadSharedStyles().then(() => true, () => false);
+    if (context.signal.aborted) return;
+    if (!styled) return showMessage(STUDIO_UPDATED);
+  }
+  const clients = view.grouping?.showClients === true ? view.grouping.clients : null;
+  const openClient = clients === null || !view.canCreate ? null : () => {
+    void sharedScreens(context).then((screens) => {
+      screens?.openNewClient(clients.map((client) => client.project.title), projectActions(context, signedIn));
+    }).catch((error: unknown) => failed(error, context.signal));
+  };
   drawChrome({ place: "studio" });
   show("studio", "Productions", [studioScreen(view, signedIn, {
     refresh: (next) => void renderStudio(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
     leave: (error) => void failed(error, context.signal),
-  }, notice)]);
+  }, notice, openClient)]);
   if (notice !== null) main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
 }
 
@@ -386,21 +420,116 @@ async function renderNew(context: RouteContext, signedIn: SessionView): Promise<
 }
 
 /**
- * Sends a create and opens the new production on its brief. A lapsed session goes to sign-in and an invited member is
- * told the page is the owner's; both leave the page, so the screen hears nothing back. Any other failure is the screen's
- * to say, and its next send of the same request carries the same token.
+ * Sends a create and opens the new production on its brief. A lapsed session or an invited member leaves the page (`sent`).
+ * Any other failure is the screen's to say, and its next send of the same request carries the same token.
  */
 async function createProduction(body: StudioCommissionCreateBody): Promise<void> {
   const current = await currentSession();
   if (current === "unreachable") throw new ApiError(0, "unreachable", {});
   if (current === null) return router.navigate(`/signin?next=${encodeURIComponent("/studio/new")}`, { replace: true });
-  try {
-    const created = await api.createProduction(current.csrfToken, body);
-    router.navigate(productionPath(created.productionId));
-  } catch (error) {
-    if (error instanceof ApiError && (error.status === 401 || (error.status === 403 && error.code === "not_an_owner"))) return failed(error);
+  const created = await sent(api.createProduction(current.csrfToken, body));
+  router.navigate(productionPath(created.productionId));
+}
+
+/** A deploy can remove either asset while this tab still runs the old entry. Wait for both before drawing. */
+async function sharedScreens(context: RouteContext) {
+  if (context.signal.aborted) return null;
+  const screens = await Promise.all([import("./screens/shared.ts"), loadSharedStyles()]).then(([module]) => module, () => null);
+  if (context.signal.aborted) return null;
+  if (screens === null) showMessage(STUDIO_UPDATED);
+  return screens;
+}
+
+function projectActions(context: RouteContext, signedIn: SessionView): ProjectScreenActions {
+  return {
+    go: (path) => { if (!context.signal.aborted) router.navigate(path); },
+    createProject: (request) => sent(api.createProject(signedIn.csrfToken, request)),
+  };
+}
+
+/**
+ * A project's home, one page for every kind of project, from a client to a season. New project makes one inside it and
+ * opens its home. Projects are the owner's: an invited member reads so, and an address the studio does not have is not found.
+ */
+async function renderProject(context: RouteContext, signedIn: SessionView): Promise<void> {
+  if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const view = await api.project(context.params.projectId ?? "").catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return renderNotFound();
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
+  drawChrome({ place: null });
+  show("project", view.project.title, [screens.projectScreen(view, projectActions(context, signedIn))]);
+}
+
+/**
+ * A client's shared library, filtered by the address's `kind` and `where`. Choosing a filter moves to the library's
+ * address with it, so back and forward step through the filters.
+ */
+async function renderSharedLibrary(context: RouteContext, signedIn: SessionView): Promise<void> {
+  if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const projectId = context.params.projectId ?? "";
+  const view = await api.sharedLibrary(projectId, { kind: context.query.get("kind"), where: context.query.get("where") }).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return renderNotFound();
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
+  drawChrome({ place: null });
+  show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
+    filter: (kind, where) => router.navigate(screens.sharedLibraryPath(projectId, { kind, where })),
+  })]);
+}
+
+/**
+ * A shared asset's page: its one address, whichever production refers to it, so every inherited line opens it. Each call
+ * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
+ * grant is confirmed with the passkey.
+ */
+async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = "", mayRefresh = true): Promise<void> {
+  if (context.signal.aborted || session !== signedIn) return;
+  if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
+  const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
+  const read = await api.asset(address, signedIn.csrfToken).then((view) => ({ view }), (error: unknown) => {
+    if (error instanceof ApiError) {
+      if (error.status === 404) return { missing: sharedRefusal(error) };
+      if (error.status === 401 || (error.status === 403 && error.code === "csrf_refused")) return { sessionChanged: true };
+    }
     throw error;
+  });
+  if (context.signal.aborted || session !== signedIn) return;
+  if ("missing" in read) return showMessage(read.missing);
+  if ("sessionChanged" in read || read.view.accountId !== signedIn.accountId) {
+    // Retire the old controls and their draft before refreshing credentials.
+    delete main.dataset.ready;
+    replaceChildren(main);
+    if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
+    checked = false;
+    return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false));
   }
+  const view = read.view;
+  const screens = await sharedScreens(context);
+  if (screens === null || session !== signedIn) return;
+  const asset = view.asset;
+  drawChrome({ place: null });
+  show("asset", `${view.name} · ${view.holder.placeName}`, [screens.assetScreen(view, {
+    call: async (viewDigest, call) => {
+      const shown = view.call;
+      await sent(api.callAsset(signedIn.csrfToken, asset, call === "accept" && shown.kind === "decide"
+        ? { call, viewDigest, proposalId: shown.proposalId, acceptDigest: shown.acceptDigest } : { call: "send_back", viewDigest }));
+    },
+    pinNote: async (viewDigest, body) => {
+      await sent(api.pinAssetNote(signedIn.csrfToken, asset, viewDigest, body));
+    },
+    withdrawNote: async (noteId) => {
+      await sent(api.withdrawAssetNote(signedIn.csrfToken, asset, noteId));
+    },
+    withdrawGrant: async () => {
+      const step = await sent(api.grantWithdrawalOptions(signedIn.csrfToken, asset));
+      const response = await signWithPasskey(step.webAuthnChallenge);
+      await sent(api.withdrawGrant(signedIn.csrfToken, asset, step.challengeId, response));
+    },
+    reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
+  }, null, kept)], { keepScroll: reloaded });
 }
 
 /** A production's own address opens it on the stage that waits. */
@@ -569,6 +698,47 @@ async function renderInvite(context: RouteContext): Promise<void> {
   const frame = await api.productionFrame(productionId);
   drawChrome({ place: null, frame });
   show("invite", `Invite someone · ${frame.title}`, [frameShell(frame, null, inviteScreen(frame, context.query.get("role")))]);
+}
+
+/**
+ * Shared: what the production takes from each project above it and what it adds, the owner's page in its frame. While the
+ * production is being moved into its project, the page says so in its place.
+ */
+async function renderProductionShared(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  // The frame's archived answer takes precedence over a workspace read, and members do not request owner-only data.
+  const frame = await api.productionFrame(productionId);
+  if (context.signal.aborted) return;
+  if (frame.viewer.kind === "member") return showStageNotFound(frame);
+  const read = await api.productionShared(productionId).then((view) => ({ view }), (error: unknown) => {
+    if (error instanceof ApiError && error.code === "unplaced") return { moving: sharedRefusal(error) };
+    throw error;
+  });
+  if (context.signal.aborted) return;
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
+  const page = "view" in read ? screens.productionSharedScreen(frame, read.view) : h("div", { class: "frame-content assets-page" }, workspaceHead(frame, "Shared", read.moving));
+  drawChrome({ place: null, frame });
+  show("shared", `Shared · ${frame.title}`, [frameShell(frame, null, page)]);
+}
+
+/**
+ * Library: everything the production has made, by kind, for the owner and a delegate. Anyone else gets the frame's
+ * not-found page, as for History. Choosing a kind moves to the Library's address with it.
+ */
+async function renderProductionLibrary(context: RouteContext): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const frame = await api.productionFrame(productionId);
+  if (context.signal.aborted) return;
+  const view = await api.productionLibrary(productionId, context.query.get("kind")).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  const screens = await sharedScreens(context);
+  if (screens === null) return;
+  drawChrome({ place: null, frame });
+  show("library", `Library · ${frame.title}`, [frameShell(frame, null, screens.productionLibraryScreen(frame, view, {
+    chooseKind: (kind) => router.navigate(screens.productionLibraryPath(productionId, kind)),
+  }))]);
 }
 
 /** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */

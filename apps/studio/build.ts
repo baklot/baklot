@@ -63,6 +63,17 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   await rm(outDir, { recursive: true, force: true });
   await mkdir(outDir, { recursive: true });
 
+  // Bun can put CSS imported by a lazy module in the entry's CSS. Build the shared pages' sheet separately and
+  // give this revision's JavaScript its exact URL, so stale JS cannot pair with a different sheet after a deploy.
+  const stylesDir = path.join(here, "web/styles");
+  const styleFiles = (await listFiles(stylesDir)).filter((file) => !file.includes("/") && file.endsWith(".css"));
+  const sharedStyleFiles = styleFiles.filter((file) => file.startsWith("65-l-assets"));
+  const appStyleFiles = styleFiles.filter((file) => !file.startsWith("65-l-assets"));
+  const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
+  const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, sharedStyleName), sharedStyles);
+  await Bun.write(path.join(outDir, "app.css"), await bundleStyles(stylesDir, appStyleFiles));
+
   const built = await Bun.build({
     entrypoints: [path.join(here, STUDIO_ENTRY)],
     outdir: outDir,
@@ -72,6 +83,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     sourcemap: "none",
     metafile: true,
     splitting: true,
+    define: { STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`) },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });
   if (!built.success) {
@@ -97,29 +109,6 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     throw new Error("studio boot build did not report its inputs");
   }
 
-  const stylesDir = path.join(here, "web/styles");
-  const styleFiles = (await listFiles(stylesDir))
-    .filter((relative) => !relative.includes("/") && relative.endsWith(".css"))
-    .map((relative) => path.join(stylesDir, relative));
-  const styles = await Bun.build({
-    entrypoints: ["studio:styles.css"],
-    minify: { whitespace: true, syntax: false, identifiers: false },
-    external: ["assets/*", "./assets/*"],
-    plugins: [{
-      name: "ordered-studio-styles",
-      setup(build) {
-        build.onResolve({ filter: /^studio:styles\.css$/ }, () => ({ path: "styles.css", namespace: "studio" }));
-        build.onLoad({ filter: /^styles\.css$/, namespace: "studio" }, async () => ({
-          contents: (await Promise.all(styleFiles.map((file) => readFile(file, "utf8")))).join("\n"),
-          loader: "css",
-          resolveDir: stylesDir,
-        }));
-      },
-    }],
-  });
-  if (!styles.success || styles.outputs.length !== 1) throw new Error(`studio styles failed: ${styles.logs.join("\n")}`);
-  await Bun.write(path.join(outDir, "app.css"), styles.outputs[0]!);
-
   const identityFiles = (await listFiles(identityRoot)).filter(isStudioIdentityFile);
   for (const relative of identityFiles) {
     const destination = path.join(outDir, relative);
@@ -139,7 +128,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
       fileURLToPath(import.meta.url),
       ...Object.keys(built.metafile.inputs).map((input) => path.resolve(input)),
       ...Object.keys(boot.metafile.inputs).map((input) => path.resolve(input)),
-      ...styleFiles,
+      ...styleFiles.map((file) => path.join(stylesDir, file)),
       ...identityFiles.map((relative) => path.join(identityRoot, relative)),
     ]),
     entry: STUDIO_ENTRY,
@@ -148,6 +137,27 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   };
   await writeFile(path.join(outDir, STUDIO_PROVENANCE_FILE), `${JSON.stringify(provenance, null, 2)}\n`);
   return provenance;
+}
+
+async function bundleStyles(stylesDir: string, files: readonly string[]): Promise<Blob> {
+  const styles = await Bun.build({
+    entrypoints: ["studio:styles.css"],
+    minify: { whitespace: true, syntax: false, identifiers: false },
+    external: ["assets/*", "./assets/*"],
+    plugins: [{
+      name: "ordered-studio-styles",
+      setup(build) {
+        build.onResolve({ filter: /^studio:styles\.css$/ }, () => ({ path: "styles.css", namespace: "studio" }));
+        build.onLoad({ filter: /^styles\.css$/, namespace: "studio" }, async () => ({
+          contents: (await Promise.all(files.map((file) => readFile(path.join(stylesDir, file), "utf8")))).join("\n"),
+          loader: "css",
+          resolveDir: stylesDir,
+        }));
+      },
+    }],
+  });
+  if (!styles.success || styles.outputs.length !== 1) throw new Error(`studio styles failed: ${styles.logs.join("\n")}`);
+  return styles.outputs[0]!;
 }
 
 function isStudioIdentityFile(relative: string): boolean {

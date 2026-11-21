@@ -33,6 +33,14 @@ function inkOn(hex: string): "dark" | "light" {
   return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "dark" : "light";
 }
 
+/** A real raster on one allowed background in the grading surround. */
+export function markFigure(image: HTMLImageElement, background: string, caption: string): HTMLElement {
+  image.classList.add("mark-picture");
+  return h("figure", { class: "viewer mark-figure" },
+    withColour(h("div", { class: "mark-plate" }, image), "--mark-ground", background),
+    h("figcaption", { class: "viewer-caption" }, caption));
+}
+
 /**
  * The generic blocks every stage can show: `rows`, `read`, `heading`, `list`, `quote`, `points` and `table`, and a client's
  * `mark` and `swatches`. A block of any other type belongs to the module of the stage that makes it and is drawn there;
@@ -113,12 +121,7 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
       // caption alone: no empty frame.
       return block.media === null
         ? h("p", { class: "mark-absent" }, block.caption)
-        : h(
-          "figure",
-          { class: "viewer mark-figure" },
-          withColour(h("div", { class: "mark-plate" }, h("img", { class: "mark-picture", src: block.media.url, alt: block.caption })), "--mark-ground", block.background),
-          h("figcaption", { class: "viewer-caption" }, block.caption),
-        );
+        : markFigure(h("img", { src: block.media.url, alt: block.caption }), block.background, block.caption);
     case "swatches":
       // Each colour as a swatch in the surround, its name and value printed on it in the ink that reads there, its use
       // beneath.

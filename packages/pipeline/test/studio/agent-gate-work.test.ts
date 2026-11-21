@@ -19,7 +19,7 @@ import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "../../src/hosted/studio/artifact-store.ts";
 import { readStudioLayerArtifact } from "../../src/hosted/studio/scope-store.ts";
 import { placeStudioProduction, readStudioPlacement, readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, proposeStudioSharedChange, readStudioAssetState } from "../../src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall } from "../../src/hosted/studio/shared-change.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { validateBrief } from "../../../core/src/studio/documents/brief.ts";
@@ -90,7 +90,7 @@ async function acceptReferenceCopy(db: MemoryStateDatabase, role: "fact-checker"
     writes: [{ layer, artifactId: "references", type: "references", baseRevision: current?.pointer.revision ?? null, content }], request: null,
   });
   const state = await readStudioAssetState(db, ADDRESS.accountId, asset);
-  await acceptStudioSharedProposal(rt, ADDRESS.accountId, OWNER, { asset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+  await acceptStudioSharedProposal(rt, ADDRESS.accountId, OWNER, { asset, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: (await readStudioSharedCall(rt, ADDRESS.accountId, asset, state))!.acceptDigest });
 }
 
 async function placedGateSource(db: MemoryStateDatabase): Promise<void> {

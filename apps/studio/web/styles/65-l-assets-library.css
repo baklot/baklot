@@ -1,0 +1,42 @@
+/* The shared-asset lane's libraries (lane L-ASSETS): a client's shared library, its cards and its Kind and Where filters,
+   and a production's Library. The rules are the approved mock's full-studio.css for these pages; pictures stand on the
+   grading surround (.viewer, identity.css), never behind glass. */
+
+.library-filter { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; padding: 14px 20px; }
+/* A filter's field sits beside its label, so it takes none of the space identity.css puts under a label. */
+.library-filter select { width: auto; min-width: 220px; max-width: 100%; margin: 0; }
+.library-part { min-width: 0; }
+.library-part.glass-pane { padding: 22px 26px 24px; }
+.library-part > :is(h2, .part-head) { margin-bottom: 12px; }
+/* A shelf on the surround keeps its heading on a solid plate, so the heading reads over the room. */
+.library-part:not(.glass-pane) > h2 { display: inline-block; padding: 10px 18px; border-radius: var(--r-control); background: var(--pane-solid); }
+.page-empty { padding: 20px 24px; }
+
+/* ---- A shared asset's card: one link, so it carries the identity's control edge at 3 to 1 against its pane --------- */
+.asset-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; margin: 0; padding: 0; list-style: none; }
+.asset-cards > li { min-width: 0; }
+.asset-card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; height: 100%; padding: 14px 16px 16px; color: var(--ink); text-decoration: none; border: 1.5px solid var(--edge); border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.32); overflow-wrap: anywhere; }
+.asset-card h3 { font-size: var(--size-h3); }
+.asset-card:is(:hover, .is-hover) { border-color: var(--ink-2); }
+.asset-card:is(:hover, .is-hover) h3 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
+.asset-kind { font-size: var(--size-meta); color: var(--ink-2); }
+.asset-line { line-height: 1.45; }
+.asset-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; width: 100%; margin-top: auto; padding-top: 6px; font-size: var(--size-meta); color: var(--ink-2); }
+
+/* ---- A production's Library: a board of pictures, the spoken lines, and a row for every other medium -------------- */
+.item-list { margin: 0; padding: 0; list-style: none; }
+.item-list > li { padding: 12px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
+.item-list > li:first-child { border-top: 0; padding-top: 0; }
+.item-list > li > * + * { margin-top: 4px; }
+.library-board { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 28px 22px; margin: 0; padding: 22px; list-style: none; }
+.library-board > li { min-width: 0; }
+.library-board figure { margin: 0; }
+.library-board .frame { box-shadow: none; }
+.board-caption { display: grid; gap: 4px; padding: 10px 2px 0; }
+.board-title { font-family: var(--face-code); font-weight: 600; color: var(--surround-ink); overflow-wrap: anywhere; }
+.board-text { font-size: var(--size-meta); line-height: 1.45; color: var(--surround-ink); }
+
+@media (max-width: 700px) {
+  .library-part.glass-pane { padding: 18px 16px 20px; }
+  .library-board { grid-template-columns: minmax(0, 1fr); gap: 24px; padding: 12px; }
+}

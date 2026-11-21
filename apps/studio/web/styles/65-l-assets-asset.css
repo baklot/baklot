@@ -1,0 +1,26 @@
+/* A shared asset's page (lane L-ASSETS): a stage's anatomy at full width, so the page carries .stage-page and takes the
+   stage's head, call, notes, what was made and its evidence from 30-stage.css. This file lays out only what the asset page
+   adds: its call in a pane of its own under the head, its files under Details, versions side by side and the real
+   asset pictures in a grading surround. The rules are the approved mock's full-studio.css. */
+
+/* The call sits in its own pane, not in a stage head's grid area. */
+.asset-call { grid-area: auto; margin: 0; padding: 20px 28px 22px 30px; border-top: 0; }
+.asset-page :is(.stage-made, .stage-evidence, .stage-notes) a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.asset-details { margin-top: 18px; border-top: 1px solid var(--hair); }
+.asset-details-body > * + * { margin-top: 14px; }
+.compare-versions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
+.compare-versions > div + div { padding-left: 28px; box-shadow: inset 1px 0 0 var(--hair); }
+.compare-versions h3 { padding-bottom: 6px; font-size: var(--size-body); color: var(--ink-2); }
+/* An image held until it can be served: its stamp and the server's sentence, on a line of their own. */
+.image-hold { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-weight: 650; }
+.asset-pictures { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.asset-pictures:has(> :nth-child(2)) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.asset-picture { margin: 0; }
+.asset-picture > img { display: block; max-width: 100%; height: auto; margin-inline: auto; }
+
+@media (max-width: 700px) {
+  .asset-pictures:has(> :nth-child(2)) { grid-template-columns: minmax(0, 1fr); }
+  .asset-call { padding: 18px 18px 20px 22px; }
+  .compare-versions { grid-template-columns: minmax(0, 1fr); }
+  .compare-versions > div + div { margin-top: 16px; padding-left: 0; box-shadow: none; }
+}

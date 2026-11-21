@@ -24,7 +24,7 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { listAgentGrants } from "../server/oauth.ts";
 import { createProduction, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
 import { fakeSpeech } from "./fake-speech.ts";
-import type { LoopbackResponse } from "./support.ts";
+import { loopbackRequest, type LoopbackResponse } from "./support.ts";
 
 const speech = await fakeSpeech();
 afterAll(async () => { await speech.dispose(); });
@@ -386,6 +386,31 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const allowed = await stage(limited, "animatic");
     if (allowed.made.kind !== "player") throw new Error("eligible second timeline missing");
     expect(allowed.made.player.timelines.map((timeline) => timeline.version)).toEqual([2]);
+    // Library never reveals either raw program's caption to a delegate. Only the eligible copy plays on its stage.
+    const ownerLibrary = await send(stack, "GET", `${root}/library`, { cookie: owner.cookie });
+    const limitedLibrary = await send(stack, "GET", `${root}/library`, { cookie: limited.cookie });
+    expect(ownerLibrary.status).toBe(200);
+    expect(limitedLibrary.status).toBe(200);
+    expect(JSON.parse(ownerLibrary.body)).toMatchObject({
+      items: expect.arrayContaining([
+        expect.objectContaining({ caption: "Animatic." }), expect.objectContaining({ caption: "A new animatic." }),
+      ])
+    });
+    expect(JSON.parse(limitedLibrary.body)).toMatchObject({ items: [] });
+    const timeline = allowed.made.player.timelines[0]?.otio;
+    if (timeline === undefined || timeline.digest !== nextCopy.state.outputs.timeline.digest) throw new Error("the eligible copy has no timeline");
+    const range = (path: string, session: Session) => loopbackRequest(stack.port, {
+      method: "GET", path, headers: { origin: stack.origin, cookie: session.cookie, range: "bytes=0-7" },
+    });
+    const entitled = await range(timeline.url, limited);
+    expect(entitled.status).toBe(206);
+    expect(entitled.headers["content-range"]).toMatch(/^bytes 0-7\//);
+    const excluded = `${root}/stages/animatic/media/${copy.state.outputs.timeline.digest.slice(7)}`;
+    expect((await range(excluded, owner)).status).toBe(206);
+    const denied = await range(excluded, limited);
+    refusal(denied, 404, "not_found");
+    expect(denied.headers["content-range"]).toBeUndefined();
+    expect(denied.headers["accept-ranges"]).toBeUndefined();
     expect(allowed.notes.find((note) => note.id === generalId)).toMatchObject({ madeOn: null, unansweredIn: null });
     const allowedCalls = await send(stack, "GET", `${root}/notes-calls`, { cookie: limited.cookie });
     const allowedHistory = await send(stack, "GET", `${root}/history`, { cookie: limited.cookie });
