@@ -26,31 +26,13 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
   if (entry.dueAtMs > now) throw new StateConflict("act journal retry not due");
   let held = false;
   try {
-    // Both modules eventually import the journal; deferred imports keep their classes initialized.
-    if (entry.act.kind === "compile_only") {
-      const { recompileStudioPlan, StudioIntentBindingChanged } = await import("./controller.ts");
-      const db = scope === undefined ? rt.db : (await import("./after-act.ts")).fenceStudioReplayDatabase(rt.db, address, fence.epoch, scope);
-      try {
-        const compiled = await recompileStudioPlan(db, address, {
-          ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fence.epoch,
-          ...(scope === undefined ? {} : { reviewedCompile: scope.release.intent?.compile ?? null }),
-        });
-        if (compiled.failures.length > 0) {
-          if (scope === undefined) throw new StateConflict("shared production plan cannot compile");
-          held = true;
-        }
-      } catch (error) {
-        if (scope === undefined || !(error instanceof StudioIntentBindingChanged)) throw error;
-        held = true;
-      }
-    } else {
-      const { afterStudioAct } = await import("./after-act.ts");
-      const result = await afterStudioAct(rt, address, entry.act, fence.epoch, scope);
-      if (result === "stopped") return "stopped";
-      if (result === "held") {
-        if (scope === undefined && fence.epoch === null) throw new StateConflict("pre-hold continuation cannot be held");
-        held = true;
-      }
+    // The modules import each other, so delivery waits until journal initialization completes.
+    const { afterStudioAct } = await import("./after-act.ts");
+    const result = await afterStudioAct(rt, address, entry.act, fence.epoch, scope);
+    if (result === "stopped") return "stopped";
+    if (result === "held") {
+      if (scope === undefined && fence.epoch === null) throw new StateConflict("pre-hold continuation cannot be held");
+      held = true;
     }
   } catch (error) {
     const changed = await rt.db.transaction(async (tx) => {

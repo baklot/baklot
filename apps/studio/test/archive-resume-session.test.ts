@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
-import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { prepareStudioCompileOnlyJournals, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
-import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
+import { seedStudioStarter } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { ArchiveResumeObserver, type Barrier } from "../proof/archive-resume-observer.ts";
 import { accountPath, mintAccountId, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
 import { openSession, sessionCookieName } from "../server/session.ts";
@@ -19,29 +18,21 @@ const MEMBER_EMAIL = "resume-member@example.test";
 
 type Scenario = "preview" | "snapshot refusal" | "preparation refusal" | "standing changed";
 
-/** The held state after Restore, with a real compile continuation and no external services. */
+/** A restored hold on a seeded production whose plan has not yet been compiled. */
 async function seedHeld(db: ArchiveResumeObserver, accountId: string, now: number): Promise<void> {
   const address = { accountId, productionId: PRODUCTION_ID };
   const at = new Date(now).toISOString();
+  await seedStudioStarter(db, address, { kind: "person", accountId }, { clock: () => now });
+  await ensureStudioTitle(db, address, TITLE);
+  await ensureStudioIndexEntry(db, accountId, PRODUCTION_ID, at);
   await db.transaction(async (tx) => {
-    tx.create(hostedProductionPath(accountId, PRODUCTION_ID), {
-      id: PRODUCTION_ID, revision: 1, status: "active", state: { format: "test" }, updatedAtMs: now,
-    } satisfies Production);
-    tx.create(studioIndexPath(accountId), {
-      format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: PRODUCTION_ID, createdAt: at }],
-    });
-    tx.create(studioTitlePath(accountId, PRODUCTION_ID), { format: STUDIO_TITLE_FORMAT, title: TITLE });
-    tx.create(productionBudgetPath(accountId, PRODUCTION_ID), {
+    tx.set(productionBudgetPath(accountId, PRODUCTION_ID), {
       limitMicros: 1_000_000, spentMicros: 100_000, reservedMicros: 0, breached: false, revision: 1,
     });
     tx.create(studioResumeHoldPath(address), {
       format: STUDIO_RESUME_HOLD_FORMAT, holdId: HOLD_ID, archivedAt: at,
       archivedBy: { kind: "person", accountId }, source: { kind: "archive_act", id: "archive-session-control" }, state: "held",
     });
-  });
-  await db.transaction(async (tx) => {
-    const prepared = await prepareStudioCompileOnlyJournals(tx, [address], studioDigest({ fixture: "private waiting work" }), now);
-    prepared.write();
   });
 }
 

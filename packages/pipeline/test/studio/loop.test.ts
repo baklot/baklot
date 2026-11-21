@@ -760,21 +760,21 @@ describe("reviewed Resume wake", () => {
 
 describe("reviewed free intent bindings", () => {
   for (const mode of ["matching", "changed-input", "changed-output", "unnamed"] as const) {
-    test(`a ${mode} compile-only replay is delivered or re-armed without changing its origin`, async () => {
+    test(`a retained assessment with ${mode} compile authority preserves the reviewed boundary`, async () => {
       now = START_MS;
       const db = await seededStarter();
       await recompileStudioPlan(db, ADDRESS, { clock });
-      await reviseScript(db, "A reviewed compile-only change.");
+      await reviseScript(db, "A reviewed contract change.");
       const rt: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
       const compiler = (await prepareStudioIntentContinuation(rt, ADDRESS)).compiler;
       if (!compiler?.willChange || !compiler.pointer || !compiler.inputDigest || !compiler.compiledDigest) throw new Error("compile fixture is not prospective");
       const token = await db.transaction(async (tx) => {
         const journal = await prepareStudioActJournal(tx, ADDRESS, now, null);
-        const saved = journal.append({ kind: "compile_only", sourceId: studioDigest("reviewed source") });
+        const saved = journal.append({ kind: "plan_assessed", actionId: "reviewed-assessment" });
         journal.write();
         return saved;
       });
-      const holdId = randomUUID(), previewDigest = studioDigest(`compile-only ${mode}`), at = new Date(clock()).toISOString();
+      const holdId = randomUUID(), previewDigest = studioDigest(`reviewed assessment ${mode}`), at = new Date(clock()).toISOString();
       const intent = {
         compile: {
           base: compiler.pointer, inputDigest: compiler.inputDigest,
@@ -794,18 +794,19 @@ describe("reviewed free intent bindings", () => {
       if (mode === "changed-input") await reviseScript(db, "The input changed after Resume.");
       const before = await readStudioPlanPointer(db, ADDRESS), writes: string[] = [];
       const outcome = await deliverStudioJournalAct({ ...rt, db: recording(db, writes) }, ADDRESS, token, holdId);
+      expect(outcome).toBe("held");
+      const saved = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
+      expect(saved?.tokenId).not.toBe(token.tokenId);
+      expect(saved).toMatchObject({ act: { kind: "plan_assessed", actionId: "reviewed-assessment" }, authorizedEpoch: null, failures: 0 });
+      expect(saved?.releaseHoldId).toBeUndefined();
       if (mode === "matching") {
-        expect(outcome).toBe("delivered");
         expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: compiler.pointer.revision + 1, digest: compiler.compiledDigest });
-        expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toBeUndefined();
+        const replayWrites: string[] = [];
+        expect(await deliverStudioJournalAct({ ...rt, db: recording(db, replayWrites) }, ADDRESS, token, holdId)).toBe("delivered");
+        expect(replayWrites).toEqual([]);
       } else {
-        expect(outcome).toBe("held");
         expect(await readStudioPlanPointer(db, ADDRESS)).toEqual(before);
         expect(writes).toEqual([`set ${studioActJournalPath(ADDRESS)}`]);
-        const saved = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
-        expect(saved?.tokenId).not.toBe(token.tokenId);
-        expect(saved).toMatchObject({ act: { kind: "compile_only", sourceId: studioDigest("reviewed source") }, authorizedEpoch: null, failures: 0 });
-        expect(saved?.releaseHoldId).toBeUndefined();
       }
     });
   }

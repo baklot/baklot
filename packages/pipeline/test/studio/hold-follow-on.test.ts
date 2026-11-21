@@ -63,7 +63,7 @@ describe("held follow-on count", () => {
   });
 
   test("additional roots arriving after capture do not inflate the count", async () => {
-    const h = await fixture(), act = { kind: "compile_only" as const, sourceId: studioDigest("shared-plan") };
+    const h = await fixture(), act = { kind: "plan_assessed" as const, actionId: "shared-plan" };
     const key = studioDigest(act);
     await h.db.transaction(async (tx) => {
       const journal = await tx.get<{ format: string; entries: Record<string, unknown> }>(studioActJournalPath(address));

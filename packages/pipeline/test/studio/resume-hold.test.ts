@@ -10,7 +10,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { STATE_MUTATION_MAX_DOCUMENTS } from "../../src/hosted/state-values.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
-import { prepareStudioActJournal, prepareStudioCompileOnlyJournals, readStudioActJournal, studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { prepareStudioActJournal, readStudioActJournal, studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { studioChangeSendIndexPath, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
@@ -27,7 +27,7 @@ import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeHold, read
 import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
-import { armStudioActionAfterWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { armStudioActionAfterWork, nudgeStudioWork, readStudioOpenWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
@@ -81,6 +81,44 @@ function watched(db: StateDatabase): { readonly db: StateDatabase; readonly writ
         delete: (path) => { writes.push(path); tx.delete(path); },
       })),
     })
+  };
+}
+
+function wakeRuntime(db: StateDatabase): StudioWorkRuntime {
+  return {
+    db, clock: () => NOW, maxClockSkewMs: 1_000, workerId: "resume-recovery", leaseMs: 60_000,
+    releaseKey: studioDigest("resume-recovery-release"),
+    async stepMedia() { throw new Error("unexpected media work"); },
+    async stepGeneration() { throw new Error("unexpected generation work"); },
+    async afterWork() { throw new Error("unexpected after-work"); },
+    async reconcileUnknown() { throw new Error("unexpected provider operation"); },
+    async settle() { return 0; },
+    async productions() { return []; },
+    log() { },
+  };
+}
+
+function failFirstPlanWrite(db: MemoryStateDatabase): { readonly db: StateDatabase; readonly failures: () => number } {
+  const pointerPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT);
+  let failures = 0;
+  const maybeFail = (path: string) => {
+    if (path === pointerPath && failures === 0) {
+      failures++;
+      throw new Error("injected plan write failure");
+    }
+  };
+  return {
+    failures: () => failures,
+    db: wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        create: (path, value) => { maybeFail(path); tx.create(path, value); },
+        set: (path, value) => { maybeFail(path); tx.set(path, value); },
+        delete: (path) => tx.delete(path),
+      })),
+    }),
   };
 }
 
@@ -229,17 +267,25 @@ describe("owner Pause", () => {
 
   test("a reviewed retained continuation still awaiting delivery refuses a new Pause", async () => {
     const db = await studioFixture();
-    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
     const token = await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS], studioDigest("reviewed-continuation"), NOW);
-      prepared.write();
-      return prepared.entries[0]!.token;
+      const journal = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
+      const saved = journal.append({ kind: "plan_assessed", actionId: "reviewed-continuation" });
+      journal.write();
+      return saved;
     });
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
-    expect(view.refusal).toBeNull();
-    expect(view.items).toContainEqual(expect.objectContaining({ id: `continuation:${token.key}` }));
-    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
-    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    const holdId = randomUUID(), at = new Date(NOW).toISOString(), previewDigest = studioDigest("reviewed-continuation");
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: "studio-resume-hold-v1", holdId, archivedAt: at, archivedBy: OWNER,
+        source: { kind: "legacy_archive_entry" }, state: "released", wake: "pending",
+        release: { previewDigest, at, by: OWNER },
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: OWNER,
+        approvedHeadroomMicros: 0, journal: [token], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: [],
+      });
+    });
+    expect(await readStudioResumeAct(db, ADDRESS, holdId)).toMatchObject({ journal: [token] });
     const before = snapshot(db);
     const recorded = watched(db);
     await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
@@ -276,7 +322,7 @@ describe("owner Pause", () => {
     await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
     const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     await resumeStudioProduction(runtime(db), ADDRESS, OWNER, first, allowed);
-    const act = { kind: "compile_only" as const, sourceId: studioDigest("late-held-continuation") };
+    const act = { kind: "plan_assessed" as const, actionId: "late-held-continuation" };
     const key = studioDigest(act);
     const tokenId = randomUUID();
     await db.transaction(async (tx) => tx.set(studioActJournalPath(ADDRESS), {
@@ -296,7 +342,7 @@ describe("owner Pause", () => {
     await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
     const initial = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     await resumeStudioProduction(runtime(db), ADDRESS, OWNER, initial, allowed);
-    const acts = ["z-root", "a-root"].map((source) => ({ kind: "compile_only" as const, sourceId: studioDigest(source) }));
+    const acts = ["z-root", "a-root"].map((actionId) => ({ kind: "plan_assessed" as const, actionId }));
     const entries = Object.fromEntries(acts.map((act) => {
       const key = studioDigest(act);
       return [key, { key, tokenId: randomUUID(), act, dueAtMs: NOW, failures: 0, authorizedEpoch: null }];
@@ -324,7 +370,7 @@ describe("owner Pause", () => {
       afterWork: [{ actionId: action.id, tokenId: obligation.tokenId }],
     });
     expect(await readStudioHoldFollowOn(db, ADDRESS, hold.holdId)).toBe(3);
-    const lateAct = { kind: "compile_only" as const, sourceId: studioDigest("late-unrelated-root") };
+    const lateAct = { kind: "plan_assessed" as const, actionId: "late-unrelated-root" };
     const lateKey = studioDigest(lateAct);
     await db.transaction(async (tx) => tx.set(studioActJournalPath(ADDRESS), {
       format: "studio-act-journal-v1",
@@ -696,117 +742,113 @@ describe("studio archive holds and owner Resume", () => {
     expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]?.tokenId).toBe(token.tokenId);
   });
 
-  test("shared compile continuations are atomic and use one batch-safe discovery index", async () => {
-    const db = await fixture();
-    const other = { ...ADDRESS, productionId: "second-film" };
-    await db.transaction(async (tx) => {
-      tx.create(hostedProductionPath(other.accountId, other.productionId), { id: other.productionId, revision: 1, status: "active", state: { format: "test" }, updatedAtMs: NOW } satisfies Production);
-    });
-    const sourceId = studioDigest({ asset: "shared test asset", proposalId: "accepted-proposal" });
-    const entries = await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS, other], sourceId, NOW);
-      prepared.write();
-      return prepared.entries;
-    });
-    expect(entries).toHaveLength(2);
-    const open = await readStudioOpenWork(db);
-    expect(open.map((entry) => entry.productionId).sort()).toEqual([ADDRESS.productionId, other.productionId].sort());
-    for (const entry of entries) expect((await readStudioActJournal(db, entry.address))?.entries[entry.token.key]?.act).toEqual({ kind: "compile_only", sourceId });
-  });
-
-  test("shared acceptance records a held recipient without waking it, and free compilation can resume at zero headroom", async () => {
-    const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, ADDRESS, OWNER, { clock: () => NOW });
-    await ensureStudioTitle(db, ADDRESS, "A local production");
-    await ensureStudioIndexEntry(db, ADDRESS.accountId, ADDRESS.productionId, new Date(NOW).toISOString());
-    await db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(ADDRESS), TEST_READINESS));
+  test("a reviewed free plan update survives a lost Resume response and a restarted wake applies it once", async () => {
+    const db = await studioFixture();
+    const pointerPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
     await paused(db);
-    await db.transaction(async (tx) => tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { ...BUDGET, limitMicros: 0, spentMicros: 0, revision: 2 }));
-    const other = { ...ADDRESS, productionId: "active-peer" };
-    await db.transaction(async (tx) => {
-      tx.create(hostedProductionPath(other.accountId, other.productionId), { id: other.productionId, revision: 1, status: "active", state: { format: "test" }, updatedAtMs: NOW } satisfies Production);
-      tx.set(studioIndexPath(ADDRESS.accountId), {
-        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [
-          { productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() },
-          { productionId: other.productionId, createdAt: new Date(NOW).toISOString() },
-        ]
-      });
-    });
-    const sourceId = studioDigest({ asset: "shared test asset", proposalId: "another-accepted-proposal" });
-    const entries = await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS, other], sourceId, NOW);
-      prepared.write();
-      return prepared.entries;
-    });
-    expect(entries.find((entry) => entry.address.productionId === ADDRESS.productionId)?.fence.state).toBe("paused");
-    expect((await readStudioOpenWork(db)).map((entry) => entry.productionId)).toEqual([other.productionId]);
-    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
-    expect(view.refusal).toBeNull();
-    expect(view.items).toContainEqual(expect.objectContaining({ kind: "continuation", cost: "no_studio_charge" }));
-    expect(view.items).toContainEqual(expect.objectContaining({ id: "intent:compile", label: "Update the production plan", cost: "no_studio_charge" }));
-    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
-    const act = await readStudioResumeAct(db, ADDRESS, view.holdId);
-    expect(act?.format === "studio-resume-act-v2" && act.intent?.compile).toMatchObject({ base: null });
-    const heldEntry = entries.find((entry) => entry.address.productionId === ADDRESS.productionId)!;
-    expect(await deliverStudioJournalAct(runtime(db), ADDRESS, heldEntry.token, view.holdId)).toBe("delivered");
-    expect(await readStudioPlanPointer(db, ADDRESS)).not.toBeNull();
-    expect((await readStudioOpenWork(db)).map((entry) => entry.productionId).sort()).toEqual([ADDRESS.productionId, other.productionId].sort());
-    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
-  });
-
-  test("a compile-only acceptance survives a lost response and retries once by original identity", async () => {
-    const db = new MemoryStateDatabase();
-    const rt = runtime(db);
-    const accountId = "resume-recovery";
-    const productionId = "compile-only-recovery";
-    const address = { accountId, productionId };
-    const owner: StudioPerson = { kind: "person", accountId };
-    await seedStudioStarter(db, address, owner, { clock: () => NOW });
-    await ensureStudioTitle(db, address, "Recovery fixture");
-    await ensureStudioIndexEntry(db, accountId, productionId, new Date(NOW).toISOString());
-    await db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(address), TEST_READINESS));
-    const pointerPath = studioArtifactPointerPath(accountId, productionId, PLAN_ARTIFACT);
-    expect(await readStudioPlanPointer(db, address)).toBeNull();
-    expect(await db.listActions(hostedAccountKey(accountId), productionId)).toEqual([]);
-    await archiveStudioProduction(rt, address, owner);
-    const restore = watched(db);
-    await restoreStudioProduction(runtime(restore.db), address, owner);
-    expect(restore.writes).not.toContain(pointerPath);
-    expect(await readStudioPlanPointer(db, address)).toBeNull();
-    const sourceId = studioDigest({ asset: "shared", proposalId: "accepted-before-crash" });
-    const [entry] = await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [address], sourceId, NOW);
-      prepared.write();
-      return prepared.entries;
-    });
-    if (!entry) throw new Error("missing committed compile continuation");
-    try { throw new Error("injected response loss after commit"); } catch { /* resume on the same durable store */ }
-    const held = watched(db);
-    expect(await deliverStudioJournalAct(runtime(held.db), address, entry.token, entry.fence.epoch)).toBe("stopped");
-    expect(held.writes).toEqual([]);
-    expect((await readStudioActJournal(db, address))?.entries[entry.token.key]?.tokenId).toBe(entry.token.tokenId);
-    const view = await readStudioResumeView(runtime(db), address, owner, allowed);
+    expect(await readStudioActJournal(db, ADDRESS)).toBeNull();
+    const previewRead = watched(db);
+    const beforePreview = snapshot(db);
+    const view = await readStudioResumeView(runtime(previewRead.db), ADDRESS, OWNER, allowed);
     expect(view.refusal).toBeNull();
     expect(view.budget.remainingMicros).toBe(0);
-    expect(view.items).toContainEqual(expect.objectContaining({ kind: "continuation", cost: "no_studio_charge" }));
+    expect(view.items).toContainEqual(expect.objectContaining({
+      id: "intent:compile", kind: "continuation", label: "Update the production plan", cost: "no_studio_charge",
+    }));
+    expect(previewRead.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(beforePreview);
+
     const release = watched(db);
-    await resumeStudioProduction(runtime(release.db), address, owner, view, allowed);
+    expect((await resumeStudioProduction(runtime(release.db), ADDRESS, OWNER, view, allowed)).changed).toBe(true);
     expect(release.writes).not.toContain(pointerPath);
-    expect(await readStudioPlanPointer(db, address)).toBeNull();
-    const stale = watched(db);
-    expect(await deliverStudioJournalAct(runtime(stale.db), address, entry.token, null)).toBe("stopped");
-    expect(stale.writes).toEqual([]);
-    const delivery = watched(db);
-    expect(await deliverStudioJournalAct(runtime(delivery.db), address, entry.token, view.holdId)).toBe("delivered");
-    expect(delivery.writes.filter((path) => path === pointerPath)).toHaveLength(1);
-    expect(await readStudioPlanPointer(db, address)).not.toBeNull();
-    expect((await readStudioActJournal(db, address))?.entries[entry.token.key]).toBeUndefined();
-    const replay = watched(db);
-    expect(await deliverStudioJournalAct(runtime(replay.db), address, entry.token, view.holdId)).toBe("delivered");
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
+    const act = await readStudioResumeAct(db, ADDRESS, view.holdId);
+    if (act?.format !== "studio-resume-act-v2" || !act.intent?.compile) throw new Error("reviewed plan update missing");
+    expect(act.intent.compile.base).toBeNull();
+    expect(act.journal).toEqual([]);
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
+
+    const replay = watched(db), beforeReplay = snapshot(db);
+    expect((await resumeStudioProduction(runtime(replay.db), ADDRESS, OWNER, view, allowed)).changed).toBe(false);
     expect(replay.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(beforeReplay);
+
+    const wake = watched(db);
+    await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
+    expect(wake.writes.filter((path) => path === pointerPath)).toHaveLength(1);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: 1, digest: act.intent.compile.compiledDigest });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+    expect(await readStudioActJournal(db, ADDRESS)).toBeNull();
+    const nextWake = watched(db);
+    await nudgeStudioWork(wakeRuntime(nextWake.db), ADDRESS, { budgetMs: 10_000 });
+    expect(nextWake.writes).toEqual([]);
   });
 
-  test("an orphan agent gate is explicitly approved beside a free compile continuation", async () => {
+  test("a failed reviewed plan write leaves the wake discoverable for a later retry", async () => {
+    const db = await studioFixture();
+    await paused(db);
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
+    const act = await readStudioResumeAct(db, ADDRESS, view.holdId);
+    if (act?.format !== "studio-resume-act-v2" || !act.intent?.compile) throw new Error("reviewed plan update missing");
+    const before = snapshot(db);
+    const failure = failFirstPlanWrite(db);
+    await nudgeStudioWork(wakeRuntime(failure.db), ADDRESS, { budgetMs: 10_000 });
+    expect(failure.failures()).toBe(1);
+    expect(snapshot(db)).toEqual(before);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
+    expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
+
+    const retry = watched(db);
+    await nudgeStudioWork(wakeRuntime(retry.db), ADDRESS, { budgetMs: 10_000 });
+    const pointerPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT);
+    expect(retry.writes.filter((path) => path === pointerPath)).toHaveLength(1);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: 1, digest: act.intent.compile.compiledDigest });
+    expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
+  });
+
+  test("a new Pause stops the pending wake without writing and the next Resume reviews the update again", async () => {
+    const db = await studioFixture();
+    await paused(db);
+    const first = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, first, allowed);
+    await pauseStudioProduction(runtime(db), ADDRESS, OWNER);
+    const stopped = watched(db), before = snapshot(db);
+    await nudgeStudioWork(wakeRuntime(stopped.db), ADDRESS, { budgetMs: 10_000 });
+    expect(stopped.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
+    const next = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    expect(next.holdId).not.toBe(first.holdId);
+    expect(next.refusal).toBeNull();
+    expect(next.items).toContainEqual(expect.objectContaining({ id: "intent:compile", cost: "no_studio_charge" }));
+  });
+
+  test("a reviewed retained assessment carries the compile instead of an idle wake", async () => {
+    const db = await studioFixture();
+    await paused(db);
+    const journalAct = { kind: "plan_assessed" as const, actionId: "retained-plan-assessment" };
+    const key = studioDigest(journalAct), tokenId = randomUUID();
+    await db.transaction(async (tx) => tx.set(studioActJournalPath(ADDRESS), {
+      format: "studio-act-journal-v1",
+      entries: { [key]: { key, tokenId, act: journalAct, dueAtMs: NOW, failures: 0, authorizedEpoch: null } },
+    }));
+    const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
+    expect(view.refusal).toBeNull();
+    await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
+    const act = await readStudioResumeAct(db, ADDRESS, view.holdId);
+    expect(act).toMatchObject({ journal: [{ key, tokenId }], intent: { compile: { base: null } } });
+    const wake = watched(db);
+    await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
+    expect(wake.writes).not.toContain(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT));
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[key]).toMatchObject({ tokenId, act: journalAct });
+  });
+
+  test("an orphan agent gate is explicitly approved without a synthetic continuation", async () => {
     const db = new MemoryStateDatabase();
     const rt = runtime(db);
     const accountId = "resume-orphan";
@@ -821,10 +863,6 @@ describe("studio archive holds and owner Resume", () => {
     expect(gates.some((gate) => !records.some((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === gate.id))).toBe(true);
     await archiveStudioProduction(rt, address, owner);
     await restoreStudioProduction(rt, address, owner);
-    await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [address], studioDigest({ proposalId: "free-compile" }), NOW);
-      prepared.write();
-    });
     const view = await readStudioResumeView(rt, address, owner, allowed);
     expect(view.refusal).toBeNull();
     const result = await resumeStudioProduction(rt, address, owner, view, allowed);
@@ -846,18 +884,24 @@ describe("studio archive holds and owner Resume", () => {
     expect((await resumeStudioProduction(rt, address, owner, view, allowed)).changed).toBe(false);
   });
 
-  test("a failed compile-only delivery keeps its identity and schedules a bounded retry", async () => {
-    const db = await fixture();
-    const [entry] = await db.transaction(async (tx) => {
-      const prepared = await prepareStudioCompileOnlyJournals(tx, [ADDRESS], studioDigest({ proposalId: "uncompilable" }), NOW);
-      prepared.write();
-      return prepared.entries;
+  test("a failed retained assessment keeps its identity and schedules a bounded retry", async () => {
+    const db = await studioFixture();
+    const token = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, NOW, null);
+      const saved = journal.append({ kind: "plan_assessed", actionId: "retry-assessment" });
+      journal.write();
+      return saved;
     });
-    if (!entry) throw new Error("missing compile continuation");
-    await expect(deliverStudioJournalAct(runtime(db), ADDRESS, entry.token, null)).rejects.toThrow();
-    expect((await readStudioActJournal(db, ADDRESS))?.entries[entry.token.key]).toMatchObject({
-      tokenId: entry.token.tokenId, failures: 1, dueAtMs: NOW + 60_000,
-    });
+    const failure = failFirstPlanWrite(db);
+    await expect(deliverStudioJournalAct(runtime(failure.db), ADDRESS, token, null)).rejects.toThrow("injected plan write failure");
+    expect(failure.failures()).toBe(1);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
+    const saved = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
+    expect(saved).toMatchObject({ tokenId: token.tokenId, failures: 1, dueAtMs: NOW + 60_000 });
+    const early = watched(db);
+    await expect(deliverStudioJournalAct(runtime(early.db), ADDRESS, token, null)).rejects.toThrow("act journal retry not due");
+    expect(early.writes).toEqual([]);
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toEqual(saved);
   });
 
   test("duplicate journal acceptance retains the original token without discovery writes", async () => {

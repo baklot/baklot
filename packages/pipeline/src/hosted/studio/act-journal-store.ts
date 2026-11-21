@@ -4,12 +4,11 @@ import { hostedProductionPath, StateConflict, type StateTransaction } from "../p
 import { assertStateMutationBudget } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
 import { studioDigest } from "./contract.ts";
-import { assertStudioWorkActive, readStudioWorkFence, studioReleaseScope, type StudioWorkFence } from "./resume-hold.ts";
-import { prepareStudioOpenWork, prepareStudioOpenWorkBatch } from "./open-work-index.ts";
+import { assertStudioWorkActive, studioReleaseScope } from "./resume-hold.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 
 type StudioAddress = { readonly accountId: string; readonly productionId: string };
-export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>
-  | { readonly kind: "compile_only"; readonly sourceId: string };
+export type StudioJournalAct = Exclude<StudioAct, { readonly kind: "commission" | "restored" | "action_finished" }>;
 export interface StudioActToken { readonly key: string; readonly tokenId: string }
 export interface StudioJournalEntry extends StudioActToken {
   readonly act: StudioJournalAct;
@@ -66,7 +65,6 @@ function validAct(value: unknown): value is StudioJournalAct {
     case "make_again": return station() && id(act.workId) && Object.keys(act).length === 3;
     case "work_finished": return id(act.workId) && Object.keys(act).length === 2;
     case "media_ready": return station() && Number.isSafeInteger(act.version) && (act.version as number) > 0 && Object.keys(act).length === 3;
-    case "compile_only": return typeof act.sourceId === "string" && /^sha256:[0-9a-f]{64}$/.test(act.sourceId) && Object.keys(act).length === 2;
     default: return false;
   }
 }
@@ -136,56 +134,3 @@ export async function prepareStudioActJournal(tx: StateTransaction, address: Stu
   };
 }
 
-export interface PreparedStudioCompileOnlyJournals {
-  readonly entries: readonly { readonly address: StudioAddress; readonly token: StudioActToken; readonly fence: StudioWorkFence }[];
-  mutationDocuments(): readonly unknown[];
-  write(): void;
-}
-
-/**
- * A shared acceptance records each affected production's compile before the
- * acceptance commits, including held productions. The source ID binds the
- * complete shared asset and accepted proposal, not a synthetic stage act.
- */
-export async function prepareStudioCompileOnlyJournals(
-  tx: StateTransaction, addresses: readonly StudioAddress[], sourceId: string, nowMs: number,
-): Promise<PreparedStudioCompileOnlyJournals> {
-  if (!/^sha256:[0-9a-f]{64}$/.test(sourceId) || !Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid shared compile continuation");
-  const unique = [...new Map(addresses.map((address) => [JSON.stringify([address.accountId, address.productionId]), address])).values()];
-  if (unique.some((address) => address.accountId !== unique[0]?.accountId)) throw new StateConflict("shared compile crosses accounts");
-  const [fences, journals] = await Promise.all([
-    Promise.all(unique.map((address) => readStudioWorkFence(tx, address))),
-    Promise.all(unique.map((address) => readStudioActJournal(tx, address))),
-  ]);
-  const act = { kind: "compile_only", sourceId } as const;
-  const key = studioDigest(act);
-  const staged = unique.map((address, i) => {
-    const before = journals[i] ?? null;
-    const existing = before?.entries[key];
-    if (!existing && Object.keys(before?.entries ?? {}).length >= STUDIO_ACT_JOURNAL_LIMIT) throw new StateConflict("act journal full");
-    const entry: StudioJournalEntry = existing ?? {
-      key, tokenId: randomUUID(), act, dueAtMs: nowMs, failures: 0,
-      ...(fences[i]!.state === "active" ? { authorizedEpoch: fences[i]!.epoch } : {})
-    };
-    const next: StudioActJournal | null = existing ? null : { format: "studio-act-journal-v1", entries: { ...before?.entries, [key]: entry } };
-    return { address, fence: fences[i]!, before, next, token: { key, tokenId: entry.tokenId } };
-  });
-  const markOpen = await prepareStudioOpenWorkBatch(tx, staged.filter((item) => item.next !== null && item.fence.state === "active").map((item) => item.address), nowMs);
-  const documents = [...staged.flatMap((item) => item.next === null ? [] : [item.next]), ...markOpen.documents];
-  assertStateMutationBudget(documents);
-  let written = false;
-  return {
-    entries: staged.map(({ address, token, fence }) => ({ address, token, fence })),
-    mutationDocuments() { return documents; },
-    write() {
-      if (written) throw new StateConflict("compile journals already written");
-      written = true;
-      for (const item of staged) {
-        if (item.next === null) continue;
-        const path = studioActJournalPath(item.address);
-        if (item.before === null) tx.create(path, item.next); else tx.set(path, item.next);
-      }
-      markOpen();
-    },
-  };
-}
