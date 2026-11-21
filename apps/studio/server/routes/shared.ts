@@ -24,7 +24,7 @@ import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
 import { serveSharedAssetImage, sharedAssetImage } from "../shared-image.ts";
-import { assetScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
+import { assetScreenView, libraryMediaKey, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
 import { loadSession, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -110,7 +110,7 @@ async function stageOptionsOf(rt: StudioRuntime, access: StudioAccess, ctx: Stud
  * digest before any row metadata is used, and played from the stage media URL that view authorized. The raw program a
  * review copy was made from is not a stage ref, so it stays the owner's; the review copy plays on its stage.
  */
-async function delegateLibrary(rt: StudioRuntime, ctx: StudioContext, access: StudioAccess, items: readonly StudioProductionLibraryItem[]): Promise<{ readonly rows: readonly StudioProductionLibraryItem[]; readonly urls: ReadonlyMap<StudioProductionLibraryItem, string>; readonly reviewHead: unknown }> {
+async function delegateLibrary(rt: StudioRuntime, ctx: StudioContext, access: StudioAccess, items: readonly StudioProductionLibraryItem[]): Promise<{ readonly rows: readonly StudioProductionLibraryItem[]; readonly urls: ReadonlyMap<string, string>; readonly reviewHead: unknown }> {
  const reviewHead = await rt.db.get(studioReviewHeadPath(access.address.accountId, access.address.productionId));
  const options = await stageOptionsOf(rt, access, ctx);
  const ownerAgentGrants = (accountId: string) => listAgentGrants({ db: rt.db }, accountId);
@@ -123,13 +123,15 @@ async function delegateLibrary(rt: StudioRuntime, ctx: StudioContext, access: St
   });
   for (const ref of refs) shown.set(JSON.stringify([stageId, ref.artifactId, ref.revision, ref.digest]), ref.url);
  }
- const urls = new Map<StudioProductionLibraryItem, string>();
+ const urls = new Map<string, string>(), rows: StudioProductionLibraryItem[] = [];
  for (const item of items) {
   if (item.stage === null) continue;
   const url = shown.get(JSON.stringify([item.stage.id, item.media.artifactId, item.media.revision, item.media.digest]));
-  if (url !== undefined) urls.set(item, url);
+  if (url === undefined) continue;
+  urls.set(libraryMediaKey(item.media), url);
+  rows.push(item);
  }
- return { rows: [...urls.keys()], urls, reviewHead };
+ return { rows, urls, reviewHead };
 }
 
 /** All project addresses belong to the session account. A member never gets an owner's project records. */

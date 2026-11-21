@@ -64,11 +64,16 @@ export function productionSharedScreenView(view: StudioProductionSharedView): Pr
   groups: view.groups.map((group) => ({ from: sharedProject(group.project), assets: group.assets.map((item) => ({ asset: item.asset, name: item.name, version: item.version, state: item.state, usedOn: item.stages.map(({ id, label }) => ({ id, label })), link: item.link })) })), adds: view.adds };
 }
 
+/** The exact media a Library row names: its artifact, revision and digest. Rows are matched by this, never by object identity. */
+export function libraryMediaKey(media: { readonly artifactId: string; readonly revision: number; readonly digest: string }): string {
+ return JSON.stringify([media.artifactId, media.revision, media.digest]);
+}
+
 /** The owner's rows play from the Library media route. A delegate's rows play only from the stage media URL their scoped stage view authorized. */
-export function productionLibraryScreenView(view: StudioProductionLibraryView, owner: boolean, stageUrls: ReadonlyMap<StudioProductionLibraryItem, string> = new Map()): ProductionLibraryView {
+export function productionLibraryScreenView(view: StudioProductionLibraryView, owner: boolean, stageUrls: ReadonlyMap<string, string> = new Map()): ProductionLibraryView {
  const urlOf = (item: StudioProductionLibraryItem): string => {
   if (owner) return `/api/studio/productions/${encodeURIComponent(view.productionId)}/library/media/${item.media.digest.slice(7)}?${new URLSearchParams({ artifact: item.media.artifactId, revision: String(item.media.revision) })}`;
-  const url = stageUrls.get(item);
+  const url = stageUrls.get(libraryMediaKey(item.media));
   if (url === undefined) throw new Error("a delegate's library row has no authorized stage media URL");
   return url;
  };

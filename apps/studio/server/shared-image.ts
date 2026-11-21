@@ -8,7 +8,7 @@ import type { StudioStoredMedia } from "../../../packages/pipeline/src/hosted/st
 import { studioGrantedMediaFrom } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { isStudioProductionArchived } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioPlacement, readStudioProjects, studioProjectUsers } from "../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { studioAssetPath } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { readStudioAssetState, studioAssetPath } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { readStudioAssetPictures, type StudioAssetPicture, type StudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type { AssetScreenView, SharedAssetPicture } from "../web/api-shared.ts";
 import { HttpError, type StudioContext } from "./http.ts";
@@ -62,28 +62,36 @@ export async function sharedAssetImage(rt: StudioRuntime, accountId: string, vie
 
 function notFound(): never { throw new HttpError(404, "not_found"); }
 
-/** Re-read the session, production, placement, selected asset and F4 grant together immediately before sending. */
+/**
+ * Re-read the session, production, placement, selected asset and F4 grant together immediately before sending. The
+ * selected pictures come from published values, which are read before the transaction; the transaction then checks the
+ * asset state they were read from is still current.
+ */
 export async function serveSharedAssetImage(rt: StudioRuntime, ctx: StudioContext, session: BrowserSession, asset: StudioAssetRef, address: StudioAddress, digest: string): Promise<void> {
  const store = rt.media?.store;
  if (store === undefined) return notFound();
  const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
  if (token === undefined) throw new HttpError(401, "unauthenticated");
- const fence = () => rt.db.transaction(async (tx) => {
-  const db: StateDatabase = {
-   get: tx.get.bind(tx), transaction: (body) => body(tx),
-   listActions: async () => { throw new Error("actions are not read by the shared image fence"); },
-  };
-  const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
-  if (current === null || current.accountId !== session.accountId || current.email !== session.email) throw new HttpError(401, "unauthenticated");
-  if (current.standing !== "owner" || !await studioProductionActive(tx, address)) return notFound();
-  const placement = await readStudioPlacement(tx, address);
-  if (placement === null || !placement.chain.some((project) => project.projectId === asset.projectId)) return notFound();
-  const media = await grantedPicture(tx, address, asset, digest);
-  if (media === null) return notFound();
-  const pictures = await readStudioAssetPictures(db, address.accountId, asset);
-  if (!pictures.some((picture) => picture.digest === digest && accepts(picture, media))) return notFound();
-  return media;
- });
+ const fence = async () => {
+  const selected = await readStudioAssetState(rt.db, address.accountId, asset);
+  const pictures = await readStudioAssetPictures(rt.db, address.accountId, asset);
+  return rt.db.transaction(async (tx) => {
+   const db: StateDatabase = {
+    get: tx.get.bind(tx), transaction: (body) => body(tx),
+    listActions: async () => { throw new Error("actions are not read by the shared image fence"); },
+   };
+   const current = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
+   if (current === null || current.accountId !== session.accountId || current.email !== session.email) throw new HttpError(401, "unauthenticated");
+   if (current.standing !== "owner" || !await studioProductionActive(tx, address)) return notFound();
+   const placement = await readStudioPlacement(tx, address);
+   if (placement === null || !placement.chain.some((project) => project.projectId === asset.projectId)) return notFound();
+   const media = await grantedPicture(tx, address, asset, digest);
+   if (media === null) return notFound();
+   if ((await readStudioAssetState(tx, address.accountId, asset)).viewDigest !== selected.viewDigest) return notFound();
+   if (!pictures.some((picture) => picture.digest === digest && accepts(picture, media))) return notFound();
+   return media;
+  });
+ };
  const media = await fence();
  if (ctx.signal.aborted) return;
  const header = ctx.headers.range, range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
