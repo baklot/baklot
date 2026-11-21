@@ -54,12 +54,12 @@ type ControlManifest = { controls: { expect: string; reason?: string }[] };
 /** The non-human instruments of the graph, sorted: every instrument that judges a gate. */
 const NON_HUMAN = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.authority !== "human").map((node) => node.instrument))].sort();
 
-/** The inputs with one byte of one repository file changed: the lower-case "r" of "reads" in the file's comment becomes "R". */
-function withChangedByte(path: string, phrase: string): GateReleaseInput {
+/** Change one byte in a source reader without changing the surrounding input. */
+function withChangedByte(path: string, phrase: string, base: GateReleaseInput = BASE_INPUT): GateReleaseInput {
  return {
-  ...BASE_INPUT,
+  ...base,
   read: (file) => {
-   const bytes = readRepo(file);
+   const bytes = base.read(file);
    if (file !== path) return bytes;
    const changed = Buffer.from(bytes);
    const at = changed.indexOf(phrase);
@@ -67,6 +67,14 @@ function withChangedByte(path: string, phrase: string): GateReleaseInput {
    changed[at] = changed[at]! ^ 0x20;
    return changed;
   },
+ };
+}
+
+/** Add a synthetic import to one source for closure and cycle negative controls. */
+function withAddedImport(path: string, line: string): GateReleaseInput {
+ return {
+  ...BASE_INPUT,
+  read: (file) => file === path ? Buffer.concat([Buffer.from(readRepo(file)), Buffer.from(`\n${line}\n`)]) : readRepo(file),
  };
 }
 
@@ -267,6 +275,41 @@ describe("the shared implementation files (B5, lead decision)", () => {
    if (owners.includes(id)) expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
    else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
   }
+ });
+
+ test("journal leaves affect exactly the closures that import them and cannot introduce a release cycle", () => {
+  const files = [
+   ["packages/pipeline/src/hosted/studio/act.ts", "export type StudioAct"],
+   ["packages/pipeline/src/hosted/studio/act-journal-store.ts", "export interface StudioJournalEntry"],
+   ["packages/pipeline/src/hosted/studio/open-work-index.ts", "export interface StudioOpenWorkEntry"],
+  ] as const;
+  for (const [file, phrase] of files) {
+   expect(Object.keys(importClosure(file, readRepo))).not.toContain(DATA_PATH);
+   const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+   const moved = buildGateRelease(withChangedByte(file, phrase));
+   for (const id of Object.keys(BASE.instruments)) {
+    if (owners.includes(id)) {
+     expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+     expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+    } else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
+   }
+  }
+  const injected = withAddedImport(BOARD_SOURCE, 'import { readStudioActJournal } from "../act-journal-store.ts";');
+  const injectedClosure = importClosure(BOARD_SOURCE, injected.read);
+  for (const [file] of files) expect(Object.keys(injectedClosure)).toContain(file);
+  expect(Object.keys(injectedClosure)).not.toContain(DATA_PATH);
+  const baseline = buildGateRelease(injected);
+  for (const [file, phrase] of files) {
+   const moved = buildGateRelease(withChangedByte(file, phrase, injected));
+   for (const id of Object.keys(BASE.instruments)) {
+    if (id === "board-index") {
+     expect(moved.instruments[id]!.implementationDigest).not.toBe(baseline.instruments[id]!.implementationDigest);
+     expect(moved.instruments[id]!.controls).toEqual(baseline.instruments[id]!.controls);
+    } else expect(moved.instruments[id]).toEqual(baseline.instruments[id]);
+   }
+  }
+  const cycle = withAddedImport(BOARD_SOURCE, 'import { STUDIO_GATE_RELEASE } from "../release-data.ts";');
+  expect(() => buildGateRelease(cycle)).toThrow(`reaches ${DATA_PATH}`);
  });
 });
 
