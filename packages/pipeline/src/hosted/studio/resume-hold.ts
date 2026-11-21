@@ -4,6 +4,9 @@ import type { StudioAddress } from "./controller-core.ts";
 import { readStudioArchived } from "./production-listing.ts";
 
 export const STUDIO_RESUME_HOLD_FORMAT = "studio-resume-hold-v1";
+/** Conservative limits keep one immutable release act below the Firestore document ceiling. */
+export const STUDIO_RESUME_MANIFEST_MAX_ENTRIES = 1024;
+export const STUDIO_RESUME_MANIFEST_MAX_BYTES = 900_000;
 
 export type StudioResumeHold = {
   readonly format: typeof STUDIO_RESUME_HOLD_FORMAT;
@@ -23,8 +26,11 @@ export interface StudioWorkFence {
 }
 
 export interface StudioResumeGate { readonly actionId: string; readonly fingerprint: string }
-export interface StudioResumeAct {
-  readonly format: "studio-resume-act-v1";
+export interface StudioResumeJournal { readonly key: string; readonly tokenId: string }
+export interface StudioResumeAfterWork { readonly actionId: string; readonly tokenId: string }
+export interface StudioResumeRenderer { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }
+export interface StudioResumeAgent { readonly workId: string; readonly inputBindingDigest: string; readonly executor: "assistant" | "studio" }
+interface StudioResumeActBase {
   readonly act: "resume";
   readonly holdId: string;
   readonly previewDigest: string;
@@ -32,6 +38,28 @@ export interface StudioResumeAct {
   readonly by: StudioPerson;
   readonly instrumentGates: readonly StudioResumeGate[];
 }
+/** v1 is retained for audit, but is not authority for a new recovery. */
+export interface StudioLegacyResumeAct extends StudioResumeActBase {
+  readonly format: "studio-resume-act-v1";
+}
+export interface StudioReviewedResumeAct extends StudioResumeActBase {
+  readonly format: "studio-resume-act-v2";
+  readonly approvedHeadroomMicros: number;
+  readonly journal: readonly StudioResumeJournal[];
+  readonly afterWork: readonly StudioResumeAfterWork[];
+  readonly rendererWaits: readonly StudioResumeRenderer[];
+  readonly agentWork: readonly StudioResumeAgent[];
+}
+export type StudioResumeAct = StudioLegacyResumeAct | StudioReviewedResumeAct;
+/** One shared authority balance for all metered descendants of a reviewed release. */
+export interface StudioResumeBalance {
+  readonly format: "studio-resume-balance-v1";
+  readonly holdId: string;
+  readonly approvedHeadroomMicros: number;
+  readonly spentMicros: number;
+  readonly reservedMicros: number;
+}
+
 
 export interface StudioResumeItem {
   readonly id: string;
@@ -59,6 +87,16 @@ const timestamp = (value: unknown): value is string => typeof value === "string"
 function person(value: unknown, accountId: string): value is StudioPerson {
   return object(value) && Object.keys(value).sort().join(",") === "accountId,kind" && value.kind === "person" && value.accountId === accountId;
 }
+const boundedText = (value: unknown): value is string => typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 500;
+function orderedEntries(value: unknown, limit: number, key: string, valid: (entry: Record<string, unknown>) => boolean): boolean {
+  if (!Array.isArray(value) || value.length > limit) return false;
+  let previous = "";
+  for (const entry of value) {
+    if (!object(entry) || !boundedText(entry[key]) || (entry[key] as string) <= previous || !valid(entry)) return false;
+    previous = entry[key] as string;
+  }
+  return true;
+}
 
 export function studioResumeHoldPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/resumeHold`;
@@ -68,25 +106,51 @@ export function studioResumeActPath(address: StudioAddress, holdId: string): str
   if (!uuid.test(holdId)) throw new StateConflict("invalid resume hold id");
   return `${hostedProductionPath(address.accountId, address.productionId)}/archiveActs/resume-${holdId}`;
 }
+export function studioResumeBalancePath(address: StudioAddress, holdId: string): string {
+  if (!uuid.test(holdId)) throw new StateConflict("invalid resume hold id");
+  return `${hostedProductionPath(address.accountId, address.productionId)}/accounting/resume-${holdId}`;
+}
 
-/** Missing or malformed wake manifests never authorize a fresh scan for gates. */
+export async function readStudioResumeBalance(reader: Pick<StateTransaction, "get">, address: StudioAddress, holdId: string): Promise<StudioResumeBalance | null> {
+  const value = await reader.get<unknown>(studioResumeBalancePath(address, holdId));
+  if (value === null) return null;
+  if (!object(value) || Object.keys(value).sort().join(",") !== "approvedHeadroomMicros,format,holdId,reservedMicros,spentMicros"
+    || value.format !== "studio-resume-balance-v1" || value.holdId !== holdId
+    || ![value.approvedHeadroomMicros, value.spentMicros, value.reservedMicros].every((item) => typeof item === "number" && Number.isSafeInteger(item) && item >= 0)
+    || !Number.isSafeInteger((value.spentMicros as number) + (value.reservedMicros as number))) throw new StateConflict("invalid resume release balance");
+  return value as unknown as StudioResumeBalance;
+}
+
+
+/** Legacy acts remain readable for audit; only a validated v2 act can authorize recovery. */
 export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">, address: StudioAddress, holdId: string): Promise<StudioResumeAct | null> {
   const value = await reader.get<unknown>(studioResumeActPath(address, holdId));
   if (value === null) return null;
-  if (!object(value) || value.format !== "studio-resume-act-v1" || value.act !== "resume" || value.holdId !== holdId
-    || typeof value.previewDigest !== "string" || !digest.test(value.previewDigest) || !timestamp(value.at) || !person(value.by, address.accountId)
-    || Object.keys(value).sort().join(",") !== "act,at,by,format,holdId,instrumentGates,previewDigest"
-    || !Array.isArray(value.instrumentGates) || value.instrumentGates.length > 32) throw new StateConflict("invalid resume wake manifest");
-  let previous = "";
-  for (const gate of value.instrumentGates) {
-    if (!object(gate) || Object.keys(gate).sort().join(",") !== "actionId,fingerprint" || typeof gate.actionId !== "string"
-      || gate.actionId.length === 0 || Buffer.byteLength(gate.actionId, "utf8") > 500 || gate.actionId <= previous
-      || typeof gate.fingerprint !== "string" || gate.fingerprint.length === 0 || Buffer.byteLength(gate.fingerprint, "utf8") > 500) {
-      throw new StateConflict("invalid resume wake manifest");
-    }
-    previous = gate.actionId;
+  if (!object(value) || (value.format !== "studio-resume-act-v1" && value.format !== "studio-resume-act-v2")
+    || value.act !== "resume" || value.holdId !== holdId || typeof value.previewDigest !== "string" || !digest.test(value.previewDigest)
+    || !timestamp(value.at) || !person(value.by, address.accountId)
+    || !orderedEntries(value.instrumentGates, 32, "actionId", (gate) =>
+      Object.keys(gate).sort().join(",") === "actionId,fingerprint" && boundedText(gate.fingerprint))) {
+    throw new StateConflict("invalid resume wake manifest");
   }
-  return value as unknown as StudioResumeAct;
+  if (value.format === "studio-resume-act-v1") {
+    if (Object.keys(value).sort().join(",") !== "act,at,by,format,holdId,instrumentGates,previewDigest") throw new StateConflict("invalid resume wake manifest");
+    return value as unknown as StudioLegacyResumeAct;
+  }
+  if (Object.keys(value).sort().join(",") !== "act,afterWork,agentWork,approvedHeadroomMicros,at,by,format,holdId,instrumentGates,journal,previewDigest,rendererWaits"
+    || !Number.isSafeInteger(value.approvedHeadroomMicros) || (value.approvedHeadroomMicros as number) < 0
+    || !orderedEntries(value.journal, 32, "key", (entry) => Object.keys(entry).sort().join(",") === "key,tokenId"
+      && typeof entry.key === "string" && digest.test(entry.key) && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
+    || !orderedEntries(value.afterWork, 32, "actionId", (entry) => Object.keys(entry).sort().join(",") === "actionId,tokenId"
+      && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
+    || !orderedEntries(value.rendererWaits, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, "logicalStepId", (entry) => Object.keys(entry).sort().join(",") === "actionId,inputDigest,logicalStepId"
+      && boundedText(entry.actionId) && typeof entry.inputDigest === "string" && digest.test(entry.inputDigest))
+    || !orderedEntries(value.agentWork, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, "workId", (entry) => Object.keys(entry).sort().join(",") === "executor,inputBindingDigest,workId"
+      && typeof entry.workId === "string" && /^work_[a-f0-9]{64}$/.test(entry.workId)
+      && typeof entry.inputBindingDigest === "string" && digest.test(entry.inputBindingDigest)
+      && (entry.executor === "assistant" || entry.executor === "studio"))
+    || Buffer.byteLength(JSON.stringify(value), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) throw new StateConflict("invalid resume wake manifest");
+  return value as unknown as StudioReviewedResumeAct;
 }
 
 /** Invalid persisted pause metadata is never treated as permission to work. */

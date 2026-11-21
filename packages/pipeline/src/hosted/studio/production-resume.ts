@@ -20,7 +20,7 @@ import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioRendererWait } from "./renderer-wait.ts";
-import { readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeRefusalCode, type StudioResumeView } from "./resume-hold.ts";
+import { STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import { prepareStudioOpenWork, readStudioAfterWork } from "./work-index.ts";
@@ -86,6 +86,11 @@ interface ResumeSnapshot {
   readonly view: StudioResumeView;
   readonly hold: StudioResumeHold;
   readonly instrumentGates: readonly StudioResumeGate[];
+  readonly journal: readonly StudioResumeJournal[];
+  readonly afterWork: readonly StudioResumeAfterWork[];
+  readonly rendererWaits: readonly StudioResumeRenderer[];
+  readonly agentWork: readonly StudioResumeAgent[];
+  readonly hasMeteredWork: boolean;
 }
 interface PreparedResumeSnapshot {
   readonly production: Production;
@@ -210,7 +215,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   }
   if (ledgerSpent > budget.spentMicros || ledgerReserved > budget.reservedMicros) unresolved = true;
   const now = (rt.clock ?? Date.now)(), skew = rt.maxClockSkewMs;
-  if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid resume clock");
+  if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime()) || !Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid resume clock");
   const accountIds = new Set(accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId));
   const indexedIds = new Set(agentIndex.open.map((item) => item.workId));
   if ([...accountIds].some((id) => !indexedIds.has(id))) unresolved = true;
@@ -221,6 +226,17 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (gateEffects.some((effect) => effect.state === "orphan" && !prepared.agentEffects.some(({ projection }) =>
     projection.gateOrigin === "valid" && projection.effects.some((candidate) =>
       candidate.actionId === effect.actionId && (candidate.state === "ready" || candidate.state === "waiting"))))) unresolved = true;
+  const approvedAgents = new Map<string, StudioResumeAgent>();
+  const addAgent = (candidate: StudioResumeAgent): void => {
+    const prior = approvedAgents.get(candidate.workId);
+    if (prior !== undefined && (prior.inputBindingDigest !== candidate.inputBindingDigest || prior.executor !== candidate.executor)) unresolved = true;
+    else approvedAgents.set(candidate.workId, candidate);
+  };
+  for (const effect of continuationEffects) {
+    if (effect.state !== "ready" && effect.state !== "waiting") continue;
+    if (effect.workId === null || effect.inputBindingDigest === null || effect.executor === null) unresolved = true;
+    else addAgent({ workId: effect.workId, inputBindingDigest: effect.inputBindingDigest, executor: effect.executor });
+  }
   const rows: WorkRow[] = [];
   for (let i = 0; i < agentIndex.open.length; i++) {
     const entry = agentIndex.open[i]!, work = agentRecords[i];
@@ -232,6 +248,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (work.state === "running" && (work.lease === null || work.lease.expiresAtMs > now - skew)) unresolved = true;
     const selected = requeue?.executor ?? (claimable ? effectiveAgentExecutor(work, executor.choice, now, skew) : null);
     if ((claimable || requeue !== undefined) && selected === null) unresolved = true;
+    if (!blocked && selected !== null) addAgent({ workId: work.workId, inputBindingDigest: work.inputBindingDigest, executor: selected });
     const external = (selected ?? executor.choice) === "assistant";
     rows.push({
       stageId: requeue?.stationId ?? work.stageId, operationClass: external ? null : requeue?.operationClass ?? (work.kind === "read" ? "model-review" : "agent-authoring"), item: {
@@ -240,9 +257,11 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       }
     });
   }
+  const rendererWaits: StudioResumeRenderer[] = [];
   for (const wait of waits) {
     const projection = prepared.rendererEffects.find((item) => item.key === wait.logicalStepId)?.projection;
     if (!projection || projection.availability === "unresolved") { unresolved = true; continue; }
+    if (projection.availability !== "blocked") rendererWaits.push({ logicalStepId: wait.logicalStepId, actionId: wait.actionId, inputDigest: wait.inputDigest });
     rows.push({
       stageId: null, operationClass: null, item: {
         id: `renderer:${wait.logicalStepId}`, kind: "renderer",
@@ -346,19 +365,32 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const stageBudget = byStage.get(scope.stationId);
     if (stageBudget !== undefined && stageBudget !== null && (!validBudget(stageBudget) || stageBudget.breached || room(stageBudget) <= 0)) unavailable = true;
   }
+  const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const approvedAfterWork = Object.entries(afterWork?.obligations ?? {}).map(([actionId, obligation]) => ({ actionId, tokenId: obligation.tokenId })).sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
+  const agentWork = [...approvedAgents.values()].sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
+  rendererWaits.sort((a, b) => a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0);
+  const estimatedManifest = {
+    format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: `sha256:${"0".repeat(64)}`,
+    at: new Date(now).toISOString(), by: { kind: "person", accountId: address.accountId }, approvedHeadroomMicros: room(budget),
+    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork,
+  };
+  if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
+    || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
   const reason: StudioResumeRefusalCode | null = unresolved ? "unresolved_work" : unavailable ? "budget_unavailable" : null;
   const items = rows.map((row) => row.item);
   const budgetView = { spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, remainingMicros: room(budget) };
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
-    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, head, plan, items, instrumentGates, measureInstalled: rt.measure !== undefined, reason,
+    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, measureInstalled: rt.measure !== undefined, reason,
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
     intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, compiler: prepared.intentProjection.compiler, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
   })));
   return {
-    hold, instrumentGates, view: {
+    hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits,
+    hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
+    view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
       refusal: reason === null ? null : { code: reason, message: refusal(address, reason).message }
     }
@@ -421,15 +453,28 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       const now = (rt.clock ?? Date.now)();
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new StateConflict("invalid resume clock");
       const eventPath = studioResumeActPath(address, hold.holdId);
-      if (await tx.get(eventPath) !== null) throw refusal(address, "unresolved_work");
+      const balancePath = studioResumeBalancePath(address, hold.holdId);
+      const [existingEvent, existingBalance] = await Promise.all([
+        tx.get(eventPath), current.hasMeteredWork ? tx.get(balancePath) : Promise.resolve(null),
+      ]);
+      if (existingEvent !== null || existingBalance !== null) throw refusal(address, "unresolved_work");
       const wake = current.view.items.length > 0 ? "pending" : "done";
       const markOpen = wake === "pending" ? await prepareStudioOpenWork(tx, address, now) : null;
       const at = new Date(now).toISOString();
       const released = { ...hold, state: "released" as const, release: { previewDigest: input.previewDigest, at, by: person }, wake };
-      const event = { format: "studio-resume-act-v1", act: "resume", holdId: hold.holdId, previewDigest: input.previewDigest, at, by: person, instrumentGates: current.instrumentGates } as const;
-      assertStateMutationBudget([released, event, ...(markOpen?.documents ?? [])]);
+      const event = {
+        format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: input.previewDigest, at, by: person,
+        approvedHeadroomMicros: current.view.budget.remainingMicros, instrumentGates: current.instrumentGates,
+        journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork,
+      } as const;
+      const balance: StudioResumeBalance | null = current.hasMeteredWork ? {
+        format: "studio-resume-balance-v1", holdId: hold.holdId, approvedHeadroomMicros: current.view.budget.remainingMicros,
+        spentMicros: 0, reservedMicros: 0,
+      } : null;
+      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? [])]);
       tx.set(studioResumeHoldPath(address), released);
       tx.create(eventPath, event);
+      if (balance !== null) tx.create(balancePath, balance);
       markOpen?.();
       return { productionId: address.productionId, holdId: hold.holdId, changed: true };
     });
