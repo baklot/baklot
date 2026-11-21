@@ -38,7 +38,7 @@ const LIMITED: StudioSpendView = { spentMicros: 400_000, reservedMicros: 100_000
 /** A request whose paid answer was not saved, as the archive refusal names it and its page draws it (change-quote.ts). */
 const MISSING_ANSWER = "A request has a missing answer. Open the request to review it.";
 const LOST_REQUEST = "/studio/prod_night/pages/requests/req_lost";
-const LOSS_WARNING = "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again.";
+const LOSS_WARNING = "The original worker may still hold the answer. Stopping prevents it from saving that answer. The request will not be sent again.";
 const LOST_LINE = "The provider response was not saved. The original worker may still finish. The recorded amount is $0.0012.";
 const LOSS_CLOSED_LINE = "The response was not saved. You stopped waiting. The recorded amount is $0.0012.";
 const CANCELLED = "No change was made. The passkey was cancelled.";

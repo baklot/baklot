@@ -550,7 +550,7 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
  const mayRecord = history?.kind === "lost" && sent !== null && !("result" in sent) && sent.state === "sending"
   && sent.expiresAtMs !== ENDED_SEND_LEASE && history.actionSucceeded;
  const lossWarning = canCloseLoss && mayRecord
-  ? "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again."
+  ? "The original worker may still hold the answer. Stopping prevents it from saving that answer. The request will not be sent again."
   : null;
  const qualifier = history?.kind !== "lost" ? "" : [
   history.provisional ? "includes a listed-rate estimate, not a final bill" : null,
