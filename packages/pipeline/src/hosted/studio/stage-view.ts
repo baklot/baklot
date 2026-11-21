@@ -32,6 +32,7 @@ import { outstandingStudioActions, type StudioAddress } from "./controller-core.
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
+import { studioContinuationCounts } from "./follow-on.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
@@ -53,7 +54,7 @@ import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
 import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
-import { readStudioWorkFence } from "./resume-hold.ts";
+import { readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -88,6 +89,7 @@ export interface StudioHomeView {
   readonly items: readonly {
     readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
+    readonly followOn: number;
     readonly spend: StudioSpendView;
   }[];
 }
@@ -101,6 +103,7 @@ export interface StudioProductionFrameView {
    * says so; it authorizes nothing, since every write reads the fence again in its own transaction.
    */
   readonly paused: boolean;
+  readonly followOn: number;
   readonly phases: readonly {
     readonly id: string; readonly name: string; readonly number: string;
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
@@ -746,7 +749,7 @@ export function readStudioProductionSpend(db: StateDatabase, address: StudioAddr
   return spendOf(db, address);
 }
 
-function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): Omit<StudioProductionFrameView, "paused"> {
+function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): Omit<StudioProductionFrameView, "paused" | "followOn"> {
   const ordered = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!);
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
     ?? ordered.find((stage) => stage.status.stamp !== "passed" && stage.status.word !== "Not needed");
@@ -766,20 +769,26 @@ export async function readStudioProductionFrame(rt: StudioRuntime, address: Stud
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
     return frameOf(projection, address, projection.spend);
   });
-  return { ...frame, paused: await studioWorkHeld(rt.db, address) };
+  return { ...frame, ...await studioWorkSummary(rt.db, address) };
 }
 
 /**
- * Whether the production's work waits on a hold, for the frame to say. Pause metadata that cannot be read is never shown
- * as running work: it reads as paused, and Review waiting work says what cannot be resolved.
+ * Read the hold and its follow-on count in one snapshot, so a paused frame never reports running follow-on work.
+ * Invalid hold metadata still reads as paused; an invalid count is not silently reported as zero.
  */
-async function studioWorkHeld(db: StateDatabase, address: StudioAddress): Promise<boolean> {
-  try {
-    return (await readStudioWorkFence(db, address)).state !== "active";
-  } catch (error) {
-    if (error instanceof StateConflict) return true;
-    throw error;
-  }
+async function studioWorkSummary(db: StateDatabase, address: StudioAddress): Promise<{ readonly paused: boolean; readonly followOn: number }> {
+  return db.transaction(async (tx) => {
+    let fence: StudioWorkFence;
+    try {
+      fence = await readStudioWorkFence(tx, address);
+    } catch (error) {
+      if (error instanceof StateConflict) return { paused: true, followOn: 0 };
+      throw error;
+    }
+    if (fence.state !== "active") return { paused: true, followOn: 0 };
+    if (fence.epoch === null) return { paused: false, followOn: 0 };
+    return { paused: false, followOn: (await studioContinuationCounts(tx, address)).held };
+  });
 }
 
 export async function readStudioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson,
@@ -795,10 +804,11 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
       if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
       const spend = projection.spend;
       const frame = frameOf(projection, address, spend);
+      const { followOn } = await studioWorkSummary(rt.db, address);
       return {
         productionId, title: frame.title, form: projection.brief?.form ?? null,
         formWord: projection.brief === null ? "" : projection.registry.frame.formWords[projection.brief.form], scope: frame.scope,
-        waiting: statusLink(projection, frame.waiting), spend
+        waiting: statusLink(projection, frame.waiting), spend, followOn
       };
     });
   }));
