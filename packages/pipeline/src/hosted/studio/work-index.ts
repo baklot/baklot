@@ -8,6 +8,7 @@ import { hostedOperationPath, OperationRepository, type OperationAuthority, type
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
+import { recompileStudioPlan, StudioIntentBindingChanged } from "./controller.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
@@ -931,6 +932,26 @@ interface WorkCounts {
  orphansRemoved: number;
 }
 
+/** Apply an idle release's reviewed plan update; retained continuations carry their own intent. */
+async function applyReviewedPlanUpdate(rt: StudioWorkRuntime, address: StudioAddress, epoch: string | null): Promise<void> {
+ if (epoch === null) return;
+ const hold = await readStudioResumeHold(rt.db, address);
+ if (hold?.state !== "released" || hold.wake !== "pending" || hold.holdId !== epoch) return;
+ const release = await readStudioReviewedRelease(rt.db, address, epoch);
+ const compile = release?.intent?.compile ?? null;
+ if (release === null || compile === null || release.journal.length > 0 || release.afterWork.length > 0) return;
+ // The controller checks both the reviewed binding and the epoch at its committing transaction.
+ try {
+  await recompileStudioPlan(rt.db, address, { clock: rt.clock, expectedEpoch: epoch, reviewedCompile: compile });
+ } catch (error) {
+  if (error instanceof StudioIntentBindingChanged) {
+   rt.log(`studio resume plan binding changed: ${address.productionId}; waiting for an authorized update or a new Resume review`);
+  }
+  // Keep the wake pending. A changed binding is not proof a later act updated the plan.
+  throw error;
+ }
+}
+
 /** Replay only journaled identities. The journal owns token acknowledgement and failure backoff. */
 async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
  if (!rt.deliverJournalAct) return;
@@ -1096,6 +1117,8 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   rt.log(`studio work failed: ${address.productionId}`);
   return false;
  };
+ try { await applyReviewedPlanUpdate(rt, address, epoch); }
+ catch (error) { if (reportFailure(error)) return; }
  try {
   await recoverJournal(rt, address, untilMs, epoch);
   await recoverAfterWork(rt, address, untilMs, epoch);
