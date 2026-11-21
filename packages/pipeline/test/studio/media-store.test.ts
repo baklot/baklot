@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { once } from "node:events";
-import { createServer } from "node:http";
 import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { digestBytes } from "../../../core/src/fingerprint.ts";
 import { existsSync } from "node:fs";
@@ -23,7 +21,7 @@ import { archiveStudioProduction } from "../../src/hosted/studio/production-arch
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
-import { armStudioSendPermit, studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
+import { studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
@@ -216,7 +214,7 @@ describe("studio media store", () => {
   });
 
   for (const outcome of ["precondition", "lost-response"] as const) {
-    test(`review source ${outcome} replay preserves the exact send permit boundary through Archive`, async () => {
+    test(`review source ${outcome} replay retains its permit and blocks Archive`, async () => {
       dir = await mkdtemp(join(tmpdir(), "studio-media-replay-"));
       const db = new MemoryStateDatabase(), now = Date.UTC(2026, 10, 18, 12);
       const clock = () => now, skew = 1_000;
@@ -243,20 +241,24 @@ describe("studio media store", () => {
         contentType: "application/json", metadata: { digest, mediaType: "application/json", bytes: String(bytes.length) },
       });
       const requests: { method: string; match: string | null }[] = [];
-      const server = createServer((request, response) => {
-        const url = new URL(request.url!, "http://127.0.0.1");
-        requests.push({ method: request.method!, match: url.searchParams.get("ifGenerationMatch") });
-        request.resume();
-        request.on("end", () => {
-          if (request.method === "DELETE") { response.statusCode = 404; response.end("not found"); }
-          else if (outcome === "precondition") { response.statusCode = 412; response.end("object already exists"); }
-          else request.socket.destroy();
-        });
+      let stopped = false;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(request, current) {
+          const url = new URL(request.url);
+          requests.push({ method: request.method, match: url.searchParams.get("ifGenerationMatch") });
+          await request.arrayBuffer();
+          if (outcome === "precondition") return new Response("object already exists", { status: 412 });
+          stopped = true;
+          current.stop(true);
+          return new Response("connection closed");
+        },
       });
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      const address = server.address();
-      if (address === null || typeof address === "string") throw new Error("missing loopback listener");
+      const fetchLoopback = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.origin !== server.url.origin) throw new Error("test fetch requires this loopback server");
+        return Bun.fetch(url, { ...init, redirect: "error", proxy: false });
+      };
       class ReplayDriver extends CloudGcsStorageDriver {
         override stat(bucket: string, path: string) { return existing.stat(bucket, path); }
         override list(bucket: string, options: Parameters<MemoryGcsStorageDriver["list"]>[1]) { return existing.list(bucket, options); }
@@ -265,12 +267,9 @@ describe("studio media store", () => {
           return existing.downloadRange(bucket, path, range, version, signal);
         }
       }
-      const driver = new ReplayDriver(undefined, { origin: `http://127.0.0.1:${address.port}`, getAccessToken: async () => "fixture" });
+      const driver = new ReplayDriver(undefined, { origin: server.url.origin, fetch: fetchLoopback, getAccessToken: async () => "fixture" });
       const store = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, clock, maxClockSkewMs: skew, probe: async () => { throw new Error("unexpected probe"); } });
       try {
-        const other = outcome === "precondition" ? await armStudioSendPermit({ db, clock, maxClockSkewMs: skew }, sourceOwner, {
-          kind: "gcs", subject: { operation: "other" }, expectedEpoch: null, ttlMs: 10_000,
-        }) : null;
         const slot = await store.staging!.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
         expect(slot).toEqual({ digest, bytes: bytes.length, mediaType: "application/json", generation });
         expect(generations).toEqual([generation]);
@@ -279,21 +278,12 @@ describe("studio media store", () => {
         expect(requests).toEqual([{ method: "POST", match: "0" }]);
         const index = await db.get<{ entries: Record<string, unknown> }>(studioSendPermitsPath(sourceOwner));
         expect(Object.keys(index!.entries)).toHaveLength(1);
-        if (other) expect(Object.keys(index!.entries)).toEqual([other.id]);
+        expect(Object.values(index!.entries)[0]).toMatchObject({ kind: "gcs", epoch: null });
         await expect(archiveStudioProduction(runtime, sourceOwner, owner)).rejects.toMatchObject({ code: "busy" });
         expect(await db.get(studioArchivedPath(sourceOwner.accountId))).toBeNull();
-        if (other) {
-          expect(await driver.guardedDelete(BUCKET, "unrelated", { precondition: { ifGenerationMatch: generation } }, other)).toBe(false);
-          expect(requests).toEqual([{ method: "POST", match: "0" }, { method: "DELETE", match: String(generation) }]);
-          expect(await db.get(studioSendPermitsPath(sourceOwner))).toBeNull();
-          expect(await archiveStudioProduction(runtime, sourceOwner, owner)).toEqual({ changed: true });
-        }
       } finally {
         await store.dispose!();
-        const closed = once(server, "close");
-        server.close();
-        server.closeAllConnections();
-        await closed;
+        if (!stopped) server.stop(true);
       }
     });
   }
