@@ -14,7 +14,7 @@ import { instructionsFor, type StudioAgentInstructions } from "./agent-instructi
 import type { StudioAgentOutput } from "./agent-ports.ts";
 import { agentCandidateHeadPath, agentCandidatePath, readAgentWork, studioCandidateTargetDigest } from "./agent-records.ts";
 import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts";
-import { agentWorkChallenge, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
+import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -50,6 +50,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   const work = await readAgentWork(rt.db, address, input.output.workId);
   if (!work || work.state !== "running" || work.lease === null || work.context === null || work.contextDigest === null || work.instructionsDigest === null) throw new StateConflict("work has no served context");
   if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work has no human act");
+  await agentWorkFinishedOrigin(rt.db, rt, address, { workId: work.workId, lease: input.lease, ...(input.runner === undefined ? {} : { runner: input.runner }) });
   if (work.contextDigest !== work.context.digest || work.context.digest !== studioDigest(work.context.items)) throw new StateConflict("invalid served context");
   const executor = input.output.executor;
   if (work.executor === "studio") {
@@ -200,7 +201,8 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     const old = head?.candidateId ? studioAgentCandidateSchema.parse(await tx.get(agentCandidatePath(address, head.candidateId))) : null;
     if (old && (old.productionId !== address.productionId || old.stageId !== work.stageId)) throw new StateConflict("invalid candidate head");
     if (work.from !== null && (!old || old.candidateId !== work.from.candidateId || old.state !== "sent_back")) throw new StateConflict("binding_moved");
-    const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.lease.workEpoch ?? null);
+    const completion = await agentWorkFinishedOrigin(tx, rt, address, { workId: work.workId, lease: input.lease, ...(input.runner === undefined ? {} : { runner: input.runner }) });
+    const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.lease.workEpoch ?? null, studioWorkOrigin(completion.work));
     const journalToken = journal.append({ kind: "work_finished", workId: work.workId });
     const author = { kind: "agent" as const, clientId: input.output.executor.kind === "hosted" ? "studio-hosted" : input.output.executor.clientId!, onBehalfOf: address.accountId };
     for (const answer of answers) await answerStageNote(transactionRuntime(rt, tx), address, { stageId: work.notesStageId!, noteId: answer.noteId, author, body: answer.body, version: answerVersion(work), expectedEpoch: input.lease.workEpoch ?? null });

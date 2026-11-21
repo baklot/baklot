@@ -10,7 +10,7 @@ import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentRunnerLease, StudioAgentWorkLease } from "./agent-ports.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentReadHeadPath, agentReadPath, readAgentWork, readStageAgentReadHead } from "./agent-records.ts";
 import { validateAgentRead } from "./agent-validate.ts";
-import { finishAgentWorkInTransaction, type StudioAgentWorkPorts } from "./agent-work.ts";
+import { agentWorkFinishedOrigin, finishAgentWorkInTransaction, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioGateOutcome, type StudioRuntime } from "./contract.ts";
 import { loadStudioCheckCalls, studioCheckStanding, studioSubjectMedia } from "./control-standing.ts";
@@ -84,6 +84,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
   if (input.output.kind !== "read" || !input.output.read || input.output.answers.length !== 0) throw new StateConflict("not a read output");
   const prepared = await prepareAgentCompletion(rt, address, input);
   const { work } = prepared;
+  const retained = studioReleaseScope(work, input.lease.workEpoch ?? null) !== null;
   const checked = validateAgentRead(work, input.output.read, work.context!);
   if (!checked.valid) throw new StateConflict(`invalid agent read: ${checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ")}`);
   if (!work.subject) throw new StateConflict("read has no subject");
@@ -119,7 +120,9 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
       const digest = studioDigest([...confirmations.entries()].sort(([a], [b]) => a.localeCompare(b)));
       if (confirmationDigest === null || digest !== confirmationDigest) throw new StateConflict("gate confirmations moved");
     }
-    const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.lease.workEpoch ?? null);
+    const completion = await agentWorkFinishedOrigin(tx, rt, address, { workId: work.workId, lease: input.lease, ...(input.runner === undefined ? {} : { runner: input.runner }) });
+    if (completion.retained !== retained) throw new StateConflict("agent completion scope changed");
+    const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), input.lease.workEpoch ?? null, studioWorkOrigin(completion.work));
     const token = journal.append({ kind: "work_finished", workId: work.workId });
     await recordAgentReadInTransaction(tx, address, read, () => finishAgentWorkInTransaction(tx, rt, address, { workId: work.workId, lease: input.lease, ...(input.runner === undefined ? {} : { runner: input.runner }), resultId: readId }).then(() => undefined));
     journal.write();
@@ -161,7 +164,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
       actor,
       ...(!unknownMedia && standings.length > 0 && standings.every((standing) => "decides" in standing && standing.decides) ? {} : { decides: false as const }),
     };
-    await finishStudioGateAction(fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null), address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within });
+    await finishStudioGateAction(fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null), address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within, preservePlanOnFinish: retained });
   }
   if (journalToken === undefined) throw new StateConflict("agent completion journal missing");
   try { await deliverStudioJournalAct(rt, address, journalToken, input.lease.workEpoch ?? null); }

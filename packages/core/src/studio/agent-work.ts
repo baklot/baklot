@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "a7294b793e2801d760bfaf09bfa6af497834e26cc6f0ba707ebdbcc41d60a623";
+export const AGENT_WORK_SCHEMA_SHA256 = "680f1e6a33f938d05f65de5d9c46f4bf644a9d771c7a54c436f759418983a23e";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -49,7 +49,7 @@ export const studioAgentWorkRecordSchema = z.object({
   kind: studioAgentWorkKindSchema,
   executor: studioAgentExecutorChoiceSchema.nullable(),
   startedBy: z.object({
-    kind: z.enum(["commission", "stage_call", "decision", "version", "make_again"]),
+    kind: z.enum(["commission", "stage_call", "decision", "version", "make_again", "approval"]),
     stageId: creativeStationSchema,
     id: nonEmptyStringSchema,
     at: timestampSchema,
@@ -83,6 +83,11 @@ export const studioAgentWorkRecordSchema = z.object({
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((work, ctx) => {
+  if (work.startedBy.kind === "approval") {
+    if (!workEpochSchema.unwrap().safeParse(work.startedBy.id).success) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "id"], message: "approval must name a hold" });
+    if (work.startedBy.person.kind !== "person") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "person"], message: "approval requires a person" });
+    if (work.authorizedEpoch !== work.startedBy.id || work.releaseHoldId !== work.startedBy.id) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "id"], message: "approval must match its release origin" });
+  }
   if (work.releaseHoldId !== undefined && work.releaseHoldId !== work.authorizedEpoch) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["releaseHoldId"], message: "must match the creation authorization epoch" });
   if (work.connectedFailures === 2 && work.state !== "unusable" && work.state !== "superseded") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["state"], message: "two connected failures require unusable or superseded work" });
   if (work.state === "queued" && (work.executor !== null || work.lease !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
