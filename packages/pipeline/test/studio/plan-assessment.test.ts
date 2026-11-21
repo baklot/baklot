@@ -1,4 +1,5 @@
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -19,6 +20,7 @@ import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 /**
  * Phase D slice AG1: the plan assessment by a connected agent (L87), on the starter in MemoryStateDatabase. The loop
@@ -206,9 +208,11 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
         });
       });
       await db.transaction(async (tx) => {
-        tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
-          productionId: PRODUCTION, archivedAt: new Date(START_MS).toISOString(), archivedBy: PERSON,
-        }] });
+        tx.set(studioArchivedPath(ACCOUNT), {
+          format: STUDIO_ARCHIVED_FORMAT, productions: [{
+            productionId: PRODUCTION, archivedAt: new Date(START_MS).toISOString(), archivedBy: PERSON,
+          }]
+        });
       });
       const before = await actionOf(db, action.id);
       const writes: string[] = [];
@@ -216,6 +220,27 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
       expect(await actionOf(db, action.id)).toEqual(before);
       expect(writes).toEqual([]);
     }
+  });
+
+  test("a pre-hold assessment cannot use the direct claim path after Resume", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    const holdId = randomUUID(), previewDigest = studioDigest("reviewed assessment"), at = new Date(START_MS).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${holdId}` }, state: "released", wake: "done", release: { previewDigest, at, by: PERSON }
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: []
+      });
+    });
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS))).toBe("binding_moved");
+    expect(await actionOf(db, action.id)).toEqual(action);
+    expect(writes).toEqual([]);
   });
 
   test("a connected pass is recorded as advice while the plan gate passes on its instruments", async () => {

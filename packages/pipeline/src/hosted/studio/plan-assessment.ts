@@ -16,7 +16,7 @@ import type { EngineGate, Principal } from "../../../../core/src/studio/common.t
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { STUDIO_AGENT_READ_FORMAT, studioAgentReadSchema } from "../../../../core/src/studio/agent-work.ts";
-import { ProductionRepository, hostedActionPath, type Action, type Lease, type Production, type StateDatabase } from "../production-state.ts";
+import { ProductionRepository, hostedActionPath, type Action, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { finishStudioGateAction, loadStudioBindingState } from "./controller.ts";
@@ -31,7 +31,7 @@ import type { StudioAgentReadinessPort } from "./agent-ports.ts";
 import { readStudioProduction } from "./production.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { deliverStudioJournalAct, prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
-import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 import { studioAgentReadWords } from "./agent-context.ts";
 import { newAgentReadId, recordAgentReadInTransaction } from "./agent-reads.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -178,6 +178,12 @@ function assessable(action: Action, now: number, skew: number): boolean {
  if (action.status === "pending") return true;
  return action.status === "running" && !action.paid && action.expiresAtMs !== null && action.expiresAtMs <= now - skew;
 }
+/** This legacy endpoint carries no work lease, so retained gates must use the reviewed agent-work path. */
+async function assertPlanAssessmentAuthority(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null): Promise<void> {
+ await readStudioReviewedRelease(reader, address, epoch);
+ if (studioReleaseScope(action, epoch) !== null) refuse("binding_moved", "the retained assessment requires its reviewed agent work");
+}
+
 
 /** The payload when the action is a plan gate action of an agent in this production, else null. */
 function gatePayloadOf(action: Action | null, productionId: string): StudioGateActionPayload | null {
@@ -266,6 +272,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  const payload = gatePayloadOf(action, address.productionId);
  if (action === null || payload === null) refuse("not_found", "no plan assessment has that action id");
  if (!assessable(action, clock(), options.maxClockSkewMs)) refuse("already_completed", "the assessment is already completed or in progress");
+ await assertPlanAssessmentAuthority(db, address, action, workFence.epoch);
  if (request.challengeId !== planChallengeId(action.id, payload.binding)) refuse("stale_challenge", "the challenge names an earlier binding of this assessment");
 
  // The fence, head and pointer are read before the binding. The claim re-reads them in its transaction.
@@ -326,6 +333,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   if (current === null || current.revision !== production.revision) refuse("binding_moved", "the production moved while the assessment was checked");
   if (again === null || !assessable(again, now, options.maxClockSkewMs)) refuse("already_completed", "the assessment was completed while it was checked");
   if (canonicalStateJson(again) !== canonicalStateJson(action)) refuse("binding_moved", "the action changed while the assessment was checked");
+  await assertPlanAssessmentAuthority(tx, address, again, workFence.epoch);
   if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) refuse("binding_moved", "the artifacts or the reviews moved while the assessment was checked");
   if (canonicalStateJson(await readStudioHead(tx, address)) !== canonicalStateJson(head)) refuse("binding_moved", "the controller head moved while the assessment was checked");
   if (canonicalStateJson(await readStudioPlanPointer(tx, address)) !== canonicalStateJson(pointer)) refuse("binding_moved", "the plan pointer moved while the assessment was checked");
@@ -341,6 +349,9 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   await finishStudioGateAction(db, address, { lease, expectedRevision: production.revision, outcome: result }, {
    clock, maxClockSkewMs: options.maxClockSkewMs, fence,
    within: async (tx) => {
+    const currentAction = await tx.get<Action>(hostedActionPath(address.accountId, action.id));
+    if (currentAction === null || currentAction.id !== action.id || currentAction.fingerprint !== action.fingerprint) refuse("binding_moved", "the assessment binding changed");
+    await assertPlanAssessmentAuthority(tx, address, currentAction, workFence.epoch);
     const current = await loadStudioCheckCalls(tx, release, options.loop?.catalog ?? []);
     if (studioDigest([...current.entries()].sort(([a], [b]) => a.localeCompare(b))) !== confirmationDigest) refuse("binding_moved", "the confirmed examples moved while the assessment was checked");
     const journal = await prepareStudioActJournal(tx, address, clock(), workFence.epoch);

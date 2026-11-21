@@ -13,7 +13,8 @@ import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait
 import { readStudioActJournal, type StudioActToken } from "./act-journal.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
-import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath, StudioWorkStopped, type StudioResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
+import type { StudioReplayScope } from "./after-act.ts";
 
 export interface StudioOpenWorkEntry extends StudioAddress {
  readonly sinceMs: number;
@@ -162,10 +163,11 @@ export interface StudioWorkRuntime {
  readonly releaseKey: string;
  stepMedia(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
- afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null): Promise<"delivered" | "stopped">;
+ afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped">;
  deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped">;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
+ retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
  reconcileUnknown(address: StudioAddress, operation: ProviderOperation, guard: (tx: StateTransaction) => Promise<void>, saved: StudioOxenReconcileState, save: (next: StudioOxenReconcileState) => Promise<void>, deadlines: { readonly admissionUntilMs: number; readonly claimUntilMs: number }): Promise<StudioReconcileResult>;
  settle(address: StudioAddress, expectedEpoch?: string | null): Promise<number>;
  resumeRendererWait?(address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null): Promise<StudioRendererResume>;
@@ -230,6 +232,9 @@ export interface AfterWorkObligation {
  readonly tokenId: string;
  readonly dueAtMs: number;
  readonly failures: number;
+ readonly fingerprint?: string;
+ readonly authorizedEpoch?: string | null;
+ readonly releaseHoldId?: string;
 }
 export interface AfterWorkIndex {
  readonly format: "studio-after-work-v3";
@@ -247,8 +252,12 @@ export async function readStudioAfterWork(reader: Pick<StateTransaction, "get">,
   Object.keys(value.obligations).length > AFTER_WORK_LIMIT) throw new StateConflict("invalid after-work obligations");
  for (const [actionId, obligation] of Object.entries(value.obligations)) {
   if (!actionId || Buffer.byteLength(actionId, "utf8") > 500 || !obligation ||
-   Object.keys(obligation).sort().join(",") !== "dueAtMs,failures,tokenId" ||
+   Object.keys(obligation).some((field) => !["dueAtMs", "failures", "tokenId", "fingerprint", "authorizedEpoch", "releaseHoldId"].includes(field)) ||
    typeof obligation.tokenId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(obligation.tokenId) ||
+   (obligation.fingerprint !== undefined && (typeof obligation.fingerprint !== "string" || obligation.fingerprint.length === 0 || Buffer.byteLength(obligation.fingerprint, "utf8") > 500)) ||
+   (obligation.releaseHoldId !== undefined && obligation.releaseHoldId !== obligation.authorizedEpoch) ||
+   (obligation.authorizedEpoch !== undefined && obligation.authorizedEpoch !== null && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(obligation.authorizedEpoch)) ||
+   (obligation.releaseHoldId !== undefined && !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(obligation.releaseHoldId)) ||
    !Number.isSafeInteger(obligation.dueAtMs) || obligation.dueAtMs < 0 ||
    !Number.isSafeInteger(obligation.failures) || obligation.failures < 0) throw new StateConflict("invalid after-work obligation");
  }
@@ -261,13 +270,38 @@ function writeAfterWork(tx: StateTransaction, address: StudioAddress, before: Af
  assertStateMutationBudget([next]);
  if (before === null) tx.create(path, next); else tx.set(path, next);
 }
+/** Only an exact reviewed renderer retry may inherit a release into a new action. */
+export async function isReviewedRendererAction(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null): Promise<boolean> {
+ if (epoch === null || action.releaseHoldId !== epoch || action.authorizedEpoch !== epoch || action.productionId !== address.productionId || action.kind !== STUDIO_GENERATE_ACTION_KIND || action.paid !== false) return false;
+ const source = action.studioRendererSource;
+ const payload = action.payload as { readonly mode?: unknown; readonly logicalStepId?: unknown; readonly inputDigest?: unknown } | null;
+ if (!source || !payload || payload.mode !== "transform" || payload.logicalStepId !== source.logicalStepId || payload.inputDigest !== source.inputDigest) return false;
+ const release = await readStudioReviewedRelease(reader, address, epoch);
+ if (!release?.rendererWaits.some((item) => item.logicalStepId === source.logicalStepId && item.actionId === source.actionId && item.inputDigest === source.inputDigest)) return false;
+ const original = await reader.get<Action>(hostedActionPath(address.accountId, source.actionId));
+ const prior = original?.payload as { readonly mode?: unknown; readonly logicalStepId?: unknown; readonly inputDigest?: unknown } | undefined;
+ const result = original?.result as { readonly outcome?: unknown; readonly reason?: unknown } | null | undefined;
+ return original?.id === source.actionId && original.productionId === address.productionId && original.kind === STUDIO_GENERATE_ACTION_KIND
+  && original.status === "succeeded" && prior?.mode === "transform" && prior.logicalStepId === source.logicalStepId && prior.inputDigest === source.inputDigest
+  && result?.outcome === "held" && result.reason === "renderer_unavailable";
+}
+
+export async function studioActionAdmitted(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null): Promise<boolean> {
+ const release = await readStudioReviewedRelease(reader, address, epoch);
+ if (studioReleaseScope(action, epoch) === null) return true;
+ if (release === null) return false;
+ return isReviewedRendererAction(reader, address, action, epoch);
+}
+
 
 /** Reusing the same action's token lets a losing overlapping step erase nothing. */
 async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, expectedEpoch: string | null, guard?: (tx: StateTransaction) => Promise<void>): Promise<string | null> {
  if (!actionId || Buffer.byteLength(actionId, "utf8") > 500) throw new StateConflict("invalid after-work action");
  return rt.db.transaction(async (tx) => {
-  const [before, fence] = await Promise.all([readStudioAfterWork(tx, address), readStudioWorkFence(tx, address)]);
+  const [before, fence, action] = await Promise.all([readStudioAfterWork(tx, address), readStudioWorkFence(tx, address), tx.get<Action>(hostedActionPath(address.accountId, actionId))]);
   if (fence.state !== "active" || fence.epoch !== expectedEpoch) return null;
+  if (!action || action.id !== actionId || action.productionId !== address.productionId) return null;
+  if (!await studioActionAdmitted(tx, address, action, expectedEpoch)) return null;
   const now = rt.clock();
   if (now >= untilMs) return null;
   const existing = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
@@ -277,7 +311,10 @@ async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseM
   if (!obligation) {
    const dueAtMs = now + rt.leaseMs + rt.maxClockSkewMs;
    if (!Number.isSafeInteger(dueAtMs)) throw new StateConflict("after-work deadline overflow");
-   obligation = { tokenId: randomUUID(), dueAtMs, failures: 0 };
+   obligation = {
+    tokenId: randomUUID(), dueAtMs, failures: 0, fingerprint: action.fingerprint, authorizedEpoch: expectedEpoch,
+    ...(studioReleaseScope(action, expectedEpoch) === null || expectedEpoch === null ? {} : { releaseHoldId: expectedEpoch })
+   };
   }
   await markStudioOpenWork(tx, address, now);
   if (!existing) writeAfterWork(tx, address, before, { format: "studio-after-work-v3", obligations: { ...before?.obligations, [actionId]: obligation } });
@@ -303,6 +340,7 @@ async function removeAfterWork(rt: StudioWorkRuntime, address: StudioAddress, ac
   if (fence.state !== "active" || fence.epoch !== expectedEpoch) return false;
   const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
   if (!obligation || obligation.tokenId !== tokenId) return false;
+  if (!(await afterWorkAuthority(tx, address, actionId, tokenId, expectedEpoch)).allowed) return false;
   const matches = action !== null && action.id === actionId && action.productionId === address.productionId;
   if (when === "terminal") {
    if (!action || !matches || (action.status !== "succeeded" && action.status !== "failed")) return false;
@@ -336,6 +374,7 @@ async function retireAbandonedAfterWork(rt: StudioWorkRuntime, address: StudioAd
    !terminalProduction(production) || production.revision !== observed.productionRevision ||
    !action || action.id !== actionId || action.productionId !== address.productionId ||
    action.status !== observed.actionStatus || action.epoch !== observed.actionEpoch) return false;
+  if (!(await afterWorkAuthority(tx, address, actionId, tokenId, expectedEpoch)).allowed) return false;
   const obligations = { ...before!.obligations };
   delete obligations[actionId];
   writeAfterWork(tx, address, before, Object.keys(obligations).length ? { format: "studio-after-work-v3", obligations } : null);
@@ -351,6 +390,7 @@ async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
   if (fence.state !== "active" || fence.epoch !== expectedEpoch) return;
   const obligation = before && Object.hasOwn(before.obligations, actionId) ? before.obligations[actionId] : undefined;
   if (!obligation || obligation.tokenId !== tokenId) return;
+  if (!(await afterWorkAuthority(tx, address, actionId, tokenId, expectedEpoch)).allowed) return;
   if (!failure && (!action || action.id !== actionId || action.productionId !== address.productionId || (action.status !== "pending" && action.status !== "running"))) return;
   const failures = obligation.failures + (failure ? 1 : 0);
   const delay = failure ? Math.min(AFTER_WORK_RETRY_MAX_MS, AFTER_WORK_RETRY_MS * 2 ** Math.min(obligation.failures, 6)) : rt.leaseMs;
@@ -359,10 +399,29 @@ async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
   writeAfterWork(tx, address, before, { format: "studio-after-work-v3", obligations: { ...before!.obligations, [actionId]: { ...obligation, dueAtMs, failures } } });
  });
 }
+/** Independently accepted obligations are distinct from tokens retained across a hold. */
+async function afterWorkAuthority(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null): Promise<{ readonly allowed: boolean; readonly scope?: StudioReplayScope }> {
+ const obligation = (await readStudioAfterWork(reader, address))?.obligations[actionId];
+ if (!obligation || obligation.tokenId !== tokenId) return { allowed: false };
+ const release = await readStudioReviewedRelease(reader, address, epoch);
+ const action = await reader.get<Action>(hostedActionPath(address.accountId, actionId));
+ if (obligation.fingerprint !== undefined && action !== null && obligation.fingerprint !== action.fingerprint) return { allowed: false };
+ if (studioReleaseScope(obligation, epoch) === null) return { allowed: true };
+ if (action === null || action.id !== actionId || action.productionId !== address.productionId) return { allowed: false };
+ if (release?.afterWork.some((item) => item.actionId === actionId && item.tokenId === tokenId && item.fingerprint === action.fingerprint)) {
+  return { allowed: true, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
+ }
+ if (release !== null && obligation.releaseHoldId === epoch && obligation.authorizedEpoch === action.authorizedEpoch
+  && await isReviewedRendererAction(reader, address, action, epoch)) return { allowed: true, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
+ return { allowed: false };
+}
+
 
 async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, expectedEpoch: string | null): Promise<void> {
+ const authority = await afterWorkAuthority(rt.db, address, actionId, tokenId, expectedEpoch);
+ if (!authority.allowed) return;
  try {
-  if (await rt.afterWork(address, actionId, expectedEpoch) === "stopped") return;
+  if (await rt.afterWork(address, actionId, expectedEpoch, authority.scope) === "stopped") return;
  } catch (error) {
   if (error instanceof StudioWorkStopped) return;
   await deferAfterWork(rt, address, actionId, tokenId, true, expectedEpoch);
@@ -379,6 +438,7 @@ async function recoverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, u
   if (rt.clock() >= untilMs) return;
   if (obligation.dueAtMs > rt.clock()) continue;
   await assertStudioWorkActive(rt.db, address, expectedEpoch);
+  if (!(await afterWorkAuthority(rt.db, address, actionId, obligation.tokenId, expectedEpoch)).allowed) continue;
   const action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
   if (!action || action.id !== actionId || action.productionId !== address.productionId) await removeAfterWork(rt, address, actionId, obligation.tokenId, "missing", expectedEpoch);
   else if (action.status === "pending" || action.status === "running") {
@@ -915,16 +975,56 @@ interface WorkCounts {
 async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<void> {
  if (!rt.deliverJournalAct) return;
  const journal = await readStudioActJournal(rt.db, address);
+ const release = await readStudioReviewedRelease(rt.db, address, epoch);
  const entries = Object.values(journal?.entries ?? {}).sort((a, b) => a.dueAtMs - b.dueAtMs || a.key.localeCompare(b.key));
  for (const entry of entries) {
   if (rt.clock() >= untilMs) return;
   if (entry.dueAtMs > rt.clock()) continue;
   await assertStudioWorkActive(rt.db, address, epoch);
+  if (studioReleaseScope(entry, epoch) !== null
+   && !release?.journal.some((item) => item.key === entry.key && item.tokenId === entry.tokenId)) continue;
   if (await rt.deliverJournalAct(address, { key: entry.key, tokenId: entry.tokenId }, epoch) === "stopped") return;
  }
 }
 
 const WAKE_LAUNCH_RETRY_MS = 60_000;
+interface RetirementCursor {
+ readonly format: "studio-agent-retirement-cursor-v1";
+ readonly epoch: string | null;
+ readonly after: string;
+}
+
+/** Drain bounded pages before launch; an unfinished scan stays discoverable across restarts. */
+async function retireBeforeLaunch(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<boolean> {
+ if (!rt.retireAgentReads) return true;
+ const path = `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/agentRetirement`;
+ const before = await rt.db.get<RetirementCursor>(path);
+ if (before !== null && (before.format !== "studio-agent-retirement-cursor-v1"
+  || (before.epoch !== null && typeof before.epoch !== "string") || !/^work_[a-f0-9]{64}$/.test(before.after))) throw new StateConflict("invalid agent retirement cursor");
+ let after: string | undefined = before?.epoch === epoch ? before.after : undefined;
+ let complete = false;
+ for (let page = 0; page < WORK_STEP_LIMIT && rt.clock() < untilMs; page++) {
+  const result = await rt.retireAgentReads(address, epoch, after);
+  if (result.nextCursor === null) { complete = true; break; }
+  if (!/^work_[a-f0-9]{64}$/.test(result.nextCursor) || (after !== undefined && result.nextCursor <= after)) throw new StateConflict("invalid agent retirement progress");
+  after = result.nextCursor;
+ }
+ if (!complete && after === undefined) return false;
+ return rt.db.transaction(async (tx) => {
+  const current = await tx.get<RetirementCursor>(path);
+  await assertStudioWorkActive(tx, address, epoch);
+  if (JSON.stringify(current) !== JSON.stringify(before)) return false;
+  if (complete) {
+   if (current !== null) tx.delete(path);
+   return true;
+  }
+  const next: RetirementCursor = { format: "studio-agent-retirement-cursor-v1", epoch, after: after! };
+  assertStateMutationBudget([next]);
+  if (current === null) tx.create(path, next); else tx.set(path, next);
+  return false;
+ });
+}
+
 
 /** Running work stays discoverable until it is terminal, including the skew dead band. */
 async function hostedWakeWork(reader: Pick<StateTransaction, "get">, address: StudioAddress, index: StudioAgentWorkIndex, choice: "assistant" | "studio", now: number, skew: number): Promise<{ readonly outstanding: boolean; readonly claimable: boolean }> {
@@ -944,6 +1044,7 @@ async function hostedWakeWork(reader: Pick<StateTransaction, "get">, address: St
 async function recoverAgentDispatch(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, epoch: string | null): Promise<"idle" | "requested" | "deferred"> {
  if (rt.clock() >= untilMs) return "deferred";
  await assertStudioWorkActive(rt.db, address, epoch);
+ if (!await retireBeforeLaunch(rt, address, untilMs, epoch)) return "deferred";
  const [index, executor] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId)]);
  const now = rt.clock();
  const work = await hostedWakeWork(rt.db, address, index, executor.choice, now, rt.maxClockSkewMs);
@@ -959,8 +1060,8 @@ async function recoverAgentDispatch(rt: StudioWorkRuntime, address: StudioAddres
  throw result.error;
 }
 
-function wakeManifestMatches(hold: StudioResumeHold, act: StudioResumeAct | null): act is StudioResumeAct {
- return hold.state === "released" && act !== null && act.holdId === hold.holdId
+function wakeManifestMatches(hold: StudioResumeHold | null, act: StudioReviewedResumeAct | null): act is StudioReviewedResumeAct {
+ return hold?.state === "released" && act !== null && act.holdId === hold.holdId
   && act.previewDigest === hold.release.previewDigest && act.at === hold.release.at
   && act.by.kind === hold.release.by.kind && act.by.accountId === hold.release.by.accountId;
 }
@@ -968,8 +1069,8 @@ function wakeManifestMatches(hold: StudioResumeHold, act: StudioResumeAct | null
 function wakeActionMatches(action: Action | null, address: StudioAddress, gate: StudioResumeGate): action is Action {
  if (!action || action.id !== gate.actionId || action.productionId !== address.productionId || action.paid !== false
   || action.kind !== STUDIO_GATE_ACTION_KIND || action.fingerprint !== gate.fingerprint) return false;
- const payload = action.payload as { readonly format?: unknown; readonly authority?: unknown } | null;
- return payload !== null && typeof payload === "object" && payload.format === STUDIO_GATE_ACTION_FORMAT && payload.authority === "instrument";
+ const payload = action.payload as { readonly format?: unknown; readonly authority?: unknown; readonly cost?: unknown } | null;
+ return payload !== null && typeof payload === "object" && payload.format === STUDIO_GATE_ACTION_FORMAT && payload.authority === "instrument" && payload.cost === "free";
 }
 
 /** Wake only the exact immutable review manifest; every unfinished action keeps its obligation. */
@@ -977,8 +1078,8 @@ async function handoffResumeWake(rt: StudioWorkRuntime, address: StudioAddress, 
  const hold = await readStudioResumeHold(rt.db, address);
  if (hold?.state !== "released" || hold.wake !== "pending" || hold.holdId !== epoch) return;
  await assertStudioWorkActive(rt.db, address, epoch);
- let act: StudioResumeAct | null;
- try { act = await readStudioResumeAct(rt.db, address, hold.holdId); }
+ let act: StudioReviewedResumeAct | null;
+ try { act = await readStudioReviewedRelease(rt.db, address, hold.holdId); }
  catch (error) {
   if (error instanceof StateConflict) { rt.log(`studio resume wake manifest invalid: ${address.productionId}`); return; }
   throw error;
@@ -1001,12 +1102,11 @@ async function handoffResumeWake(rt: StudioWorkRuntime, address: StudioAddress, 
  if (deferCompletion || rt.clock() >= untilMs) return;
  await rt.db.transaction(async (tx) => {
   const [current, fence, currentAct] = await Promise.all([
-   readStudioResumeHold(tx, address), readStudioWorkFence(tx, address), readStudioResumeAct(tx, address, hold.holdId),
+   readStudioResumeHold(tx, address), readStudioWorkFence(tx, address), readStudioReviewedRelease(tx, address, hold.holdId),
   ]);
   if (fence.state !== "active" || fence.epoch !== epoch || current?.state !== "released" || current.holdId !== epoch
    || current.wake !== "pending" || !wakeManifestMatches(current, currentAct)
-   || currentAct.previewDigest !== reviewedAct.previewDigest || currentAct.instrumentGates.length !== reviewedAct.instrumentGates.length
-   || currentAct.instrumentGates.some((gate, i) => gate.actionId !== reviewedAct.instrumentGates[i]!.actionId || gate.fingerprint !== reviewedAct.instrumentGates[i]!.fingerprint)) return;
+   || JSON.stringify(currentAct) !== JSON.stringify(reviewedAct)) return;
   const currentActions = await Promise.all(currentAct.instrumentGates.map((gate) => tx.get<Action>(hostedActionPath(address.accountId, gate.actionId))));
   if (rt.clock() >= untilMs || currentActions.some((action, i) => !wakeActionMatches(action, address, currentAct.instrumentGates[i]!) || (action.status !== "succeeded" && action.status !== "failed"))) return;
   const next = { ...current, wake: "done" as const };
@@ -1024,6 +1124,7 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   const fenced = await fenceStudioWorkDatabase(rt.db, address);
   epoch = fenced.epoch;
   rt = { ...rt, db: fenced.db };
+  await readStudioReviewedRelease(rt.db, address, epoch);
  } catch (error) {
   if (error instanceof StudioWorkStopped) return;
   rt.log(`studio work failed: ${address.productionId}`);
@@ -1058,10 +1159,14 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   if (!terminalProduction(production)) {
    for (let n = 0; n < WORK_STEP_LIMIT && rt.clock() < untilMs; n++) {
     await assertStudioWorkActive(rt.db, address, epoch);
-    const due = (await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId))
+    const candidates = (await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId))
      .filter((action) => (action.kind === STUDIO_MEDIA_ACTION_KIND || action.kind === STUDIO_GENERATE_ACTION_KIND) &&
       (action.status === "pending" || (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs <= rt.clock() - rt.maxClockSkewMs)))
-     .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id))[0];
+     .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
+    let due: Action | undefined;
+    for (const candidate of candidates) {
+     if (await studioActionAdmitted(rt.db, address, candidate, epoch)) { due = candidate; break; }
+    }
     if (!due || rt.clock() >= untilMs) break;
     const tokenId = await armAfterWork(rt, address, due.id, untilMs, epoch);
     if (tokenId === null) break;

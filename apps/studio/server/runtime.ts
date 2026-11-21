@@ -37,11 +37,13 @@ import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studi
 import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { retireObsoleteStudioRevisionReads } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { resumeStudioInstrumentGates } from "../../../packages/pipeline/src/hosted/studio/loop.ts";
 import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { reclaimStudioReviewStaging } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
-import { sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
@@ -120,6 +122,19 @@ async function providerPermitUntil(untilMs: number, clock: () => number): Promis
 }
 
 class StudioWorkDeadline extends Error { }
+/** Recheck action provenance at every transaction, including the lease claim. */
+function fenceActionAdmission(db: StateDatabase, address: StudioAddress, actionId: string, epoch: string | null): StateDatabase {
+ return {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
+   const action = await tx.get<Action>(hostedActionPath(address.accountId, actionId));
+   if (!action || action.id !== actionId || action.productionId !== address.productionId || !await studioActionAdmitted(tx, address, action, epoch)) throw new StateConflict("action is not authorized by the current release");
+   return body(tx);
+  }),
+ };
+}
+
 
 /** Check the real clock inside the claim transaction, after the repository's reads. */
 async function claimGenerationBefore(
@@ -786,6 +801,8 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
     if (clock() >= untilMs) return "nothing";
     const workFence = await assertStudioWorkActive(db, address, expectedEpoch);
     const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+    if (action === null || !await studioActionAdmitted(db, address, action, workFence.epoch)) return "nothing";
+    const admittedDb = fenceActionAdmission(db, address, actionId, workFence.epoch);
     const payload = action?.payload as { readonly operationClass?: unknown } | undefined;
     capacity = await reserveStudioCapacity(deps, stepOutputCapacity(typeof payload?.operationClass === "string" ? payload.operationClass : null), untilMs);
     if (capacity === null || clock() >= untilMs) return "nothing";
@@ -795,10 +812,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
     }
     const reserved = capacity;
     const instance: StudioMediaRuntime = {
-     ...studioMediaRuntimeOf(deps, studio, address, actionId, workerId(), undefined, spool ?? undefined), claimDeadlineMs: untilMs, expectedWorkEpoch: workFence.epoch,
+     ...studioMediaRuntimeOf(deps, { ...studio, db: admittedDb }, address, actionId, workerId(), undefined, spool ?? undefined), claimDeadlineMs: untilMs, expectedWorkEpoch: workFence.epoch,
      withClaimScope: (lease, fn) => withArtifactScope({ untilMs: lease.expiresAtMs - studio.maxClockSkewMs, capacity: reserved }, fn),
     };
-    return (await advanceStudioMediaJob(db, address, actionId, instance)).kind;
+    return (await advanceStudioMediaJob(admittedDb, address, actionId, instance)).kind;
    } finally {
     try { if (spool !== null) await spool.release(); }
     finally { try { capacity?.release(); } finally { release(); } }
@@ -815,6 +832,8 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
     const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
     const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
     if (production === null || action === null || action.productionId !== address.productionId || action.kind !== "studio.generate") throw new StateConflict("studio generation work not found");
+    if (!await studioActionAdmitted(db, address, action, workFence.epoch)) return "nothing";
+    const admittedDb = fenceActionAdmission(db, address, actionId, workFence.epoch);
     const payload = action.payload as { readonly mode?: unknown; readonly operationClass?: unknown };
     const bytes = payload?.mode === "transform"
      ? (renderer?.maxOutputBytes ?? 0) + STUDIO_STEP_OVERHEAD_BYTES
@@ -826,13 +845,13 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
      if (spool === null || clock() >= untilMs) return "nothing";
     }
     const owner = workerId();
-    const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: studio.maxClockSkewMs });
-    const lease = await claimGenerationBefore(db, address, actionId, production.revision, owner, untilMs, clock, studio.maxClockSkewMs, workFence.epoch);
+    const repository = new ProductionRepository(admittedDb, address.accountId, { clock, maxClockSkewMs: studio.maxClockSkewMs });
+    const lease = await claimGenerationBefore(admittedDb, address, actionId, production.revision, owner, untilMs, clock, studio.maxClockSkewMs, workFence.epoch);
     if (lease === null) return "nothing";
     const claim = { lease, expectedRevision: production.revision };
     return await withArtifactScope({ untilMs: lease.expiresAtMs - studio.maxClockSkewMs, capacity }, async () => {
      try {
-      const result = await executeStudioGeneration(db, address, claim, studioGenerationRuntime(deps, studio, address, claim, renderer, spool ?? undefined));
+      const result = await executeStudioGeneration(admittedDb, address, claim, studioGenerationRuntime(deps, { ...studio, db: admittedDb }, address, claim, renderer, spool ?? undefined));
       return result.outcome.outcome === "waiting_provider" ? "polled" : result.outcome.outcome === "held" ? "held" : "finished";
      } catch (error) {
       try { await repository.release(address.productionId, production.revision, lease); } catch { /* A completed or replaced claim cannot be released. */ }
@@ -844,7 +863,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
     finally { try { capacity?.release(); } finally { release(); } }
    }
   },
-  afterWork: (address, actionId, expectedEpoch) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch),
+  afterWork: (address, actionId, expectedEpoch, scope) => afterStudioAct(studio, address, { kind: "action_finished", actionId }, expectedEpoch, scope),
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
@@ -853,6 +872,10 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    });
   },
   dispatchAgentWork: (address, expectedEpoch) => requestAgentWorkDispatch(studio, address, expectedEpoch),
+  retireAgentReads: (address, expectedEpoch, after) => {
+   const tasks = loadStudioAgentTasks();
+   return retireObsoleteStudioRevisionReads(studio, address, (stageId) => tasks[stageId], { expectedEpoch, ...(after === undefined ? {} : { after }) });
+  },
   ...(renderer === undefined ? {} : {
    resumeRendererWait: (address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null) =>
     resumeStudioRendererWait(db, address, entry, { release: studio.release ?? STUDIO_GATE_RELEASE, clock, ...(expectedEpoch === undefined ? {} : { expectedEpoch }) }),

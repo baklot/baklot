@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Page, Request as BrowserRequest, Response as BrowserResponse } from "playwright";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import type { StudioPolicySnapshot } from "../../../../packages/core/src/studio/policy.ts";
 import { isLoopbackHost } from "../../server/config.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
@@ -28,8 +29,10 @@ import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/host
 import { advanceAgentGateWork, claimAgentRunner, claimAgentWork, holdAgentWork, prepareStudioAgentContinuation } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { STUDIO_AGENT_REVIEW_NOT_READY } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
+import { loadStudioStageRegistry } from "../../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
+import { noteStates, readStageBinding, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, recordStageCall, stageCallFence, stageCallState, stageViewDigest } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioAgentLaunchPermit, StudioHostedExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
-import { INTENT_UNIT } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { INTENT_UNIT, studioPolicyPath } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { readStudioHead } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -233,6 +236,63 @@ async function proveConnectedSettled(db: ArchiveResumeObserver, local: StudioLoc
     await second.close();
   }
 }
+/** The retained call is committed by the real stage-call transaction before Archive. */
+async function proveReviewedJournalGate(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page, accountId: string): Promise<void> {
+  const target = { accountId, productionId: `${GATE_PRODUCTION_ID}-journal` };
+  const person = { kind: "person" as const, accountId }, now = () => local.deps.clock.now();
+  await seedStudioStarter(db, target, person, { clock: now });
+  await ensureStudioTitle(db, target, "Retained continuation gate control");
+  await ensureStudioIndexEntry(db, accountId, target.productionId, new Date(now()).toISOString());
+  // This local fixture has one eligible intent gate, so its entire effect is reviewed.
+  await db.transaction(async (tx) => {
+    const path = studioPolicyPath(accountId, target.productionId, 1);
+    const policy = await tx.get<StudioPolicySnapshot>(path);
+    if (policy === null) throw new Error("journal gate policy missing");
+    tx.set(path, { ...policy, gates: policy.gates.filter((gate) => gate.gate === "plan").map((gate) => ({ ...gate, authorities: ["instrument"] })) });
+  });
+  await recompileStudioPlan(db, target, { clock: now });
+  await startStudioIntent(db, target, { clock: now });
+  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument", cost: "free" }, { clock: now, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE });
+  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE };
+  const stage = loadStudioStageRegistry().byId.brief;
+  const { binding, source } = await readStageBinding(db, target, stage);
+  const callsHead = await readStageCallsHead(db, target, stage.id), notesHead = await readStageNotesHead(db, target, stage.id);
+  const calls = await readStageCalls(db, target, stage.id, callsHead);
+  const notes = noteStates(await readStageNotes(db, target, stage.id, notesHead), await readStageNoteSends(db, target, stage.id, calls));
+  const current = stageCallState(calls, binding.digest);
+  const status = { stamp: "waiting_human" as const, word: "Waiting for you" };
+  const callView = {
+    stageId: stage.id, decisionStage: false, waiting: current === null, version: binding.artifacts.find((item) => item.artifactId === "brief")?.revision ?? null,
+    binding, viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }), fence: stageCallFence(binding, callsHead, notesHead, source)
+  };
+  const { continuation } = await recordStageCall(runtime, target, { person, call: "accept", clientViewDigest: callView.viewDigest, view: callView });
+  await db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(target), TEST_READINESS));
+  const root = `/api/studio/productions/${encodeURIComponent(target.productionId)}`;
+  requireThat((await browserRequest(page, "POST", `${root}/archive`, {})).status === 200, "the journal gate control could not be archived");
+  requireThat((await browserRequest(page, "POST", `${root}/restore`, {})).status === 200, "the journal gate control could not be restored");
+  const view = await preview(page, root);
+  requireThat(view.refusal === null && view.items.some((item) => item.id === `continuation:${continuation.key}`)
+    && view.items.some((item) => item.id === `gate:${gate.action.id}`), "the owner preview did not bind the retained call and free gate");
+  requireThat((await browserRequest(page, "POST", `${root}/resume`, { holdId: view.holdId, previewDigest: view.previewDigest })).status === 200, "the journal gate control did not Resume");
+  const manifest = await readStudioResumeAct(db, target, view.holdId);
+  requireThat(manifest?.format === "studio-resume-act-v2" && manifest.journal.some((item) => item.key === continuation.key && item.tokenId === continuation.tokenId)
+    && manifest.instrumentGates.some((item) => item.actionId === gate.action.id && item.fingerprint === gate.action.fingerprint), "the release did not preserve the exact journal and gate identities");
+  const otherId = `${gate.action.id}-unreviewed`;
+  const other: Action = {
+    ...gate.action, id: otherId, fingerprint: "unreviewed-judged-fingerprint",
+    payload: { ...(gate.action.payload as Record<string, Json>), cost: "judged" }
+  };
+  await db.transaction(async (tx) => tx.create(hostedActionPath(accountId, otherId), other));
+  const vendorBefore = local.vendor.served();
+  await nudgeStudioWork(studioWorkRuntime(local.deps, runtime, { log: () => undefined }), target, { budgetMs: 10_000 });
+  const completed = await db.get<Action>(hostedActionPath(accountId, gate.action.id));
+  requireThat(completed?.status === "succeeded", "the reviewed free gate did not finish through the real sweep");
+  await nudgeStudioWork(studioWorkRuntime(local.deps, runtime, { log: () => undefined }), target, { budgetMs: 10_000 });
+  requireThat(JSON.stringify(await db.get<Action>(hostedActionPath(accountId, gate.action.id))) === JSON.stringify(completed)
+    && JSON.stringify(await db.get<Action>(hostedActionPath(accountId, otherId))) === JSON.stringify(other)
+    && local.vendor.served() === vendorBefore, "journal replay ran an unreviewed gate or repeated the reviewed effect");
+}
+
 
 async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalStack, page: Page, accountId: string): Promise<void> {
   const target = { accountId, productionId: GATE_PRODUCTION_ID };
@@ -869,6 +929,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     requireThat(![F3_PRODUCTION_ID, controlProductionId, legacyProductionId, settledProductionId].includes(GATE_PRODUCTION_ID),
       "the gate control reused another production");
     await proveReviewedGate(db, local, gateOwner.page, gateAccountId);
+    await proveReviewedJournalGate(db, local, gateOwner.page, gateAccountId);
     const browserExternal = [...owner.nonLoopbackRequests(), ...foreign.nonLoopbackRequests(), ...member.session.nonLoopbackRequests(),
     ...activeOwner.nonLoopbackRequests(), ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");

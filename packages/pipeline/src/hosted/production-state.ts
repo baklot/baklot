@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isStudioState } from "./studio/kind.ts";
+import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./studio/kind.ts";
 import type { StudioWorkFence } from "./studio/resume-hold.ts";
 
 /** Account IDs must come from the server's authenticated principal, never request data. */
@@ -29,6 +29,14 @@ export interface Action {
  expiresAtMs: number | null;
  /** Studio hold epoch at claim time. Missing on legacy claims means null. */
  workEpoch?: string | null;
+ /** Immutable producer epoch, distinct from the lease's claim-time epoch. */
+ authorizedEpoch?: string | null;
+ /** Immutable reviewed release that authorized this action's creation. */
+ releaseHoldId?: string;
+ /** Immutable link to the persisted Studio agent work that owns this action. */
+ studioWorkId?: string;
+ /** Exact held renderer input from which a reviewed retry was created. */
+ studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string };
  createdAtMs: number;
  updatedAtMs: number;
  result: Json | null;
@@ -43,7 +51,7 @@ export interface Lease {
  workEpoch?: string | null;
  expiresAtMs: number;
 }
-export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json }
+export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json; releaseHoldId?: string; studioWorkId?: string; studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string } }
 export interface EnqueueRequest {
  productionId: string;
  expectedRevision: number;
@@ -150,6 +158,31 @@ async function assertWorkFence(tx: Pick<StateTransaction, "get">, accountId: Acc
   throw error;
  }
 }
+/** A claimed lease cannot make a retained gate newly authorized. */
+async function authorizeStudioGateClaim(tx: Pick<StateTransaction, "get">, accountId: string, productionId: string, action: Action, epoch: string | null): Promise<boolean> {
+ if (action.kind !== STUDIO_GATE_ACTION_KIND) return true;
+ const address = { accountId, productionId };
+ const { readStudioReviewedRelease, studioReleaseScope } = await import("./studio/resume-hold.ts");
+ const origin = studioReleaseScope(action, epoch);
+ if (epoch === null) return origin === null;
+ const release = await readStudioReviewedRelease(tx, address, epoch);
+ if (release === null) return false;
+ if (origin === null) return true;
+ const payload = action.payload as { readonly format?: unknown; readonly authority?: unknown; readonly cost?: unknown; readonly binding?: unknown } | null;
+ if (!payload || payload.format !== STUDIO_GATE_ACTION_FORMAT || action.paid !== false) return false;
+ if (payload.authority === "instrument") {
+  return payload.cost === "free" && release.instrumentGates.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint);
+ }
+ if (payload.authority !== "agent" || !action.studioWorkId) return false;
+ const reviewed = release.agentWork.find((item) => item.workId === action.studioWorkId);
+ if (!reviewed) return false;
+ const [{ readAgentWork }, { studioDigest }] = await Promise.all([import("./studio/agent-records.ts"), import("./studio/contract.ts")]);
+ const work = await readAgentWork(tx, address, reviewed.workId);
+ return work !== null && work.productionId === productionId && work.subject?.kind === "gate" && work.subject.actionId === action.id
+  && work.inputBindingDigest === reviewed.inputBindingDigest && work.inputBindingDigest === studioDigest({ actionId: action.id, binding: payload.binding })
+  && work.executor === reviewed.executor;
+}
+
 
 /** Account identity, clock and maximum clock error are trusted server configuration.
  * Every host must stay within maxClockSkewMs of the same time source. Lease use
@@ -191,6 +224,8 @@ export class ProductionRepository {
  async enqueue(request: EnqueueRequest): Promise<{ production: Production; action: Action }> {
   nonempty(request.action.kind, "action kind");
   if (typeof request.action.paid !== "boolean") throw new Error("invalid paid flag");
+  if (request.action.studioWorkId !== undefined && !/^work_[a-f0-9]{64}$/.test(request.action.studioWorkId)) throw new StateConflict("invalid studio work id");
+  if (request.action.studioRendererSource !== undefined && request.action.releaseHoldId === undefined) throw new StateConflict("renderer release provenance missing");
   if (request.nextStatus !== "active" && request.nextStatus !== "awaiting_review") throw new Error("invalid next status");
   const pp = productionPath(this.accountKey, request.productionId);
   const ap = actionPath(this.accountKey, request.action.id);
@@ -200,6 +235,9 @@ export class ProductionRepository {
    const existing = await tx.get<Action>(ap);
    if (existing) {
     if (existing.fingerprint !== fingerprint || existing.productionId !== request.productionId) throw new StateConflict("action id reused with different request");
+    if (request.action.studioWorkId !== undefined && existing.studioWorkId !== request.action.studioWorkId) throw new StateConflict("action work identity changed");
+    if (request.action.releaseHoldId !== undefined && existing.releaseHoldId !== request.action.releaseHoldId) throw new StateConflict("action release identity changed");
+    if (request.action.studioRendererSource !== undefined && JSON.stringify(existing.studioRendererSource) !== JSON.stringify(request.action.studioRendererSource)) throw new StateConflict("action renderer identity changed");
     if (!production) throw new StateConflict("production not found");
     if (isStudioState(production.state)) {
      const fence = await readWorkFence(tx, this.accountId, request.productionId);
@@ -211,11 +249,24 @@ export class ProductionRepository {
    }
    revision(production, request.expectedRevision);
    active(production);
-   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, request.productionId, request.expectedWorkEpoch);
+   const workFence = isStudioState(production.state) ? await assertWorkFence(tx, this.accountId, request.productionId, request.expectedWorkEpoch) : null;
+   if (request.action.releaseHoldId !== undefined) {
+    if (workFence === null || workFence.epoch !== request.action.releaseHoldId) throw new StateConflict("action release provenance changed");
+    const { readStudioReviewedRelease } = await import("./studio/resume-hold.ts");
+    const release = await readStudioReviewedRelease(tx, { accountId: this.accountId, productionId: request.productionId }, workFence.epoch);
+    const source = request.action.studioRendererSource;
+    if (source !== undefined && (!release || !release.rendererWaits.some((item) => item.logicalStepId === source.logicalStepId && item.actionId === source.actionId && item.inputDigest === source.inputDigest))) throw new StateConflict("renderer release identity changed");
+   }
    if (request.guard !== undefined) await request.guard(tx);
    const now = this.now();
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
-   const action: Action = { id: request.action.id, productionId: request.productionId, kind: request.action.kind, paid: request.action.paid, payload: request.action.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null };
+   const action: Action = {
+    id: request.action.id, productionId: request.productionId, kind: request.action.kind, paid: request.action.paid, payload: request.action.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null,
+    ...(workFence === null ? {} : { authorizedEpoch: workFence.epoch }),
+    ...(request.action.releaseHoldId === undefined ? {} : { releaseHoldId: request.action.releaseHoldId }),
+    ...(request.action.studioRendererSource === undefined ? {} : { studioRendererSource: request.action.studioRendererSource }),
+    ...(request.action.studioWorkId === undefined ? {} : { studioWorkId: request.action.studioWorkId })
+   };
    if (action.paid) {
     if (!this.reservePaid) throw new StateConflict("paid reservation authority not configured");
     await this.reservePaid(tx, { accountKey: this.accountKey, production, action });
@@ -239,6 +290,7 @@ export class ProductionRepository {
    active(production);
    const fence = isStudioState(production.state) ? await readWorkFence(tx, this.accountId, productionId) : null;
    if (fence !== null && (fence.state !== "active" || (expectedWorkEpoch !== undefined && fence.epoch !== expectedWorkEpoch))) return null;
+   if (fence !== null && !await authorizeStudioGateClaim(tx, this.accountId, productionId, action, fence.epoch)) return null;
    const workEpoch = fence === null ? {} : { workEpoch: fence.epoch };
    const now = this.now();
    if (action.status === "succeeded" || action.status === "failed") return null;
@@ -314,7 +366,7 @@ export class ProductionRepository {
    active(production);
    const now = this.now();
    currentLease(action, request.productionId, request.lease, now, this.skew);
-   if (isStudioState(production.state)) await assertWorkFence(tx, this.accountId, request.productionId, request.lease.workEpoch ?? null);
+   const workFence = isStudioState(production.state) ? await assertWorkFence(tx, this.accountId, request.productionId, request.lease.workEpoch ?? null) : null;
    if (request.guard) await request.guard(tx, action, production);
    const next: Production = { ...production, revision: production.revision + 1, status: request.nextStatus, state: request.nextState, updatedAtMs: now };
    const done: Action = { ...action, status: request.outcome, result: request.result, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: now };
@@ -322,8 +374,28 @@ export class ProductionRepository {
    if (request.nextAction && nextActionPath) {
     if (existingNext) throw new StateConflict("next action id already exists");
     const spec = request.nextAction;
+    let releaseHoldId: string | undefined;
+    if (workFence !== null) {
+     const { readStudioReviewedRelease, studioReleaseScope } = await import("./studio/resume-hold.ts");
+     const scope = studioReleaseScope(action, workFence.epoch);
+     if (scope !== null) {
+      const release = await readStudioReviewedRelease(tx, { accountId: this.accountId, productionId: request.productionId }, scope);
+      const workId = spec.studioWorkId;
+      if (!release || !workId || workId !== action.studioWorkId || !release.agentWork.some((item) => item.workId === workId)) throw new StateConflict("next action is not in the reviewed release");
+      const { readAgentWork } = await import("./studio/agent-records.ts");
+      const work = await readAgentWork(tx, { accountId: this.accountId, productionId: request.productionId }, workId);
+      const reviewed = release.agentWork.find((item) => item.workId === workId);
+      if (!work || !reviewed || work.inputBindingDigest !== reviewed.inputBindingDigest || work.executor !== reviewed.executor) throw new StateConflict("next action work binding changed");
+      releaseHoldId = scope;
+     }
+    }
     const fingerprint = digest({ productionId: request.productionId, expectedRevision: request.expectedRevision, sourceActionId: action.id, sourceEpoch: action.epoch, nextStatus: request.nextStatus, nextState: request.nextState, kind: spec.kind, paid: spec.paid, payload: spec.payload });
-    nextAction = { id: spec.id, productionId: request.productionId, kind: spec.kind, paid: spec.paid, payload: spec.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null };
+    nextAction = {
+     id: spec.id, productionId: request.productionId, kind: spec.kind, paid: spec.paid, payload: spec.payload, fingerprint, status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: now, updatedAtMs: now, result: null,
+     ...(workFence === null ? {} : { authorizedEpoch: workFence.epoch }),
+     ...(releaseHoldId === undefined ? {} : { releaseHoldId }),
+     ...(spec.studioWorkId === undefined ? {} : { studioWorkId: spec.studioWorkId })
+    };
     if (nextAction.paid) {
      if (!this.reservePaid) throw new StateConflict("paid reservation authority not configured");
      await this.reservePaid(tx, { accountKey: this.accountKey, production, action: nextAction });
