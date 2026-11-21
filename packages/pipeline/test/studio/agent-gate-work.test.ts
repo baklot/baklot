@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import type { CreativeStation } from "../../../core/src/studio/common.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentRunner, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, prepareStudioApprovalReads, queueMakeAgain, releaseAgentRunner, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
@@ -616,6 +618,34 @@ describe("agent gate work leases", () => {
     const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
     if (!production) throw new Error("production missing");
     expect(await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS, current)).not.toBeNull();
+  });
+
+  test("pre-hold Make again queues only the requested gate retry without a continuation scan", async () => {
+    const f = await heldGateForRetry("assistant");
+    const beforeActions = await f.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId);
+    const beforeLedger = await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId);
+    const beforeJournal = await readStudioActJournal(f.db, ADDRESS);
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("gate retry missing");
+    expect(retry.dispatch).toBe(false);
+    const next = await readAgentWork(f.db, ADDRESS, retry.workId);
+    expect(next).toMatchObject({
+      state: "queued", attempt: f.work.attempt + 1, subject: f.work.subject, inputBindingDigest: f.work.inputBindingDigest,
+      authorizedEpoch: null, startedBy: { kind: "make_again", person: OWNER },
+    });
+    expect(next?.releaseHoldId).toBeUndefined();
+    expect((await readAgentWorkIndex(f.db, ADDRESS)).open.map((item) => item.workId)).toEqual([retry.workId]);
+    expect((await readAgentWorkOpen(f.db, ADDRESS.accountId)).items).toEqual([{ productionId: ADDRESS.productionId, workId: retry.workId }]);
+    expect(await readStudioActJournal(f.db, ADDRESS)).toEqual(beforeJournal);
+    expect(await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId)).toEqual(beforeLedger);
+    const afterActions = await f.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId);
+    expect(afterActions.map((action) => action.id).sort()).toEqual(beforeActions.map((action) => action.id).sort());
+    expect(afterActions.filter((action) => action.id !== f.gate.action.id)).toEqual(beforeActions.filter((action) => action.id !== f.gate.action.id));
+    expect(afterActions.find((action) => action.id === f.gate.action.id)).toMatchObject({
+      status: "pending", studioWorkId: retry.workId,
+      studioWorkHandoff: { workId: retry.workId, previousWorkId: f.work.workId, authorizedEpoch: null, executor: "assistant" },
+    });
   });
 
   test("Make again retries an unpaid gate read only while its action is outstanding", async () => {

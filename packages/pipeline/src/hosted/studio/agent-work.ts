@@ -2195,8 +2195,9 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     items.push({ productionId: address.productionId, workId: id });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items });
     if (!agentWorkOpenFits(nextOpen)) return { workId: null, dispatch: false, capacity: { openWork: open.items.length } };
-    const journal = await prepareStudioActJournal(tx, address, now, expectedEpoch);
-    const token = journal.append({ kind: "make_again", stageId: input.stageId, workId: id });
+    // Before the first hold, Make again only creates the requested retry.
+    const journal = expectedEpoch === null ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
+    const token = journal?.append({ kind: "make_again", stageId: input.stageId, workId: id });
     const nextGate: Action | null = gateAction === null ? null : {
       ...gateAction, studioWorkId: id, studioWorkHandoff: {
         format: "studio-work-handoff-v1", workId: id, previousWorkId: previous.workId,
@@ -2205,11 +2206,11 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
       },
     };
     if (nextGate !== null && !validStudioWorkHandoff(nextGate.studioWorkHandoff)) throw new StateConflict("invalid gate retry handoff");
-    assertStateMutationBudget([old, next, nextIndex, nextOpen, ...(nextGate === null ? [] : [nextGate]), ...journal.mutationDocuments()]);
+    assertStateMutationBudget([old, next, nextIndex, nextOpen, ...(nextGate === null ? [] : [nextGate]), ...(journal?.mutationDocuments() ?? [])]);
     tx.set(agentWorkPath(address, old.workId), old); tx.create(agentWorkPath(address, id), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
     if (nextGate !== null) tx.set(hostedActionPath(address.accountId, nextGate.id), nextGate);
-    journal.write();
-    return { workId: id, dispatch: choice.choice === "studio", token };
+    journal?.write();
+    return { workId: id, dispatch: choice.choice === "studio", ...(token === undefined ? {} : { token }) };
   });
 }
 
