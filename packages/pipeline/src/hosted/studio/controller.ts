@@ -69,7 +69,8 @@ import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDiges
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, readStudioReviewVersion, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { readStudioReviewVersion } from "./review-records.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
  PLAN_ARTIFACT,

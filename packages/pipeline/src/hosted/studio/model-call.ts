@@ -27,7 +27,7 @@ import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./lib
 import { isStudioState } from "./kind.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
-import type { StudioReviewHead } from "./review.ts";
+import type { StudioReviewHead } from "./review-records.ts";
 import { loadStudioReviewItems, studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioSettlementHold, studioModelUsageEvidencePath, type StudioModelUsageEvidence } from "./settlement.ts";
 

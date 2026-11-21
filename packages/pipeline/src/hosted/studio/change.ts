@@ -59,7 +59,8 @@ import {
  type StudioProposalRecord,
  type StudioRuntime,
 } from "./contract.ts";
-import { HUMAN_CURRENCY_KEYS, readStudioReviewVersion, type StudioReviewHead } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS } from "./review.ts";
+import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 
 const NO_INTERPRETER = "No interpreter is available for this account yet.";
 const NOT_PERMITTED = "A change is requested, accepted or rejected by a person of this production's account.";

@@ -11,7 +11,8 @@ import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/st
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { readStudioReviewChallenge, readStudioReviewVersion, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { readStudioReviewChallenge, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { readStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review-records.ts";
 import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath, StudioStageCallRefused } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";

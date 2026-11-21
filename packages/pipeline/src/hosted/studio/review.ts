@@ -59,6 +59,7 @@ import { prepareStudioActJournal } from "./act-journal-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
+import { readStudioReviewVersion, type StudioReviewHead, type StudioReviewVersionState } from "./review-records.ts";
 
 /** A passkey challenge lives this long, as cld's native review does (L27). */
 export const STUDIO_CHALLENGE_LIFETIME_MS = 300_000;
@@ -85,25 +86,6 @@ export class StudioDecisionRefused extends Error {
   super(message);
   this.name = "StudioDecisionRefused";
  }
-}
-
-/** The review head at `<production>/review/head`. `current` maps each subject key to the version current for it. */
-export interface StudioReviewHead {
- readonly format: typeof STUDIO_REVIEW_HEAD_FORMAT;
- readonly productionId: string;
- readonly sequence: number;
- readonly nextVersion: number;
- readonly current: Readonly<Record<string, number>>;
-}
-
-/** The state of one review version at `<production>/reviewVersionStates/<pad20(v)>`. */
-export interface StudioReviewVersionState {
- readonly format: typeof STUDIO_REVIEW_VERSION_STATE_FORMAT;
- readonly version: number;
- readonly openedAtProductionRevision: number;
- readonly decisionIds: readonly string[];
- /** Still rounds only: the candidate still artifact of each judged shot, by shot id (S8 decision 3). */
- readonly candidates?: Readonly<Record<string, string>>;
 }
 
 /**
@@ -332,16 +314,6 @@ async function policyAt(reader: StudioReader, address: StudioAddress, production
   throw new StateValueIntegrityError("missing or invalid studio policy snapshot");
  }
  return checked.value;
-}
-
-/** One review version and its state, read by number through any reader. Null when the version does not exist. */
-export async function readStudioReviewVersion(reader: StudioReader, address: StudioAddress, number: number): Promise<{ readonly version: StudioReviewVersion; readonly state: StudioReviewVersionState } | null> {
- const stored = await reader.get<unknown>(studioReviewVersionPath(address.accountId, address.productionId, number));
- const state = await reader.get<StudioReviewVersionState>(studioReviewVersionStatePath(address.accountId, address.productionId, number));
- if (stored === null || state === null) return null;
- const checked = validateReviewVersion(stored);
- if (!checked.valid) throw new StateValueIntegrityError(`invalid studio review version ${number}`);
- return { version: checked.value, state };
 }
 
 /** One challenge record by id, read through any reader. Null when no such challenge exists in this production. */
