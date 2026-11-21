@@ -96,7 +96,7 @@ function production(productionId: string): Production {
 function homeView(): StudioHomeView {
   const listed = [...state.productions.values()].filter((entry) => entry.archivedAt === null).map((entry) => ({
     entry,
-    item: { productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope, waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word } },
+    item: { productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope, waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word }, followOn: 0 },
   }));
   const shared = listed.filter(({ entry }) => !entry.own).map(({ item }) => item);
   if (state.standing === "member") return { canCreate: false, items: shared };
@@ -134,8 +134,8 @@ function resumePage(entry: Production): StudioResumePage {
 function frameView(entry: Production): StudioProductionFrameView {
   const phases = [{ id: "development", name: "Development", number: "01", stages: [BRIEF] }];
   return state.standing === "member"
-    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, paused: entry.paused === true, phases }
-    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, paused: entry.paused === true, phases };
+    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, paused: entry.paused === true, followOn: 0, phases }
+    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, paused: entry.paused === true, followOn: 0, phases };
 }
 
 /** Brief, waiting on the owner: what the production opens on once it is back. */
