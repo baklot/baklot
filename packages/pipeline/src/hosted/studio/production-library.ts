@@ -5,10 +5,10 @@ import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
-import { StateConflict, type StateDatabase } from "../production-state.ts";
+import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, type StudioArtifactIndex, type StudioRuntime } from "./contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioArtifactTypeNode } from "./dependency-graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
@@ -191,16 +191,41 @@ export async function readStudioProductionLibraryMedia(
   return stored !== null && stored.digest === digest ? stored : null;
 }
 
+export class StudioProductionLibraryChanged extends Error {
+  readonly code = "view_changed";
+}
+
+export interface StudioProductionLibraryRead extends StudioProductionLibraryView {
+  readonly assertCurrent: (reader: Pick<StateTransaction, "get">) => Promise<void>;
+}
+
+/** Only media types are passed here. Their indexes, pointers and immutable revision records need no document hydration. */
+async function discoverLibrary(db: StateDatabase, address: StudioAddress, types: readonly ArtifactType[]) {
+  return db.transaction(async (tx) => {
+    const basis = new Map<string, string>();
+    const reader: StateDatabase = {
+      get: async <T>(path: string) => {
+        const value = await tx.get<T>(path);
+        if (!path.includes("/revisions/")) basis.set(path, studioDigest(value));
+        return value;
+      },
+      transaction: () => { throw new Error("library discovery cannot start a transaction"); },
+      listActions: () => { throw new Error("library discovery cannot list actions"); },
+    };
+    return { snapshots: await loadStudioArtifacts(reader, address, types), basis };
+  });
+}
+
 /** Only the media refs from this member's scoped stage projection, with a final response fence owned by the caller. */
 export type StudioLibraryStageScope = (stageId: StageId) => Promise<readonly ArtifactRef[]>;
 
 /** The caller authorizes the production and rechecks access and the stage sources before returning the view. */
 export async function readStudioProductionLibrary(rt: StudioRuntime, address: StudioAddress, kind?: string | null,
-  scopeStage?: StudioLibraryStageScope): Promise<StudioProductionLibraryView> {
+  scopeStage?: StudioLibraryStageScope): Promise<StudioProductionLibraryRead> {
   const selected = STUDIO_PRODUCTION_LIBRARY_KINDS.find((entry) => entry.id === (kind ?? "all"));
   if (selected === undefined) throw new StudioProductionLibraryKindRefused();
   const types: readonly ArtifactType[] = selected.id === "all" ? mediaTypes : selected.types;
-  const snapshots = await loadStudioArtifacts(rt.db, address, types);
+  const { snapshots, basis } = await discoverLibrary(rt.db, address, types);
   if (snapshots.length > 0 && rt.media === undefined) throw new StateConflict("production library media store unavailable");
   const shownByStage = new Map<StageId, Promise<readonly ArtifactRef[]>>();
   const items = (await Promise.all(snapshots.map(async (snapshot) => {
@@ -241,5 +266,12 @@ export async function readStudioProductionLibrary(rt: StudioRuntime, address: St
   };
   items.sort((a, b) => order(a) - order(b) || b.createdAt.localeCompare(a.createdAt)
     || a.artifactId.localeCompare(b.artifactId) || b.revision - a.revision);
-  return { productionId: address.productionId, kind: selected.id, kinds: STUDIO_PRODUCTION_LIBRARY_KINDS, items };
+  return {
+    productionId: address.productionId, kind: selected.id, kinds: STUDIO_PRODUCTION_LIBRARY_KINDS, items,
+    assertCurrent: async (reader) => {
+      for (const [path, expected] of basis) {
+        if (studioDigest(await reader.get(path)) !== expected) throw new StudioProductionLibraryChanged("The library changed while it was being read");
+      }
+    },
+  };
 }

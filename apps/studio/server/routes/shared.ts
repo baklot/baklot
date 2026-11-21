@@ -4,12 +4,12 @@ import { studioProjectKindSchema } from "../../../../packages/core/src/studio/pr
 import type { Json, StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioArtifactRevisionPath, type StudioPerson, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
-import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
+import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryChanged, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
-import { readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
+import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { studioViewMediaRefs } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioMemberStage, type StudioScopedMemberStageRead } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
@@ -43,7 +43,9 @@ const STATUS: Readonly<Record<string, number>> = {
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
  try { return await fn(); }
  catch (error) {
-  if (error instanceof StudioSharedRefused || error instanceof StudioViewRefused || error instanceof StudioOwnerActRefused || error instanceof StudioAccessRefused || error instanceof StudioProductionLibraryKindRefused || error instanceof StudioStageCallRefused) {
+  if (error instanceof StudioSharedRefused || error instanceof StudioViewRefused || error instanceof StudioOwnerActRefused
+   || error instanceof StudioAccessRefused || error instanceof StudioProductionLibraryKindRefused || error instanceof StudioProductionLibraryChanged
+   || error instanceof StudioStageCallRefused) {
    const status = STATUS[error.code];
    if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
   }
@@ -228,7 +230,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     const viewDigest = digestOf(body);
     if (typeof body.body !== "string" || body.body.length === 0 || [...body.body].length > 2000) throw new HttpError(400, "invalid_body");
     await guarded(async () => {
-     await readStudioAssetView(rt, session.accountId, owner(session.accountId), asset);
+     await assertStudioAssetVisible(rt.db, session.accountId, asset);
      ctx.json(200, await pinStudioAssetNote(rt, session.accountId, owner(session.accountId), { asset, viewDigest, body: body.body as string }));
     });
    },
@@ -277,6 +279,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const delegate = isOwner ? null : delegateLibraryScope(rt, ctx, access);
      const view = await readStudioProductionLibrary(rt, access.address, ctx.url.searchParams.get("kind"), delegate?.scopeStage);
      const items = await librarySnapshot(rt, ctx, session, access, async (tx) => {
+      await view.assertCurrent(tx);
       if (delegate === null) return view.items;
       await delegate.assertCurrent(tx);
       const { accountId, productionId } = access.address;

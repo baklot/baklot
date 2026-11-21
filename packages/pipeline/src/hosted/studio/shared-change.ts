@@ -309,25 +309,35 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
   const address = { accountId, productionId };
   const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
   const ownWrite = writes.some((write) => write.layer.kind === "production" && write.layer.productionId === productionId);
-  if (production === null || production.status === "cancelled") {
-   if (ownWrite) throw new StudioSharedRefused("view_changed", "A production changed. Reload and try again.");
+  if (production === null) {
+   if (ownWrite) blockers.push({ kind: "lifecycle", reason: "Production not found." });
    continue;
   }
-  if (ownWrite && (production.status !== "active" && production.status !== "awaiting_review")) throw new StudioSharedRefused("view_changed", "A production changed. Reload and try again.");
   const title = await productionTitle(rt.db, address);
   // An archived production keeps its documents, placement and collisions, but takes no part in a change until it is restored.
   if (archived.has(productionId)) {
    if (ownWrite) blockers.push({ kind: "lifecycle", reason: `${title} is archived. Restore it before you accept this change.` });
    continue;
   }
+  if (production.status === "cancelled") {
+   if (ownWrite) blockers.push({ kind: "lifecycle", reason: "This production cannot share its own document." });
+   continue;
+  }
   const currentLayers = await loadStudioLayers(rt.db, address);
-  if (ownWrite && currentLayers.freeze !== null) throw new StudioSharedRefused("view_changed", "A production was released. Reload and try again.");
+  const inProgress = production.status === "active" || production.status === "awaiting_review";
+  if (ownWrite && (currentLayers.freeze !== null || !inProgress)) {
+   blockers.push({
+    kind: "lifecycle", reason: currentLayers.freeze !== null || production.status === "completed"
+     ? "A released production keeps its existing documents." : "This production cannot share its own document."
+   });
+   continue;
+  }
   if (currentLayers.freeze !== null) {
    const frozen = currentLayers.freeze.layers.find((entry) => same(entry.layer, layer) && entry.type === asset.type);
    released.push({ productionId, title, version: frozen?.revision ?? 0 });
    continue;
   }
-  if (production.status !== "active" && production.status !== "awaiting_review") continue;
+  if (!inProgress) continue;
   const own = await loadStudioArtifacts(rt.db, address);
   const placement = studioPlacementOf(projects, productionId);
   const chain = placement === null ? [] : studioProjectChain(projects, placement.projectId);
@@ -456,8 +466,8 @@ export async function readStudioSharedCall(rt: StudioRuntime, accountId: string,
  const preview = await previewOf(rt, accountId, asset, current.pending);
  return { proposalId: current.pending.proposalId, viewDigest: current.viewDigest, acceptDigest: acceptDigestOf(accountId, asset, current, current.pending, preview), preview };
 }
-/** Capture every mutable read that produced a preview and verify it in the accept transaction. */
-function observePreview(db: StateDatabase): { readonly reader: StateDatabase; readonly assertCurrent: (tx: StateTransaction) => Promise<void> } {
+/** Replay a projection's mutable reads in the transaction that authorizes its response or write. */
+export function observeStudioSharedReads(db: StateDatabase): { readonly reader: StateDatabase; readonly assertCurrent: StudioSharedChangeFence } {
  const values = new Map<string, string>();
  let moved = false;
  const record = <T>(path: string, value: T | null): T | null => {
@@ -519,7 +529,7 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
   await finishSharedPlans(rt, accountId, input.asset, await proposalOf(rt.db, root, input.asset, input.proposalId));
   return { revisions: existing.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
  }
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  if (state.pending?.proposalId !== input.proposalId) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
@@ -561,7 +571,7 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
 export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string }): Promise<void> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  if (state.pending?.proposalId !== input.proposalId) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
@@ -579,7 +589,7 @@ export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId:
 export async function pinStudioAssetNote(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly viewDigest: string; readonly body: string }): Promise<{ readonly noteId: string }> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
  if (state.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const noteId = id("note");
@@ -630,7 +640,7 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
  const stage = loadStudioStageRegistry().byId[input.stageId];
  const artifactId = stage?.artifacts.primary;
  if (artifactId === null || artifactId === undefined || !["cast", "canon", "references", "direction-book"].includes(artifactId)) throw new StudioSharedRefused("nothing_to_share", "Everything here is already shared.");
- const observed = observePreview(rt.db);
+ const observed = observeStudioSharedReads(rt.db);
  // The archive is read through the fenced reader, so an archive before the commit leaves no proposal behind.
  const archived = await readStudioArchived(observed.reader, address.accountId);
  if (archived.has(address.productionId)) throw new StudioSharedRefused("not_found", "Production not found.");

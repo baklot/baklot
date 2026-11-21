@@ -1,11 +1,11 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../packages/core/src/studio/asset-ref.ts";
-import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { Json, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { canonicalStateJson } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioArchived } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
-import { readStudioAssetView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
-import { proposeStudioSharedChange, readStudioAssetState, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { readStudioSharedAgentAsset } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
+import { observeStudioSharedReads, proposeStudioSharedChange, readStudioAssetState, studioAssetPath, StudioSharedRefused, type StudioSharedChangeFence } from "../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import type { StudioAgentPrincipal } from "./agent-work-port.ts";
 import { logRequestFailure } from "./http.ts";
 import { AgentAccessLost } from "./oauth.ts";
@@ -94,21 +94,33 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
  )) return result({ error: "invalid_arguments" }, true);
  const principal = agent.principal;
  const accountId = principal.onBehalfOf;
- // The read's answer is built in the final access snapshot, so an archive after the read never reaches the agent.
- let respond: (archived: ReadonlyMap<string, unknown>) => CallToolResult;
+ type Reader = Pick<StateTransaction, "get">;
+ let respond: (tx: Reader) => CallToolResult | Promise<CallToolResult>;
  try {
-  const view = await readStudioAssetView(rt, accountId, { kind: "person", accountId }, asset);
-  const usedBy = (archived: ReadonlyMap<string, unknown>) => view.uses.filter((use) => !archived.has(use.productionId)).map(({ productionId, title }) => ({ productionId, title }));
-  // An agent works on an asset an active production uses, or one with a pending proposal. Archived productions are not active.
-  const eligible = (archived: ReadonlyMap<string, unknown>) => usedBy(archived).length > 0 || view.pending !== null;
-  if (!eligible(await readStudioArchived(rt.db, accountId))) {
+  const observed = observeStudioSharedReads(rt.db);
+  const view = await readStudioSharedAgentAsset({ ...rt, db: observed.reader }, accountId, asset);
+  const visibleUses = (archived: ReadonlyMap<string, unknown>) => view.uses.filter((use) => !archived.has(use.productionId)).map(({ productionId, title }) => ({ productionId, title }));
+  const checkMaterial = async (tx: Reader) => {
+   const uses = visibleUses(await readStudioArchived(tx, accountId));
+   if (uses.length === 0 && (await readStudioAssetState(tx, accountId, asset)).pending === null) {
+    throw new StudioSharedRefused("not_found", "Asset not found.");
+   }
+   // The final bearer check and the current proposal, pointers, uses and payload belong to the same snapshot.
+   await observed.assertCurrent(tx);
+   return uses;
+  };
+  if (visibleUses(await readStudioArchived(rt.db, accountId)).length === 0 && view.pending === null) {
    respond = () => result({ error: "not_found" }, true);
   } else if (name === "studio_read_shared_asset") {
-   respond = (archived) => eligible(archived)
-    ? result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy: usedBy(archived), pending: view.pending === null ? null : { proposalId: view.pending.proposalId, summary: view.pending.summary } })
-    : result({ error: "not_found" }, true);
+   respond = async (tx) => {
+    const usedBy = await checkMaterial(tx);
+    return result({ asset, version: view.version, document: scopedDocument(asset, view.document), usedBy, pending: view.pending });
+   };
   } else if (asset.type === "rights") {
-   respond = () => result({ error: "invalid_document" }, true);
+   respond = async (tx) => {
+    await checkMaterial(tx);
+    return result({ error: "invalid_document" }, true);
+   };
   } else {
    const artifactId = asset.type === "product" || asset.type === "ident" ? `${asset.type}/${asset.key}` : asset.type;
    const content = asset.type === "series-state" || args.baseRevision !== null ? mergeDocument(asset, view.document, args.content) : args.content as Json;
@@ -118,9 +130,7 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
     request: null, answers: args.answers as { readonly noteId: string; readonly body: string }[],
    }, async (tx) => {
     await agent.fence(tx);
-    // The same participation, read in the proposal's commit: an archive since the read leaves no proposal or answers.
-    if (usedBy(await readStudioArchived(tx, accountId)).length > 0) return;
-    if ((await readStudioAssetState(tx, accountId, asset)).pending === null) throw new StudioSharedRefused("not_found", "Asset not found.");
+    await checkMaterial(tx);
    });
    return result({ proposalId: proposal.proposalId, assetPath: studioAssetPath(asset) });
   }
@@ -137,10 +147,11 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
  try {
   return await rt.db.transaction(async (tx) => {
    await agent.fence(tx);
-   return respond(await readStudioArchived(tx, accountId));
+   return respond(tx);
   });
  } catch (error) {
   if (error instanceof AgentAccessLost) return result({ error: "invalid_token" }, true);
+  if (error instanceof StudioSharedRefused) return result({ error: error.code }, true);
   logRequestFailure("POST", `/mcp ${name}`, error);
   return result({ error: "internal_error" }, true);
  }

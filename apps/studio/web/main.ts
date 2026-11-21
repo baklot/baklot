@@ -485,7 +485,7 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
  * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
  * grant is confirmed with the passkey.
  */
-async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = ""): Promise<void> {
+async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = "", mayRefresh = true): Promise<void> {
   if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
@@ -495,9 +495,15 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   });
   if (context.signal.aborted || session !== signedIn) return;
   if ("missing" in read) return showMessage(read.missing);
+  const view = read.view;
+  if (view.accountId !== signedIn.accountId) {
+    // A changed cookie invalidates the earlier response as well as its draft and write token.
+    if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
+    checked = false;
+    return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false));
+  }
   const screens = await sharedScreens(context);
   if (screens === null || session !== signedIn) return;
-  const view = read.view;
   const asset = view.asset;
   drawChrome({ place: null });
   // Typed words ride only this redraw of this page for the owner who typed them; a read for another account drops them.
@@ -519,7 +525,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
       await sent(api.withdrawGrant(signedIn.csrfToken, asset, step.challengeId, response));
     },
     reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
-  }, null, view.accountId === signedIn.accountId ? kept : "")], { keepScroll: reloaded });
+  }, null, kept)], { keepScroll: reloaded });
 }
 
 /** A production's own address opens it on the stage that waits. */

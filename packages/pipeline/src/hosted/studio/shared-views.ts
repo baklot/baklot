@@ -667,6 +667,32 @@ async function sentBackContent(db: StateDatabase, accountId: string, asset: Stud
  return studioAssetContent(asset, await loadJsonValueByDigest(db, studioLayerStateScope(accountId, { kind: "project", projectId: asset.projectId }), "studio-document", write.after));
 }
 
+/** Notes apply to a visible owner asset even when its proposal's impact cannot be simulated. */
+export async function assertStudioAssetVisible(db: StateDatabase, accountId: string, asset: StudioAssetRef): Promise<void> {
+ const state = await readStudioAssetState(db, accountId, asset);
+ const { selected } = await assetDocuments(db, accountId, asset, state.pending);
+ if (selected === null && await sentBackContent(db, accountId, asset, state.sentBack) === null) {
+  throw new StudioSharedRefused("not_found", "Asset not found.");
+ }
+}
+
+export interface StudioSharedAgentAsset {
+ readonly document: Json | null;
+ readonly version: number;
+ readonly uses: readonly StudioAssetUse[];
+ readonly pending: { readonly proposalId: string; readonly summary: string } | null;
+}
+
+/** Agent material has no owner history, preview, media authorization, or spend. Its caller fences these reads. */
+export async function readStudioSharedAgentAsset(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<StudioSharedAgentAsset> {
+ const projects = await readStudioProjects(rt.db, accountId);
+ const state = await readStudioAssetState(rt.db, accountId, asset);
+ const { current, right, document, selected } = await assetDocuments(rt.db, accountId, asset, state.pending);
+ if (selected === null) throw new StudioSharedRefused("not_found", "Asset not found.");
+ const pending = state.pending === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary };
+ return { document, version: current?.revision.revision ?? (right === null ? 0 : 1), uses: await inheritedUses(rt, accountId, projects, asset), pending };
+}
+
 export async function readStudioAssetView(rt: StudioRuntime, accountId: string, person: StudioPerson, asset: StudioAssetRef): Promise<StudioAssetView> {
  owner(accountId, person);
  if (!studioAssetRefSchema.safeParse(asset).success) throw new StudioSharedRefused("not_found", "Asset not found.");
