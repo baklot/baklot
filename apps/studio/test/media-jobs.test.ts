@@ -401,18 +401,29 @@ describe("review media job entry", () => {
     const oldLaunch = w.launches[0]!;
     const objects = await w.driver.list("media-job-test", { prefix: "review-staging/", limit: 100 });
     const beforeState = await w.db.get(w.statePath), beforeClaim = await w.db.get(w.claimPath);
-    const beforeLaunch = await w.db.get(`${w.root}/launch/current`), beforeIndex = await readStudioReviewWorkIndex(w.db, address);
+    const beforeLaunch = await w.db.get<{ wireNonce: string }>(`${w.root}/launch/current`), beforeIndex = await readStudioReviewWorkIndex(w.db, address);
     let transcodes = 0;
     const tool = { ...w.rt.media.tool!, async derive() { transcodes++; throw new Error("recovery retranscoded"); } };
     const writes: string[] = [];
+    const launchCompletion = Promise.withResolvers<void>();
     const watched: StateDatabase = {
       get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
-      transaction: (body) => w.db.transaction((tx) => body({
-        get: (path) => tx.get(path),
-        create: (path, value) => { writes.push(path); tx.create(path, value); },
-        set: (path, value) => { writes.push(path); tx.set(path, value); },
-        delete: (path) => { writes.push(path); tx.delete(path); },
-      })),
+      transaction: async (body) => {
+        let accepted = false;
+        const result = await w.db.transaction((tx) => body({
+          get: (path) => tx.get(path),
+          create: (path, value) => { writes.push(path); tx.create(path, value); },
+          set: (path, value) => {
+            writes.push(path);
+            if (path === `${w.root}/launch/current` && typeof value === "object" && value !== null &&
+              "delivery" in value && value.delivery === "accepted" && "epoch" in value && value.epoch === holdId) accepted = true;
+            tx.set(path, value);
+          },
+          delete: (path) => { writes.push(path); tx.delete(path); },
+        }));
+        if (accepted) launchCompletion.resolve();
+        return result;
+      },
     };
     const rt: StudioReviewRuntime = { ...w.rt, db: watched, media: { ...w.rt.media, tool } };
     await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold(holdId, "held")); });
@@ -445,11 +456,26 @@ describe("review media job entry", () => {
     const firstReleaseLaunch = w.launches.at(-1)!;
     expect(firstReleaseLaunch.epoch).toBe(holdId);
     expect(firstReleaseLaunch.attemptId).not.toBe(oldLaunch.attemptId);
+    // Recovery dispatch is detached. Finish its active-epoch bookkeeping before observing paused writes.
+    await launchCompletion.promise;
+    const firstMarker = await w.db.get<{ epoch: string | null; attemptId: string; wireNonce: string; delivery: string }>(`${w.root}/launch/current`);
+    expect(firstMarker).toMatchObject({ epoch: holdId, attemptId: firstReleaseLaunch.attemptId, delivery: "accepted" });
+    expect(firstMarker!.wireNonce).not.toBe(beforeLaunch!.wireNonce);
     writes.length = 0;
     await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold(resumedHoldId, "held")); });
+    expect(await recoverStudioReviewWork(rt, address, holdId)).toBe(0);
+    expect(await executeStudioMediaJob(rt, address, w.requested.id, "prior-epoch-held", { epoch: firstReleaseLaunch.epoch, attemptId: firstReleaseLaunch.attemptId })).toBe(0);
+    await firstReleaseLaunch.complete?.(false);
+    expect(await w.db.get(`${w.root}/launch/current`)).toEqual(firstMarker);
+    expect(await w.db.get(w.statePath)).toEqual(beforeState);
+    expect(await w.db.get(w.claimPath)).toEqual(beforeClaim);
+    expect(await journalActs(w.db)).toEqual([]);
+    expect(writes.filter((path) => path.startsWith(hostedProductionPath(address.accountId, address.productionId)))).toEqual([]);
     await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold(resumedHoldId, "released")); });
     expect(await recoverStudioReviewWork(rt, address, holdId)).toBe(0);
     expect(await executeStudioMediaJob(rt, address, w.requested.id, "prior-epoch", { epoch: firstReleaseLaunch.epoch, attemptId: firstReleaseLaunch.attemptId })).toBe(0);
+    await firstReleaseLaunch.complete?.(false);
+    expect(await w.db.get(`${w.root}/launch/current`)).toEqual(firstMarker);
     expect(await w.db.get(w.statePath)).toEqual(beforeState);
     expect(await w.db.get(w.claimPath)).toEqual(beforeClaim);
     expect(await journalActs(w.db)).toEqual([]);
