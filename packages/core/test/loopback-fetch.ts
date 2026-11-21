@@ -1,12 +1,13 @@
-import type { FetchImpl } from "../src/spend-authority.ts";
+import { PAID_ENDPOINTS, type FetchImpl } from "../src/spend-authority.ts";
 
 // This module is loaded by the test preload before it installs the global network guard.
 const nativeFetch = globalThis.fetch.bind(globalThis);
+const supportedOrigins = new Set(PAID_ENDPOINTS.filter((endpoint) => endpoint.id === "openai.responses" || endpoint.id === "gemini.files").map((endpoint) => `https://${endpoint.host}`));
 
 /** Send a single fake vendor origin only to this test's exact IPv4 loopback origin. */
 export function bindLoopbackFetch(vendorOrigin: string, loopbackOrigin: URL | string): FetchImpl {
  const vendor = new URL(vendorOrigin);
- if (!["https://api.openai.com", "https://generativelanguage.googleapis.com"].includes(vendor.origin)
+ if (!supportedOrigins.has(vendor.origin)
   || vendor.username || vendor.password || vendor.pathname !== "/" || vendor.search || vendor.hash) {
   throw new Error("invalid fake vendor origin");
  }

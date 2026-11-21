@@ -400,7 +400,7 @@
   "allOf": [
     {
       "$comment": "The runtime mirror also requires releaseHoldId to equal authorizedEpoch.",
-      "if": { "required": ["releaseHoldId"] },
+      "if": { "type": "object", "properties": { "releaseHoldId": { "type": "string" } }, "required": ["releaseHoldId"] },
       "then": { "type": "object", "required": ["authorizedEpoch"], "properties": { "authorizedEpoch": { "type": "string" } } }
     },
     {

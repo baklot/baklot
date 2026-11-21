@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "d9cfc277d33cdb6e49b0dc2e51242c62aceee928f6270980a107dad89ea2819d";
+export const AGENT_WORK_SCHEMA_SHA256 = "a7294b793e2801d760bfaf09bfa6af497834e26cc6f0ba707ebdbcc41d60a623";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
