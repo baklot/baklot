@@ -71,7 +71,7 @@ async function clickAccept(page: Page, label: string): Promise<void> {
         url: location.href,
         screen: main?.getAttribute("data-screen") ?? null,
         ready: main?.getAttribute("data-ready") ?? null,
-        text: main instanceof HTMLElement ? main.innerText.slice(0, 6_000) : main?.textContent ?? null,
+        text: main?.innerText.slice(0, 6_000) ?? null,
         call: call instanceof HTMLElement ? call.innerText : call?.textContent ?? null,
         controls: Array.from(main?.querySelectorAll("button") ?? []).map((button) => ({
           text: button.textContent?.trim() ?? "",
