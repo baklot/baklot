@@ -366,14 +366,14 @@ describe("tools screens in the browser", () => {
   );
 
   test(
-    "Remotion's page says its commercial condition is not met, and a record with nothing in a part shows no part",
+    "Remotion's page shows the confirmed commercial condition and omits empty parts",
     async () => {
       await withBrowser(async (session) => {
         await session.page.setViewportSize({ width: 1440, height: 900 });
         const remotion = (await show(session.page, "tool", "/api/studio/tools/remotion")) as StudioToolView;
         const shown = await readTool(session.page);
         expect(shown).toEqual(expectedTool(remotion));
-        expect(shown.facts).toContainEqual(["Commercial work", "Not confirmed. A company licence is needed unless Baklot qualifies for Remotion's free licence."]);
+        expect(shown.facts).toContainEqual(["Commercial work", "Allowed"]);
         // The same record with every part empty: its facts, and no heading over nothing.
         const bare: StudioToolView = { ...remotion, usedFor: [], neverFor: [], howItRuns: null, commands: [], stages: [], techniques: [], detail: { licence: null } };
         await show(session.page, "tool", { view: bare });
@@ -397,7 +397,9 @@ describe("tools screens in the browser", () => {
           expect(shown).toEqual(expectedTechnique(view));
           // A pending guarantee carries the notice that a person is the check; a guaranteed one carries none.
           expect(shown.guarantees.map((guarantee) => [guarantee.state, guarantee.notice])).toEqual(shown.guarantees.map((guarantee) => [guarantee.state, guarantee.state === "pending" ? NOTICE : null]));
-          expect([null, "The studio cannot use this technique yet."]).toContain(shown.availability);
+          const availability = technique.implementation !== null ? null : technique.id === "compose-the-intro"
+            ? "This technique waits for the assembly service." : "The studio cannot use this technique yet.";
+          expect(shown.availability).toBe(availability);
         }
         // On a fresh store no control is confirmed, so the product's measured checks are pending, each with its notice.
         await show(session.page, "technique", "/api/studio/techniques/stage-real-product");

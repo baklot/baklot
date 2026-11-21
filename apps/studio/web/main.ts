@@ -486,16 +486,17 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
  * grant is confirmed with the passkey.
  */
 async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = ""): Promise<void> {
+  if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
   const read = await api.asset(address).then((view) => ({ view }), (error: unknown) => {
     if (error instanceof ApiError && error.status === 404) return { missing: sharedRefusal(error) };
     throw error;
   });
-  if (context.signal.aborted) return;
+  if (context.signal.aborted || session !== signedIn) return;
   if ("missing" in read) return showMessage(read.missing);
   const screens = await sharedScreens(context);
-  if (screens === null) return;
+  if (screens === null || session !== signedIn) return;
   const view = read.view;
   const asset = view.asset;
   drawChrome({ place: null });

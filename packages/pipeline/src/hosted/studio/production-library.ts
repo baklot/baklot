@@ -1,4 +1,4 @@
-import { artifactRefSchema, artifactTypeSchema, type ArtifactType } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, artifactTypeSchema, type ArtifactRef, type ArtifactType } from "../../../../core/src/studio/common.ts";
 import { validateScript } from "../../../../core/src/studio/documents/script.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
@@ -12,6 +12,7 @@ import { studioArtifactIndexPath, studioArtifactPointerPath, type StudioArtifact
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioArtifactTypeNode } from "./dependency-graph.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
+import { studioGrantedMediaFrom } from "./media-store.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import type { StageId } from "./stage-view.ts";
@@ -190,31 +191,50 @@ export async function readStudioProductionLibraryMedia(
   return stored !== null && stored.digest === digest ? stored : null;
 }
 
-/** The caller authorizes the production address and rechecks access before returning this view. */
-export async function readStudioProductionLibrary(rt: StudioRuntime, address: StudioAddress, kind?: string | null): Promise<StudioProductionLibraryView> {
+/** Only the media refs from this member's scoped stage projection, with a final response fence owned by the caller. */
+export type StudioLibraryStageScope = (stageId: StageId) => Promise<readonly ArtifactRef[]>;
+
+/** The caller authorizes the production and rechecks access and the stage sources before returning the view. */
+export async function readStudioProductionLibrary(rt: StudioRuntime, address: StudioAddress, kind?: string | null,
+  scopeStage?: StudioLibraryStageScope): Promise<StudioProductionLibraryView> {
   const selected = STUDIO_PRODUCTION_LIBRARY_KINDS.find((entry) => entry.id === (kind ?? "all"));
   if (selected === undefined) throw new StudioProductionLibraryKindRefused();
   const types: readonly ArtifactType[] = selected.id === "all" ? mediaTypes : selected.types;
   const snapshots = await loadStudioArtifacts(rt.db, address, types);
   if (snapshots.length > 0 && rt.media === undefined) throw new StateConflict("production library media store unavailable");
+  const shownByStage = new Map<StageId, Promise<readonly ArtifactRef[]>>();
   const items = (await Promise.all(snapshots.map(async (snapshot) => {
-    const records = await Promise.all(Array.from({ length: snapshot.revision }, (_, index) =>
-      readStudioArtifact(rt.db, { ...address, artifactId: snapshot.artifactId, revision: index + 1 })));
-    return (await Promise.all(records.map(async (record) => {
+    const resolve = async (version: number, shownDigest?: string): Promise<StudioProductionLibraryItem | null> => {
+      const record = await readStudioArtifact(rt.db, { ...address, artifactId: snapshot.artifactId, revision: version });
       if (record === null) throw new StateValueIntegrityError("production library artifact revision missing");
       const revision = record.revision;
       if (record.pointer.artifactId !== snapshot.artifactId || record.pointer.type !== snapshot.type
         || revision.artifactId !== snapshot.artifactId || revision.type !== snapshot.type || record.content !== null) {
         throw new StateValueIntegrityError("production library artifact revision mismatch");
       }
-      const media = await rt.media!.store.stat(address, revision.digest);
+      if (shownDigest !== undefined && revision.digest !== shownDigest) return null;
+      const media = shownDigest === undefined ? await rt.media!.store.stat(address, revision.digest)
+        : await rt.db.transaction((tx) => studioGrantedMediaFrom(tx, address, shownDigest, false));
       if (media === null || media.digest !== revision.digest) return null;
       const [text, settledMicros] = await Promise.all([
-        citedText(rt.db, address, revision), actualSettlement(rt.db, address, revision),
+        citedText(rt.db, address, revision), shownDigest === undefined ? actualSettlement(rt.db, address, revision) : null,
       ]);
       return itemOf(address, revision, media, text, settledMicros);
-    }))).filter((item): item is StudioProductionLibraryItem => item !== null);
-  }))).flat();
+    };
+    if (scopeStage === undefined) return Promise.all(Array.from({ length: snapshot.revision }, (_, index) => resolve(index + 1)));
+    const stage = stageOf(address.productionId, snapshot.artifactId, snapshot.type);
+    if (stage === null) return [];
+    let shown = shownByStage.get(stage.id);
+    if (shown === undefined) {
+      shown = scopeStage(stage.id);
+      shownByStage.set(stage.id, shown);
+    }
+    const versions = new Map<number, string>();
+    for (const ref of await shown) {
+      if (ref.artifactId === snapshot.artifactId && ref.revision <= snapshot.revision) versions.set(ref.revision, ref.digest);
+    }
+    return Promise.all([...versions].map(([revision, digest]) => resolve(revision, digest)));
+  }))).flat().filter((item): item is StudioProductionLibraryItem => item !== null);
   const order = (item: StudioProductionLibraryItem) => {
     const index = STUDIO_PRODUCTION_LIBRARY_KINDS.findIndex((entry) => entry.id === item.kind);
     return index < 0 ? STUDIO_PRODUCTION_LIBRARY_KINDS.length : index;

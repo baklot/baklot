@@ -21,7 +21,7 @@ import { listStudioRights, studioRightsCover } from "./rights-ledger.ts";
 import { prepareStudioLayerRefusals, readStudioLayerArtifact, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayer, type StudioLayerWrite, type StudioWriteLayer } from "./scope-store.ts";
 import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "./shared-proposal-write.ts";
-import { isStudioProductionArchived, readStudioArchived } from "./production-listing.ts";
+import { readStudioArchived } from "./production-listing.ts";
 import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -501,7 +501,7 @@ async function finishSharedPlans(rt: StudioRuntime, accountId: string, asset: St
    await recompileStudioPlan(rt.db, address, rt.clock === undefined ? {} : { clock: rt.clock });
   } catch (error) {
    // Archive can win after the read above; the writer then refuses that production alone, and later ones still recompile.
-   if (error instanceof StateConflict && await isStudioProductionArchived(rt.db, address)) continue;
+   if (error instanceof StateConflict && error.message === "production archived") continue;
    failed ??= { error };
   }
  }
@@ -525,9 +525,9 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
  if (state.pending?.proposalId !== input.proposalId) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
  if (state.notes.some((item) => item.state === "open" || item.state === "sent")) throw new StudioSharedRefused("notes_open", "Each open note needs an answer, or withdraw it, before you accept.");
  const preview = await previewOf({ ...rt, db: observed.reader }, accountId, input.asset, state.pending);
+ if (acceptDigestOf(accountId, input.asset, state, state.pending, preview) !== input.acceptDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const reason = studioSharedBlockedReason(preview);
  if (reason !== null) throw new StudioSharedRefused("blocked", reason);
- if (acceptDigestOf(accountId, input.asset, state, state.pending, preview) !== input.acceptDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const writes = await writeValues(rt.db, accountId, state.pending, person);
  const rootIndex = await rt.db.get(proposalIndex(root, input.asset));
  const rootNotes = await rt.db.get(noteIndex(root, input.asset));

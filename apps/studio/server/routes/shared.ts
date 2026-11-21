@@ -2,9 +2,9 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
 import { studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioReviewHeadPath, type StudioPerson, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioArtifactRevisionPath, type StudioPerson, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
-import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryKindRefused, type StudioProductionLibraryItem } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
+import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
@@ -12,7 +12,7 @@ import { isStudioProductionArchived } from "../../../../packages/pipeline/src/ho
 import { readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { studioViewMediaRefs } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readScopedStudioMemberStage, type StudioScopedMemberStageRead } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -43,7 +43,7 @@ const STATUS: Readonly<Record<string, number>> = {
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
  try { return await fn(); }
  catch (error) {
-  if (error instanceof StudioSharedRefused || error instanceof StudioViewRefused || error instanceof StudioOwnerActRefused || error instanceof StudioAccessRefused || error instanceof StudioProductionLibraryKindRefused) {
+  if (error instanceof StudioSharedRefused || error instanceof StudioViewRefused || error instanceof StudioOwnerActRefused || error instanceof StudioAccessRefused || error instanceof StudioProductionLibraryKindRefused || error instanceof StudioStageCallRefused) {
    const status = STATUS[error.code];
    if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
   }
@@ -98,40 +98,33 @@ async function librarySnapshot<T>(rt: StudioRuntime, ctx: StudioContext, session
  });
 }
 
-/** The options a member's scoped stage reads use, built as the stage and stage media routes build them. */
-async function stageOptionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioContext): Promise<StudioStageViewOptions> {
- const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, access.address.accountId), hasStudioPasskey(rt.db, access.person.accountId)]);
+function delegateLibraryScope(rt: StudioRuntime, ctx: StudioContext, access: StudioAccess): {
+ readonly scopeStage: StudioLibraryStageScope;
+ readonly urls: ReadonlyMap<string, string>;
+ readonly assertCurrent: (tx: StateTransaction) => Promise<void>;
+} {
+ const urls = new Map<string, string>();
+ const checks: StudioScopedMemberStageRead["assertCurrent"][] = [];
  const requested = ctx.url.searchParams.get("tz") ?? "";
- return scopedStudioTimelineOptions(rt, access, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
-}
-
-/**
- * A delegate's Library rows: only a revision their own scoped stage view shows, matched on its exact artifact, revision and
- * digest before any row metadata is used, and played from the stage media URL that view authorized. The raw program a
- * review copy was made from is not a stage ref, so it stays the owner's; the review copy plays on its stage.
- */
-async function delegateLibrary(rt: StudioRuntime, ctx: StudioContext, access: StudioAccess, items: readonly StudioProductionLibraryItem[]): Promise<{ readonly rows: readonly StudioProductionLibraryItem[]; readonly urls: ReadonlyMap<string, string>; readonly reviewHead: unknown }> {
- const reviewHead = await rt.db.get(studioReviewHeadPath(access.address.accountId, access.address.productionId));
- const options = await stageOptionsOf(rt, access, ctx);
- const ownerAgentGrants = (accountId: string) => listAgentGrants({ db: rt.db }, accountId);
- const shown = new Map<string, string>();
- for (const stageId of new Set(items.flatMap((item) => item.stage === null ? [] : [item.stage.id]))) {
-  const refs = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants).then(studioViewMediaRefs, (error: unknown) => {
-   if (error instanceof StudioAccessRefused) return [];
-   if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
-   throw error;
-  });
-  for (const ref of refs) shown.set(JSON.stringify([stageId, ref.artifactId, ref.revision, ref.digest]), ref.url);
- }
- const urls = new Map<string, string>(), rows: StudioProductionLibraryItem[] = [];
- for (const item of items) {
-  if (item.stage === null) continue;
-  const url = shown.get(JSON.stringify([item.stage.id, item.media.artifactId, item.media.revision, item.media.digest]));
-  if (url === undefined) continue;
-  urls.set(libraryMediaKey(item.media), url);
-  rows.push(item);
- }
- return { rows, urls, reviewHead };
+ let options: Promise<StudioStageViewOptions> | undefined;
+ let grants: Promise<StudioStageViewOptions["reads"]["agentGrants"]> | undefined;
+ const readOptions = async (): Promise<StudioStageViewOptions> => ({
+  reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] },
+  hasPasskey: (await hasStudioPasskey(rt.db, access.person.accountId)) !== false,
+  timeZone: TIME_ZONE.test(requested) ? requested : "UTC",
+ });
+ return {
+  urls,
+  scopeStage: async (stageId) => {
+   const read = await readScopedStudioMemberStage(rt, access, stageId, await (options ??= readOptions()),
+    () => grants ??= listAgentGrants({ db: rt.db }, access.address.accountId));
+   checks.push(read.assertCurrent);
+   const refs = studioViewMediaRefs(read.view);
+   for (const ref of refs) urls.set(libraryMediaKey(stageId, ref), ref.url);
+   return refs;
+  },
+  assertCurrent: async (tx) => { for (const check of checks) await check(tx); },
+ };
 }
 
 /** All project addresses belong to the session account. A member never gets an owner's project records. */
@@ -280,22 +273,22 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     const session = await requireBrowserSession(ctx, { members: true });
     await guarded(async () => {
      const access = await libraryAccess(rt, ctx, session);
-     const view = await readStudioProductionLibrary(rt, access.address, ctx.url.searchParams.get("kind"));
      const isOwner = access.viewer.kind === "owner";
-     const delegate = isOwner ? null : await delegateLibrary(rt, ctx, access, view.items);
+     const delegate = isOwner ? null : delegateLibraryScope(rt, ctx, access);
+     const view = await readStudioProductionLibrary(rt, access.address, ctx.url.searchParams.get("kind"), delegate?.scopeStage);
      const items = await librarySnapshot(rt, ctx, session, access, async (tx) => {
       if (delegate === null) return view.items;
+      await delegate.assertCurrent(tx);
       const { accountId, productionId } = access.address;
-      if (studioDigest(await tx.get(studioReviewHeadPath(accountId, productionId))) !== studioDigest(delegate.reviewHead)) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
-      const rows: StudioProductionLibraryItem[] = [];
-      for (const item of delegate.rows) {
-       const pointer = await tx.get(studioArtifactPointerPath(accountId, productionId, item.artifactId));
-       const record = await tx.get<{ readonly digest?: unknown }>(studioArtifactRevisionPath(accountId, productionId, item.artifactId, item.revision));
-       const stored = await studioGrantedMediaFrom(tx, access.address, item.media.digest, false);
-       if (pointer === null || record?.digest !== item.media.digest || stored === null || stored.bytes !== item.bytes || stored.mediaType !== item.mediaType) continue;
-       rows.push(item);
-      }
-      return rows;
+      const checked = await Promise.all(view.items.map(async (item) => {
+       const [revision, stored] = await Promise.all([
+        tx.get<{ readonly digest: string }>(studioArtifactRevisionPath(accountId, productionId, item.artifactId, item.revision)),
+        studioGrantedMediaFrom(tx, access.address, item.digest, false),
+       ]);
+       return revision?.digest === item.digest && stored !== null && stored.bytes === item.bytes
+        && stored.mediaType === item.mediaType && stored.durationSeconds === item.durationSeconds ? item : null;
+      }));
+      return checked.filter((item) => item !== null);
      });
      ctx.json(200, productionLibraryScreenView({ ...view, items }, isOwner, delegate?.urls));
     });
