@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
@@ -70,6 +70,22 @@ describe("agent work launch bookkeeping", () => {
     expect(await agentDispatchBlocksArchive(db, ADDRESS, now, rt.maxClockSkewMs)).toBe(true);
     expect((await readAgentWorkIndex(db, ADDRESS)).launch).toMatchObject({ consumed: true, attemptId: launch.attemptId, sendPermit: launch.sendPermit });
     await releaseAgentRunner(rt, ADDRESS, lease!);
+  });
+
+  test("a missing dispatcher defers while a transport failure is reported without its payload", async () => {
+    const db = await startedWithWork();
+    const base = runtimeOver(db, null);
+    expect(await requestAgentWorkDispatch(base, ADDRESS)).toMatchObject({ ok: false, deferred: true });
+    const failure = new Error("sensitive transport detail");
+    const log = spyOn(console, "error").mockImplementation(() => { });
+    try {
+      const result = await requestAgentWorkDispatch({ ...base, workDispatcher: { async dispatch() { throw failure; } } }, ADDRESS);
+      expect(result).toEqual({ ok: false, error: failure });
+      expect(log).toHaveBeenCalledWith("Agent work launch failed", "Error");
+      expect((await readAgentWorkIndex(db, ADDRESS)).launch?.state).toBe("failed");
+    } finally {
+      log.mockRestore();
+    }
   });
 
   test("a stale failure cannot overwrite a later launch or a runner claim", async () => {

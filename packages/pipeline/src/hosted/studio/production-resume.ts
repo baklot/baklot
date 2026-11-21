@@ -218,8 +218,9 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const gateEffects = prepared.gateProjection?.effects ?? [];
   const effects = [...continuationEffects, ...gateEffects];
   if (continuationEffects.some((effect) => effect.state === "orphan")) unresolved = true;
-  if (gateEffects.some((effect) => effect.state === "orphan" && !continuationEffects.some((candidate) =>
-    candidate.actionId === effect.actionId && (candidate.state === "ready" || candidate.state === "waiting")))) unresolved = true;
+  if (gateEffects.some((effect) => effect.state === "orphan" && !prepared.agentEffects.some(({ projection }) =>
+    projection.gateOrigin === "valid" && projection.effects.some((candidate) =>
+      candidate.actionId === effect.actionId && (candidate.state === "ready" || candidate.state === "waiting"))))) unresolved = true;
   const rows: WorkRow[] = [];
   for (let i = 0; i < agentIndex.open.length; i++) {
     const entry = agentIndex.open[i]!, work = agentRecords[i];
@@ -256,7 +257,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const compileOnly = entry.act.kind === "compile_only";
     const projection = prepared.agentEffects.find((item) => item.key === entry.key)?.projection;
     const hasAgentStep = entry.act.kind !== "compile_only" && entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed";
-    if (hasAgentStep && projection === undefined) unresolved = true;
+    if (hasAgentStep && (projection === undefined || projection.gateOrigin === "unresolved")) unresolved = true;
     const releasable = projection?.effects.filter((effect) => effect.state === "ready" || effect.state === "waiting") ?? [];
     if (releasable.some((effect) => effect.executor === null)) unresolved = true;
     for (const effect of releasable) if (effect.executor === "studio") {
@@ -265,7 +266,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     }
     const intent = compileOnly ? null : prepared.intentProjection;
     if (!compileOnly && (intent === null || intent.state === "unresolved")) unresolved = true;
-    const potentialGates = hasAgentStep && intent?.state === "possible" ? intent.gates : [];
+    const potentialGates = projection?.gateOrigin === "valid" && intent?.state === "possible" ? intent.gates : [];
     if (executor.choice === "studio") for (const gate of potentialGates) continuationScopes.push({ operationClass: gate.operationClass, stationId: gate.stationId });
     const paid = releasable.some((effect) => effect.executor === "studio") || (potentialGates.length > 0 && executor.choice === "studio");
     const external = !paid && (releasable.some((effect) => effect.executor === "assistant") || (potentialGates.length > 0 && executor.choice === "assistant"));
@@ -298,7 +299,9 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (payload.authority === "agent") {
       const linked = agentRecords.filter((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === action.id);
       const current = gateEffects.find((effect) => effect.actionId === action.id);
-      const proposed = continuationEffects.find((effect) => effect.actionId === action.id && (effect.state === "ready" || effect.state === "waiting"));
+      const proposed = prepared.agentEffects.flatMap(({ projection }) => projection.effects.map((effect) => ({ effect, origin: projection.gateOrigin })))
+        .find(({ effect, origin }) => effect.actionId === action.id && (effect.state === "ready" || effect.state === "waiting")
+          && (linked.length > 0 || origin === "valid"))?.effect;
       if (!current || linked.length > 1 || (linked.length === 0 && proposed === undefined)) { unresolved = true; continue; }
       const work = linked[0];
       if (work && work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) { unresolved = true; continue; }
@@ -349,10 +352,10 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
     agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, head, plan, items, instrumentGates, measureInstalled: rt.measure !== undefined, reason,
-    agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, effects: projection.effects, evidence: projection.evidence })),
-    gateEffects: prepared.gateProjection === null ? null : { effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
+    agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
+    gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
-    intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
+    intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, compiler: prepared.intentProjection.compiler, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
   })));
   return {
     hold, instrumentGates, view: {

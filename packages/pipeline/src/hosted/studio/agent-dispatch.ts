@@ -39,7 +39,7 @@ export async function agentDispatchBlocksArchive(
 export async function requestAgentWorkDispatch(
   rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number,
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }> {
-  if (rt.workDispatcher === undefined) return { ok: false, error: new Error("agent work dispatcher is unavailable") };
+  if (rt.workDispatcher === undefined) return { ok: false, error: new Error("agent work dispatcher is unavailable"), deferred: true };
   const now = () => (rt.clock ?? Date.now)();
   try {
     const tasks = loadStudioAgentTasks();
@@ -106,7 +106,10 @@ export async function requestAgentWorkDispatch(
     };
     let outcome: { readonly ok: true } | { readonly ok: false; readonly error: unknown } = { ok: true };
     try { await rt.workDispatcher.dispatch(address, permit); }
-    catch (error) { outcome = { ok: false, error }; }
+    catch (error) {
+      console.error("Agent work launch failed", error instanceof Error ? error.name : typeof error);
+      outcome = { ok: false, error };
+    }
     const state = outcome.ok ? "requested" : "failed";
     await rt.db.transaction(async (tx) => {
       const [fence, index] = await Promise.all([readStudioWorkFence(tx, address), readAgentWorkIndex(tx, address)]);
