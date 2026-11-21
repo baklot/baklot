@@ -485,6 +485,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     // Keep a second accepted act in the journal while an earlier queued claim races the archive.
     await page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/constraints`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="constraints"][data-ready="true"]');
+    await page.click('button[data-action="send-back"]');
     await page.fill("[data-note-field]", "Clarify this constraint.");
     await page.click('button[data-action="note-pin"]');
     await page.waitForSelector('[data-note-state="open"]');
