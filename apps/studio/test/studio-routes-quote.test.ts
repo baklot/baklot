@@ -657,7 +657,7 @@ describe("Stop waiting on a request whose paid answer was not saved", () => {
   const view = jsonOf(await send(w.stack, "GET", requestPath(w.productionId, requestId), { cookie: w.session.cookie })) as StudioChangeRequestView;
   expect(view).toMatchObject({
    answerUnavailable: true, canCloseLoss: true, sent: null, inProgress: null,
-   lossWarning: "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again.",
+   lossWarning: "The original worker may still hold the answer. Stopping prevents it from saving that answer. The request will not be sent again.",
   });
   expect(view.readyLine.startsWith("The provider response was not saved. The original worker may still finish. The recorded amount is $")).toBe(true);
   const resend = await sendQuote(w.stack, w.session, w.productionId, requestId);
