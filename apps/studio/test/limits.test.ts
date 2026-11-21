@@ -9,6 +9,7 @@ import { createStudioLibraryInTransaction, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_L
 import { ownerActChallengePath, ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { prepareOwnerAct, recordOwnerAct } from "../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { OPERATION_CLASS_IDS } from "../../../packages/core/src/operation-classes.ts";
 import { accountPath } from "../server/identity.ts";
@@ -69,6 +70,33 @@ async function record(client: BrowserClient, auth: SoftwareAuthenticator, rp: { 
 }
 
 describe("limits (L81)", () => {
+ test("a limits challenge prepared before archive cannot change the archived production and can be retried after restore", async () => {
+  const db = new MemoryStateDatabase();
+  const clock = manualClock(START);
+  const deps = testDeps({ db, clock });
+  const rp = relyingPartyOf(deps.config);
+  const auth = new SoftwareAuthenticator();
+  await enroll(db, rp, auth, ACCOUNT, clock);
+  await commissionProduction(db);
+  await withLimitsRoutes(deps, () => browserSession(ACCOUNT, clock.now()), async (client) => {
+   const prepared = await prepare(client, FORM);
+   expect(prepared.status).toBe(200);
+   await db.transaction(async (tx) => {
+    tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+     productionId: PRODUCTION, archivedAt: new Date(START).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
+    }] });
+   });
+   const blocked = await record(client, auth, rp, prepared.body);
+   expect(blocked.status).toBe(404);
+   expect(blocked.body).toEqual({ error: "not_found" });
+   expect(await new BudgetRepository(db, ACCOUNT).getProductionBudget(PRODUCTION)).toBeNull();
+   expect(await db.get(ownerActConsumedPath(ACCOUNT, prepared.body.challengeId))).toBeNull();
+   const cannotPrepare = await prepare(client, FORM);
+   expect(cannotPrepare.status).toBe(404);
+   await db.transaction(async (tx) => { tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }); });
+   expect((await record(client, auth, rp, prepared.body)).status).toBe(200);
+  });
+ });
  test("the limits act sets the production, stage and cap limits in one transaction, or none, and no account budget", async () => {
   const db = new MemoryStateDatabase();
   const clock = manualClock(START);
@@ -277,6 +305,16 @@ test("the production route table serves the limits view and retires the old read
   const missing = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits?productionId=foreign", headers: { cookie: session.cookie } });
   expect(missing.status).toBe(404);
   expect(JSON.parse(missing.body)).toEqual({ error: "not_found" });
+  await db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+    productionId: PRODUCTION, archivedAt: new Date(START).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
+   }] });
+  });
+  const archived = await loopbackRequest(port, { method: "GET", path: `/api/studio/account/limits?productionId=${PRODUCTION}`, headers: { cookie: session.cookie } });
+  expect(archived.status).toBe(404);
+  expect(JSON.parse(archived.body)).toEqual({ error: "not_found" });
+  const listing = await loopbackRequest(port, { method: "GET", path: "/api/studio/account/limits", headers: { cookie: session.cookie } });
+  expect((JSON.parse(listing.body) as StudioLimitsView).productions).toEqual([]);
  });
 });
 

@@ -35,8 +35,8 @@ export function studioScreen(view: StudioHomeView): HTMLElement {
   // A home with projects shows their tree even before anything is placed in them.
   if (grouping !== undefined && (view.items.length > 0 || grouping.clients.some((client) => client.groups.length > 0))) return groupedHome(view, grouping, head);
   if (view.items.length === 0) {
-    const empty = view.canCreate ? "No studio productions yet." : "No productions have been shared with you yet.";
-    return h("div", { class: "studio" }, head, h("section", { class: "board glass-pane is-empty", "aria-label": "Productions" }, h("p", { class: "empty" }, empty)));
+    const empty = !view.canCreate ? "No productions have been shared with you yet." : archived > 0 ? "Every production is archived." : "No studio productions yet.";
+    return h("div", { class: "studio" }, head, said, h("section", { class: "board glass-pane is-empty", "aria-label": "Productions" }, h("p", { class: "empty" }, empty)));
   }
   return h("div", { class: "studio" }, head, h("section", { class: "project-list glass-pane", "aria-label": "Productions" }, view.items.map((item) => productionRow(item, "h2"))));
 }
@@ -71,6 +71,100 @@ function groupedHome(view: StudioHomeView, grouping: HomeGrouping, head: HTMLEle
     moving.length === 0 ? null : rowsPart("moving", "Being moved into its series", moving),
     shared.length === 0 ? null : rowsPart("shared", "Shared with you", shared),
   );
+}
+
+/** What an archive or a restore just did, in a line under the page's head, with the link to where the production is now. */
+export function pageNotice(notice: StudioNotice): HTMLElement {
+  return h(
+    "p",
+    { class: "glass-pane page-notice", role: "status" },
+    notice.kind === "archived"
+      ? [`${notice.title} is archived. `, h("a", { href: "/studio/archived" }, "Archived productions")]
+      : [`${notice.title} is back in your productions. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
+  );
+}
+
+/**
+ * Archive production, named in full on the row of one of the person's own productions. Its accessible name carries the
+ * production's title, so each row's button says which production it archives. It asks first.
+ */
+function archiveButton(productionId: string, title: string, titleId: string, session: SessionView, hooks: StudioArchiveHooks): HTMLButtonElement {
+  const id = `${titleId}-archive`;
+  const button = h("button", { type: "button", class: "quiet", id, "data-action": "archive", "aria-labelledby": `${id} ${titleId}` }, "Archive production");
+  button.addEventListener("click", () => confirmArchive(productionId, title, button, session, hooks));
+  return button;
+}
+
+/**
+ * The confirmation, in the shell's dialog. Keep it, Close and Escape leave the production as it is and put the keyboard
+ * back on the row's button. Archive production sends the archive once, and the dialog holds until the server answers:
+ * archived, the home is drawn again from the server's answer; refused, the refusal is said under the buttons and nothing
+ * on the page changes; a session that has ended goes to sign-in.
+ */
+function confirmArchive(productionId: string, title: string, invoker: HTMLButtonElement, session: SessionView, hooks: StudioArchiveHooks): void {
+  const confirm = h("button", { type: "button", class: "lit", "data-action": "archive-confirm" }, "Archive production");
+  const keep = h("button", { type: "button", class: "quiet", "data-action": "keep" }, "Keep it");
+  const actions = h("div", { class: "toolbar dialog-actions" }, confirm, keep);
+  const dialog = showDialog(
+    "Archive this production?",
+    false,
+    h("p", null, `${title} leaves your productions. Its files, versions and spending are kept, and you can restore it from Archived productions.`),
+    actions,
+  );
+  const close = dialog.querySelector<HTMLButtonElement>(".dialog-head button");
+  let sending = false;
+  let archived = false;
+  // While the archive is sent, no way out of the dialog: its answer is said here, or the home is drawn with it.
+  const escape = dialog.onkeydown;
+  dialog.onkeydown = (event) => {
+    if (sending && event.key === "Escape") event.preventDefault();
+    else escape?.call(dialog, event);
+  };
+  dialog.oncancel = (event) => {
+    if (sending) event.preventDefault();
+  };
+  dialog.addEventListener("close", () => {
+    dialog.oncancel = null;
+    if (!archived && invoker.isConnected) invoker.focus();
+  }, { once: true });
+  keep.addEventListener("click", () => {
+    if (!sending) dialog.close();
+  });
+  // The confirm keeps the keyboard while it is sent: it is held with aria-disabled, which leaves focus where it is.
+  const hold = (held: boolean): void => {
+    sending = held;
+    if (held) confirm.setAttribute("aria-disabled", "true");
+    else confirm.removeAttribute("aria-disabled");
+    keep.disabled = held;
+    if (close !== null) close.disabled = held;
+  };
+  // A refusal that names where to resolve it links those words; choosing the link closes the dialog and opens the page.
+  const refuse = (error: unknown): void => {
+    hold(false);
+    actions.after(h("p", { class: "call-alert", role: "alert" }, linkedLine(archiveRefusal(error), archiveRefusalLinks(error))));
+  };
+  confirm.addEventListener("click", () => {
+    if (sending) return;
+    hold(true);
+    dialog.querySelector(".call-alert")?.remove();
+    api.archiveProduction(session.csrfToken, productionId).then(
+      (reply) => {
+        if (!reply.archived || reply.productionId !== productionId) return refuse(null);
+        hold(false);
+        archived = true;
+        dialog.close();
+        hooks.refresh({ kind: "archived", title });
+      },
+      (error: unknown) => {
+        if (error instanceof ApiError && error.status === 401) {
+          hold(false);
+          dialog.close();
+          return hooks.leave(error);
+        }
+        refuse(error);
+      },
+    );
+  });
 }
 
 /**

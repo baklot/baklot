@@ -140,8 +140,11 @@ function textOf(value: unknown, what: string): string {
 /** Shown when no supported language-model provider key is saved. */
 export const STUDIO_NO_KEY_TEXT = "No language-model provider key is saved.";
 
-/** A proposal's status as the proposal screen shows it: the change pipeline's status, or the decision once one is made. */
-export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected";
+/**
+ * A proposal's status as the proposal screen shows it: the change pipeline's status, the decision once one is made, or
+ * `applied` when its revision was written but its decision never recorded.
+ */
+export type StudioProposalStatus = ChangeProposal["status"] | "accepted" | "rejected" | "applied";
 
 /** One operation of a proposal's diff: the path it changes, and the value before and after. */
 export interface StudioDiffRow {
@@ -171,7 +174,7 @@ export interface StudioProposalInterpreterView {
 export interface StudioProposalView {
  /** The proposal's id. */
  readonly proposalId: string;
- /** The status: proposed, needs_clarification, refused, expired, or the decision (accepted, rejected). */
+ /** The status: proposed, needs_clarification, refused, expired, the decision (accepted, rejected), or applied. */
  readonly status: StudioProposalStatus;
  /** The person's request text and the revision it names. */
  readonly request: { readonly text: string; readonly baseRevision: number };
@@ -191,6 +194,11 @@ export interface StudioProposalView {
  readonly goesOutOfDate: readonly string[];
  readonly paidRegeneration: "none";
  readonly decision: { readonly outcome: "accepted" | "rejected"; readonly by: string; readonly at: string; readonly reason: string | null; readonly revision: number | null } | null;
+ /**
+  * Present only while `applied`: the revision the proposal wrote, the reading that finishing sends (the clarification
+  * then lists only the readings that give that revision), and whether anything in the proposal can finish it.
+  */
+ readonly applied?: { readonly revision: number; readonly readingId: string | null; readonly completes: boolean };
 }
 
 /** The proposal page's stage and server-printed navigation. */
@@ -210,7 +218,7 @@ export async function studioProposalPageView(db: StateDatabase, address: StudioA
   ...view,
   stageId: scope.stageId,
   revisionLine: `${label.toLowerCase()} revision ${target.baseRevision}`,
-  stageLink: { text: `${label} revision ${view.decision?.revision ?? target.baseRevision}`, path: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(scope.stageId)}` },
+  stageLink: { text: `${label} revision ${view.decision?.revision ?? view.applied?.revision ?? target.baseRevision}`, path: `/studio/${encodeURIComponent(address.productionId)}/${encodeURIComponent(scope.stageId)}` },
  };
 }
 
@@ -245,7 +253,7 @@ function interpreterViewOf(preview: StudioProposalPreview, record: StudioProposa
 export function studioProposalViewOf(preview: StudioProposalPreview, record: StudioProposalRecord, viewer: StudioPerson, readings: Readonly<Record<string, StudioProposalPreview>>): StudioProposalView {
  const refusal = preview.refusal ?? (preview.validation.ok ? null : preview.validation.refusal);
  const status: StudioProposalStatus =
-  preview.decision !== null ? (preview.decision.outcome === "accepted" ? "accepted" : "rejected") : preview.expired ? "expired" : preview.status;
+  preview.decision !== null ? (preview.decision.outcome === "accepted" ? "accepted" : "rejected") : preview.expired ? "expired" : preview.applied !== null ? "applied" : preview.status;
  const decision = preview.decision;
  const namesOf = (stale: StudioProposalPreview["stale"]): string[] => stale.map((item) =>
   item.kind === "decision" && item.name.startsWith("the greenlight by ")
@@ -280,6 +288,7 @@ export function studioProposalViewOf(preview: StudioProposalPreview, record: Stu
    outcome: decision.outcome, by: decision.actor.accountId === viewer.accountId ? "you" : "a person",
    at: decision.at, reason: decision.reason ?? null, revision: decision.outcome === "accepted" ? decision.revision.revision : null,
   },
+  ...(preview.applied === null ? {} : { applied: preview.applied }),
  };
 }
 

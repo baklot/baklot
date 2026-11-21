@@ -64,7 +64,7 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .project-form { margin-top: 4px; color: var(--ink-2); }
 .project-row .spend { margin-top: 10px; }
 .project-stage { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 12px; font-weight: 650; }
-.project-row:is(:hover, .is-hover) h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; }
+.project-row:hover h2, .project-row.is-hover h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 5px; }
 .project-thumb { padding: 6px; }
 .form-tile { display: grid; place-items: center; aspect-ratio: 16 / 9; padding: 6px; }
 .form-tile span { font-size: var(--size-h3); font-weight: 650; color: var(--surround-ink-2); }
@@ -153,7 +153,7 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .page-list > * + * { margin-top: 16px; }
 .route-index { margin: 0; padding: 0; list-style: none; columns: 2 220px; column-gap: 24px; }
 /* Every link in a list or a dialog is a target the size of a fingertip. */
-:is(.page-list, .dialog-body) a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.page-list a, .dialog-body a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 
 /* ---- Dialogs: About and All stages ---------------------------------------------------------------------------------------- */
 #dialog { width: min(860px, calc(100vw - 32px)); }
@@ -170,7 +170,7 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .map-phase h3 { font-size: var(--size-body); color: var(--ink-2); padding: 6px 0; border-bottom: 1px solid var(--hair); }
 .stage-map .map-row { display: grid; grid-template-columns: minmax(10rem, 14rem) auto minmax(0, 1fr); gap: 2px 18px; align-items: center; min-height: 44px; padding: 6px 0; border-bottom: 1px solid var(--hair); color: var(--ink); text-decoration: none; }
 .map-label { font-weight: 650; }
-.stage-map .map-row:is(:hover, .is-hover) .map-label { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
+.stage-map .map-row:hover .map-label, .stage-map .map-row.is-hover .map-label { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 3px; }
 .map-purpose { color: var(--ink-2); font-size: var(--size-meta); }
 
 /* ---- Medium widths -------------------------------------------------------------------------------------------------------- */

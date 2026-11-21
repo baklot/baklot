@@ -23,6 +23,14 @@
 .price .status-line { margin-top: 12px; overflow-wrap: anywhere; }
 .price .status-line a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 
+/* A request whose paid answer was not saved: under the quote, the server's line, its warning in the shape of the stage's
+   call alert, then Stop waiting and what it asks. */
+.price .refusal { margin-top: 18px; padding-top: 16px; }
+.price .loss-line { font-weight: 650; overflow-wrap: anywhere; }
+.price .loss-warning { margin-top: 12px; padding: 10px 14px; overflow-wrap: anywhere; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+.price .refusal form { margin-top: 16px; }
+.price .refusal .hint { margin-top: 8px; }
+
 /* ---- The blocks the authoring documents draw themselves (full-studio.css: what was made, the script page and the beats,
    sketches): the beat sheet, each sketch on the grading surround labelled as a sketch, the pause after a line of the
    script, and a source's record: its id in the code face, wrapping at its hyphens so a long id stays inside its row at any

@@ -19,9 +19,9 @@ import { recompileStudioPlan } from "./controller.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
-import { assertStudioMemberDecisionCurrent, readScopedStudioStageView } from "./scope.ts";
-import { assertStudioNoteStageAccess, assertStudioReviewFence, writeStudioNoteWithdrawal } from "./review-pages.ts";
-import type { StudioAnchorTargets } from "./anchors.ts";
+import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
+import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
+import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioGreenlight, recordStudioGreenlight } from "./greenlight.ts";
 import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
@@ -174,8 +174,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  let media: StudioReviewMediaRead | null = null;
  let sourceStage = input.stageId;
  let sourceVersion = before.version;
- if (input.anchor !== undefined && (input.anchor.kind === "timeline" || input.anchor.kind === "frame" || input.anchor.kind === "time")
-  && shown.made.kind === "player") {
+ if (isStudioMediaAnchor(input.anchor) && shown.made.kind === "player") {
   sourceStage = shown.made.player.stageId;
   sourceVersion = shown.made.player.current;
   const hook = STUDIO_STAGE_MODULES[sourceStage].reviewSource;
@@ -216,10 +215,24 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  });
 }
 
-export async function studioWithdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string; readonly access?: StudioAccess }): Promise<{ readonly noteId: string }> {
+export async function studioWithdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: {
+ readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string; readonly access?: StudioAccess;
+ readonly options?: StudioStageViewOptions; readonly ownerAgentGrants?: StudioOwnerAgentGrants;
+}): Promise<{ readonly noteId: string }> {
  if (input.access?.viewer.kind === "member") {
   const access = input.access;
-  return rt.db.transaction((tx) => writeStudioNoteWithdrawal(tx, access, { stageId: input.stageId, noteId: input.noteId, at: new Date(rt.clock?.() ?? Date.now()).toISOString() }));
+  if (input.options === undefined || input.ownerAgentGrants === undefined) throw new Error("member withdrawal requires a scoped reader");
+  const view = await readScopedStudioStageView(rt, access, input.stageId, input.options, input.ownerAgentGrants);
+  const note = view.notes.find((item) => item.id === input.noteId);
+  if (note === undefined) throw new StudioReviewRefused("not_found");
+  const mediaAnchor = isStudioMediaAnchor(note.anchor);
+  if (mediaAnchor && (view.made.kind !== "player" || note.madeOn === null)) throw new StudioReviewRefused("not_found");
+  const visibleMedia = mediaAnchor && view.made.kind === "player" && note.madeOn !== null
+   ? { sourceStage: view.made.player.stageId, version: note.madeOn, anchor: note.anchor } : undefined;
+  return rt.db.transaction((tx) => writeStudioNoteWithdrawal(tx, access, {
+   stageId: input.stageId, noteId: input.noteId, at: new Date(rt.clock?.() ?? Date.now()).toISOString(),
+   ...(visibleMedia === undefined ? {} : { visibleMedia })
+  }));
  }
  await assertStudioPerson(rt.db, address, input.person);
  return withdrawStageNote(rt, address, input);
@@ -239,13 +252,19 @@ export async function studioProposalView(
  address: StudioAddress,
  input: { readonly person: StudioPerson; readonly proposalId: string; readonly readingId?: string; readonly release?: StudioGateRelease | null },
 ): Promise<StudioProposalView> {
- const record = await loadStudioProposal(rt.db, address, input.proposalId);
- if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
  const previewInput = { ...input, release: input.release ?? rt.release ?? STUDIO_GATE_RELEASE };
- const preview = await studioProposalPreview(rt, address, previewInput);
- const readings = await Promise.all((preview.clarification?.readings ?? []).map(async (reading) =>
-  [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
- return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
+ for (let attempt = 0; attempt < 2; attempt++) {
+  const record = await loadStudioProposal(rt.db, address, input.proposalId);
+  if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
+  const preview = await studioProposalPreview(rt, address, previewInput);
+  const readings = await Promise.all((preview.clarification?.readings ?? []).map(async (reading) =>
+   [reading.id, await studioProposalPreview(rt, address, { ...previewInput, readingId: reading.id })] as const));
+  // An applied revision can make a reading preview fall back to the selected reading. Never label that diff as another.
+  if (!preview.validation.ok || readings.every(([id, reading]) => reading.readingId === id)) {
+   return studioProposalViewOf(preview, record, input.person, Object.fromEntries(readings));
+  }
+ }
+ throw new StateConflict("the proposal changed while it was being read");
 }
 
 /** Accepts a proposal (L59). A replay returns the revision it wrote. */

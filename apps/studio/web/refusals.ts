@@ -1,5 +1,5 @@
 import { CHANGE_REFUSAL_MESSAGES } from "../../../packages/core/src/studio/change-refusals-data.ts";
-import { ApiError, type StudioCreateRefusalCode } from "./api.ts";
+import { ApiError, type StudioCreateRefusalCode, type StudioLineLink } from "./api.ts";
 import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
@@ -34,6 +34,18 @@ export function passkeyRefusal(error: unknown): string {
     }
   }
   return UNREACHABLE;
+}
+
+/**
+ * What a refused Stop waiting says. A refused token, origin or body asks for a reload; an invited member reads that the
+ * request is the owner's; anything else, a cancelled passkey among them, is the passkey step's own refusal.
+ */
+export function stopWaitingRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "csrf_refused" || error.code === "origin_refused" || error.code === "invalid_body") return "The studio refused this change. Reload the page and try again.";
+    if (error.code === "not_an_owner") return NOT_AN_OWNER;
+  }
+  return passkeyRefusal(error);
 }
 
 /**
@@ -104,6 +116,9 @@ export function proposalRefusal(error: unknown): string {
       case "not_owner":
       case "forbidden":
         return "You cannot decide this proposal.";
+      case "not_permitted":
+        // The proposal was decided, applied or archived since this page drew it.
+        return "This proposal can no longer be decided this way. Reload to see where it stands.";
       case "not_found":
         return "This proposal is not in your studio.";
     }
@@ -133,6 +148,47 @@ export function revokeRefusal(error: unknown): string {
     if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
   }
   return UNREACHABLE;
+}
+
+/** Why an archive is refused while work runs (production-archive.ts STUDIO_ARCHIVE_BUSY), said when the answer has no words. */
+export const ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+/** Why an archive is refused (409 `not_ready`) until the production's existing work is checked, said when the answer has no words. */
+export const ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
+
+/**
+ * What a refused archive or restore says. Busy and not ready (its existing work not yet checked) each print the
+ * sentence the server sent with them; a production the person's studio no longer holds, a refused token or origin, and a
+ * failure with no answer each have one line.
+ */
+export function archiveRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409 && (error.code === "busy" || error.code === "not_ready")) {
+      const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+      if (message !== "") return message;
+      return error.code === "busy" ? ARCHIVE_BUSY : ARCHIVE_NOT_READY;
+    }
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
+/**
+ * The links a busy archive's answer carries (a request whose answer was not saved), each to a page of this studio. Only a
+ * link with words and a path under /studio/ that leaves no room for another host, query or fragment is drawn; anything
+ * else is left as words.
+ */
+export function archiveRefusalLinks(error: unknown): readonly StudioLineLink[] {
+  if (!(error instanceof ApiError) || error.status !== 409 || error.code !== "busy") return [];
+  const links = error.body["links"];
+  if (!Array.isArray(links)) return [];
+  return links.flatMap((link: unknown): StudioLineLink[] => {
+    if (typeof link !== "object" || link === null || Array.isArray(link)) return [];
+    const text: unknown = Reflect.get(link, "text");
+    const path: unknown = Reflect.get(link, "path");
+    if (typeof text !== "string" || text.trim() === "" || typeof path !== "string" || !path.startsWith("/studio/") || /\/\/|\\|\?|#/.test(path)) return [];
+    return [{ text, path }];
+  });
 }
 
 /** What a create says when it fails for any reason the server did not put into words. */

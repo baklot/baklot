@@ -17,6 +17,7 @@ export const STUDIO_CLIENT_PATHS = [
   "/projects/:projectId/shared/:type/:key",
   "/studio",
   "/studio/new",
+  "/studio/archived",
   "/studio/:productionId",
   "/studio/:productionId/notes",
   "/studio/:productionId/history",

@@ -93,6 +93,7 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
   await studioProductionOf(rt.db, address);
+  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
   return address;
 }
 
@@ -182,7 +183,17 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
-          const access = await accessOf(rt, ctx, session);
+          const productionId = ctx.params["id"] ?? "";
+          if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
+          const ownAddress = { accountId: session.accountId, productionId };
+          if (session.standing === "owner" && await isStudioProductionArchived(rt.db, ownAddress)) {
+            const archived = (await readStudioArchivedView(rt, session.accountId, personOf(session.accountId))).items.find((item) => item.productionId === productionId);
+            if (archived !== undefined) {
+              ctx.json(409, { error: "archived", productionId: archived.productionId, title: archived.title, archivedAt: archived.archivedAt, spend: archived.spend });
+              return;
+            }
+          }
+          const access = await studioAccessOf(rt.db, session, productionId);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
           ctx.json(200, await readScopedStudioFrame(rt, access, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
         });
@@ -227,7 +238,11 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           objectBody(ctx, []);
-          ctx.json(200, await studioWithdrawStageNote(rt, access.address, { person: access.person, stageId, noteId, access }));
+          const options = await optionsOf(rt, access.address.accountId, "UTC", session.accountId);
+          ctx.json(200, await studioWithdrawStageNote(rt, access.address, {
+            person: access.person, stageId, noteId, access, options,
+            ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
+          }));
         });
       },
     },

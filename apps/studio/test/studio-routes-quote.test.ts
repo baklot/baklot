@@ -6,13 +6,16 @@ import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/
 import { requestStudioChange } from "../../../packages/pipeline/src/hosted/studio/change.ts";
 import { sendStudioChange } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
-import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import type { StudioStageChangeScope } from "../../../packages/core/src/studio/stage.ts";
-import { readStudioStageView, studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioMoney, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
-import type { StudioChangeInterpreter } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { ProductionRepository, type Json, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
+import { studioChangeSendPath, type StudioChangeInterpreter, type StudioChangeSendMarker } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_INTERPRET_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { hostedOperationId } from "../../../packages/pipeline/src/hosted/operation-state.ts";
+import { hostedProductionPath, ProductionRepository, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { literalReplace, scriptedInterpreter } from "../../../packages/pipeline/test/studio/fixtures/scripted-interpreter.ts";
 import type { FetchHandler } from "../../../packages/providers/test/wire-fakes/kit.ts";
 import { fakesWith, requestCounts } from "../../../packages/pipeline/test/studio/fixtures/interpretation-harness.ts";
@@ -21,7 +24,8 @@ import { OPENAI_HOST } from "../../../packages/providers/test/wire-fakes/openai.
 import { studioRuntimeOf } from "../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
-import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
+import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, OTHER_LISTED, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
+import type { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { completePlanAssessment } from "../../../packages/pipeline/test/studio/fixtures/plan-agent.ts";
 
 const started: StudioLocalStack[] = [];
@@ -95,17 +99,18 @@ async function world(ready = true) {
   return fetch(input, init);
  };
  const stack = await startStudioLocalStack({
-  db: counted.db, accounts: [LISTED], bundleDir: await testBundleDirectory(),
+  db: counted.db, accounts: [LISTED, OTHER_LISTED], bundleDir: await testBundleDirectory(),
   wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }]
  });
  started.push(stack);
  const session = await signIn(stack, LISTED);
  let productionId: string;
+ let auth: SoftwareAuthenticator | null = null;
  if (ready) {
-  const auth = await enrollPasskey(stack, session);
+  auth = await enrollPasskey(stack, session);
   productionId = await readyProduction(stack, session, auth, `quote-${crypto.randomUUID()}`);
  } else productionId = await createProduction(stack, session, `quote-${crypto.randomUUID()}`);
- return { memory, counted, fakes, hooks, stack, session, productionId };
+ return { memory, counted, fakes, hooks, stack, session, productionId, auth };
 }
 const changesPath = (id: string) => `/api/studio/productions/${id}/changes`;
 const requestPath = (id: string, requestId: string) => `/api/studio/productions/${id}/requests/${requestId}`;
@@ -131,6 +136,76 @@ async function writeScript(memory: MemoryStateDatabase, session: Session, produc
   accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
   content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
  });
+}
+
+/** What the Stop waiting helpers read from a world. */
+interface LossWorld {
+ readonly memory: MemoryStateDatabase;
+ readonly counted: { readonly db: StateDatabase };
+ readonly stack: StudioLocalStack;
+ readonly session: Session;
+ readonly productionId: string;
+ readonly auth: SoftwareAuthenticator | null;
+}
+
+/**
+ * A request whose paid answer was not saved, as a send from before answers were saved leaves one: its process stops after
+ * the paid action finished and before its proposal, the answer it saved is removed, and its claim's lease is run out (the
+ * stack's clock is real and its lease 30 seconds, so this stands in for the wait).
+ */
+async function lostRequest(w: LossWorld): Promise<string> {
+ const { requestId } = await quote(w.stack, w.session, w.productionId);
+ const address = { accountId: w.session.accountId, productionId: w.productionId };
+ let stopped = false;
+ const halt = (): void => { if (stopped) throw new Error("process stopped"); };
+ const finished = (path: string, value: unknown): boolean => path.includes("/actions/") && typeof value === "object" && value !== null
+  && Reflect.get(value, "kind") === STUDIO_INTERPRET_ACTION_KIND && Reflect.get(value, "status") === "succeeded";
+ const crashing: StateDatabase = {
+  get: <T>(path: string) => { halt(); return w.counted.db.get<T>(path); },
+  listActions: (account, production) => { halt(); return w.counted.db.listActions(account, production); },
+  transaction: async <T>(work: (tx: StateTransaction) => Promise<T>) => {
+   halt();
+   let done = false;
+   const result = await w.counted.db.transaction((tx) => work({
+    get: <V>(path: string) => tx.get<V>(path),
+    create: <V>(path: string, value: V) => { done ||= finished(path, value); tx.create(path, value); },
+    set: <V>(path: string, value: V) => { done ||= finished(path, value); tx.set(path, value); },
+    delete: (path: string) => tx.delete(path),
+   }));
+   if (done) { stopped = true; throw new Error("process stopped"); }
+   return result;
+  },
+ };
+ await expect(sendStudioChange(studioRuntimeOf({ ...w.stack.deps, db: crashing }), address, { person: { kind: "person", accountId: address.accountId }, requestId }))
+  .rejects.toThrow("process stopped");
+ const operationId = hostedOperationId(w.productionId, `interpret/${requestId}`, 0);
+ const answerPath = `${hostedProductionPath(address.accountId, address.productionId)}/changeAnswers/${Buffer.from(operationId).toString("base64url")}`;
+ const markerPath = studioChangeSendPath(address.accountId, address.productionId, requestId);
+ const marker = await w.memory.get<StudioChangeSendMarker>(markerPath);
+ if (marker === null || "result" in marker || marker.state !== "sending") throw new Error("the stopped send left no claim");
+ expect(await w.memory.get(answerPath)).not.toBeNull();
+ await w.memory.transaction(async (tx) => {
+  tx.delete(answerPath);
+  tx.set(markerPath, { ...marker, expiresAtMs: Date.now() - 60_000 });
+ });
+ return requestId;
+}
+
+/** The rollout receipt archive reads before it archives anything (change-send-index.ts). */
+async function archiveReady(w: LossWorld): Promise<void> {
+ await w.memory.transaction(async (tx) => {
+  tx.set(studioChangeSendReadinessPath({ accountId: w.session.accountId, productionId: w.productionId }), {
+   format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: "2026-11-18T00:00:00.000Z",
+   coverage: { changeSends: true, reviewMedia: true },
+   evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+  });
+ });
+}
+
+/** The owner's passkey over a step's challenge, on the stack's origin; `userVerified: false` is a passkey that did not verify the person. */
+function signed(w: LossWorld, challenge: string, userVerified = true) {
+ if (w.auth === null) throw new Error("no passkey is enrolled");
+ return w.auth.assert({ challenge, rpId: w.stack.deps.config.relyingPartyId, origin: w.stack.origin, userVerified });
 }
 
 describe("change quote routes", () => {
@@ -324,19 +399,11 @@ describe("change quote routes", () => {
   const quoted = await quote(w.stack, w.session, w.productionId);
   const address = { accountId: w.session.accountId, productionId: w.productionId };
   const repo = new ProductionRepository(w.memory, address.accountId, { maxClockSkewMs: 0 });
-  const person = { kind: "person" as const, accountId: w.session.accountId };
-  // Read the stage as send does, then inject on the claim's own action snapshot.
-  let listReads = 0;
-  w.counted.hooks.afterActionList = async () => { listReads += 1; };
-  await readStudioStageView(studioRuntimeOf(w.stack.deps), address, person, "pages", {
-   reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
-  });
-  const snapshot = listReads + 1;
-  listReads = 0;
+  // The claim reads the production's outstanding actions before anything else of the send (a recovered answer needs no
+  // stage read), so the send's first action snapshot is the claim's own: inject a production change on it.
   let moved = false;
   w.counted.hooks.afterActionList = async () => {
-   listReads += 1;
-   if (moved || listReads !== snapshot) return;
+   if (moved) return;
    moved = true;
    const production = await repo.getProduction(address.productionId);
    if (production === null) throw new Error("missing production");
@@ -495,7 +562,7 @@ describe("change quote routes", () => {
   expect((await pagesOf(w.stack, w.session, w.productionId)).spend.reservedMicros).toBe(reservedMicros);
  });
 
- test("a failed proposal marker after a paid result is not submitted a second time", async () => {
+ test("a failed proposal marker after a paid result is not submitted a second time: Send recovers the saved answer", async () => {
   const w = await world();
   const quoted = await quote(w.stack, w.session, w.productionId);
   w.counted.failNextMarker();
@@ -503,8 +570,9 @@ describe("change quote routes", () => {
   expect(first.status).toBe(500);
   expect(requestCounts(w.fakes).paid).toBe(1);
   const second = await sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
-  expect(second.status).toBe(409);
-  expect(Reflect.get(jsonOf(second) as object, "error")).toBe("submission_unknown");
+  expect(second.status).toBe(200);
+  expect(Reflect.get(jsonOf(second) as object, "kind")).toBe("proposal");
+  expect(jsonOf(await sendQuote(w.stack, w.session, w.productionId, quoted.requestId))).toEqual(jsonOf(second));
   expect(requestCounts(w.fakes).paid).toBe(1);
  });
 
@@ -572,5 +640,116 @@ describe("change quote routes", () => {
   expect(get.status).toBe(401);
   expect(w.counted.writes()).toBe(writes);
   expect(requestCounts(w.fakes)).toEqual(before);
+ });
+});
+
+describe("Stop waiting on a request whose paid answer was not saved", () => {
+ const acknowledged = { acknowledgeLostAnswer: true };
+
+ test("the request reads lost, refuses Send and holds archive with a link to it until its owner stops waiting with a passkey", async () => {
+  const w = await world();
+  const other = await signIn(w.stack, OTHER_LISTED);
+  const requestId = await lostRequest(w);
+  await archiveReady(w);
+  expect(requestCounts(w.fakes).paid).toBe(1);
+  const root = `/api/studio/productions/${w.productionId}`;
+  const stop = `${requestPath(w.productionId, requestId)}/stop-waiting`;
+  const view = jsonOf(await send(w.stack, "GET", requestPath(w.productionId, requestId), { cookie: w.session.cookie })) as StudioChangeRequestView;
+  expect(view).toMatchObject({
+   answerUnavailable: true, canCloseLoss: true, sent: null, inProgress: null,
+   lossWarning: "The original worker may still hold the answer. Continuing stops it from saving that answer. The request will not be sent again.",
+  });
+  expect(view.readyLine.startsWith("The provider response was not saved. The original worker may still finish. The recorded amount is $")).toBe(true);
+  const resend = await sendQuote(w.stack, w.session, w.productionId, requestId);
+  expect({ status: resend.status, body: jsonOf(resend) }).toEqual({ status: 409, body: { error: "submission_unknown" } });
+  const busy = await send(w.stack, "POST", `${root}/archive`, { ...w.session, json: {} });
+  expect({ status: busy.status, body: jsonOf(busy) }).toEqual({
+   status: 409,
+   body: { error: "busy", message: "A request has a missing answer. Open the request to review it.", links: [{ text: "Open the request", path: `/studio/${w.productionId}/pages/requests/${requestId}` }] },
+  });
+
+  // Each refused preparation is answered before anything is written.
+  const writes = w.counted.writes();
+  for (const json of [{}, { acknowledgeLostAnswer: false }, { acknowledgeLostAnswer: "true" }, { ...acknowledged, extra: true }, [], "yes"]) {
+   const refused = await send(w.stack, "POST", `${stop}/options`, { ...w.session, json });
+   expect({ json, status: refused.status, body: jsonOf(refused) }).toEqual({ json, status: 400, body: { error: "invalid_body" } });
+  }
+  expect((await send(w.stack, "POST", `${stop}/options`, { cookie: w.session.cookie, json: acknowledged })).status).toBe(403);
+  expect((await send(w.stack, "POST", `${stop}/options`, { ...w.session, origin: "https://foreign.example", json: acknowledged })).status).toBe(403);
+  expect((await send(w.stack, "POST", `${stop}/options`, { ...w.session, authorization: "Bearer denied", json: acknowledged })).status).toBe(401);
+  const foreign = await send(w.stack, "POST", `${stop}/options`, { ...other, json: acknowledged });
+  expect({ status: foreign.status, body: jsonOf(foreign) }).toEqual({ status: 404, body: { error: "not_found" } });
+  const missing = await send(w.stack, "POST", `${requestPath(w.productionId, "req_missing")}/stop-waiting/options`, { ...w.session, json: acknowledged });
+  expect({ status: missing.status, body: jsonOf(missing) }).toEqual({ status: 404, body: { error: "not_found" } });
+  expect(w.counted.writes()).toBe(writes);
+
+  const prepared = await send(w.stack, "POST", `${stop}/options`, { ...w.session, json: acknowledged });
+  expect(prepared.status).toBe(200);
+  const step = jsonOf(prepared) as { challengeId: string; webAuthnChallenge: string; expiresAt: number };
+  expect(Object.keys(step).sort()).toEqual(["challengeId", "expiresAt", "webAuthnChallenge"]);
+  const writesPrepared = w.counted.writes();
+  // A step posted to another request's path, a malformed step, a passkey that did not verify the person, and a passkey over
+  // another challenge each record nothing.
+  const elsewhere = await send(w.stack, "POST", `${requestPath(w.productionId, "req_elsewhere")}/stop-waiting`, { ...w.session, json: { challengeId: step.challengeId, response: signed(w, step.webAuthnChallenge) } });
+  expect({ status: elsewhere.status, body: jsonOf(elsewhere) }).toEqual({ status: 404, body: { error: "not_found" } });
+  for (const json of [{ challengeId: step.challengeId }, { challengeId: "", response: {} }, { challengeId: step.challengeId, response: {}, extra: true }]) {
+   const refused = await send(w.stack, "POST", stop, { ...w.session, json });
+   expect({ status: refused.status, body: jsonOf(refused) }).toEqual({ status: 400, body: { error: "invalid_body" } });
+  }
+  const unverified = await send(w.stack, "POST", stop, { ...w.session, json: { challengeId: step.challengeId, response: signed(w, step.webAuthnChallenge, false) } });
+  expect({ status: unverified.status, body: jsonOf(unverified) }).toEqual({ status: 403, body: { error: "verifier_refused" } });
+  const another = await send(w.stack, "POST", stop, { ...w.session, json: { challengeId: step.challengeId, response: signed(w, Buffer.from("another challenge").toString("base64url")) } });
+  expect({ status: another.status, body: jsonOf(another) }).toEqual({ status: 403, body: { error: "verifier_refused" } });
+  expect(await w.memory.get(ownerActConsumedPath(w.session.accountId, step.challengeId))).toBeNull();
+  expect(w.counted.writes()).toBe(writesPrepared);
+
+  const proof = { challengeId: step.challengeId, response: signed(w, step.webAuthnChallenge) };
+  const closed = await send(w.stack, "POST", stop, { ...w.session, json: proof });
+  expect({ status: closed.status, body: jsonOf(closed) }).toEqual({ status: 200, body: { kind: "closed" } });
+  const replay = await send(w.stack, "POST", stop, { ...w.session, json: { ...proof, response: signed(w, step.webAuthnChallenge) } });
+  expect({ status: replay.status, body: jsonOf(replay) }).toEqual({ status: 409, body: { error: "consumed" } });
+  const again = await send(w.stack, "POST", `${stop}/options`, { ...w.session, json: acknowledged });
+  expect({ status: again.status, body: jsonOf(again) }).toEqual({ status: 409, body: { error: "moved" } });
+
+  const after = jsonOf(await send(w.stack, "GET", requestPath(w.productionId, requestId), { cookie: w.session.cookie })) as StudioChangeRequestView;
+  expect(after).toMatchObject({ answerUnavailable: true, canCloseLoss: false, lossWarning: null });
+  expect(after.readyLine.startsWith("The response was not saved. You stopped waiting. The recorded amount is $")).toBe(true);
+  expect((await sendQuote(w.stack, w.session, w.productionId, requestId)).status).toBe(409);
+  const archived = await send(w.stack, "POST", `${root}/archive`, { ...w.session, json: {} });
+  expect({ status: archived.status, body: jsonOf(archived) }).toEqual({ status: 200, body: { productionId: w.productionId, archived: true } });
+  const restored = await send(w.stack, "POST", `${root}/restore`, { ...w.session, json: {} });
+  expect({ status: restored.status, body: jsonOf(restored) }).toEqual({ status: 200, body: { productionId: w.productionId, archived: false } });
+  const resent = await sendQuote(w.stack, w.session, w.productionId, requestId);
+  expect({ status: resent.status, body: jsonOf(resent) }).toEqual({ status: 409, body: { error: "submission_unknown" } });
+  expect(requestCounts(w.fakes).paid).toBe(1);
+ });
+
+ test("a running original send cannot be closed: Stop waiting refuses while it runs and after it records its proposal", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const stop = `${requestPath(w.productionId, quoted.requestId)}/stop-waiting`;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  w.hooks.beforeCount = async () => {
+   entered.resolve();
+   await release.promise;
+  };
+  const sending = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  await entered.promise;
+  const writes = w.counted.writes();
+  const live = await send(w.stack, "POST", `${stop}/options`, { ...w.session, json: acknowledged });
+  expect({ status: live.status, body: jsonOf(live) }).toEqual({ status: 409, body: { error: "moved" } });
+  expect(w.counted.writes()).toBe(writes);
+  delete w.hooks.beforeCount;
+  release.resolve();
+  const reply = await sending;
+  expect({ status: reply.status, kind: Reflect.get(jsonOf(reply) as object, "kind") }).toEqual({ status: 200, kind: "proposal" });
+  const recorded = await send(w.stack, "POST", `${stop}/options`, { ...w.session, json: acknowledged });
+  expect({ status: recorded.status, body: jsonOf(recorded) }).toEqual({ status: 409, body: { error: "moved" } });
+  // A quote that was never sent has nothing to stop waiting on.
+  const unsent = await quote(w.stack, w.session, w.productionId);
+  const never = await send(w.stack, "POST", `${requestPath(w.productionId, unsent.requestId)}/stop-waiting/options`, { ...w.session, json: acknowledged });
+  expect({ status: never.status, body: jsonOf(never) }).toEqual({ status: 409, body: { error: "moved" } });
+  expect(requestCounts(w.fakes).paid).toBe(1);
  });
 });

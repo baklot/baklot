@@ -7,9 +7,48 @@ import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { ProviderOperation } from "../src/hosted/operation-state.ts";
 import type { StateDatabase, StateTransaction } from "../src/hosted/production-state.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../src/hosted/studio/production-listing.ts";
 
 function cases(name: string, database: () => StateDatabase): void {
   describe(name, () => {
+    test("archive refuses a new production reservation while settlement and special ledgers remain available", async () => {
+      const db = database();
+      const budget = new BudgetRepository(db, "account");
+      const repo = new ProductionRepository(db, "account", { maxClockSkewMs: 0 });
+      await repo.create("film", { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" });
+      await repo.create("studio-library", { format: "studio-library-v1" });
+      await repo.create("studio-checks", { format: "studio-checks-v1" });
+      for (const id of ["film", "studio-library", "studio-checks"]) await budget.createProductionBudget(id, 500);
+      await db.transaction((tx) => budget.reserveInTransaction(tx, "film", "previous", 60));
+      await db.transaction(async (tx) => {
+        tx.set(studioArchivedPath("account"), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+          productionId: "film", archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: "account" },
+        }] });
+      });
+      const before = await budget.getProductionBudget("film");
+      await expect(db.transaction((tx) => budget.reserveInTransaction(tx, "film", "blocked", 10))).rejects.toThrow("production archived");
+      expect(await budget.getProductionBudget("film")).toEqual(before);
+      expect(await budget.getReservation("blocked")).toBeNull();
+      await budget.account("previous", { basis: "provider_billed", micros: 40, evidenceDigest: "bill" });
+      expect(await budget.getProductionBudget("film")).toMatchObject({ spentMicros: 40, reservedMicros: 0 });
+      const unarchivedRead = (tx: StateTransaction): StateTransaction => ({
+        get: <T>(path: string) => {
+          if (path === studioArchivedPath("account")) throw new Error("special ledger read production archive");
+          return tx.get<T>(path);
+        },
+        create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+      });
+      await db.transaction((tx) => budget.reserveInTransaction(unarchivedRead(tx), "studio-checks", "reservation-studio-checks", 10));
+      expect((await budget.getProductionBudget("studio-checks"))?.reservedMicros).toBe(10);
+      // Shared-library work needs fee approval before any reservation, so it never reaches the archive check.
+      await expect(db.transaction((tx) => budget.reserveInTransaction(unarchivedRead(tx), "studio-library", "reservation-studio-library", 10))).rejects.toThrow("shared-library work requires fee approval");
+      expect((await budget.getProductionBudget("studio-library"))?.reservedMicros).toBe(0);
+      await db.transaction(async (tx) => {
+        tx.set(studioArchivedPath("account"), { format: STUDIO_ARCHIVED_FORMAT, productions: [] });
+      });
+      await db.transaction((tx) => budget.reserveInTransaction(tx, "film", "restored", 10));
+      expect((await budget.getProductionBudget("film"))?.reservedMicros).toBe(10);
+    });
     test("concurrent productions reserve independently without an account budget", async () => {
       const db = database();
       const budget = new BudgetRepository(db, "account");

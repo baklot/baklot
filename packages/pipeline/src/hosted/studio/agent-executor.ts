@@ -64,10 +64,13 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0) throw new StateValueIntegrityError("invalid server clock");
   return rt.db.transaction(async (tx) => {
-    const [current, open] = await Promise.all([readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId)]);
+    const [current, open, listing] = await Promise.all([
+      readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId), readStudioListedProductions(tx, accountId),
+    ]);
     if (current.revision !== input.expectedRevision) throw new StateConflict("executor_changed");
     const next = studioAgentExecutorSchema.parse({ schemaVersion: 1, revision: current.revision + 1, executor: input.executor, setAt: new Date(now).toISOString(), setBy: person.data });
-    const queuedProductionIds = input.executor === "studio" ? [...new Set(open.items.map((item) => item.productionId))] : [];
+    const listed = new Set(listing.map((entry) => entry.productionId));
+    const queuedProductionIds = input.executor === "studio" ? [...new Set(open.items.filter((item) => listed.has(item.productionId)).map((item) => item.productionId))] : [];
     assertStateMutationBudget([next]);
     tx.set(agentExecutorPath(accountId), next);
     return { revision: next.revision, queuedProductionIds };

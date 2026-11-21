@@ -107,10 +107,10 @@ function settleSection(view: StudioSpendPage, status: HTMLElement, session: Sess
         h("th", { scope: "row" }, row.what),
         h("td", { "data-label": "Provider" }, row.providerName),
         h("td", { "data-label": "Reserved", class: "num" }, row.reserved),
-        h("td", { "data-label": "Why" }, row.whyLine),
+        h("td", { "data-label": "Why" }, row.whyLine,
+          row.why === "unverified" ? h("p", { class: "hint" }, "Charge the full reserved amount and close this job. The provider never confirmed whether it failed or finished, so nothing is refunded and the job is not sent again.") : null),
       ))),
     )),
-    view.toSettle.some((row) => row.why === "unverified") ? h("p", { class: "hint" }, "Charge the full reserved amount and close this job. The provider never confirmed whether it failed or finished, so nothing is refunded and the job is not sent again.") : null,
     h("div", { class: "actions" }, button),
     h("p", { class: "hint" }, "Settling asks for your passkey. It records the reserved amounts as spent."),
   );
