@@ -18,7 +18,7 @@ import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioRuntimeOf } from "./app.ts";
-import { readDeployedConfig, type DeployedEnvironment } from "./config.ts";
+import { readDeployedJobConfig, type DeployedJobEnvironment } from "./config.ts";
 import type { StudioClock, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
 import { deployedStudioMediaRuntime } from "./media-runtime.ts";
 import { studioModelPortOf } from "./model-port.ts";
@@ -233,7 +233,7 @@ export interface DeployedWorkInjection {
   readonly workToken?: () => Promise<string | null>;
   readonly workApiOrigin?: string;
   /** The wiring binds the hosted executor and the fenced result recorder here. */
-  readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
+  readonly bind?: (runtime: StudioRuntime, deps: StudioServerDeps, environment: DeployedJobEnvironment) => { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions };
 }
 
 function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): { readonly runtime: StudioRuntime; readonly options: RunProductionWorkOptions } {
@@ -272,7 +272,7 @@ function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): 
 export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
   const launch = args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
-  const environment = readDeployedConfig(env);
+  const environment = readDeployedJobConfig(env);
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
   const db = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);
   const mayStart = await db.transaction(async (tx) => {
