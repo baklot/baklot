@@ -2,10 +2,13 @@ import type { GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
 import type { ArtifactCapacity } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+import type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import type { ReviewMediaOutcome } from "../../../../bridge/src/inspection/review-media.ts";
+import type { TranscribeOutcome, Transcription } from "../../../../bridge/src/inspection/transcribe.ts";
 import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
+import type { PreparedJsonValues } from "../state-prepared-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
 
 export interface StudioMediaOwner {
@@ -14,6 +17,12 @@ export interface StudioMediaOwner {
   readonly unitId: string;
   readonly operation: string;
   readonly staging?: { readonly recordId: string; readonly generation: number };
+}
+
+export interface StudioLayerMediaOwner {
+  readonly accountId: string;
+  readonly layer: StudioLayer;
+  readonly requestId: string;
 }
 
 export interface StudioStoredMedia {
@@ -26,7 +35,8 @@ export interface StudioStoredMedia {
 
 export type StudioMediaWriteGuard = ArtifactWriteGuard;
 export interface StudioStagedReviewFile { readonly digest: string; readonly bytes: number; readonly mediaType: string }
-export interface StudioStagedReviewSource { readonly generation: number; readonly bytes: number; readonly mediaType: string }
+export type StudioReviewSourceSlot = StudioStagedReviewFile & { readonly generation: number };
+export interface StudioStagedReviewSource { readonly generation: number; readonly bytes: number; readonly mediaType: string; readonly slot?: "source" }
 export interface StudioReviewPromotionProof { readonly storeGeneration: number; readonly bytes: number; readonly mediaType: string; readonly verifiedAtMs: number }
 export interface StudioReviewStagingStore {
   list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
@@ -34,10 +44,18 @@ export interface StudioReviewStagingStore {
   stored(file: StudioStagedReviewFile): Promise<boolean>;
   storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
-  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean): Promise<StudioReviewPromotionProof | null>;
+  stageSource?(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioReviewSourceSlot>;
+  commitSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot, guard: StudioMediaWriteGuard): Promise<void>;
+  readSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot): Promise<Uint8Array | null>;
+  sourceSlot?(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
+  sourceMetadata?(name: string): Promise<GcsObjectMetadata | null>;
+  promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared?: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
 }
 export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
+  putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia>;
+  statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null>;
+  readRangeLayer(accountId: string, layer: StudioLayer, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
@@ -48,6 +66,7 @@ export interface StudioMediaStore {
 
 export interface StudioReviewMediaTool {
   derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<ReviewMediaOutcome>;
+  transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
 }
 export interface StudioMediaJobs {
   start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;

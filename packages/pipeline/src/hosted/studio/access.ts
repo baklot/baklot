@@ -5,6 +5,7 @@ import { hostedProductionPath, type Production, type StateDatabase, type StateTr
 import { studioPolicyPath, type StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import type { StudioViewer } from "./stage-view.ts";
 
 export type { StudioViewer } from "./stage-view.ts";
@@ -93,6 +94,7 @@ async function memberAccess(reader: Pick<StateTransaction, "get">, person: Studi
   const address = { accountId: entry.ownerAccountId, productionId: entry.productionId };
   const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!studioOrImported(production, address.productionId)) return null;
+  if (await isStudioProductionArchived(reader, address)) return null;
   const state = production.state;
   if (state === null || typeof state !== "object" || Array.isArray(state)
     || !Number.isSafeInteger(state.policyVersion) || (state.policyVersion as number) < 1) return null;
@@ -131,6 +133,7 @@ export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
   const ownAddress = { accountId: session.accountId, productionId };
   const own = await reader.get<Production>(hostedProductionPath(session.accountId, productionId));
   if (studioOrImported(own, productionId)) {
+    if (await isStudioProductionArchived(reader, ownAddress)) throw new StudioAccessRefused();
     return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email,
       authorization: { kind: "owner", email: session.email } };
   }

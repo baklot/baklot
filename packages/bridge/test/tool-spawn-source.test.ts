@@ -231,7 +231,6 @@ function allSites(): Site[] {
 const ALLOWED: Readonly<Record<string, number>> = {
   "packages/bridge/src/tool-command.ts#runToolCommand": 1,
   "packages/bridge/src/inspection/index.ts#run": 1,
-  "packages/bridge/src/inspection/review-media.ts#runTool": 1,
   "packages/bridge/src/inspection/transcribe.ts#runTranscribeTool": 1,
   "packages/bridge/inspection-worker/decode.ts#runBinary": 1,
   // Canary entry points generate synthetic media with a fixed /usr/bin/ffmpeg.
@@ -465,12 +464,10 @@ describe("worker process source boundary", () => {
   });
   test("legacy inspection starts check their executable before spawning", () => {
     const index = moduleSource("packages/bridge/src/inspection/index.ts");
-    const review = moduleSource("packages/bridge/src/inspection/review-media.ts");
     const transcribe = moduleSource("packages/bridge/src/inspection/transcribe.ts");
     const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
     for (const [source, name, param, allowed, count] of [
       [index, "run", "command", ["ffmpeg", "ffprobe"], 6],
-      [review, "runTool", "command", ["ffmpeg", "ffprobe"], 8],
       [transcribe, "runTranscribeTool", "command", ["ffmpeg", "whisper-cli", "whisper-vad-speech-segments"], 4],
       [decoder, "runBinary", "executable", ["ffmpeg", "ffprobe"], 3],
     ] as const) {
@@ -502,7 +499,7 @@ describe("worker process source boundary", () => {
   test("canary entry points choose their ffmpeg themselves", () => {
     for (const file of ["packages/bridge/inspection-worker/isolation-canary.ts", "packages/bridge/assembly-worker/assembly-canary.ts"]) {
       const source = moduleSource(file);
-      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], 2);
+      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], file.includes("inspection-worker") ? 3 : 2);
     }
   });
   test("launcher readiness uses fixed scripts and a separately passed nonce", () => {
@@ -649,15 +646,19 @@ describe("worker process source boundary", () => {
     const commands = loadStudioToolRegistry().commandsById;
     const ids = ["ffmpeg/transcribe-audio", "whisper/version", "whisper/transcribe", "whisper/vad-speech-segments"];
     expect(sourceCalls).toHaveLength(ids.length);
+    // `model` and `vadModel` are the sandbox constants unless the host's own cache is asked for, which production refuses.
+    const flat = source.getText().replace(/\s+/g, "");
+    expect(flat).toContain('constmodel=modelSource==="local"?join(homedir(),".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin"):MODEL;');
+    expect(flat).toContain('constvadModel=modelSource==="local"?join(homedir(),".cache/whisper/ggml-silero-v5.1.2.bin"):VAD_MODEL;');
     for (let i = 0; i < ids.length; i++) {
       const call = sourceCalls[i]!, executable = call.arguments[0], args = call.arguments[1];
       if (!executable || !ts.isStringLiteral(executable) || !args || !ts.isArrayLiteralExpression(args)) throw new Error("transcription command is not a fixed argument array");
       const convert = (node: ts.Expression): string | { param: string } => {
         if (ts.isStringLiteral(node)) return node.text;
         const text = node.getText(source).replace(/\s+/g, "");
-        if (text === "String(MAX_WAV_BYTES)") return "536870912";
-        if (text === "MODEL") return "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
-        if (text === "VAD_MODEL") return "/opt/whisper/ggml-silero-v5.1.2.bin";
+        if (text === "String(TRANSCRIBE_MAX_WAV_BYTES)") return "536870912";
+        if (text === "MODEL" || text === "model") return "/opt/whisper/ggml-large-v3-turbo-q5_0.bin";
+        if (text === "VAD_MODEL" || text === "vadModel") return "/opt/whisper/ggml-silero-v5.1.2.bin";
         const symbols: Record<string, string> = { "AUDIO_FORMATS[request.mediaType]!": "format", path: "input", wav: i === 0 ? "output" : "input", native: "output" };
         if (!Object.hasOwn(symbols, text)) throw new Error(`unexpected transcription argument ${text}`);
         return { param: symbols[text]! };

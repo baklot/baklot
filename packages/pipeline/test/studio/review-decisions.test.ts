@@ -8,6 +8,7 @@ import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Json, ty
 import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { studioDigest, studioHeadPath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import {
  loadStudioReviewState,
@@ -210,6 +211,22 @@ async function authorityOf(db: StateDatabase) {
 const shotUnit = (shotId: string) => `shot/${shotId}`;
 
 describe("review decisions: one assertion, currency and refusals (S1, L25 to L27)", () => {
+ test("an archived production cannot consume a previously prepared decision", async () => {
+  const db = await commissioned();
+  await openProductionStage(db, "board", "archive decision");
+  const prepared = await prepareAs(db, OWNER, 1, { decision: { value: "approve" } });
+  const before = await loadStudioReviewState(db, ADDRESS);
+  await db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+    productionId: PRODUCTION, archivedAt: NOW, archivedBy: { kind: "person", accountId: ACCOUNT },
+   }] });
+  });
+  expect(await refusalOf(recordAs(db, prepared.challengeId, OWNER))).toBe("not_found");
+  expect(await db.get(studioReviewConsumedPath(ACCOUNT, PRODUCTION, prepared.challengeId))).toBeNull();
+  expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
+  await db.transaction(async (tx) => { tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }); });
+  expect((await recordAs(db, prepared.challengeId, OWNER)).length).toBeGreaterThan(0);
+ });
  test("take rounds use the shot review gate and still-review eligibility", () => {
   const data = JSON.parse(readFileSync(new URL("../../../../contracts/studio/review/valid-take-round.json", import.meta.url), "utf8"));
   const parsed = validateReviewVersion(data);

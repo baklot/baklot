@@ -32,8 +32,9 @@ export function localInspectionRunner(options: LocalInspectionRunnerOptions = {}
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > operationTimeout) throw new Error("Invalid local decoder timeout");
   const spool = await mkdtemp(join(tmpdir(), "backlot-local-inspection-"));
   try {
-   const child = (options.spawnChild ?? spawn)(process.execPath, ["run", DECODER, encoded], {
-    stdio: ["pipe", "pipe", "pipe"], detached: true, env: { ...process.env, TMPDIR: spool },
+   const child = (options.spawnChild ?? spawn)(process.execPath, ["run", DECODER, encoded, ...(operation === "transcribe" ? ["--local-models"] : [])], {
+    stdio: ["pipe", "pipe", "pipe"], detached: true,
+    env: { ...process.env, TMPDIR: spool, ...(options.spawnChild === undefined ? {} : { BACKLOT_REVIEW_LOCAL_TOOLS: "1" }) },
    });
    const chunks: Buffer[] = [], errors: Buffer[] = [];
    let total = 0, errorSize = 0;

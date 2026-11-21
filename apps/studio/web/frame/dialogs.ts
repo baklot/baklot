@@ -5,7 +5,7 @@ import { h, replaceChildren, type Child } from "../dom.ts";
  * The one shared dialog of the shell (`dialog#dialog`): a head with its title and Close, then its body. Escape closes it
  * (the dialog's own cancel), and a link chosen inside it closes it before the page moves.
  */
-function showDialog(title: string, wide: boolean, ...body: Child[]): HTMLDialogElement {
+export function showDialog(title: string, wide: boolean, ...body: Child[]): HTMLDialogElement {
   const dialog = document.getElementById("dialog");
   if (!(dialog instanceof HTMLDialogElement)) throw new Error("the page has no dialog#dialog");
   if (dialog.open) dialog.close();

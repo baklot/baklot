@@ -16,6 +16,7 @@ const STATUS_WORDS: Readonly<Record<string, string>> = {
   expired: "Expired",
   accepted: "Accepted",
   rejected: "Rejected",
+  applied: "Applied",
 };
 
 /** How each status is drawn: the edge and stamp colour the stylesheet knows. */
@@ -28,6 +29,7 @@ const DRAWN: Readonly<Record<string, string>> = {
   expired: "stale",
   accepted: "passed",
   rejected: "failed",
+  applied: "pending",
 };
 
 /** A status stamp: a word and an edge the colour of the status. The word is text, never a picture of one. */

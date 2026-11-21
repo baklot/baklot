@@ -5,6 +5,7 @@ import type { Json } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { studioMediaRef } from "../../src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { scopeStudioStageView } from "../../src/hosted/studio/scope.ts";
 import { answerStageNote, noteStates, readStageBinding, readStageCalls, readStageNoteSends, readStageNotes, recordStageCall, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
@@ -133,7 +134,7 @@ test("cross-stage players refresh source and page pins and scope their authors",
     ] as const) {
       for (const entry of entries) tx.create(studioStageNotePath(ADDRESS, stageId, entry.id), {
         schemaVersion: 1, id: entry.id, productionId: ADDRESS.productionId, stageId,
-        madeOn: { version: null, bindingDigest: binding[stageId].digest }, anchor: entry.anchor, author: entry.author,
+        madeOn: { version: 1, bindingDigest: binding[stageId].digest }, anchor: entry.anchor, author: entry.author,
         body: `Review ${entry.id}`, createdAt: new Date(clock() - 1).toISOString(),
       });
       tx.create(studioStageNotesHeadPath(ADDRESS, stageId), {
@@ -142,11 +143,15 @@ test("cross-stage players refresh source and page pins and scope their authors",
       });
     }
   });
+  const recordId = `rm_${"a".repeat(40)}`, timelineDigest = studioDigest("visible animatic timeline");
+  const timeline = studioMediaRef({ productionId: ADDRESS.productionId, stageId: "animatic", artifactId: recordId,
+    revision: 1, digest: timelineDigest, kind: "timeline" });
   const made = {
     kind: "player" as const, madeBy: { maker: { kind: "system" as const, label: "Studio" }, at: new Date(clock()).toISOString() },
     player: {
       stageId: "animatic" as const, title: "Animatic", focus: "screening" as const, emphasize: [], shotDetails: false,
-      range: null, current: 1, timelines: [], pins: [], state: "missing" as const, line: "Preparing this for review.", records: []
+      range: null, current: 1, timelines: [{ version: 1, label: "Version 1", otio: timeline, media: {} }],
+      pins: [], state: "ready" as const, line: "", records: []
     }, blocks: []
   };
   const modules = STUDIO_STAGE_MODULES as Record<string, StudioStageModule>;
@@ -172,7 +177,8 @@ test("cross-stage players refresh source and page pins and scope their authors",
     };
     const input = {
       access, registry, stage: page, frame, binding: binding.screening, notes: pageNotes, shown: [],
-      playerSource: { address: ADDRESS, stageId: "animatic" as const, versions: [], notes: sourceView.notes, noteRecords: sourceNotes },
+      playerSource: { address: ADDRESS, stageId: "animatic" as const,
+        versions: [{ version: 1, recordId, digests: [timelineDigest], eligible: true }], notes: sourceView.notes, noteRecords: sourceNotes },
       versionAuthors: new Map(), callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: null, timeZone: "UTC"
     };
     const delegate = scopeStudioStageView(input);
@@ -180,6 +186,11 @@ test("cross-stage players refresh source and page pins and scope their authors",
     expect(delegate.made.player.pins.map((note) => [note.id, note.author])).toEqual([
       ["note_source", "owner@example.test"], ["note_page", "You"],
     ]);
+    const hidden = scopeStudioStageView({ ...input, playerSource: { ...input.playerSource,
+      versions: input.playerSource.versions.map((version) => ({ ...version, eligible: false })) } });
+    expect(hidden.made.kind).toBe("nothing");
+    expect(JSON.stringify(hidden)).not.toContain("note_source");
+    expect(JSON.stringify(hidden)).not.toContain("note_page");
     const screener = scopeStudioStageView({ ...input, access: { ...access, viewer: { kind: "member", role: "screener" } } });
     expect(screener.made.kind).toBe("nothing");
   } finally { modules["screening"] = previous; }

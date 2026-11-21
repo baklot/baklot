@@ -123,6 +123,7 @@ describe("studio static responses", () => {
       expect(response.headers["content-type"]).toBe("text/html; charset=utf-8");
       expect(response.headers["content-security-policy"]).toBe(CSP);
       expect(response.body).toContain('<script type="module" src="/app.js"></script>');
+      expect(response.body).toContain('<script src="/boot.js" defer></script>');
     }
   });
 
@@ -136,6 +137,7 @@ describe("studio static responses", () => {
   test("each asset type answers with its own content type", async () => {
     const assets = [
       ["/app.js", "text/javascript; charset=utf-8"],
+      ["/boot.js", "text/javascript; charset=utf-8"],
       ["/identity.js", "text/javascript; charset=utf-8"],
       ["/app.css", "text/css; charset=utf-8"],
       ["/identity.css", "text/css; charset=utf-8"],
@@ -149,6 +151,13 @@ describe("studio static responses", () => {
       const response = await loopbackRequest(port, { method: "GET", path: asset });
       expect({ asset, status: response.status, type: response.headers["content-type"] }).toEqual({ asset, status: 200, type });
     }
+  });
+
+  test("the boot fallback is revalidated across deployments", async () => {
+    const response = await loopbackRequest(port, { method: "GET", path: "/boot.js" });
+    expect(response.status).toBe(200);
+    expect(response.headers["cache-control"]).toBe("no-cache");
+    expect(response.headers["content-security-policy"]).toBe(CSP);
   });
 
   test("an unknown browser page receives the shell with a 404 and the same policy and cache headers", async () => {

@@ -1,20 +1,23 @@
 import { createHash } from "node:crypto";
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
-import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
-import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { STUDIO_MEDIA_TYPES } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
+import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { studioViewMediaDigests } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
-import { readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
-import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
-import type { StudioStageView, StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioReviewMediaFrom, studioViewingDigests, studioViewMediaDigests } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
+import { readScopedStudioFrame, readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readStageCallsHead, readStageNotesHead, readStagePinsFence, readStageSourceFence, stageCallFence, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { readStudioStageCallView, type StudioStageView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { hasStudioPasskey } from "../passkeys.ts";
-import { requireBrowserSession } from "../session.ts";
+import { loadSession, requireBrowserSession, sessionCookieName, sessionTokenOf } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const MEDIA_HEX = /^[a-f0-9]{64}$/;
@@ -85,7 +88,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           const stageId = stage.data;
           const access = await accessOf(rt, ctx, session.accountId);
           if (ctx.signal.aborted) return;
-          const options = await optionsOf(rt, access, ctx);
+          const options = scopedStudioTimelineOptions(rt, access, await optionsOf(rt, access, ctx));
           if (ctx.signal.aborted) return;
           if (access.viewer.kind === "member") {
             const frame = await readScopedStudioFrame(rt, access, options, ownerAgentGrants);
@@ -96,18 +99,60 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           if (ctx.signal.aborted) return;
           const digest = `sha256:${hex}`;
           if (!digestsOf(access, stageId, view).has(digest)) return notFound();
-          const assertCurrent = async () => {
-            const current = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
-            if (!digestsOf(access, stageId, current).has(digest)) return notFound();
-            const currentSession = await requireBrowserSession(ctx, { members: true });
-            if (currentSession.accountId !== session.accountId) throw new HttpError(401, "unauthenticated");
-          };
-          if (ctx.signal.aborted) return;
           const store = rt.media?.store;
           if (store === undefined) return notFound();
+          const requireMemberGrant = async () => {
+            if (access.viewer.kind === "member" && !await rt.db.transaction((tx) =>
+              hasArtifactProductionGrant(tx, access.address.accountId, digest, access.address.productionId))) return notFound();
+          };
+          await requireMemberGrant();
           const media = await store.stat(access.address, digest);
           if (ctx.signal.aborted) return;
           if (media === null || !STUDIO_MEDIA_TYPES.some((type) => type === media.mediaType)) return notFound();
+          const assertCurrent = async () => {
+            const projectPath = studioProjectsPath(access.address.accountId);
+            const projectBefore = await rt.db.get(projectPath);
+            const owner = { kind: "person" as const, accountId: access.address.accountId };
+            const before = await readStudioStageCallView(rt, access.address, owner, stageId, options);
+            const current = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
+            if (!digestsOf(access, stageId, current).has(digest)) return notFound();
+            const after = await readStudioStageCallView(rt, access.address, owner, stageId, options);
+            const projectAfter = await rt.db.get(projectPath);
+            if (studioDigest(before) !== studioDigest(after) || studioDigest(projectBefore) !== studioDigest(projectAfter)) return notFound();
+            const copies = after.reviewMedia?.copies ?? [];
+            const mediaFences = await Promise.all(copies.map(async (copy) => {
+              const read = await studioReviewMediaFrom(rt.db, access.address, after.reviewMedia!.stageId, copy.version);
+              if (read !== null && (read.record.id !== copy.recordId || studioDigest(studioViewingDigests(read)) !== studioDigest(copy.viewingDigests))) return notFound();
+              return { version: copy.version, value: studioDigest(read) };
+            }));
+            const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+            if (token === undefined) throw new HttpError(401, "unauthenticated");
+            await rt.db.transaction(async function mediaResponseFence(tx: StateTransaction) {
+              const db: StateDatabase = {
+                get: tx.get.bind(tx), transaction: (body) => body(tx),
+                listActions: async () => { throw new Error("actions are not read by the media response fence"); },
+              };
+              const currentSession = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
+              if (currentSession === null || currentSession.accountId !== session.accountId || currentSession.email !== session.email) throw new HttpError(401, "unauthenticated");
+              await assertStudioAccessCurrent(tx, access);
+              const [source, notes, calls, projects, grants, passkey, stored] = await Promise.all([
+                readStageSourceFence(tx, access.address, after.fence.source.series?.id ?? null),
+                readStageNotesHead(tx, access.address, stageId), readStageCallsHead(tx, access.address, stageId),
+                tx.get(projectPath), listAgentGrants({ db }, access.address.accountId),
+                hasStudioPasskey(db, access.person.accountId),
+                studioGrantedMediaFrom(tx, access.address, digest, access.viewer.kind === "owner"),
+              ]);
+              if (studioDigest(stageCallFence(after.binding, calls, notes, source)) !== studioDigest(after.fence) ||
+                studioDigest(projects) !== studioDigest(projectAfter) || studioDigest(grants) !== studioDigest(options.reads.agentGrants) ||
+                (passkey !== false) !== options.hasPasskey || stored === null || stored.bytes !== media.bytes || stored.mediaType !== media.mediaType) return notFound();
+              if (after.pins !== undefined && studioDigest(await readStagePinsFence(tx, access.address, after.pins.stageId)) !== studioDigest(after.pins)) return notFound();
+              for (const copy of mediaFences) {
+                const now = await studioReviewMediaFrom(tx, access.address, after.reviewMedia!.stageId, copy.version);
+                if (studioDigest(now) !== copy.value) return notFound();
+              }
+            });
+          };
+          if (ctx.signal.aborted) return;
           const header = ctx.headers.range;
           const range = Array.isArray(header) ? "invalid" : parseMediaRange(header, media.bytes);
           if (range === "invalid") {

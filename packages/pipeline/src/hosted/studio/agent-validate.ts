@@ -4,7 +4,7 @@ import { studioAgentContextSchema, type StudioAgentContext, type StudioAgentWork
 import type { Json } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { validateAgentAnswer } from "./agent-answers.ts";
-import { loadAgentBaseDocuments } from "./agent-context.ts";
+import { isStudioAgentReadMaterialKind, loadAgentBaseDocuments } from "./agent-context.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentOutput } from "./agent-ports.ts";
 import { readAgentWork } from "./agent-records.ts";
@@ -163,7 +163,7 @@ export function validateAgentRead(work: StudioAgentWorkRecord, answer: unknown, 
     ? task.reads.some((read) => read.role === work.role) || (work.subject?.kind === "gate" && task.make?.returns === "read" && task.make.gate && task.make.role === work.role)
     : work.kind === "make" && task.make?.returns === "read" && task.make.role === work.role;
   if (!isRead || work.subject === null) return invalid("work", "the task has no bound subject for this read");
-  if (!context.items.some((item) => item.kind === "subject" || item.kind === "media")) return invalid("context", "the read subject was not in the material");
+  if (!context.items.some((item) => isStudioAgentReadMaterialKind(item.kind))) return invalid("context", "the read subject was not in the material");
   for (const [index, evidence] of value.evidence.entries()) {
     if (!context.items.some((item) => item.id === evidence.id && item.digest === evidence.digest)) return invalid(`evidence.${index}`, "the cited id and digest were not in the material");
   }

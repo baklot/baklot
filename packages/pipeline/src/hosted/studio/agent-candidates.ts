@@ -21,6 +21,7 @@ import { studioDigest, studioProductionScope, type StudioPerson, type StudioRunt
 import { loadStudioBindingState, recompileStudioPlan } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 import { asJson, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, type StudioLayerWrite } from "./scope-store.ts";
 import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack, loadStageBindingSource, noteStates, openNoteBodies, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStageSourceFence, studioStageCallPath, studioStageCallsHeadPath, studioStageNotesHeadPath, StudioStageCallRefused, type StudioNoteState, type StudioStageBinding, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageNoteRecord, type StudioStageSourceFence } from "./stage-calls.ts";
@@ -67,7 +68,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
   const fence = await prepareAgentWorkFence(rt, address, work.workId);
   const served = await assembleAgentContext(rt, address, work, input.ports);
   if (served.kind !== "ready" || canonicalStateJson(served.context) !== canonicalStateJson(work.context) || studioDigest(served.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
-  return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts), instructions, operations };
+  return { work, fence: await fenceAgentReviewMedia(rt, address, fence, served.parts, served.evidence, served.items), instructions, operations };
 }
 
 export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput, prepared: PreparedAgentCompletion): Promise<void> {
@@ -288,6 +289,7 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
 }
 
 async function assertCandidateFence(reader: StudioReader, address: StudioAddress, state: CandidateViewState): Promise<void> {
+  if (await isStudioProductionArchived(reader, address)) throw new StudioStageCallRefused("not_found", "studio production not found");
   const [head, candidate, work, callsHead, notesHead, notesSourceHead, source, previousCandidate, inputHeads] = await Promise.all([
     reader.get(agentCandidateHeadPath(address, state.candidate.stageId)), reader.get(agentCandidatePath(address, state.candidate.candidateId)),
     readAgentWork(reader, address, state.work.workId), readStageCallsHead(reader, address, state.candidate.stageId),
@@ -306,8 +308,10 @@ export async function readStudioAgentCandidateView(rt: StudioRuntime, address: S
   requirePerson(address, input.person);
   const state = await candidateViewState(rt, address, input.candidateId, input.ports);
   const { viewDigest, source, ...material } = state;
-  return { candidate: state.candidate, viewDigest, targetDigest: studioCandidateTargetDigest(state.candidate), notes: state.notes,
-    decisionDigest: studioDigest({ ...material, source: { ...source, reviewSequence: null } }) };
+  return {
+    candidate: state.candidate, viewDigest, targetDigest: studioCandidateTargetDigest(state.candidate), notes: state.notes,
+    decisionDigest: studioDigest({ ...material, source: { ...source, reviewSequence: null } })
+  };
 }
 
 /** A note request is checked against the displayed candidate and fenced again with its insertion. */
@@ -398,8 +402,8 @@ export async function prepareStudioAgentCandidateAccept(rt: StudioRuntime, addre
     }
     const challenge = await readStudioReviewChallenge(reader, address, decisions[0]!.challengeId);
     if (!challenge || challenge.candidateBinding?.candidateId !== input.candidateId || challenge.candidateBinding?.stageId !== state.candidate.stageId || challenge.candidateBinding?.viewDigest !== input.viewDigest ||
-        challenge.challenge.stage !== decisionStage.humanStage || canonicalStateJson(challenge.actor) !== canonicalStateJson(input.person) ||
-        (challenge.challenge.decision !== "approve" && !(challenge.challenge.vector?.length && challenge.challenge.vector.every((item) => item.decision === "approve")))) {
+      challenge.challenge.stage !== decisionStage.humanStage || canonicalStateJson(challenge.actor) !== canonicalStateJson(input.person) ||
+      (challenge.challenge.decision !== "approve" && !(challenge.challenge.vector?.length && challenge.challenge.vector.every((item) => item.decision === "approve")))) {
       throw new StudioStageCallRefused("view_changed", "the decision was prepared for a different candidate");
     }
     await assertCandidateFence(reader, address, state);

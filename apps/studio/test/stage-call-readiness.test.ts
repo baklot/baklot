@@ -19,9 +19,11 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { listAgentGrants } from "../server/oauth.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { createProduction, jsonOf, LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { fakeSpeech, type FakeSpeech } from "./fake-speech.ts";
 
 let directory: string;
 let fixture: ReviewFixture;
+let speech: FakeSpeech;
 const CALL_LINE = "It is still being prepared. You can make the call when it plays.";
 
 interface World {
@@ -47,9 +49,11 @@ interface World {
 beforeAll(async () => {
   directory = await mkdtemp(join(tmpdir(), "studio-call-readiness-"));
   fixture = await makeReviewFixture(directory);
+  speech = await fakeSpeech();
 }, 300_000);
 
 afterAll(async () => {
+  await speech?.dispose();
   if (directory !== undefined) await rm(directory, { recursive: true, force: true });
 });
 
@@ -98,7 +102,7 @@ async function world(token: string): Promise<World> {
     }
   }
   const db: StateDatabase = new HookedDatabase();
-  const stack = await startChangeStack({ accounts: [LISTED], db });
+  const stack = await startChangeStack({ accounts: [LISTED], db, inspectionSpawn: speech.spawn });
   try {
     const owner = await signIn(stack, LISTED);
     const productionId = await createProduction(stack, owner, token);
@@ -231,16 +235,18 @@ function holdDerivation(sourceDigest: string): DerivationHold {
   };
 }
 
-function disableWorker(w: World): () => void {
-  const tool = Object.getOwnPropertyDescriptor(w.media, "tool");
-  const start = Object.getOwnPropertyDescriptor(w.media.jobs, "start");
-  if (tool === undefined || start === undefined) throw new Error("local media runtime properties missing");
-  Object.defineProperty(w.media, "tool", { ...tool, value: null });
-  Object.defineProperty(w.media.jobs, "start", { ...start, value: async () => false });
-  return () => {
-    Object.defineProperty(w.media, "tool", tool);
-    Object.defineProperty(w.media.jobs, "start", start);
+/**
+ * Fails the derivation of one program inside the tool, the way a worker that answers with an error does, so the copy fails in its
+ * own run. A launch the runner refuses stays queued instead: an ambiguous launch is not a failed copy.
+ */
+function failDerivation(sourceDigest: string): () => void {
+  const decoder = IsolatedMediaClient.prototype;
+  const original = decoder.reviewMedia;
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (args[0].sourceDigest === sourceDigest) throw new Error("The media tool did not answer.");
+    return original.apply(this, args);
   };
+  return () => { decoder.reviewMedia = original; };
 }
 
 test("a missing generic review copy refuses both calls", async () => {
@@ -280,7 +286,7 @@ test("a preparing generic review copy refuses both calls", async () => {
 test("a failed generic review copy refuses both calls", async () => {
   for (const call of ["accept", "send_back"] as const) {
     await withWorld(`failed-${call}`, async (w) => {
-      const restore = disableWorker(w);
+      const restore = failDerivation(fixture.versions[0].digest);
       try {
         const id = await w.requestCopy();
         const copy = await w.settled(1, id);
@@ -334,7 +340,7 @@ test("a finished current copy releases only the media hold", async () => {
       await w.seed(2);
       let id: string | undefined;
       const hold = state === "preparing" ? holdDerivation(fixture.versions[1].digest) : null;
-      const restore = state === "failed" ? disableWorker(w) : null;
+      const restore = state === "failed" ? failDerivation(fixture.versions[1].digest) : null;
       try {
         if (state !== "missing") id = await w.requestCopy();
         if (hold !== null) await hold.entered;

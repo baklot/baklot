@@ -14,6 +14,7 @@ export const STUDIO_CLIENT_PATHS = [
   "/techniques/:technique",
   "/studio",
   "/studio/new",
+  "/studio/archived",
   "/studio/:productionId",
   "/studio/:productionId/notes",
   "/studio/:productionId/history",

@@ -12,7 +12,8 @@ import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import type { StudioReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { hostedProductionPath, StateConflict, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { loadJsonValue, type JsonValueRef } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { reclaimStudioReviewStaging, requestStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
@@ -87,6 +88,24 @@ describe("review media job launch", () => {
     await tool.derive({ owner, program, rate: 30, windows: [{ start: 5, duration: 60 }], guard });
     expect(calls).toEqual([{ value: owner, guard }, { request: { sourceDigest: program.digest, programMediaType: "video/mp4", rate: 30, windows: [{ start: 5, duration: 60 }] }, actual: output }]);
   });
+
+  test("transcription uses the isolated port and removes its temporary transcript store", async () => {
+    let directory = "", received: unknown;
+    const client = {
+      async transcribe(request: unknown, output: ArtifactStore & { baseDir: string }) {
+        received = request;
+        directory = output.baseDir;
+        await output.put(Buffer.from('{"text":"","words":[]}'), "application/json");
+        return { outcome: { kind: "transcription" }, transcription: { text: "", words: [] } };
+      },
+    };
+    const tool = isolatedReviewMediaTool(client as unknown as IsolatedMediaPort, {} as StudioMediaStore);
+    const source = { digest: `sha256:${"a".repeat(64)}`, bytes: 1024, mediaType: "video/mp4", durationSeconds: 6 };
+    await tool.transcribe({ source, measuredDurationMs: 6000 });
+    expect(received).toEqual({ sourceDigest: source.digest, mediaType: source.mediaType, measuredSourceDurationMs: 6000 });
+    expect(directory).not.toBe("");
+    expect(existsSync(directory)).toBe(false);
+  });
 });
 
 describe("review media job entry", () => {
@@ -104,11 +123,13 @@ describe("review media job entry", () => {
         }
         return {
           kind: "review-media", sourceDigest: input.program.digest,
-          probe: { frames: 180, rate: 30, width: 320, height: 180, audio: true, durationSeconds: 6 },
+          probe: { frames: 180, rate: 30, width: 320, height: 180, audio: false, durationSeconds: 6 },
+          sound: null,
           copy: { digest: copy.digest, bytes: copy.bytes, mediaType: "video/mp4", frames: 180, keyframeInterval: 15, bFrames: 0, moovFirst: true },
           windows, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
         };
       },
+      async transcribe() { throw new Error("No audio to transcribe"); },
     };
   }
 
@@ -149,13 +170,15 @@ describe("review media job entry", () => {
     const state = await w.db.get<StudioReviewMediaState>(w.statePath);
     const claim = await w.db.get<{
       readonly schemaVersion: number; readonly generation: number; readonly committed: {
-        readonly outputs: NonNullable<StudioReviewMediaState["outputs"]>;
-        readonly sources: Readonly<Record<string, { readonly generation: number; readonly bytes: number; readonly mediaType: string }>>;
+        readonly outputs: JsonValueRef;
+        readonly files: JsonValueRef;
       }
     }>(w.claimPath);
     if (!state || !claim?.committed) throw new Error("commit fixture was not persisted");
+    const outputs = await loadJsonValue(w.db, { kind: "production", ...address }, claim.committed.outputs) as NonNullable<StudioReviewMediaState["outputs"]>;
+    const files = await loadJsonValue(w.db, { kind: "production", ...address }, claim.committed.files) as { digest: string }[];
     expect(events).toEqual([]);
-    return { ...w, rt, store, staging, state, claim, events, after, unblock() { blocked = false; } };
+    return { ...w, rt, store, staging, state, claim, outputs, files, events, after, unblock() { blocked = false; } };
   }
 
   for (const scenario of [
@@ -178,11 +201,11 @@ describe("review media job entry", () => {
       const finished = await w.db.get<StudioReviewMediaState>(w.statePath);
       expect(finished?.state).toBe("finished");
       expect([finished?.runner, finished?.attempt, finished?.failure]).toEqual(["recovery", scenario.nextAttempt, null]);
-      expect(finished?.outputs).toEqual(w.claim.committed.outputs);
+      expect(finished?.outputs).toEqual(w.outputs);
       expect(JSON.stringify(await w.db.get(w.claimPath))).toBe(claimBefore);
       const signal = {
         schemaVersion: 1, runner: "recovery", attempt: scenario.nextAttempt,
-        generation: w.claim.generation, timelineDigest: w.claim.committed.outputs.timeline.digest
+        generation: w.claim.generation, timelineDigest: w.outputs.timeline.digest
       };
       expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual(signal);
       expect(w.events).toEqual([{ target: address, act: { kind: "media_ready", stageId: "animatic", version: 2 } }]);
@@ -198,6 +221,7 @@ describe("review media job entry", () => {
       const w = await committedWorld();
       const expired: StudioReviewMediaState = { ...w.state, leaseUntil: new Date(now - 1000).toISOString() };
       await w.db.transaction(async (tx) => { tx.set(w.statePath, expired); });
+      w.setTime(now + 62_001);
       const claimBefore = JSON.stringify(await w.db.get(w.claimPath));
       let starts = 0;
       const rt: StudioReviewRuntime = {
@@ -244,7 +268,7 @@ describe("review media job entry", () => {
       expect([finished?.state, finished?.runner, finished?.attempt]).toEqual(["finished", "R1", 2]);
       expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual({
         schemaVersion: 1, runner: "R1", attempt: 2,
-        generation: w.claim.generation, timelineDigest: w.claim.committed.outputs.timeline.digest
+        generation: w.claim.generation, timelineDigest: w.outputs.timeline.digest
       });
       expect(w.events).toEqual([{ target: address, act: { kind: "media_ready", stageId: "animatic", version: 2 } }]);
       expect(await executeStudioMediaJob(rt, address, w.requested.id, "R1", w.after)).toBe(0);
@@ -311,7 +335,7 @@ describe("review media job entry", () => {
         expect(await w.db.get(w.claimPath)).toEqual(w.claim);
         expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual({
           schemaVersion: 1, runner: nextRunner, attempt: 3,
-          generation: w.claim.generation, timelineDigest: w.claim.committed.outputs.timeline.digest
+          generation: w.claim.generation, timelineDigest: w.outputs.timeline.digest
         });
         expect(w.events).toHaveLength(1);
       } finally {
@@ -353,7 +377,7 @@ describe("review media job entry", () => {
       expect(w.events).toHaveLength(1);
       expect(await w.db.get(`${w.root}/signal/media-ready`)).toEqual({
         schemaVersion: 1, runner: "R1", attempt: 2,
-        generation: w.claim.generation, timelineDigest: w.claim.committed.outputs.timeline.digest
+        generation: w.claim.generation, timelineDigest: w.outputs.timeline.digest
       });
     } finally {
       release.resolve();
@@ -365,27 +389,30 @@ describe("review media job entry", () => {
     const w = await committedWorld();
     await w.db.transaction(async (tx) => { tx.set(w.statePath, { ...w.state, leaseUntil: new Date(now - 1000).toISOString() }); });
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const staging = w.store.staging!, stagedDigests = new Set(Object.keys(w.claim.committed.sources));
     let paused = false;
-    const store: StudioMediaStore = {
-      ...w.store, staging: {
-        ...staging, async stored(file) {
-          const result = await staging.stored(file);
-          if (!paused && !stagedDigests.has(file.digest)) { paused = true; entered.resolve(); await release.promise; }
-          return result;
+    const proofPath = `${w.root}/promotion/${String(w.claim.generation).padStart(20, "0")}/chunks/000000`;
+    const db: StateDatabase = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        const proof = await w.db.get<{ digests: Record<string, unknown> }>(proofPath);
+        if (!paused && proof && Object.keys(proof.digests).length === w.files.length) {
+          paused = true;
+          entered.resolve();
+          await release.promise;
         }
-      }
+        return w.db.transaction(body);
+      },
     };
-    const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, store } };
+    const rt: StudioReviewRuntime = { ...w.rt, db };
     w.unblock();
     const recovery = executeStudioMediaJob(rt, address, w.requested.id, "recovery", w.after);
     try {
       await entered.promise;
-      expect(await w.db.get(`${w.root}/promotion/${String(w.claim.generation).padStart(20, "0")}`)).not.toBeNull();
+      expect(await w.db.get(`${w.root}/promotion/${String(w.claim.generation).padStart(20, "0")}/chunks/000000`)).not.toBeNull();
       const changed = {
         ...w.claim, committed: {
           ...w.claim.committed,
-          outputs: { ...w.claim.committed.outputs, frames: w.claim.committed.outputs.frames + 1 }
+          outputs: { ...w.claim.committed.outputs, digest: `sha256:${"b".repeat(64)}` }
         }
       };
       await w.db.transaction(async (tx) => { tx.set(w.claimPath, changed); });
@@ -444,8 +471,13 @@ describe("review media job entry", () => {
         await w.db.transaction(async (tx) => { tx.set(w.statePath, state); tx.set(w.claimPath, claim); });
         const starts: string[] = [];
         const rt: StudioReviewRuntime = { ...w.rt, media: { ...w.rt.media, jobs: { async start(target) { starts.push(target.id); return true; } } } };
-        const result = await reclaimStudioReviewStaging(rt, { untilMs: now + 60_000 });
-        expect([result.deleted, result.kept]).toEqual([0, 1]);
+        w.setTime(now + 62_001);
+        const result = await reclaimStudioReviewStaging(rt, { untilMs: now + 123_000 });
+        expect([result.deleted, result.kept]).toEqual([0, 2]);
+        const objects = await w.driver.list("media-job-test", { prefix: "review-staging/", limit: 100 });
+        expect(objects).toHaveLength(2);
+        expect(objects.some((object) => object.name === name)).toBe(true);
+        expect(objects.some((object) => object.name.includes("/source/"))).toBe(true);
         expect(starts).toEqual([w.requested.id]);
         expect((await w.driver.stat("media-job-test", name))?.generation).toBe(staged.generation);
         expect(await w.db.get(w.claimPath)).toEqual(claim);
@@ -502,7 +534,7 @@ describe("review media job entry", () => {
   test("a lost lease exits without overwriting the replacement claim", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("old worker failed"); } });
+    const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("old worker failed"); }, async transcribe() { throw new Error("No audio to transcribe"); } });
     const job = executeStudioMediaJob(w.rt, address, w.requested.id, "old-execution");
     await entered.promise;
     const previous = await w.db.get<StudioReviewMediaState>(w.statePath);
@@ -604,7 +636,7 @@ describe("review media job entry", () => {
   test("the local launcher starts the engine without waiting for its work", async () => {
     const entered = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
-    const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("local tool failed"); } });
+    const w = await world({ async derive() { entered.resolve(); await release.promise; throw new Error("local tool failed"); }, async transcribe() { throw new Error("No audio to transcribe"); } });
     const completed = Promise.withResolvers<void>();
     const cleaned = Promise.withResolvers<void>();
     const transact = w.db.transaction.bind(w.db);

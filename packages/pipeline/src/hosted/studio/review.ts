@@ -54,6 +54,7 @@ import { studioArtifactFence } from "./artifact-store.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
 
 /** A passkey challenge lives this long, as cld's native review does (L27). */
 export const STUDIO_CHALLENGE_LIFETIME_MS = 300_000;
@@ -298,6 +299,7 @@ async function readHead(reader: StudioReader, address: StudioAddress): Promise<S
 async function productionOf(reader: StudioReader, address: StudioAddress): Promise<Production> {
  const production = await reader.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  if (production === null || !isStudioState(production.state)) throw new StateConflict("studio production not found");
+ if (await isStudioProductionArchived(reader, address)) refuse("not_found", "studio production not found");
  return production;
 }
 

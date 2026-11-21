@@ -4,7 +4,7 @@ import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
 const registry = loadStudioToolRegistry();
@@ -272,6 +272,41 @@ describe("declared tool command boundary", () => {
         const mislabeled = { directory, resolveInput: async () => ({ path, digest: sha(bytes), mediaType }) };
         await expect(buildToolCommand(registry, "ffmpeg", "shared-product-reference", { input: "bound.asset" }, mislabeled)).rejects.toThrow("media content does not match its type");
       }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("review commands pin every argv and reject unsafe dynamic values", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-review-command-"));
+    try {
+      const bytes = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const path = join(directory, "input.mp4");
+      await writeFile(path, bytes);
+      const workspace = { directory, resolveInput: async () => ({ path, digest: sha(bytes), mediaType: "video/mp4" }) };
+      const values: Record<string, string | number> = {
+        input: "input.mp4", output: "out.mp4", limit: 10000, keyframes: 15, frames: 10,
+        start: "0.000000", duration: "0.333333",
+        "picture-filter": "fps=30,scale=w='min(1280,iw)':h=-2:flags=bicubic,format=yuv420p",
+        "sound-filter": "aresample=async=1:first_pts=0,atrim=end_sample=16000,atrim=start_sample=1024,asetpts=PTS-STARTPTS,apad=whole_len=14976",
+        "bitstream-filter": "noise=drop='gte(n\\,1)',setts=pts=0:dts=0:duration=400",
+        filter: "scale=320:180:flags=bicubic",
+      };
+      const commands = registry.commands.filter((command) => command.id.startsWith("review-"));
+      expect(commands).toHaveLength(13);
+      for (const command of commands) {
+        const altered = structuredClone(command);
+        altered.argv.push("-report");
+        expect(() => validateStudioCommandSafety(altered)).toThrow();
+        const params = Object.fromEntries(Object.keys(command.params).map((key) => [key, values[key]!]));
+        if (command.id.endsWith("-short")) params["sound-filter"] = "aresample=async=1:first_pts=0,atrim=end_sample=400,volume=0,asetpts=PTS-STARTPTS,apad=whole_len=400";
+        if (command.id === "review-strip") params.filter = "select='eq(n\\,0)+eq(n\\,1)',scale=256:144:flags=bicubic,tile=2x1";
+        await expect(buildToolCommand(registry, command.tool, command.id, params, workspace)).resolves.toBeDefined();
+        for (const name of Object.keys(params).filter((key) => key.endsWith("-filter") || key === "filter")) {
+          await expect(buildToolCommand(registry, command.tool, command.id, { ...params, [name]: "movie=/etc/passwd" }, workspace)).rejects.toThrow("unsafe filter");
+        }
+      }
+      const picture = registry.commandsById["ffmpeg/review-picture"]!;
+      const widened = structuredClone(picture);
+      widened.params.limit!.max = 999999999999;
+      expect(() => validateStudioCommandSafety(widened)).toThrow("fixed bounds");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
   test("binds audio probe and transcription format to the verified media type", async () => {

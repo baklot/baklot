@@ -9,6 +9,7 @@ import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath, type StudioIndexEntry } from "../../src/hosted/studio/production-index.ts";
 import { ADDRESS, CLOCK_MS, OWNER, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -104,6 +105,36 @@ function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
 }
 
 describe("account executor choice", () => {
+  test("archived work is hidden and cannot be claimed, but restored and pre-index work remains claimable", async () => {
+    const db = await startedProduction();
+    const works = await seed(db, 3, 3);
+    const archived = { accountId: ADDRESS.accountId, productionId: works[0]!.productionId };
+    const preindex = { accountId: ADDRESS.accountId, productionId: works[2]!.productionId };
+    await db.transaction(async (tx) => {
+      tx.set(studioIndexPath(ADDRESS.accountId), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT,
+        productions: works.slice(0, 2).map((work) => ({ productionId: work.productionId, createdAt: new Date(CLOCK_MS).toISOString() })),
+      });
+      tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+        productionId: archived.productionId, archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER,
+      }] });
+    });
+    const rt = runtimeOver(db, null);
+    const before = await readAgentWork(db, archived, works[0]!.workId);
+    expect((await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).map((work) => work.workId)).toEqual([works[1]!.workId]);
+    expect(await claimAgentWork(rt, archived, { workId: works[0]!.workId, owner: "assistant:client", taskFor })).toBeNull();
+    expect(await claimAgentRunner(rt, archived)).toBeNull();
+    expect(await readAgentWork(db, archived, works[0]!.workId)).toEqual(before);
+    expect((await claimAgentWork(rt, preindex, { workId: works[2]!.workId, owner: "assistant:client", taskFor }))?.state).toBe("running");
+    const switched = await setAgentExecutor(rt, archived, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    expect(switched.queuedProductionIds).toEqual([works[1]!.productionId]);
+    await db.transaction(async (tx) => {
+      tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [] });
+    });
+    const runner = await claimAgentRunner(rt, archived);
+    expect(runner).not.toBeNull();
+    expect((await claimAgentWork(rt, archived, { workId: works[0]!.workId, owner: "studio-work", runner: runner!, taskFor }))?.state).toBe("running");
+  });
   test("switching 200 unclaimed works across 30 productions writes only the setting", async () => {
     const db = await startedProduction(); const works = await seed(db, 200, 30);
     const observed = countingWrites(db); const rt = runtimeOver(observed.db, null);
