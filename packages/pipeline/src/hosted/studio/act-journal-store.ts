@@ -24,7 +24,7 @@ export interface StudioActJournal {
   readonly entries: Readonly<Record<string, StudioJournalEntry>>;
 }
 export interface StudioJournalOrigin {
-  readonly authorizedEpoch?: string | null | undefined;
+  readonly authorizedEpoch?: string | null;
   readonly releaseHoldId?: string;
 }
 /** Preserve the immutable producer origin, including legacy records with no fields. */

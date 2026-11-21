@@ -489,7 +489,7 @@ describe("owner Pause", () => {
     await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
     expect(afterInsertion).toBeDefined();
     expect(recorded.writes).toEqual([]);
-    expect(snapshot(db)).toEqual(afterInsertion);
+    expect(snapshot(db)).toEqual(afterInsertion!);
   });
 
   test("an unverifiable continuation journal fails closed without changing the production", async () => {
