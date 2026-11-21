@@ -874,8 +874,19 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       },
     };
     const beforeLost = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
-    const lost = await requestAgentWorkDispatch(beforeLost, address, current.holdId);
-    requireThat(!lost.ok && Number(permits.length) === 1, "the first accepted fake job did not lose its response");
+    await unchanged(db, async () => {
+      const denied = await requestAgentWorkDispatch(beforeLost, address, current.holdId);
+      requireThat(!denied.ok && denied.deferred === true && permits.length === 0, "switching executors reused the earlier reviewed release");
+    }, "executor switch refusal");
+    const pausedForHosted = await browserRequest(archivePage, "POST", `${root}/pause`, {});
+    requireThat(pausedForHosted.status === 200 && pausedForHosted.body.changed === true, "the owner could not pause for a new hosted review");
+    const hostedPreview = await preview(archivePage, root);
+    requireThat(hostedPreview.refusal === null && hostedPreview.items.some((item) => item.id === `agent:${workId}`
+      && item.availability === "ready" && item.cost === "priced_at_start"), `the hosted review did not name the expired work: ${JSON.stringify(hostedPreview.refusal)}`);
+    const hostedRelease = await browserRequest(archivePage, "POST", `${root}/resume`, { holdId: hostedPreview.holdId, previewDigest: hostedPreview.previewDigest });
+    requireThat(hostedRelease.status === 200 && hostedRelease.body.changed === true, "the owner did not release the hosted review");
+    const lost = await requestAgentWorkDispatch(beforeLost, address, hostedPreview.holdId);
+    requireThat(!lost.ok && Number(permits.length) === 1, `the first accepted fake job did not lose its response: ${JSON.stringify({ lost, permits: permits.length })}`);
     const firstTicket = (await readAgentWorkIndex(db, address)).launch;
     requireThat(firstTicket?.state === "failed" && firstTicket.nextAttemptAtMs !== undefined && firstTicket.sendPermit !== undefined,
       "the lost launch left no retryable ticket");
