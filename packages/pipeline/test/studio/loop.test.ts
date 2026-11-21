@@ -6,8 +6,8 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { ProductionRepository, hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { INTENT_UNIT, studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, startStudioIntent, StudioControllerRefused } from "../../src/hosted/studio/controller.ts";
-import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
+import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, replanStudioProduction, startStudioIntent, StudioControllerRefused, StudioIntentBindingChanged } from "../../src/hosted/studio/controller.ts";
+import { loadStudioRun, outstandingStudioActions, readStudioHead, readStudioPlanPointer } from "../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { advanceStudio, prepareStudioIntentContinuation, refreshStudioChecks, resumeStudioInstrumentGates, runStudioGate, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioLayerArtifact, SERIES_BIBLE_ID, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
@@ -16,9 +16,11 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound } from "../../src/hosted/studio/plan-assessment.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView, recordStudioGreenlight } from "../../src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
-import { deliverStudioJournalAct, readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
-import { markStudioOpenWork, nudgeStudioWork, readStudioOpenWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, readStudioReviewedRelease, studioResumeActPath, studioResumeHoldPath, type StudioResumeHold } from "../../src/hosted/studio/resume-hold.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { prepareStudioActJournal, readStudioActJournal, studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { nudgeStudioWork, readStudioOpenWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { noteStates, readStageBinding, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, recordStageCall, stageCallFence, stageCallState, stageViewDigest } from "../../src/hosted/studio/stage-calls.ts";
@@ -458,7 +460,7 @@ describe("intent continuation preview", () => {
         isProven, interpreter: null, agentReadiness: fixedAgentReadiness(),
       };
       const preview = await prepareStudioIntentContinuation(runtime, ADDRESS);
-      expect(preview.state).toBe("unresolved");
+      expect(preview.state).toBe("possible");
       expect(preview.compiler?.willChange).toBe(!compileFirst);
       expect(preview.gates).toContainEqual({ gate: "plan", stationId: "script-review", role: "story-editor", operationClass: "model-review" });
       expect(writes).toEqual([]);
@@ -470,6 +472,21 @@ describe("intent continuation preview", () => {
 });
 
 describe("reviewed Resume wake", () => {
+  test("work completion journals require an explicit origin, including legacy empty origins", async () => {
+    const db = await seededStarter();
+    await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, START_MS, null);
+      expect(() => journal.append({ kind: "work_finished", workId: "legacy-work" })).toThrow("work completion needs its work origin");
+    });
+    const token = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, START_MS, null, {});
+      const saved = journal.append({ kind: "work_finished", workId: "legacy-work" });
+      journal.write();
+      return saved;
+    });
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toMatchObject({ tokenId: token.tokenId, act: { kind: "work_finished", workId: "legacy-work" } });
+  });
+
   test("a live gate stays pending, then runs after expiry without running an unreviewed judged gate", async () => {
     now = START_MS;
     const db = await seededStarter();
@@ -539,11 +556,14 @@ describe("reviewed Resume wake", () => {
     expect(await db.get<StudioResumeHold>(studioResumeHoldPath(ADDRESS))).toMatchObject({ wake: "pending" });
     expect((await actionOf(db, reviewed.action.id)).status).toBe("running");
     expect(await readStudioOpenWork(db)).toHaveLength(1);
+    const rearmed = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
+    expect(rearmed?.tokenId).not.toBe(token.tokenId);
+    expect(rearmed).toMatchObject({ act: { kind: "stage_call" }, authorizedEpoch: null, failures: 0 });
     now = lease!.expiresAtMs + SKEW_MS;
     await nudgeStudioWork(rt, ADDRESS, { budgetMs: 10_000 });
     expect((await actionOf(db, reviewed.action.id)).status).toBe("succeeded");
     expect(await actionOf(db, otherId)).toEqual(other);
-    expect(await db.get<StudioResumeHold>(studioResumeHoldPath(ADDRESS))).toMatchObject({ wake: "pending" });
+    expect(await db.get<StudioResumeHold>(studioResumeHoldPath(ADDRESS))).toMatchObject({ wake: "done" });
     expect((await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).map((item) => item.id)).toEqual([otherId]);
     const afterHead = await readStudioHead(db, ADDRESS);
     expect({ revision: afterHead?.planRevision, digest: afterHead?.planDigest }).toEqual({ revision: beforeHead?.planRevision, digest: beforeHead?.planDigest });
@@ -552,7 +572,58 @@ describe("reviewed Resume wake", () => {
     await nudgeStudioWork({ ...rt, workerId: "restarted-sweep" }, ADDRESS, { budgetMs: 10_000 });
     expect(await actionOf(db, reviewed.action.id)).toEqual(completed);
     expect(await actionOf(db, otherId)).toEqual(other);
-    expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]?.tokenId).toBe(token.tokenId);
+    expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toEqual(rearmed);
+  });
+
+  test("a derived gate is held until a later release names its exact fingerprint", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const token = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, now, null);
+      const saved = journal.append({ kind: "plan_assessed", actionId: "accepted-assessment" });
+      journal.write();
+      return saved;
+    });
+    const holdId = randomUUID(), digest = studioDigest("first review"), at = new Date(clock()).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${holdId}` }, state: "released", wake: "done", release: { previewDigest: digest, at, by: PERSON }
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest: digest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [token], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: []
+      });
+    });
+    const release = await readStudioReviewedRelease(db, ADDRESS, holdId);
+    if (release === null) throw new Error("reviewed release missing");
+    const scope = { release, source: { kind: "journal" as const, ...token } };
+    const result = await advanceStudio(db, ADDRESS, { ...RUNTIME, expectedEpoch: holdId, scope });
+    const held = result.actions.find((item) => item.gate === "plan" && item.authority === "instrument" && item.step === "held");
+    expect(held).toBeDefined();
+    const gate = await actionOf(db, held!.actionId);
+    expect(gate).toMatchObject({ status: "pending", authorizedEpoch: holdId, releaseHoldId: holdId, owner: null, claimId: null });
+    const repo = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock });
+    const production = await repo.getProduction(PRODUCTION);
+    expect(await repo.claim(PRODUCTION, gate.id, production!.revision, "unreviewed", "unreviewed", LEASE_MS, holdId)).toBeNull();
+    await advanceStudio(db, ADDRESS, { ...RUNTIME, expectedEpoch: holdId });
+    expect(await actionOf(db, gate.id)).toEqual(gate);
+
+    const later = randomUUID(), laterDigest = studioDigest("second review");
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId: later, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${later}` }, state: "released", wake: "pending", release: { previewDigest: laterDigest, at, by: PERSON }
+      });
+      tx.create(studioResumeActPath(ADDRESS, later), {
+        format: "studio-resume-act-v2", act: "resume", holdId: later, previewDigest: laterDigest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [token], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: [{ actionId: gate.id, fingerprint: gate.fingerprint }]
+      });
+    });
+    const laterProduction = await repo.getProduction(PRODUCTION);
+    expect(await repo.claim(PRODUCTION, gate.id, laterProduction!.revision, "reviewed", "reviewed", LEASE_MS, later)).not.toBeNull();
   });
 
   test("an independently accepted post-Resume gate runs under its creation epoch", async () => {
@@ -630,5 +701,124 @@ describe("reviewed Resume wake", () => {
       { ...RUNTIME, expectedEpoch: oldEpoch, untilMs: now + 10_000 },
     )).rejects.toThrow();
     expect(await actionOf(db, reviewed.action.id)).toEqual(reviewed.action);
+  });
+});
+
+describe("reviewed free intent bindings", () => {
+  for (const mode of ["matching", "changed-input", "changed-output", "unnamed"] as const) {
+    test(`a ${mode} compile-only replay is delivered or re-armed without changing its origin`, async () => {
+      now = START_MS;
+      const db = await seededStarter();
+      await recompileStudioPlan(db, ADDRESS, { clock });
+      await reviseScript(db, "A reviewed compile-only change.");
+      const rt: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
+      const compiler = (await prepareStudioIntentContinuation(rt, ADDRESS)).compiler;
+      if (!compiler?.willChange || !compiler.pointer || !compiler.inputDigest || !compiler.compiledDigest) throw new Error("compile fixture is not prospective");
+      const token = await db.transaction(async (tx) => {
+        const journal = await prepareStudioActJournal(tx, ADDRESS, now, null);
+        const saved = journal.append({ kind: "compile_only", sourceId: studioDigest("reviewed source") });
+        journal.write();
+        return saved;
+      });
+      const holdId = randomUUID(), previewDigest = studioDigest(`compile-only ${mode}`), at = new Date(clock()).toISOString();
+      const intent = {
+        compile: {
+          base: compiler.pointer, inputDigest: compiler.inputDigest,
+          compiledDigest: mode === "changed-output" ? studioDigest("different compiler output") : compiler.compiledDigest
+        }, start: null, replan: null
+      };
+      await db.transaction(async (tx) => {
+        tx.set(studioResumeHoldPath(ADDRESS), {
+          format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON, source: { kind: "archive_act", id: `archive-${holdId}` },
+          state: "released", wake: "pending", release: { previewDigest, at, by: PERSON },
+        });
+        tx.create(studioResumeActPath(ADDRESS, holdId), {
+          format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: PERSON, approvedHeadroomMicros: 0,
+          journal: [token], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: [], ...(mode === "unnamed" ? {} : { intent }),
+        });
+      });
+      if (mode === "changed-input") await reviseScript(db, "The input changed after Resume.");
+      const before = await readStudioPlanPointer(db, ADDRESS), writes: string[] = [];
+      const outcome = await deliverStudioJournalAct({ ...rt, db: recording(db, writes) }, ADDRESS, token, holdId);
+      if (mode === "matching") {
+        expect(outcome).toBe("delivered");
+        expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: compiler.pointer.revision + 1, digest: compiler.compiledDigest });
+        expect((await readStudioActJournal(db, ADDRESS))?.entries[token.key]).toBeUndefined();
+      } else {
+        expect(outcome).toBe("held");
+        expect(await readStudioPlanPointer(db, ADDRESS)).toEqual(before);
+        expect(writes).toEqual([`set ${studioActJournalPath(ADDRESS)}`]);
+        const saved = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
+        expect(saved?.tokenId).not.toBe(token.tokenId);
+        expect(saved).toMatchObject({ act: { kind: "compile_only", sourceId: studioDigest("reviewed source") }, authorizedEpoch: null, failures: 0 });
+        expect(saved?.releaseHoldId).toBeUndefined();
+      }
+    });
+  }
+
+  for (const mismatch of ["missing", "base", "input", "compiled"] as const) {
+    test(`${mismatch} compile authority writes no plan`, async () => {
+      now = START_MS;
+      const db = await seededStarter();
+      await recompileStudioPlan(db, ADDRESS, { clock });
+      await reviseScript(db, "A changed contract to compile.");
+      const runtime: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
+      const projection = await prepareStudioIntentContinuation(runtime, ADDRESS);
+      const compiler = projection.compiler;
+      if (!compiler?.willChange || !compiler.pointer || !compiler.inputDigest || !compiler.compiledDigest) throw new Error("compile fixture is not prospective");
+      const reviewed = { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest };
+      if (mismatch === "input") await reviseScript(db, "A second change after review.");
+      const supplied = mismatch === "missing" ? null : mismatch === "base"
+        ? { ...reviewed, base: { ...reviewed.base, revision: reviewed.base.revision + 1 } }
+        : mismatch === "compiled" ? { ...reviewed, compiledDigest: studioDigest("different compiler") } : reviewed;
+      const before = await readStudioPlanPointer(db, ADDRESS), writes: string[] = [];
+      await expect(recompileStudioPlan(recording(db, writes), ADDRESS, { clock, reviewedCompile: supplied })).rejects.toBeInstanceOf(StudioIntentBindingChanged);
+      expect(await readStudioPlanPointer(db, ADDRESS)).toEqual(before);
+      expect(writes).toEqual([]);
+    });
+  }
+
+  test("the exact compile binding tolerates a later unrelated still and writes once", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await reviseScript(db, "The reviewed contract change.");
+    const runtime: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
+    const compiler = (await prepareStudioIntentContinuation(runtime, ADDRESS)).compiler;
+    if (!compiler?.willChange || !compiler.pointer || !compiler.inputDigest || !compiler.compiledDigest) throw new Error("compile fixture is not prospective");
+    const reviewed = { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest };
+    const stillDigest = studioDigest("independent still");
+    await db.transaction(async (tx) => {
+      tx.create(hostedArtifactPath(ACCOUNT, stillDigest), { digest: stillDigest, mediaType: "image/png", bytes: 10, verifiedAtMs: now });
+      tx.create(hostedArtifactProductionGrantPath(ACCOUNT, stillDigest, PRODUCTION), { digest: stillDigest, productionId: PRODUCTION });
+    });
+    await writeStudioArtifact(db, {
+      ...ADDRESS, artifactId: "shot-still/independent/1", type: "shot-still", baseRevision: null, content: null,
+      digest: stillDigest, author: { kind: "system", component: "test" }, origin: "transform",
+      inputs: [], inputDigest: studioDigest("unrelated still input"), summary: "Independent still",
+    }, { clock });
+    expect(await recompileStudioPlan(db, ADDRESS, { clock, reviewedCompile: reviewed })).toMatchObject({
+      changed: true, pointer: { revision: compiler.pointer.revision + 1, digest: compiler.compiledDigest },
+    });
+    const writes: string[] = [];
+    expect(await recompileStudioPlan(recording(db, writes), ADDRESS, { clock, reviewedCompile: reviewed })).toMatchObject({ changed: false });
+    expect(writes).toEqual([]);
+  });
+
+  test("start and replan recheck their named pointers and reject mismatches", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    const initial = (await recompileStudioPlan(db, ADDRESS, { clock })).pointer!;
+    const writes: string[] = [];
+    await expect(startStudioIntent(recording(db, writes), ADDRESS, { clock, reviewedPlan: { ...initial, digest: studioDigest("wrong") } })).rejects.toBeInstanceOf(StudioIntentBindingChanged);
+    expect(writes).toEqual([]);
+    await startStudioIntent(db, ADDRESS, { clock, reviewedPlan: initial });
+    const head = await readStudioHead(db, ADDRESS);
+    await reviseScript(db, "A new plan for the reviewed replan.");
+    const target = (await recompileStudioPlan(db, ADDRESS, { clock })).pointer!;
+    const reviewed = { from: { planRevision: head!.planRevision, planDigest: head!.planDigest }, to: target };
+    await expect(replanStudioProduction(recording(db, writes), ADDRESS, { clock, reviewedReplan: { ...reviewed, from: { ...reviewed.from, planDigest: studioDigest("wrong") } } })).rejects.toBeInstanceOf(StudioIntentBindingChanged);
+    expect(writes).toEqual([]);
+    expect((await replanStudioProduction(db, ADDRESS, { clock, reviewedReplan: reviewed })).head).toMatchObject({ planRevision: target.revision, planDigest: target.digest });
   });
 });

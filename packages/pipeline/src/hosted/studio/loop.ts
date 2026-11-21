@@ -31,6 +31,7 @@ import {
  replanStudioProduction,
  startStudioIntent,
  StudioControllerRefused,
+ StudioIntentBindingChanged,
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
@@ -94,7 +95,7 @@ export interface StudioAdvancedAction {
  readonly actionId: string;
  readonly gate: string;
  readonly authority: "instrument" | "agent";
- readonly step: "enqueued" | "finished";
+ readonly step: "enqueued" | "finished" | "held";
  readonly result: "pass" | "fail" | "env_blocked" | null;
 }
 
@@ -246,11 +247,13 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
     state = instrumentActions.length > 0 || instrumentGates.length > 0 ? "possible" : "none";
     if (rt.measure !== undefined && (instrumentActions.some((action) => {
      const payload = payloadOf(action, address.productionId);
+     if (payload?.cost === "judged") return false;
      const unit = typeof payload?.unitId === "string" ? studioUnitOf(payload.unitId) : null;
      return payload === null || unit === null || studioEvidenceNodes(binding).some((node) => node.unitKind === unit.kind
       && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
     }) || instrumentGates.some((gate) => studioEvidenceNodes(binding).some((node) => node.unitKind === INTENT_UNIT.kind
-     && node.gate === gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media")))) {
+     && node.gate === gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media"
+     && studioInstrumentCost({ node, state: binding, unit: INTENT_UNIT, release, registry: STUDIO_INSTRUMENTS }) !== "judged")))) {
      state = "unresolved";
     } else {
      const possible = studioAgentGates().filter((gate) => binding.policy.gates.some((record) =>
@@ -300,40 +303,6 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
       }
      }
     }
-    if (state !== "unresolved" && state !== "none") {
-     // A later gate enqueue includes the then-current production revision and
-     // state in its fingerprint. Earlier gate finishes can change both, so a
-     // prospective gate is not the same authority as a stored reviewed action.
-     const head = await readStudioHead(db, address);
-     if (compiledPlanWillChange || !isStudioStarted(production) || head === null || pointer === null
-      || head.planRevision !== pointer.revision || head.planDigest !== pointer.digest) state = "unresolved";
-     else {
-      const view = await readStudioProductionView(db, address, release);
-      for (const gate of instrumentGates) {
-       for (const cost of ["free", "judged"] as const) {
-        const nodes = nodesOfCost(view.state, INTENT_UNIT, gate, cost);
-        if (nodes.length === 0 || !requiredArtifactsCurrent(view.state, nodes)) continue;
-        const bound = studioGateBinding(view.state, INTENT_UNIT, gate as EngineGate, "instrument", { cost, instruments: nodes.map((node) => node.instrument) });
-        if (!bound.ok || instrumentEvidenceOn(view, INTENT_UNIT, gate, cost, bound.binding).length > 0) continue;
-        const existing = instrumentActions.some((action) => {
-         const payload = payloadOf(action, address.productionId);
-         return cost === "free" && action.paid === false && payload?.unitId === INTENT_UNIT.id && payload.gate === gate
-          && payload.authority === "instrument" && payload.cost === "free" && digestOf(payload.binding) === digestOf(bound.binding)
-          && typeof action.fingerprint === "string" && action.fingerprint.length > 0;
-        });
-        if (!existing) state = "unresolved";
-       }
-      }
-      for (const candidate of gates) {
-       const bound = studioGateBinding(view.state, INTENT_UNIT, candidate.gate as EngineGate, "agent");
-       if (!bound.ok || !actions.some((action) => {
-        const payload = payloadOf(action, address.productionId);
-        return payload?.authority === "agent" && payload.unitId === INTENT_UNIT.id && payload.gate === candidate.gate
-         && digestOf(payload.binding) === digestOf(bound.binding) && typeof action.fingerprint === "string" && action.fingerprint.length > 0;
-       })) state = "unresolved";
-      }
-     }
-    }
    }
   }
  } catch (error) {
@@ -359,6 +328,26 @@ function payloadOf(action: Action, productionId: string): StudioGateActionPayloa
 async function outstandingGateActions(loop: Loop): Promise<Action[]> {
  return (await outstandingStudioActions(loop.db, loop.address)).filter((action) => action.kind === STUDIO_GATE_ACTION_KIND);
 }
+/** A named in-flight gate is already owner-authorized, not new follow-on. */
+async function reviewedGate(loop: Loop, action: Action): Promise<boolean> {
+ const release = loop.scope?.release;
+ if (release === undefined) return false;
+ if (release.instrumentGates.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
+ if (release.approvalReads?.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
+ const payload = payloadOf(action, loop.address.productionId);
+ if (payload?.authority !== "agent") return false;
+ const binding = studioDigest({ actionId: action.id, binding: payload.binding });
+ const candidates = release.agentWork.filter((item) => item.inputBindingDigest === binding);
+ // Agent work imports the loop graph; resolve its reader after initialization.
+ const { readAgentWork } = await import("./agent-records.ts");
+ for (const item of candidates) {
+  const work = await readAgentWork(loop.db, loop.address, item.workId);
+  if (work?.subject?.kind === "gate" && work.subject.actionId === action.id
+   && work.inputBindingDigest === item.inputBindingDigest && (work.executor === null || work.executor === item.executor)) return true;
+ }
+ return false;
+}
+
 /** Claim-time lease epochs cannot authorize an older action. */
 async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
  await assertStudioWorkActive(reader, address, epoch);
@@ -521,19 +510,28 @@ async function replanIfBehind(loop: Loop): Promise<boolean> {
 
 /** Enqueues one intent gate action. A refusal is recorded as a wait, and the step returns null. */
 async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent", unit: StudioUnitRef = INTENT_UNIT, cost?: "free" | "judged"): Promise<Action | null> {
- if (loop.scope !== undefined) throw new StateConflict("reviewed continuation cannot enqueue an unreviewed gate");
+ if (loop.scope !== undefined && authority === "instrument" && cost === "judged") {
+  loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
+  return null;
+ }
  try {
   const enqueued = await enqueueStudioGateAction(
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch },
+   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(loop.scope === undefined ? {} : { releaseHoldId: loop.scope.release.holdId }) },
   );
-  loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: "enqueued", result: null });
+  loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: loop.scope === undefined ? "enqueued" : "held", result: null });
   return enqueued.action;
  } catch (error) {
   if (error instanceof StudioWorkStopped) throw error;
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
+   if (loop.scope !== undefined && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
+    const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
+    if (blocker !== undefined && !await reviewedGate(loop, blocker) && !loop.actions.some((item) => item.actionId === blocker.id && item.step === "held")) {
+     loop.actions.push({ actionId: blocker.id, gate, authority, step: "held", result: null });
+    }
+   }
    loop.waiting.push({ step: `${gate} ${authority}`, reasons: reasonsOf(error) });
    return null;
   }
@@ -557,8 +555,27 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
     continue;
    }
    if (instrumentEvidenceOn(view, INTENT_UNIT, gate, cost, bound.binding).length > 0) continue;
+   if (loop.scope !== undefined && cost === "judged") {
+    loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
+    continue;
+   }
+   if (loop.scope !== undefined) {
+    const pending = (await outstandingGateActions(loop)).find((item) => {
+     const payload = payloadOf(item, loop.address.productionId);
+     return payload?.authority === "instrument" && payload.unitId === INTENT_UNIT.id && payload.gate === gate
+      && payload.cost === cost && digestOf(payload.binding) === digestOf(bound.binding);
+    });
+    if (pending !== undefined) {
+     if (!loop.scope.release.instrumentGates.some((item) => item.actionId === pending.id && item.fingerprint === pending.fingerprint)
+      && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
+      loop.actions.push({ actionId: pending.id, gate, authority: "instrument", step: "held", result: null });
+     }
+     continue;
+    }
+   }
    const action = await enqueueGate(loop, gate, "instrument", INTENT_UNIT, cost);
    if (action === null) continue;
+   if (loop.scope !== undefined) { changed = true; continue; }
    if (await claimAndRun(loop, action, gate, "instrument")) changed = true;
    else loop.waiting.push({ step: `${gate} instrument`, reasons: ["the action could not be claimed"] });
   }
@@ -589,12 +606,21 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
   }
   const key = digestOf(bound.binding);
   const outstanding = await outstandingGateActions(loop);
-  const pending = outstanding.some((action) => {
+  const pending = outstanding.find((action) => {
    const payload = payloadOf(action, loop.address.productionId);
    return payload !== null && payload.gate === gate && payload.authority === "agent" && digestOf(payload.binding) === key;
   });
-  if (pending) continue;
+  if (pending) {
+   if (loop.scope !== undefined && !await reviewedGate(loop, pending)
+    && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
+    loop.actions.push({ actionId: pending.id, gate, authority: "agent", step: "held", result: null });
+   }
+   continue;
+  }
   if (outstanding.length > 0) {
+   if (loop.scope !== undefined && !await reviewedGate(loop, outstanding[0]!) && !loop.actions.some((item) => item.actionId === outstanding[0]!.id && item.step === "held")) {
+    loop.actions.push({ actionId: outstanding[0]!.id, gate, authority: "agent", step: "held", result: null });
+   }
    loop.waiting.push({ step: `${gate} agent`, reasons: ["an action is outstanding for this production"] });
    continue;
   }
@@ -607,26 +633,75 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
 async function onePass(loop: Loop): Promise<boolean> {
  loop.waiting = [];
  let changed = false;
+ let pendingIntent = false;
  if (loop.scope !== undefined) {
   const { assertStudioReplayScope } = await import("./after-act.ts");
   await assertStudioReplayScope(loop.db, loop.address, loop.epoch, loop.scope);
+  try {
+   const recompiled = await recompileStudioPlan(loop.db, loop.address, {
+    clock: loop.rt.clock, expectedEpoch: loop.epoch, reviewedCompile: loop.scope.release.intent?.compile ?? null,
+   });
+   if (recompiled.changed) changed = true;
+  } catch (error) {
+   if (!(error instanceof StudioIntentBindingChanged)) throw error;
+   pendingIntent = true;
+  }
  } else {
   const recompiled = await recompileStudioPlan(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch });
   if (recompiled.changed) changed = true;
  }
- const production = await requireStudio(loop.db, loop.address);
+ let production = await requireStudio(loop.db, loop.address);
  if (!isStudioStarted(production)) {
-  if (loop.scope !== undefined) throw new StateConflict("reviewed continuation cannot start an unbound intent");
-  if ((await readStudioPlanPointer(loop.db, loop.address)) === null) return changed;
-  await startStudioIntent(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch });
-  loop.intentStarted = true;
-  changed = true;
+  const pointer = await readStudioPlanPointer(loop.db, loop.address);
+  if (pointer === null) {
+   if (pendingIntent) throw new (await import("./after-act.ts")).StudioFollowOnHeld();
+   return changed;
+  }
+  const approved = loop.scope?.release.intent?.start?.plan;
+  if (loop.scope !== undefined && (!approved || approved.revision !== pointer.revision || approved.digest !== pointer.digest)) pendingIntent = true;
+  else {
+   try {
+    await startStudioIntent(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch, ...(approved === undefined ? {} : { reviewedPlan: approved }) });
+    loop.intentStarted = true;
+    changed = true;
+   } catch (error) {
+    if (error instanceof StudioWorkStopped || loop.scope === undefined || !(error instanceof StateConflict || error instanceof StudioControllerRefused)) throw error;
+    production = await requireStudio(loop.db, loop.address);
+    if (!isStudioStarted(production)) pendingIntent = true;
+   }
+  }
+  if (!isStudioStarted(await requireStudio(loop.db, loop.address))) {
+   if (pendingIntent) throw new (await import("./after-act.ts")).StudioFollowOnHeld();
+   return changed;
+  }
  }
  if (await finishStaleAgentActions(loop)) changed = true;
  if (await runOutstandingInstrumentActions(loop)) changed = true;
- if (loop.scope === undefined && await replanIfBehind(loop)) changed = true;
- if (await enqueueInstrumentGates(loop)) changed = true;
- if (await enqueueAgentGates(loop)) changed = true;
+ if (loop.scope === undefined) {
+  if (await replanIfBehind(loop)) changed = true;
+ } else {
+  const [head, pointer] = await Promise.all([readStudioHead(loop.db, loop.address), readStudioPlanPointer(loop.db, loop.address)]);
+  if (head === null || pointer === null) pendingIntent = true;
+  else if (head.planRevision !== pointer.revision || head.planDigest !== pointer.digest) {
+   const approved = loop.scope.release.intent?.replan;
+   if (!approved || approved.from.planRevision !== head.planRevision || approved.from.planDigest !== head.planDigest
+    || approved.to.revision !== pointer.revision || approved.to.digest !== pointer.digest
+    || (await outstandingStudioActions(loop.db, loop.address)).length > 0) pendingIntent = true;
+   else {
+    try {
+     if ((await replanStudioProduction(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch, reviewedReplan: approved })).replanned) changed = true;
+    } catch (error) {
+     if (error instanceof StudioWorkStopped || !(error instanceof StateConflict || error instanceof StudioControllerRefused)) throw error;
+     pendingIntent = true;
+    }
+   }
+  }
+ }
+ if (!pendingIntent) {
+  if (await enqueueInstrumentGates(loop)) changed = true;
+  if (await enqueueAgentGates(loop)) changed = true;
+ }
+ if (pendingIntent) throw new (await import("./after-act.ts")).StudioFollowOnHeld();
  return changed;
 }
 
@@ -637,7 +712,7 @@ async function onePass(loop: Loop): Promise<boolean> {
  */
 export async function advanceStudio(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<StudioAdvance> {
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
- db = fenced.db;
+ db = runtime.scope === undefined ? fenced.db : (await import("./after-act.ts")).fenceStudioReplayDatabase(fenced.db, address, fenced.epoch, runtime.scope);
  await requireStudio(db, address);
  const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
  for (let passes = 1; passes <= STUDIO_LOOP_MAX_PASSES; passes++) {

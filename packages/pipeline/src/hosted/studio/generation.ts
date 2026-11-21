@@ -69,7 +69,7 @@ import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./ki
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
 import { readStudioRendererWaitDocument, sameStudioRendererWaitEntry, StudioRendererWaiting, withStudioRendererWait, withoutStudioRendererWait, writeStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 
 export interface StudioGenerationTarget {

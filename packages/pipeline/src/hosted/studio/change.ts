@@ -34,7 +34,8 @@ import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBindin
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
 import { runPlanPreflight } from "./instruments/plan-preflight.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { deliverStudioJournalAct, prepareStudioActJournal, type StudioJournalAct } from "./act-journal.ts";
+import { deliverStudioJournalAct } from "./act-journal.ts";
+import { prepareStudioActJournal, type StudioJournalAct } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals } from "./scope-store.ts";
 import {

@@ -14,10 +14,11 @@ import { afterStudioAct, type StudioReplayScope } from "../../src/hosted/studio/
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
-import { clearStudioOpenWork, markStudioOpenWork, nudgeStudioWork, prepareStudioOpenWorkBatch, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { markStudioOpenWork, prepareStudioOpenWorkBatch } from "../../src/hosted/studio/open-work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { studioActJournalPath } from "../../src/hosted/studio/act-journal.ts";
+import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { claimAgentRunner } from "../../src/hosted/studio/agent-work.ts";
@@ -32,7 +33,7 @@ const TRANSPORT: OperationTransport = { endpointId: "fal.queue", url: "https://e
 const address = (productionId: string, accountId = "account"): StudioAddress => ({ accountId, productionId });
 
 interface TestRuntimeOverrides extends Omit<Partial<StudioWorkRuntime>, "afterWork"> {
- afterWork?(address: StudioAddress, actionId: string, epoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | void>;
+ afterWork?(address: StudioAddress, actionId: string, epoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held" | void>;
 }
 interface Harness {
  readonly db: MemoryStateDatabase;
@@ -1668,6 +1669,62 @@ describe("held work and resume wake", () => {
    }
   });
   expect(await readStudioOpenWork(h.db)).toHaveLength(1);
+ });
+
+ test("renderer follow-on stays held, re-arms without retry, and needs the next exact release", async () => {
+  const h = harness(), a = address("renderer-follow-on"), first = randomUUID();
+  const path = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`, tokenId = randomUUID();
+  const source = { logicalStepId: "shot/SH01/still/1", actionId: "original", inputDigest: RELEASE_NEXT };
+  await production(h, a);
+  await enqueue(h, a, [
+   {
+    ...action(a, "original", "studio.generate"), status: "succeeded",
+    payload: { mode: "transform", logicalStepId: source.logicalStepId, inputDigest: source.inputDigest },
+    result: { outcome: "held", reason: "renderer_unavailable" }
+   },
+   {
+    ...action(a, "retry", "studio.generate"), status: "succeeded", authorizedEpoch: first, releaseHoldId: first,
+    studioRendererSource: source, payload: { mode: "transform", logicalStepId: source.logicalStepId, inputDigest: source.inputDigest }
+   },
+  ]);
+  const original = { tokenId, dueAtMs: INITIAL, failures: 2, fingerprint: "retry", authorizedEpoch: first, releaseHoldId: first };
+  await h.db.transaction(async (tx) => {
+   tx.set(path, { format: "studio-after-work-v3", obligations: { retry: original } });
+   tx.set(studioResumeHoldPath(a), released(a, first));
+   tx.create(studioResumeActPath(a, first), { ...manifest(a, first), rendererWaits: [source] });
+  });
+  let calls = 0;
+  const rt = h.runtime({
+   async afterWork(_address, _id, _epoch, scope) {
+    expect(scope?.source.kind).toBe("after_work");
+    return ++calls === 1 ? "held" : "delivered";
+   }
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(0);
+  expect(await h.db.get(path)).toEqual({ format: "studio-after-work-v3", obligations: { retry: original } });
+
+  const second = randomUUID();
+  await h.db.transaction(async (tx) => {
+   tx.set(studioResumeHoldPath(a), released(a, second));
+   tx.create(studioResumeActPath(a, second), { ...manifest(a, second), afterWork: [{ actionId: "retry", tokenId, fingerprint: "retry" }] });
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  const rearmed = (await h.db.get<{ obligations: Record<string, typeof original> }>(path))!.obligations["retry"]!;
+  expect(rearmed.tokenId).not.toBe(tokenId);
+  expect(rearmed).toMatchObject({ dueAtMs: INITIAL, failures: 0, fingerprint: "retry", authorizedEpoch: first, releaseHoldId: first });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(1);
+  expect((await h.db.get<{ obligations: Record<string, typeof original> }>(path))!.obligations["retry"]).toEqual(rearmed);
+
+  const third = randomUUID();
+  await h.db.transaction(async (tx) => {
+   tx.set(studioResumeHoldPath(a), released(a, third));
+   tx.create(studioResumeActPath(a, third), { ...manifest(a, third), afterWork: [{ actionId: "retry", tokenId: rearmed.tokenId, fingerprint: "retry" }] });
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toBe(2);
+  expect(await h.db.get(path)).toBeNull();
  });
 
  test("journal recovery selects exact retained tokens and independently accepted post-release acts", async () => {

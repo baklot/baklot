@@ -1,12 +1,17 @@
+import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
+import { studioAgentRoleIdSchema } from "../../../../core/src/studio/agent-charter.ts";
+import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
 import type { StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioArchived } from "./production-listing.ts";
+import { studioAgentWorkId } from "./agent-work-id.ts";
 
 export const STUDIO_RESUME_HOLD_FORMAT = "studio-resume-hold-v1";
 /** Conservative limits keep one immutable release act below the Firestore document ceiling. */
 export const STUDIO_RESUME_MANIFEST_MAX_ENTRIES = 1024;
 export const STUDIO_RESUME_MANIFEST_MAX_BYTES = 900_000;
+export const STUDIO_RESUME_APPROVAL_READ_LIMIT = 28;
 
 export type StudioResumeHold = {
   readonly format: typeof STUDIO_RESUME_HOLD_FORMAT;
@@ -30,6 +35,21 @@ export interface StudioResumeJournal { readonly key: string; readonly tokenId: s
 export interface StudioResumeAfterWork { readonly actionId: string; readonly tokenId: string; readonly fingerprint: string }
 export interface StudioResumeRenderer { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }
 export interface StudioResumeAgent { readonly workId: string; readonly inputBindingDigest: string; readonly executor: "assistant" | "studio" }
+export interface StudioResumeApprovalRead {
+  readonly workId: string;
+  readonly actionId: string;
+  readonly fingerprint: string;
+  readonly inputBindingDigest: string;
+  readonly executor: "assistant" | "studio";
+  readonly stageId: CreativeStation;
+  readonly role: StudioAgentWorkRecord["role"];
+}
+export interface StudioResumePlanRef { readonly revision: number; readonly digest: string }
+export interface StudioResumeIntent {
+  readonly compile: null | { readonly base: StudioResumePlanRef | null; readonly inputDigest: string; readonly compiledDigest: string };
+  readonly start: null | { readonly plan: StudioResumePlanRef };
+  readonly replan: null | { readonly from: { readonly planRevision: number; readonly planDigest: string }; readonly to: StudioResumePlanRef };
+}
 interface StudioResumeActBase {
   readonly act: "resume";
   readonly holdId: string;
@@ -49,6 +69,10 @@ export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly afterWork: readonly StudioResumeAfterWork[];
   readonly rendererWaits: readonly StudioResumeRenderer[];
   readonly agentWork: readonly StudioResumeAgent[];
+  /** Exact free intent effects reviewed at Resume; absent on earlier v2 acts. */
+  readonly intent?: StudioResumeIntent;
+  /** Reads created by this owner's Resume; absent on earlier v2 acts. */
+  readonly approvalReads?: readonly StudioResumeApprovalRead[];
 }
 export type StudioResumeAct = StudioLegacyResumeAct | StudioReviewedResumeAct;
 /** One shared authority balance for all metered descendants of a reviewed release. */
@@ -97,6 +121,43 @@ function orderedEntries(value: unknown, limit: number, key: string, valid: (entr
   }
   return true;
 }
+function planRef(value: unknown): value is StudioResumePlanRef {
+  return object(value) && Object.keys(value).sort().join(",") === "digest,revision"
+    && typeof value.revision === "number" && Number.isSafeInteger(value.revision) && value.revision > 0
+    && typeof value.digest === "string" && digest.test(value.digest);
+}
+function validIntent(value: unknown): value is StudioResumeIntent {
+  if (!object(value) || Object.keys(value).sort().join(",") !== "compile,replan,start") return false;
+  let compiledTarget: StudioResumePlanRef | null = null;
+  const compile = value.compile;
+  if (compile !== null) {
+    if (!object(compile) || Object.keys(compile).sort().join(",") !== "base,compiledDigest,inputDigest"
+      || (compile.base !== null && !planRef(compile.base)) || typeof compile.inputDigest !== "string" || !digest.test(compile.inputDigest)
+      || typeof compile.compiledDigest !== "string" || !digest.test(compile.compiledDigest)) return false;
+    const base = compile.base;
+    if (base !== null && !planRef(base)) return false;
+    if (base?.digest === compile.compiledDigest) return false;
+    const revision = (base?.revision ?? 0) + 1;
+    if (!Number.isSafeInteger(revision)) return false;
+    compiledTarget = { revision, digest: compile.compiledDigest };
+  }
+  const start = value.start, replan = value.replan;
+  if (start !== null && replan !== null) return false;
+  if (start !== null) {
+    if (!object(start) || Object.keys(start).join(",") !== "plan" || !planRef(start.plan)) return false;
+    if (compiledTarget !== null && (start.plan.revision !== compiledTarget.revision || start.plan.digest !== compiledTarget.digest)) return false;
+  }
+  if (replan !== null) {
+    if (!object(replan) || Object.keys(replan).sort().join(",") !== "from,to" || !planRef(replan.to)
+      || !object(replan.from) || Object.keys(replan.from).sort().join(",") !== "planDigest,planRevision"
+      || typeof replan.from.planRevision !== "number" || !Number.isSafeInteger(replan.from.planRevision) || replan.from.planRevision < 1
+      || typeof replan.from.planDigest !== "string" || !digest.test(replan.from.planDigest)) return false;
+    if (replan.from.planRevision === replan.to.revision && replan.from.planDigest === replan.to.digest) return false;
+    if (compiledTarget !== null && (replan.to.revision !== compiledTarget.revision || replan.to.digest !== compiledTarget.digest)) return false;
+  }
+  return true;
+}
+
 
 export function studioResumeHoldPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/resumeHold`;
@@ -137,7 +198,11 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
     if (Object.keys(value).sort().join(",") !== "act,at,by,format,holdId,instrumentGates,previewDigest") throw new StateConflict("invalid resume wake manifest");
     return value as unknown as StudioLegacyResumeAct;
   }
-  if (Object.keys(value).sort().join(",") !== "act,afterWork,agentWork,approvedHeadroomMicros,at,by,format,holdId,instrumentGates,journal,previewDigest,rendererWaits"
+  const expectedKeys = ["act", "afterWork", "agentWork", "approvedHeadroomMicros", "at", "by", "format", "holdId", "instrumentGates", "journal", "previewDigest", "rendererWaits"];
+  if (Object.hasOwn(value, "intent")) expectedKeys.push("intent");
+  if (Object.hasOwn(value, "approvalReads")) expectedKeys.push("approvalReads");
+  if (Object.keys(value).sort().join(",") !== expectedKeys.sort().join(",")
+    || (Object.hasOwn(value, "intent") && !validIntent(value.intent))
     || !Number.isSafeInteger(value.approvedHeadroomMicros) || (value.approvedHeadroomMicros as number) < 0
     || !orderedEntries(value.journal, 32, "key", (entry) => Object.keys(entry).sort().join(",") === "key,tokenId"
       && typeof entry.key === "string" && digest.test(entry.key) && typeof entry.tokenId === "string" && uuid.test(entry.tokenId))
@@ -149,7 +214,26 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
       && typeof entry.workId === "string" && /^work_[a-f0-9]{64}$/.test(entry.workId)
       && typeof entry.inputBindingDigest === "string" && digest.test(entry.inputBindingDigest)
       && (entry.executor === "assistant" || entry.executor === "studio"))
+    || (Object.hasOwn(value, "approvalReads") && !orderedEntries(value.approvalReads, STUDIO_RESUME_APPROVAL_READ_LIMIT, "workId", (entry) =>
+      Object.keys(entry).sort().join(",") === "actionId,executor,fingerprint,inputBindingDigest,role,stageId,workId"
+      && typeof entry.workId === "string" && /^work_[a-f0-9]{64}$/.test(entry.workId)
+      && boundedText(entry.actionId) && boundedText(entry.fingerprint)
+      && typeof entry.inputBindingDigest === "string" && digest.test(entry.inputBindingDigest)
+      && (entry.executor === "assistant" || entry.executor === "studio")
+      && creativeStationSchema.safeParse(entry.stageId).success && studioAgentRoleIdSchema.safeParse(entry.role).success))
     || Buffer.byteLength(JSON.stringify(value), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) throw new StateConflict("invalid resume wake manifest");
+  if (Array.isArray(value.approvalReads)) {
+    const actionIds = new Set<string>();
+    for (const entry of value.approvalReads) {
+      if (!object(entry) || typeof entry.actionId !== "string" || actionIds.has(entry.actionId)) throw new StateConflict("invalid resume wake manifest");
+      const stage = creativeStationSchema.safeParse(entry.stageId), role = studioAgentRoleIdSchema.safeParse(entry.role);
+      if (!stage.success || !role.success || typeof entry.inputBindingDigest !== "string" || typeof entry.workId !== "string"
+        || studioAgentWorkId(address.productionId, stage.data, "read", role.data, entry.inputBindingDigest, 1) !== entry.workId
+        || !Array.isArray(value.agentWork) || !value.agentWork.some((work) => object(work) && work.workId === entry.workId
+          && work.inputBindingDigest === entry.inputBindingDigest && work.executor === entry.executor)) throw new StateConflict("invalid resume wake manifest");
+      actionIds.add(entry.actionId);
+    }
+  }
   return value as unknown as StudioReviewedResumeAct;
 }
 

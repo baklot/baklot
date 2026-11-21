@@ -9,7 +9,7 @@ import { canonicalStateJson } from "../../src/hosted/state-values.ts";
 import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionStatePath, type StudioAssertionVerifier } from "../../src/hosted/studio/contract.ts";
 import { amendStudioPolicy, commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import {

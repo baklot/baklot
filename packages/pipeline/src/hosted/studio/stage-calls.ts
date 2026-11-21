@@ -22,7 +22,7 @@ import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FO
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { prepareStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";

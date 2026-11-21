@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { StudioAgentWorkRecord } from "../../../core/src/studio/agent-work.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./studio/kind.ts";
 import type { StudioWorkFence } from "./studio/resume-hold.ts";
 
@@ -15,6 +16,18 @@ export interface Production {
  updatedAtMs: number;
 }
 export type ActionStatus = "pending" | "running" | "succeeded" | "failed";
+export interface StudioWorkHandoff {
+ readonly format: "studio-work-handoff-v1";
+ readonly workId: string;
+ readonly previousWorkId: string;
+ readonly authorizedEpoch: string | null;
+ readonly executor: "assistant" | "studio";
+ readonly executorRevision: number;
+ readonly againId: string;
+ readonly viewDigest: string;
+ readonly ownerAccountId: string;
+}
+
 export interface Action {
  id: string;
  productionId: string;
@@ -33,8 +46,10 @@ export interface Action {
  authorizedEpoch?: string | null;
  /** Immutable reviewed release that authorized this action's creation. */
  releaseHoldId?: string;
- /** Immutable link to the persisted Studio agent work that owns this action. */
+ /** Bound agent work; changes only through the owner's fenced Make-again handoff from a superseded work record. */
  studioWorkId?: string;
+ /** Provenance of the owner's atomic Make-again handoff, when present. */
+ studioWorkHandoff?: StudioWorkHandoff;
  /** Exact held renderer input from which a reviewed retry was created. */
  studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string };
  createdAtMs: number;
@@ -132,6 +147,51 @@ function actionPath(account: string, id: string): string { return `hostedAccount
 export function hostedAccountKey(accountId: AccountId): string { return key(accountId, "account id"); }
 export function hostedProductionPath(accountId: AccountId, productionId: string): string { return productionPath(hostedAccountKey(accountId), productionId); }
 export function hostedActionPath(accountId: AccountId, actionId: string): string { return actionPath(hostedAccountKey(accountId), actionId); }
+/** Shape validation does not itself authorize a handoff; the work records and active epoch must also match. */
+export function validStudioWorkHandoff(value: unknown): value is StudioWorkHandoff {
+ if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+ const item = value as Record<string, unknown>;
+ const id = (input: unknown): input is string => typeof input === "string" && /^work_[a-f0-9]{64}$/.test(input);
+ return Object.keys(item).sort().join(",") === "againId,authorizedEpoch,executor,executorRevision,format,ownerAccountId,previousWorkId,viewDigest,workId"
+  && item.format === "studio-work-handoff-v1" && id(item.workId) && id(item.previousWorkId) && item.workId !== item.previousWorkId
+  && (item.authorizedEpoch === null || (typeof item.authorizedEpoch === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(item.authorizedEpoch)))
+  && (item.executor === "assistant" || item.executor === "studio")
+  && typeof item.executorRevision === "number" && Number.isSafeInteger(item.executorRevision) && item.executorRevision >= 0
+  && typeof item.againId === "string" && /^again_[a-f0-9]{32}$/.test(item.againId)
+  && typeof item.viewDigest === "string" && /^sha256:[a-f0-9]{64}$/.test(item.viewDigest)
+  && typeof item.ownerAccountId === "string" && item.ownerAccountId.length > 0 && Buffer.byteLength(item.ownerAccountId, "utf8") <= 500;
+}
+
+/** Check the owner act against both persisted work records and the unchanged gate binding. */
+export async function studioWorkHandoffAuthorizes(
+ reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string },
+ action: Action, work: StudioAgentWorkRecord, epoch: string | null, requestedExecutor?: "assistant" | "studio",
+): Promise<boolean> {
+ const handoff = action.studioWorkHandoff;
+ if (!validStudioWorkHandoff(handoff) || handoff.workId !== work.workId || handoff.authorizedEpoch !== epoch
+  || handoff.ownerAccountId !== address.accountId || action.studioWorkId !== work.workId || action.productionId !== address.productionId
+  || action.kind !== STUDIO_GATE_ACTION_KIND || action.paid !== false || (action.status !== "pending" && action.status !== "running")
+  || work.productionId !== address.productionId || work.authorizedEpoch !== epoch || work.releaseHoldId !== undefined
+  || (requestedExecutor !== undefined && requestedExecutor !== handoff.executor)
+  || (work.state === "queued" ? requestedExecutor === undefined || work.executor !== null || work.lease !== null
+   : work.state !== "running" || work.executor !== handoff.executor)
+  || work.startedBy.kind !== "make_again" || work.startedBy.id !== handoff.againId || work.startedBy.stageId !== work.stageId
+  || work.startedBy.person.kind !== "person" || work.startedBy.person.accountId !== address.accountId
+  || work.subject?.kind !== "gate" || work.subject.actionId !== action.id) return false;
+ const payload = action.payload as { readonly format?: unknown; readonly authority?: unknown; readonly binding?: unknown } | null;
+ if (!payload || payload.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent" || !payload.binding || typeof payload.binding !== "object" || Array.isArray(payload.binding)) return false;
+ // Agent record readers import the production state types; defer them to avoid an initialization cycle.
+ const [{ readAgentWork }, { studioDigest }, { readAgentExecutor }] = await Promise.all([
+  import("./studio/agent-records.ts"), import("./studio/contract.ts"), import("./studio/agent-executor.ts"),
+ ]);
+ const [prior, choice] = await Promise.all([readAgentWork(reader, address, handoff.previousWorkId), readAgentExecutor(reader, address.accountId)]);
+ return choice.choice === handoff.executor && choice.revision === handoff.executorRevision
+  && prior !== null && prior.state === "superseded" && prior.lease === null && prior.productionId === work.productionId && prior.stageId === work.stageId
+  && prior.kind === "read" && work.kind === "read" && prior.role === work.role && prior.attempt + 1 === work.attempt
+  && prior.subject?.kind === "gate" && prior.subject.actionId === action.id && prior.inputBindingDigest === work.inputBindingDigest
+  && work.inputBindingDigest === studioDigest({ actionId: action.id, binding: payload.binding });
+}
+
 function revision(production: Production | null, expected: number): asserts production is Production {
  if (!production) throw new StateConflict("production not found");
  if (!Number.isSafeInteger(expected) || expected < 0 || production.revision !== expected) throw new StateConflict("production revision conflict");
@@ -159,11 +219,26 @@ async function assertWorkFence(tx: Pick<StateTransaction, "get">, accountId: Acc
  }
 }
 /** A claimed lease cannot make a retained gate newly authorized. */
-async function authorizeStudioGateClaim(tx: Pick<StateTransaction, "get">, accountId: string, productionId: string, action: Action, epoch: string | null): Promise<boolean> {
+async function authorizeStudioGateClaim(tx: Pick<StateTransaction, "get">, accountId: string, productionId: string, action: Action, epoch: string | null, owner: string, claimId: string, now: number, skew: number): Promise<boolean> {
  if (action.kind !== STUDIO_GATE_ACTION_KIND) return true;
  const address = { accountId, productionId };
  const { readStudioReviewedRelease, studioReleaseScope } = await import("./studio/resume-hold.ts");
  const origin = studioReleaseScope(action, epoch);
+ if (action.studioWorkHandoff !== undefined) {
+  if (!action.studioWorkId) return false;
+  // Agent record readers import this module; defer them to avoid initialization cycles.
+  const [{ readAgentWork }, { studioDigest }] = await Promise.all([import("./studio/agent-records.ts"), import("./studio/contract.ts")]);
+  const work = await readAgentWork(tx, address, action.studioWorkId);
+  const payload = action.payload as { readonly format?: unknown; readonly authority?: unknown; readonly binding?: unknown } | null;
+  if (!work || work.state !== "running" || work.lease === null || work.lease.owner !== owner || work.lease.claimId !== claimId
+   || (work.lease.workEpoch ?? null) !== epoch || work.lease.expiresAtMs <= now + skew || work.subject?.kind !== "gate"
+   || work.subject.actionId !== action.id || action.paid !== false || !payload || payload.format !== STUDIO_GATE_ACTION_FORMAT
+   || payload.authority !== "agent" || work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) return false;
+  const release = await readStudioReviewedRelease(tx, address, epoch);
+  if (studioReleaseScope(work, epoch) === null) return studioWorkHandoffAuthorizes(tx, address, action, work, epoch);
+  const reviewed = release?.agentWork.find((item) => item.workId === work.workId);
+  return reviewed !== undefined && reviewed.inputBindingDigest === work.inputBindingDigest && reviewed.executor === work.executor;
+ }
  if (epoch === null) return origin === null;
  const release = await readStudioReviewedRelease(tx, address, epoch);
  if (release === null) return false;
@@ -174,13 +249,16 @@ async function authorizeStudioGateClaim(tx: Pick<StateTransaction, "get">, accou
   return payload.cost === "free" && release.instrumentGates.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint);
  }
  if (payload.authority !== "agent" || !action.studioWorkId) return false;
- const reviewed = release.agentWork.find((item) => item.workId === action.studioWorkId);
- if (!reviewed) return false;
+ // The action must be claimed by the same live agent-work lease.
  const [{ readAgentWork }, { studioDigest }] = await Promise.all([import("./studio/agent-records.ts"), import("./studio/contract.ts")]);
- const work = await readAgentWork(tx, address, reviewed.workId);
- return work !== null && work.productionId === productionId && work.subject?.kind === "gate" && work.subject.actionId === action.id
-  && work.inputBindingDigest === reviewed.inputBindingDigest && work.inputBindingDigest === studioDigest({ actionId: action.id, binding: payload.binding })
-  && work.executor === reviewed.executor;
+ const work = await readAgentWork(tx, address, action.studioWorkId);
+ if (!work || work.productionId !== productionId || work.state !== "running" || work.lease === null
+  || work.lease.owner !== owner || work.lease.claimId !== claimId || (work.lease.workEpoch ?? null) !== epoch
+  || work.lease.expiresAtMs <= now + skew || work.subject?.kind !== "gate" || work.subject.actionId !== action.id
+  || work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) return false;
+ if (await studioWorkHandoffAuthorizes(tx, address, action, work, epoch)) return true;
+ const reviewed = release.agentWork.find((item) => item.workId === work.workId);
+ return reviewed !== undefined && work.inputBindingDigest === reviewed.inputBindingDigest && work.executor === reviewed.executor;
 }
 
 
@@ -290,9 +368,9 @@ export class ProductionRepository {
    active(production);
    const fence = isStudioState(production.state) ? await readWorkFence(tx, this.accountId, productionId) : null;
    if (fence !== null && (fence.state !== "active" || (expectedWorkEpoch !== undefined && fence.epoch !== expectedWorkEpoch))) return null;
-   if (fence !== null && !await authorizeStudioGateClaim(tx, this.accountId, productionId, action, fence.epoch)) return null;
-   const workEpoch = fence === null ? {} : { workEpoch: fence.epoch };
    const now = this.now();
+   if (fence !== null && !await authorizeStudioGateClaim(tx, this.accountId, productionId, action, fence.epoch, owner, claimId, now, this.skew)) return null;
+   const workEpoch = fence === null ? {} : { workEpoch: fence.epoch };
    if (action.status === "succeeded" || action.status === "failed") return null;
    if (action.status === "running" && action.expiresAtMs !== null && action.expiresAtMs > now - this.skew) {
     if (action.expiresAtMs <= now + this.skew || action.owner !== owner || action.claimId !== claimId || (action.workEpoch ?? null) !== (fence?.epoch ?? null)) return null;

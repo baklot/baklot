@@ -7,7 +7,8 @@ import { studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { PAGES_STATION } from "../../src/hosted/studio/interpretation-availability.ts";
 import type { StudioTextPort } from "../../src/hosted/studio/interpretation.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
-import { markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import { ADDRESS, MODELS, NOW_MS, PERSON, ROUTING_TARGET, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, requestCounts, seed, storedActions, storedOperations } from "./fixtures/interpretation-harness.ts";
 
 const pinned = { keys: ["openai"] as const, routing: { mode: "pinned" as const, pin: MODELS.openaiCheap } };

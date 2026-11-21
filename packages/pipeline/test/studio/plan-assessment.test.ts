@@ -12,7 +12,8 @@ import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studi
 import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioAgentReadDetails } from "../../src/hosted/studio/agent-reads.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
-import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
+import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
+import type { StudioAct } from "../../src/hosted/studio/act.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";

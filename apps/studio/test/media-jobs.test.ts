@@ -21,7 +21,7 @@ import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/stud
 import { assertStudioNoteStageAccess } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { createStudioMediaStore, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaLaunch, StudioMediaOwner, StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { prepareStudioActJournal, readStudioActJournal, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import { prepareStudioActJournal, readStudioActJournal, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { readStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { inspectStudioReviewArchive, reclaimStudioReviewStaging, recoverStudioReviewWork, requestStudioReviewMedia, StudioReviewMediaRefused, type StudioReviewMediaState, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";

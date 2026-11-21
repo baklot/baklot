@@ -6,7 +6,8 @@ import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production } from "../../src/hosted/production-state.ts";
-import { deliverStudioJournalAct, prepareStudioActJournal, readStudioActJournal, type StudioActToken, type StudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { prepareStudioActJournal, readStudioActJournal, type StudioActToken, type StudioJournalAct } from "../../src/hosted/studio/act-journal-store.ts";
 import { afterStudioAct, STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
 import { requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
@@ -28,7 +29,8 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import type { StudioStageModule } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
-import { markStudioOpenWork, readStudioAfterWork, readStudioOpenWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { readStudioAfterWork, readStudioOpenWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import { ADDRESS, CLOCK_MS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
 async function append(db: MemoryStateDatabase, act: StudioJournalAct, now = CLOCK_MS): Promise<StudioActToken> {

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import type { StudioAgentWorkIndex } from "../../../../core/src/studio/agent-work.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
@@ -10,86 +10,16 @@ import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { deferStudioRendererWait, dropStudioRendererWait, readStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
-import { readStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
+import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
 import type { StudioReplayScope } from "./after-act.ts";
+import { STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
 
-export interface StudioOpenWorkEntry extends StudioAddress {
- readonly sinceMs: number;
- readonly revision: number;
-}
-
-export interface StudioOpenWorkIndex {
- readonly format: "studio-open-work-v1";
- readonly entries: Readonly<Record<string, StudioOpenWorkEntry>>;
-}
-
-const INDEX_PATH = "studioOpenWork/index";
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
 
-function workKey(address: StudioAddress): string {
- if (!address.productionId || Buffer.byteLength(address.productionId, "utf8") > 500) throw new StateConflict("invalid open work production");
- return `${hostedAccountKey(address.accountId)}:${address.productionId}`;
-}
-
-function memberPath(key: string, collection: "entries" | "revisions"): string {
- return `${INDEX_PATH}/${collection}/${createHash("sha256").update(key).digest("hex")}`;
-}
-
-function checkedIndex(value: StudioOpenWorkIndex | null): StudioOpenWorkIndex {
- if (value === null) return { format: "studio-open-work-v1", entries: {} };
- if (value.format !== "studio-open-work-v1" || typeof value.entries !== "object" || value.entries === null || Array.isArray(value.entries)) throw new StateConflict("invalid open work index");
- for (const [key, entry] of Object.entries(value.entries)) {
-  if (!entry || typeof entry.accountId !== "string" || typeof entry.productionId !== "string" || key !== workKey(entry) || !Number.isSafeInteger(entry.sinceMs) || entry.sinceMs < 0 || !Number.isSafeInteger(entry.revision) || entry.revision < 1) throw new StateConflict("invalid open work entry");
- }
- return value;
-}
-
-/** Read the discovery index once and prepare a single merged write for all addresses. */
-export async function prepareStudioOpenWorkBatch(tx: StateTransaction, addresses: readonly StudioAddress[], nowMs: number = Date.now()): Promise<(() => void) & { readonly documents: readonly unknown[] }> {
- if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid open work time");
- const unique = new Map<string, StudioAddress>();
- for (const address of addresses) unique.set(workKey(address), { accountId: address.accountId, productionId: address.productionId });
- if (unique.size === 0) return Object.assign(() => { }, { documents: [] as readonly unknown[] });
- const stored = await tx.get<StudioOpenWorkIndex>(INDEX_PATH);
- const index = checkedIndex(stored);
- const items = [...unique.entries()];
- const revisions = await Promise.all(items.map(([key]) => tx.get<{ revision: number }>(memberPath(key, "revisions"))));
- const entries: Record<string, StudioOpenWorkEntry> = { ...index.entries };
- const writes = items.map(([key, address], position) => {
-  const previousRevision = revisions[position];
-  if (previousRevision !== null && previousRevision !== undefined && (!Number.isSafeInteger(previousRevision.revision) || previousRevision.revision < 1)) throw new StateConflict("invalid open work revision");
-  const previous = index.entries[key];
-  const revision = Math.max(previous?.revision ?? 0, previousRevision?.revision ?? 0) + 1;
-  if (!Number.isSafeInteger(revision)) throw new StateConflict("open work revision overflow");
-  const entry: StudioOpenWorkEntry = { ...address, sinceMs: previous?.sinceMs ?? nowMs, revision };
-  entries[key] = entry;
-  return { key, entry, revision: { revision } };
- });
- const next: StudioOpenWorkIndex = { format: "studio-open-work-v1", entries };
- const documents: readonly unknown[] = [next, ...writes.flatMap(({ entry, revision }) => [entry, revision])];
- assertStateMutationBudget(documents);
- return Object.assign(() => {
-  if (stored === null) tx.create(INDEX_PATH, next); else tx.set(INDEX_PATH, next);
-  for (const { key, entry, revision } of writes) {
-   tx.set(memberPath(key, "entries"), entry);
-   tx.set(memberPath(key, "revisions"), revision);
-  }
- }, { documents });
-}
-
-/** Read the discovery index before any writes; the returned closure performs only writes. */
-export async function prepareStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<(() => void) & { readonly documents: readonly unknown[] }> {
- return prepareStudioOpenWorkBatch(tx, [address], nowMs);
-}
-
-/** Called before any other write in the enqueue transaction. */
-export async function markStudioOpenWork(tx: StateTransaction, address: StudioAddress, nowMs: number = Date.now()): Promise<void> {
- const write = await prepareStudioOpenWork(tx, address, nowMs);
- write();
-}
 
 /** The index is a discovery hint; every sweep checks the underlying actions and operations. */
 export async function readStudioOpenWork(db: StateDatabase): Promise<readonly StudioOpenWorkEntry[]> {
@@ -163,8 +93,8 @@ export interface StudioWorkRuntime {
  readonly releaseKey: string;
  stepMedia(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
  stepGeneration(address: StudioAddress, actionId: string, untilMs: number, expectedEpoch?: string | null): Promise<StudioWorkStep>;
- afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped">;
- deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped">;
+ afterWork(address: StudioAddress, actionId: string, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held">;
+ deliverJournalAct?(address: StudioAddress, token: StudioActToken, expectedEpoch: string | null): Promise<"delivered" | "stopped" | "held">;
  resumeGates?(address: StudioAddress, gates: readonly StudioResumeGate[], expectedEpoch: string | null, untilMs: number): Promise<void>;
  dispatchAgentWork?(address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }>;
  retireAgentReads?(address: StudioAddress, expectedEpoch: string | null, after?: string): Promise<{ readonly retired: number; readonly nextCursor: string | null }>;
@@ -408,20 +338,49 @@ async function afterWorkAuthority(reader: Pick<StateTransaction, "get">, address
  if (obligation.fingerprint !== undefined && action !== null && obligation.fingerprint !== action.fingerprint) return { allowed: false };
  if (studioReleaseScope(obligation, epoch) === null) return { allowed: true };
  if (action === null || action.id !== actionId || action.productionId !== address.productionId) return { allowed: false };
- if (release?.afterWork.some((item) => item.actionId === actionId && item.tokenId === tokenId && item.fingerprint === action.fingerprint)) {
+ if (!studioAfterWorkHeld(obligation, actionId, action.fingerprint, epoch, release) && release !== null) {
   return { allowed: true, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
  }
- if (release !== null && obligation.releaseHoldId === epoch && obligation.authorizedEpoch === action.authorizedEpoch
-  && await isReviewedRendererAction(reader, address, action, epoch)) return { allowed: true, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
  return { allowed: false };
 }
+/** A held continuation keeps its producer origin but needs a new owner-reviewed token. */
+async function rearmAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null, scope: StudioReplayScope): Promise<void> {
+ await rt.db.transaction(async (tx) => {
+  const [before, action, fence] = await Promise.all([
+   readStudioAfterWork(tx, address), tx.get<Action>(hostedActionPath(address.accountId, actionId)), readStudioWorkFence(tx, address),
+  ]);
+  if (fence.state !== "active" || fence.epoch !== epoch || !action || action.id !== actionId || action.productionId !== address.productionId
+   || (action.status !== "succeeded" && action.status !== "failed")) return;
+  const obligation = before?.obligations[actionId];
+  if (!obligation || obligation.tokenId !== tokenId || (obligation.fingerprint !== undefined && obligation.fingerprint !== action.fingerprint)) return;
+  const release = await readStudioReviewedRelease(tx, address, epoch);
+  if (release === null || JSON.stringify(release) !== JSON.stringify(scope.release)
+   || studioAfterWorkHeld(obligation, actionId, action.fingerprint, epoch, release)) return;
+  const dueAtMs = rt.clock();
+  if (!Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("invalid after-work time");
+  let nextToken: string;
+  do { nextToken = randomUUID(); } while (nextToken === tokenId);
+  writeAfterWork(tx, address, before, {
+   format: "studio-after-work-v3", obligations: {
+    ...before!.obligations, [actionId]: { ...obligation, tokenId: nextToken, dueAtMs, failures: 0 },
+   }
+  });
+ });
+}
+
 
 
 async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, expectedEpoch: string | null): Promise<void> {
  const authority = await afterWorkAuthority(rt.db, address, actionId, tokenId, expectedEpoch);
  if (!authority.allowed) return;
  try {
-  if (await rt.afterWork(address, actionId, expectedEpoch, authority.scope) === "stopped") return;
+  const result = await rt.afterWork(address, actionId, expectedEpoch, authority.scope);
+  if (result === "stopped") return;
+  if (result === "held") {
+   if (authority.scope === undefined) throw new StateConflict("unscoped after-work cannot be held");
+   await rearmAfterWork(rt, address, actionId, tokenId, expectedEpoch, authority.scope);
+   return;
+  }
  } catch (error) {
   if (error instanceof StudioWorkStopped) return;
   await deferAfterWork(rt, address, actionId, tokenId, true, expectedEpoch);
@@ -981,8 +940,7 @@ async function recoverJournal(rt: StudioWorkRuntime, address: StudioAddress, unt
   if (rt.clock() >= untilMs) return;
   if (entry.dueAtMs > rt.clock()) continue;
   await assertStudioWorkActive(rt.db, address, epoch);
-  if (studioReleaseScope(entry, epoch) !== null
-   && !release?.journal.some((item) => item.key === entry.key && item.tokenId === entry.tokenId)) continue;
+  if (studioJournalEntryHeld(entry, epoch, release)) continue;
   if (await rt.deliverJournalAct(address, { key: entry.key, tokenId: entry.tokenId }, epoch) === "stopped") return;
  }
 }

@@ -254,6 +254,23 @@ describe("the shared implementation files (B5, lead decision)", () => {
    expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
   }
  });
+
+ test("journal and discovery leaf changes remain in the instrument source digests without a release-data cycle", () => {
+  const files = [
+   ["packages/pipeline/src/hosted/studio/act.ts", "export type StudioAct"],
+   ["packages/pipeline/src/hosted/studio/act-journal-store.ts", "export interface StudioJournalEntry"],
+   ["packages/pipeline/src/hosted/studio/open-work-index.ts", "export interface StudioOpenWorkEntry"],
+  ] as const;
+  for (const [file, phrase] of files) {
+   const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+   expect(owners.length).toBeGreaterThan(0);
+   const moved = buildGateRelease(withChangedByte(file, phrase));
+   for (const id of owners) {
+    expect(Object.keys(importClosure(INSTRUMENT_MODULES[id]!, readRepo))).not.toContain(DATA_PATH);
+    expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   }
+  }
+ });
 });
 
 describe("registry 8 re-binding", () => {
@@ -295,10 +312,12 @@ describe("registry 8 re-binding", () => {
     artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(doc.content), content: doc.content, inputDigest: null,
    }));
    const placement = { productionId: PRODUCTION, projectId: seriesId, placedAt: POLICY.createdAt, placedBy: OWNER };
-   const projects: StudioProjects = { schemaVersion: 1, projects: [{
-    projectId: seriesId, kind: "series", title: STUDIO_STARTER.series.title, parentId: "own", label: null,
-    plannedEpisodes: STUDIO_STARTER.series.plannedEpisodes, createdAt: POLICY.createdAt, createdBy: OWNER,
-   }], placements: [placement] };
+   const projects: StudioProjects = {
+    schemaVersion: 1, projects: [{
+     projectId: seriesId, kind: "series", title: STUDIO_STARTER.series.title, parentId: "own", label: null,
+     plannedEpisodes: STUDIO_STARTER.series.plannedEpisodes, createdAt: POLICY.createdAt, createdBy: OWNER,
+    }], placements: [placement]
+   };
    const chain = studioProjectChain(projects, seriesId);
    const shared = [{ layer: { kind: "project" as const, projectId: seriesId }, artifactId: "canon", type: "canon" as const, revision: 1, digest: studioDigest(canon), content: canon, inputDigest: null }];
    const layers: StudioLayers = { placement, chain, series: { seriesId, kind: "series", title: STUDIO_STARTER.series.title }, freeze: null, shared, seriesState: [] };

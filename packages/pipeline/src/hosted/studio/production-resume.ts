@@ -1,5 +1,6 @@
 import { operationCapFor, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
+import type { StudioAgentWorkIndex, StudioAgentWorkOpen, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { productionBudgetPath, reservationPath, stationBudgetPath, validateReservationBudgetKind, type Budget, type Reservation } from "../budget-state.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
 import { readOperationLedger, ledgerAmounts } from "../operation-ledger.ts";
@@ -7,11 +8,11 @@ import { readOperationClassSettingsInTransaction } from "../operation-class-sett
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { readStudioActJournal } from "./act-journal.ts";
-import { readAgentExecutor } from "./agent-executor.ts";
+import { readStudioActJournal } from "./act-journal-store.ts";
+import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-work.ts";
-import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
+import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
@@ -20,10 +21,11 @@ import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioRendererWait } from "./renderer-wait.ts";
-import { STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeAct, readStudioResumeBalance, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
+import { STUDIO_RESUME_APPROVAL_READ_LIMIT, STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeAct, readStudioResumeBalance, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeApprovalRead, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeIntent, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
-import { prepareStudioOpenWork, readStudioAfterWork } from "./work-index.ts";
+import { readStudioAfterWork } from "./work-index.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 
 export class StudioResumeRefused extends Error {
   readonly links: readonly { readonly text: string; readonly path: string }[];
@@ -37,6 +39,7 @@ export class StudioResumeRefused extends Error {
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^sha256:[0-9a-f]{64}$/;
 const money = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
 function owner(address: StudioAddress, person: StudioPerson): void {
   if (person.kind !== "person" || person.accountId !== address.accountId) throw new StudioResumeRefused("not_found", "Production not found.");
@@ -90,6 +93,12 @@ interface ResumeSnapshot {
   readonly afterWork: readonly StudioResumeAfterWork[];
   readonly rendererWaits: readonly StudioResumeRenderer[];
   readonly agentWork: readonly StudioResumeAgent[];
+  readonly intent: StudioResumeIntent;
+  readonly approvalReads: readonly StudioResumeApprovalRead[];
+  readonly executor: AgentExecutorChoice;
+  readonly agentIndex: StudioAgentWorkIndex;
+  readonly accountOpen: StudioAgentWorkOpen;
+  readonly agentRecords: readonly (StudioAgentWorkRecord | null)[];
   readonly hasMeteredWork: boolean;
 }
 interface PreparedResumeSnapshot {
@@ -141,10 +150,9 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     }
   }
   const afterWork = await readStudioAfterWork(rt.db, address);
-  const needsIntent = Object.values(journal?.entries ?? {}).some((entry) => entry.act.kind !== "compile_only")
-    || Object.keys(afterWork?.obligations ?? {}).length > 0;
+  const hasContinuation = Object.keys(journal?.entries ?? {}).length > 0 || Object.keys(afterWork?.obligations ?? {}).length > 0;
   let intentProjection: StudioIntentContinuationProjection | null = null;
-  if (needsIntent) {
+  if (hasContinuation) {
     // Intent advancement imports the journal graph; defer its read-only selector to avoid an initialization cycle.
     const { prepareStudioIntentContinuation } = await import("./loop.ts");
     intentProjection = await prepareStudioIntentContinuation(rt, address);
@@ -293,6 +301,43 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     });
   }
   const continuationScopes: { operationClass: OperationClass; stationId: string }[] = [];
+  const intentRunning = Object.values(journal?.entries ?? {}).some((entry) => entry.act.kind !== "compile_only") || obligationIds.length > 0;
+  const intent: { compile: StudioResumeIntent["compile"]; start: StudioResumeIntent["start"]; replan: StudioResumeIntent["replan"] } = { compile: null, start: null, replan: null };
+  const projection = prepared.intentProjection;
+  if (projection !== null && production.status !== "completed" && production.status !== "cancelled") {
+    const compiler = projection.compiler;
+    if ((intentRunning && projection.state === "unresolved") || compiler === null || compiler.compiledDigest === null
+      || compiler.effectiveDigest !== (compiler.pointer?.digest ?? null)) unresolved = true;
+    else {
+      let target = compiler.pointer;
+      if (compiler.willChange) {
+        if (compiler.inputDigest === null || compiler.effectiveDigest !== (compiler.pointer?.digest ?? null)
+          || !Number.isSafeInteger((compiler.pointer?.revision ?? 0) + 1) || compiler.compiledDigest === compiler.pointer?.digest) unresolved = true;
+        else {
+          intent.compile = { base: compiler.pointer, inputDigest: compiler.inputDigest, compiledDigest: compiler.compiledDigest };
+          target = { revision: (compiler.pointer?.revision ?? 0) + 1, digest: compiler.compiledDigest };
+        }
+      }
+      if (intentRunning) {
+        const rawState = production.state;
+        const engine = record(rawState) ? rawState.engine : undefined;
+        if (engine === null) {
+          if (head !== null) unresolved = true;
+          else if (target !== null) intent.start = { plan: target };
+        } else if (record(engine) && record(head)
+          && typeof head.planRevision === "number" && Number.isSafeInteger(head.planRevision) && head.planRevision > 0
+          && typeof head.planDigest === "string" && digest.test(head.planDigest)
+          && engine.planRevision === head.planRevision && engine.planDigest === head.planDigest) {
+          if (target !== null && (head.planRevision !== target.revision || head.planDigest !== target.digest)) {
+            intent.replan = { from: { planRevision: head.planRevision, planDigest: head.planDigest }, to: target };
+          }
+        } else unresolved = true;
+      }
+    }
+  }
+  if (intent.compile !== null) rows.push({ stageId: null, operationClass: null, item: { id: "intent:compile", kind: "continuation", label: "Update the production plan", availability: "ready", cost: "no_studio_charge" } });
+  if (intent.start !== null) rows.push({ stageId: null, operationClass: null, item: { id: "intent:start", kind: "continuation", label: "Start the production", availability: "ready", cost: "no_studio_charge" } });
+  if (intent.replan !== null) rows.push({ stageId: null, operationClass: null, item: { id: "intent:replan", kind: "continuation", label: "Re-plan onto the updated plan", availability: actions.some((action) => action?.status === "pending" || action?.status === "running") ? "waiting" : "ready", cost: "no_studio_charge" } });
   for (const entry of Object.values(journal?.entries ?? {})) {
     const stageId = "stageId" in entry.act ? entry.act.stageId : null;
     const compileOnly = entry.act.kind === "compile_only";
@@ -330,6 +375,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     rows.push({ stageId: null, operationClass: null, item: { id: `after-work:${id}`, kind: "continuation", label: "Continue finished work", availability: action.status === "succeeded" || action.status === "failed" ? "ready" : "waiting", cost: "no_studio_charge" } });
   }
   const instrumentGates: StudioResumeGate[] = [];
+  const approvalReads: StudioResumeApprovalRead[] = [];
   for (let i = 0; i < prepared.actions.length; i++) {
     const original = prepared.actions[i]!, action = actions[i];
     if (!action || action.id !== original.id || action.productionId !== address.productionId) { unresolved = true; continue; }
@@ -346,7 +392,35 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       const proposed = prepared.agentEffects.flatMap(({ projection }) => projection.effects.map((effect) => ({ effect, origin: projection.gateOrigin })))
         .find(({ effect, origin }) => effect.actionId === action.id && (effect.state === "ready" || effect.state === "waiting")
           && (linked.length > 0 || origin === "valid"))?.effect;
-      if (!current || linked.length > 1 || (linked.length === 0 && proposed === undefined)) { unresolved = true; continue; }
+      if (!current || linked.length > 1) { unresolved = true; continue; }
+      if (linked.length === 0 && proposed === undefined) {
+        if (current.state === "blocked") {
+          rows.push({
+            stageId: null, operationClass: null, item: {
+              id: `gate:${action.id}`, kind: "gate",
+              label: `${payload.unitId}: ${payload.gate} check`, availability: "blocked", cost: executor.choice === "assistant" ? "external" : "priced_at_start"
+            }
+          });
+          continue;
+        }
+        if (current.state !== "ready" || current.approval === undefined || current.workId === null || current.inputBindingDigest === null
+          || current.executor === null || current.executor !== executor.choice || action.status !== "pending"
+          || action.studioWorkHandoff !== undefined || (action.studioWorkId !== undefined && action.studioWorkId !== current.workId)
+          || current.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) { unresolved = true; continue; }
+        addAgent({ workId: current.workId, inputBindingDigest: current.inputBindingDigest, executor: current.executor });
+        approvalReads.push({
+          workId: current.workId, actionId: action.id, fingerprint: action.fingerprint, inputBindingDigest: current.inputBindingDigest,
+          executor: current.executor, stageId: current.approval.stageId, role: current.approval.role
+        });
+        const external = current.executor === "assistant";
+        rows.push({
+          stageId: current.approval.stageId, operationClass: external ? null : "model-review", item: {
+            id: `gate:${action.id}`, kind: "gate", label: `${payload.unitId}: ${payload.gate} check`, availability: "ready",
+            cost: external ? "external" : "priced_at_start",
+          }
+        });
+        continue;
+      }
       const work = linked[0];
       if (work && work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) { unresolved = true; continue; }
       const blocked = (current.state === "blocked" || (work !== null && work !== undefined && (work.state === "held" || work.state === "unusable"))) && proposed === undefined;
@@ -363,7 +437,6 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     }
     const free = payload.cost === "free";
     const blocked = !free;
-    if (blocked && rt.measure !== undefined) unresolved = true;
     if (!blocked) instrumentGates.push({ actionId: action.id, fingerprint: action.fingerprint });
     rows.push({
       stageId: null, operationClass: null, item: {
@@ -393,11 +466,15 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
   approvedAfterWork.sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
   const agentWork = [...approvedAgents.values()].sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
+  approvalReads.sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
+  if (approvalReads.length > STUDIO_RESUME_APPROVAL_READ_LIMIT || !agentWorkOpenFits({
+    ...accountOpen, items: [...accountOpen.items, ...approvalReads.map((item) => ({ productionId: address.productionId, workId: item.workId }))],
+  })) unresolved = true;
   rendererWaits.sort((a, b) => a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0);
   const estimatedManifest = {
     format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: `sha256:${"0".repeat(64)}`,
     at: new Date(now).toISOString(), by: { kind: "person", accountId: address.accountId }, approvedHeadroomMicros: room(budget),
-    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork,
+    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork, intent, approvalReads,
   };
   if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
     || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
@@ -406,14 +483,14 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const budgetView = { spentMicros: budget.spentMicros, reservedMicros: budget.reservedMicros, remainingMicros: room(budget) };
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
-    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, measureInstalled: rt.measure !== undefined, reason,
+    agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, measureInstalled: rt.measure !== undefined, reason,
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
     intentProjection: prepared.intentProjection === null ? null : { state: prepared.intentProjection.state, compiler: prepared.intentProjection.compiler, gates: prepared.intentProjection.gates, evidence: prepared.intentProjection.evidence },
   })));
   return {
-    hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits,
+    hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, executor, agentIndex, accountOpen, agentRecords,
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
@@ -490,17 +567,25 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       const event = {
         format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: input.previewDigest, at, by: person,
         approvedHeadroomMicros: current.view.budget.remainingMicros, instrumentGates: current.instrumentGates,
-        journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork,
+        journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork, intent: current.intent, approvalReads: current.approvalReads,
       } as const;
       const balance: StudioResumeBalance | null = current.hasMeteredWork ? {
         format: "studio-resume-balance-v1", holdId: hold.holdId, approvedHeadroomMicros: current.view.budget.remainingMicros,
         spentMicros: 0, reservedMicros: 0,
       } : null;
-      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? [])]);
+      // The staged links and reads share the same owner fence and mutation budget as the release.
+      const { prepareStudioApprovalReads } = await import("./agent-work.ts");
+      const approvals = await prepareStudioApprovalReads(tx, address, {
+        reads: current.approvalReads, agentWork: current.agentWork, holdId: hold.holdId, at, by: person,
+        executor: current.executor, index: current.agentIndex, open: current.accountOpen, records: current.agentRecords,
+        nowMs: now, maxClockSkewMs: rt.maxClockSkewMs,
+      });
+      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents]);
       tx.set(studioResumeHoldPath(address), released);
       tx.create(eventPath, event);
       if (balance !== null) tx.create(balancePath, balance);
       markOpen?.();
+      approvals.write();
       return { productionId: address.productionId, holdId: hold.holdId, changed: true };
     });
   } catch (error) {

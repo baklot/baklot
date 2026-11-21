@@ -7,8 +7,10 @@ import { hostedOperationPath, type OperationAccounting } from "../../src/hosted/
 import type { Json, StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { deliverStudioJournalAct, readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
-import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
+import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
+import type { StudioAct } from "../../src/hosted/studio/act.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";

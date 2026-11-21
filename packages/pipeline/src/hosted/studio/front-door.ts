@@ -12,7 +12,8 @@ import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidate
 import { readStageAgentState } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { createStudioCommission, type CreateStudioCommissionInput } from "./commission.ts";
-import { deliverStudioJournalAct, readStudioActJournal, type StudioActToken } from "./act-journal.ts";
+import { deliverStudioJournalAct } from "./act-journal.ts";
+import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";

@@ -23,18 +23,8 @@ import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import type { StudioAct } from "./act.ts";
 
-export type StudioAct =
-  | { readonly kind: "commission" }
-  | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly callId: string }
-  | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
-  | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
-  | { readonly kind: "proposal_accepted"; readonly proposalId: string }
-  | { readonly kind: "plan_assessed"; readonly actionId: string }
-  | { readonly kind: "make_again"; readonly stageId: CreativeStation; readonly workId: string }
-  | { readonly kind: "work_finished"; readonly workId: string }
-  | { readonly kind: "action_finished"; readonly actionId: string }
-  | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number };
 
 /** A retained continuation can derive only work named by this exact release. */
 export interface StudioReplayScope {
@@ -43,25 +33,31 @@ export interface StudioReplayScope {
   | { readonly kind: "journal"; readonly key: string; readonly tokenId: string }
   | { readonly kind: "after_work"; readonly actionId: string; readonly tokenId: string };
 }
+/** A scoped pass handed off reviewed effects but left new effects for owner review. */
+export class StudioFollowOnHeld extends StateConflict {
+  constructor() {
+    super("follow-on requires owner review");
+    this.name = "StudioFollowOnHeld";
+  }
+}
+
 
 export async function assertStudioReplayScope(reader: Pick<StateTransaction, "get">, address: StudioAddress, epoch: string | null, scope: StudioReplayScope): Promise<void> {
   const release = await readStudioReviewedRelease(reader, address, epoch);
   if (release === null || studioDigest(release) !== studioDigest(scope.release)) throw new StateConflict("reviewed continuation changed");
   const source = scope.source;
   if (source.kind === "journal") {
-    const { readStudioActJournal } = await import("./act-journal.ts");
+    const { readStudioActJournal } = await import("./act-journal-store.ts");
     const entry = (await readStudioActJournal(reader, address))?.entries[source.key];
     if (entry?.tokenId !== source.tokenId || !release.journal.some((item) => item.key === source.key && item.tokenId === source.tokenId)) throw new StateConflict("reviewed journal token changed");
   } else {
-    const { readStudioAfterWork, isReviewedRendererAction } = await import("./work-index.ts");
+    const { readStudioAfterWork } = await import("./work-index.ts");
     const obligation = (await readStudioAfterWork(reader, address))?.obligations[source.actionId];
     if (obligation?.tokenId !== source.tokenId) throw new StateConflict("reviewed after-work token changed");
     const action = await reader.get<Action>(hostedActionPath(address.accountId, source.actionId));
     if (action === null || action.id !== source.actionId || action.productionId !== address.productionId
       || (obligation.fingerprint !== undefined && obligation.fingerprint !== action.fingerprint)) throw new StateConflict("reviewed after-work binding changed");
-    if (!release.afterWork.some((item) => item.actionId === source.actionId && item.tokenId === source.tokenId && item.fingerprint === action.fingerprint)
-      && (obligation.releaseHoldId !== epoch || obligation.authorizedEpoch !== action.authorizedEpoch
-        || !await isReviewedRendererAction(reader, address, action, epoch))) throw new StateConflict("reviewed after-work origin changed");
+    if (!release.afterWork.some((item) => item.actionId === source.actionId && item.tokenId === source.tokenId && item.fingerprint === action.fingerprint)) throw new StateConflict("reviewed after-work origin changed");
   }
 }
 /** Recheck the root token and release in every mutation made by a retained continuation. */
@@ -81,7 +77,8 @@ export const STUDIO_AFTER_ACT_ORDER = ["intent", "agent", "production", "editori
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
-  await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }) });
+  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }) });
+  if (scope !== undefined && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
 }
 
 /** Request only the current source named by a real pending read, fenced inside the index write. */
@@ -186,7 +183,9 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
   const ports = reviewSource === undefined ? {} : { reviewSource };
   const work = await advanceAgentWork(rt, address, act, taskFor, ports, expectedEpoch, scope);
   const gates = await advanceAgentGateWork(rt, address, act, taskFor, ports, expectedEpoch, scope);
-  if (work.incomplete !== undefined || gates.incomplete !== undefined || work.capacity !== undefined || gates.capacity !== undefined) {
+  const needsReview = scope !== undefined && (work.incomplete === "review" || gates.incomplete === "review");
+  if ((work.incomplete !== undefined && work.incomplete !== "review") || (gates.incomplete !== undefined && gates.incomplete !== "review")
+    || work.capacity !== undefined || gates.capacity !== undefined || (scope === undefined && (work.incomplete !== undefined || gates.incomplete !== undefined))) {
     throw new StateConflict("agent continuation is not fully handed off");
   }
   if (act.kind === "media_ready") {
@@ -216,6 +215,7 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
     // The pinned queue owns recovery even if this process or the launch response is lost.
     void requestAgentWorkDispatch(rt, address, expectedEpoch);
   }
+  if (needsReview) throw new StudioFollowOnHeld();
 }
 
 /** Advance intent before agent work, so gate actions exist before the agent step. */
@@ -225,7 +225,7 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
 ];
 
 /** Advance each installed owner in order after the act's record has been written. */
-export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped"> {
+export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held"> {
   let epoch: string | null | undefined = expectedEpoch;
   try {
     const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
@@ -261,17 +261,19 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
         return "delivered";
       }
     }
+    let held = false;
     for (const step of STUDIO_AFTER_ACT_STEPS) {
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
       try { await step.run(rt, address, act, epoch, scope); }
       catch (error) {
+        if (scope !== undefined && error instanceof StudioFollowOnHeld) { held = true; continue; }
         if (act.kind !== "action_finished" || !(error instanceof StudioRendererWaiting)) throw error;
       }
     }
     await assertStudioWorkActive(rt.db, address, epoch);
-    return "delivered";
+    return held ? "held" : "delivered";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "stopped";
     const fence = await readStudioWorkFence(rt.db, address);

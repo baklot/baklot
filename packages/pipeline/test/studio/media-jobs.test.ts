@@ -47,7 +47,8 @@ import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
-import { clearStudioOpenWork, markStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { clearStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
+import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, f3Release, seedF3 } from "./fixtures/produce-production.ts";

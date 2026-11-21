@@ -36,7 +36,7 @@ import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUD
 import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
 import { studioMoney } from "./stage-view.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;

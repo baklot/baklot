@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { studioActJournalPath, type StudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { studioActJournalPath, type StudioJournalAct } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioAccessOf } from "../../src/hosted/studio/access.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { inviteToStudioProduction, withdrawStudioInvitation } from "../../src/hosted/studio/invitations.ts";

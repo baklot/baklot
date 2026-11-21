@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { prepareStudioCompileOnlyJournals, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal.ts";
+import { prepareStudioCompileOnlyJournals, studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";

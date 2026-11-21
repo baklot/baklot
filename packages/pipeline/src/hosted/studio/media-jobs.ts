@@ -37,7 +37,8 @@ import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBi
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
 import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
-import { armStudioActionAfterWork, markStudioOpenWork } from "./work-index.ts";
+import { armStudioActionAfterWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 
 export interface StudioMediaJobInput {
  readonly operationClass: OperationClass;

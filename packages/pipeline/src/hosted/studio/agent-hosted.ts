@@ -22,7 +22,7 @@ import { callStudioModel, StudioModelCallRefused, type StudioModelCallOptions, t
 import { readStudioPolicy } from "./production.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 import { loadStudioReviewItems, studioReviewMediaFor } from "./review-media.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 
 export interface StudioHostedAgentExecutorOptions {
   readonly port: StudioModelPort;

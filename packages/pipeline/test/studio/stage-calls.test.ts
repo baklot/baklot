@@ -8,7 +8,7 @@ import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionVi
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { readStudioActJournal } from "../../src/hosted/studio/act-journal.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";

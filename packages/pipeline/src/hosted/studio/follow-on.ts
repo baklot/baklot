@@ -24,7 +24,7 @@ export async function readStudioContinuationState(reader: Pick<StateTransaction,
   const fence = await readStudioWorkFence(reader, address);
   if (fence.state !== "active") return { roots: { journal: [], afterWork: [] }, deliverable: 0 };
   // Both modules depend on this authority graph; load their readers after initialization.
-  const [{ readStudioActJournal }, { readStudioAfterWork }] = await Promise.all([import("./act-journal.ts"), import("./work-index.ts")]);
+  const [{ readStudioActJournal }, { readStudioAfterWork }] = await Promise.all([import("./act-journal-store.ts"), import("./work-index.ts")]);
   const [journal, afterWork] = await Promise.all([readStudioActJournal(reader, address), readStudioAfterWork(reader, address)]);
   let release: StudioReviewedResumeAct | null = null;
   if (fence.epoch !== null) {

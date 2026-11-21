@@ -31,11 +31,11 @@ import { loadProviderCatalog } from "../provider-catalog.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
-import { loadStudioArtifacts, writeStudioArtifact } from "./artifact-store.ts";
+import { loadStudioArtifacts, StudioArtifactConflict, StudioArtifactRefused, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioWorkActive, type StudioResumeIntent, type StudioResumePlanRef } from "./resume-hold.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -97,12 +97,21 @@ export { StudioControllerRefused, type StudioAddress, type StudioClockOptions, t
 export type { StudioBindingState } from "./contract.ts";
 
 /** The options of a gate action: the lease bounds, and the gate release whose slots the binding reads (L19, L20). */
-export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease };
+export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease; readonly releaseHoldId?: string };
 
 export interface StudioPlanPointer {
  readonly revision: number;
  readonly digest: string;
 }
+/** A reviewed free-intent binding changed before its committing transaction. */
+export class StudioIntentBindingChanged extends StateConflict {
+ constructor() { super("reviewed intent binding changed"); this.name = "StudioIntentBindingChanged"; }
+}
+
+function samePlanRef(a: StudioResumePlanRef | null, b: StudioResumePlanRef | null): boolean {
+ return a === null ? b === null : b !== null && a.revision === b.revision && a.digest === b.digest;
+}
+
 
 export interface StudioRecompile {
  readonly changed: boolean;
@@ -380,17 +389,29 @@ export function compileStudioPlanFromState(state: StudioBindingState): StudioPla
  * Compiles the current contract documents into plan v3. When the plan compiles and its digest differs from the pointer,
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
  */
-export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioRecompile> {
+export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly reviewedCompile?: StudioResumeIntent["compile"] } = {}): Promise<StudioRecompile> {
  db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
  const compiled = compileStudioPlanFromState(state);
+ if (options.reviewedCompile !== undefined) {
+  const stored = await readPlanPointer(db, address);
+  if (!samePlanRef(pointer, stored)) throw new StudioIntentBindingChanged();
+  if (!compiled.ok) throw new StudioIntentBindingChanged();
+ }
  if (!compiled.ok) return { changed: false, pointer, failures: compiled.failures };
  if (pointer !== null && pointer.digest === compiled.digest) return { changed: false, pointer, failures: [] };
 
  const inputs = studioArtifactInputDigest(state, PLAN_ARTIFACT);
- if (!inputs.ok) throw new StudioControllerRefused(`${PLAN_ARTIFACT} has no current input digest`, inputs.reasons);
+ if (!inputs.ok) {
+  if (options.reviewedCompile !== undefined) throw new StudioIntentBindingChanged();
+  throw new StudioControllerRefused(`${PLAN_ARTIFACT} has no current input digest`, inputs.reasons);
+ }
+ if (options.reviewedCompile !== undefined) {
+  const reviewed = options.reviewedCompile;
+  if (reviewed === null || !samePlanRef(pointer, reviewed.base) || reviewed.inputDigest !== inputs.digest || reviewed.compiledDigest !== compiled.digest) throw new StudioIntentBindingChanged();
+ }
  const written = await writeStudioArtifact(
   db,
   {
@@ -410,12 +431,19 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   {
    ...(options.clock ? { clock: options.clock } : {}),
    guard: async (tx) => {
-    if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the artifacts moved since the plan was compiled");
+    if (await studioArtifactFence(tx, address) !== fence) {
+     if (options.reviewedCompile !== undefined) throw new StudioIntentBindingChanged();
+     throw new StateConflict("the artifacts moved since the plan was compiled");
+    }
+    if (options.reviewedCompile !== undefined && (options.reviewedCompile === null || !samePlanRef(await readPlanPointer(tx, address), options.reviewedCompile.base))) throw new StudioIntentBindingChanged();
    },
   },
   undefined,
   consumedByCompiledPlan(state, compiled.plan),
- );
+ ).catch((error: unknown) => {
+  if (options.reviewedCompile !== undefined && (error instanceof StudioArtifactConflict || error instanceof StudioArtifactRefused)) throw new StudioIntentBindingChanged();
+  throw error;
+ });
  return { changed: true, pointer: { revision: written.revision, digest: written.digest }, failures: [] };
 }
 
@@ -435,11 +463,13 @@ function intentRun(productionId: string, pipeline: PipelineSpec, at: string): St
  * Starts intent on the compiled plan. Requires no engine yet and a production-plan revision. The run value is published
  * outside the transaction; the transaction creates the head and sets the production's engine.
  */
-export async function startStudioIntent(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioStart> {
+export async function startStudioIntent(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly reviewedPlan?: StudioResumePlanRef } = {}): Promise<StudioStart> {
  db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const before = await studioProduction(db, address);
  if (engineOf(before) !== null) throw new StateConflict("intent is already started");
- if ((await readPlanPointer(db, address)) === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
+ const beforePointer = await readPlanPointer(db, address);
+ if (beforePointer === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
+ if (options.reviewedPlan !== undefined && !samePlanRef(beforePointer, options.reviewedPlan)) throw new StudioIntentBindingChanged();
 
  const scope = scopeOf(address);
  const at = nowOf(options);
@@ -454,6 +484,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
   if (engineOf(production) !== null) throw new StateConflict("intent is already started");
   const pointer = await readPlanPointer(tx, address);
   if (pointer === null) throw new StudioControllerRefused("no production-plan to start intent on", ["production-plan has no revision"]);
+  if (options.reviewedPlan !== undefined && !samePlanRef(pointer, options.reviewedPlan)) throw new StudioIntentBindingChanged();
   const runRef = await verifyPublishedJsonValueByDigest(tx, scope, "studio-run", published.digest);
 
   const revision = production.revision + 1;
@@ -492,7 +523,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
  * Moves the head to the current plan pointer at a step boundary. A no-op when the head already binds the pointer. Refuses
  * while any action is pending or running (L14), and refuses if the production moved between the check and the transaction.
  */
-export async function replanStudioProduction(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioReplan> {
+export async function replanStudioProduction(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly reviewedReplan?: NonNullable<StudioResumeIntent["replan"]> } = {}): Promise<StudioReplan> {
  db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
  const production = await studioProduction(db, address);
  if (engineOf(production) === null) throw new StateConflict("intent is not started");
@@ -502,6 +533,8 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
  const head = await readHead(db, address);
  if (head === null) throw new StateConflict("controller head is missing");
  if (head.planRevision === plan.revision && head.planDigest === plan.digest) return { replanned: false, head };
+ if (options.reviewedReplan !== undefined && (!samePlanRef(plan, options.reviewedReplan.to)
+  || head.planRevision !== options.reviewedReplan.from.planRevision || head.planDigest !== options.reviewedReplan.from.planDigest)) throw new StudioIntentBindingChanged();
  if ((await outstandingActions(db, address)).length > 0) throw new StateConflict("an action is pending or running; re-plan waits for it");
 
  const scope = scopeOf(address);
@@ -515,6 +548,8 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
   const pointer = await readPlanPointer(tx, address);
   if (pointer === null) throw new StudioControllerRefused("no production-plan to re-plan onto", ["production-plan has no revision"]);
   if (persisted.planRevision === pointer.revision && persisted.planDigest === pointer.digest) return { replanned: false, head: persisted };
+  if (options.reviewedReplan !== undefined && (!samePlanRef(pointer, options.reviewedReplan.to)
+   || persisted.planRevision !== options.reviewedReplan.from.planRevision || persisted.planDigest !== options.reviewedReplan.from.planDigest)) throw new StudioIntentBindingChanged();
 
   const revision = current.revision + 1;
   const engine: Engine = { planRevision: pointer.revision, planDigest: pointer.digest };
@@ -700,7 +735,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   expectedWorkEpoch: work.epoch,
   nextStatus: production.status === "awaiting_review" ? "awaiting_review" : "active",
   nextState: production.state,
-  action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+  action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload), ...(options.releaseHoldId === undefined ? {} : { releaseHoldId: options.releaseHoldId }) },
   guard: async (tx) => {
    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("the artifacts or the reviews moved since the gate was admitted");
    for (const prior of outstanding) {
