@@ -292,16 +292,18 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const payload = action.payload as unknown as StudioGateActionPayload;
     if (action.kind !== STUDIO_GATE_ACTION_KIND || !payload || payload.format !== STUDIO_GATE_ACTION_FORMAT
       || (payload.authority !== "agent" && payload.authority !== "instrument") || typeof payload.unitId !== "string"
-      || typeof payload.gate !== "string" || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
+      || typeof payload.gate !== "string" || !payload.binding || typeof payload.binding !== "object" || Array.isArray(payload.binding)
+      || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
     if (action.status === "running" && (!Number.isSafeInteger(action.expiresAtMs) || action.expiresAtMs === null || action.expiresAtMs > now - skew)) unresolved = true;
     if (payload.authority === "agent") {
       const linked = agentRecords.filter((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === action.id);
-      const proposed = effects.find((effect) => effect.actionId === action.id && (effect.state === "ready" || effect.state === "waiting"));
-      if (linked.length > 1 || (linked.length === 0 && proposed === undefined)) { unresolved = true; continue; }
+      const current = gateEffects.find((effect) => effect.actionId === action.id);
+      const proposed = continuationEffects.find((effect) => effect.actionId === action.id && (effect.state === "ready" || effect.state === "waiting"));
+      if (!current || linked.length > 1 || (linked.length === 0 && proposed === undefined)) { unresolved = true; continue; }
       const work = linked[0];
       if (work && work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })) { unresolved = true; continue; }
-      const blocked = work !== null && work !== undefined && (work.state === "held" || work.state === "unusable") && proposed === undefined;
-      const selected = proposed?.executor ?? (work ? effectiveAgentExecutor(work, executor.choice, now, skew) : null);
+      const blocked = (current.state === "blocked" || (work !== null && work !== undefined && (work.state === "held" || work.state === "unusable"))) && proposed === undefined;
+      const selected = proposed?.executor ?? current.executor ?? (work ? effectiveAgentExecutor(work, executor.choice, now, skew) : null);
       if (!blocked && selected === null) unresolved = true;
       const external = (selected ?? executor.choice) === "assistant";
       rows.push({
