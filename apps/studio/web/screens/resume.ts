@@ -1,4 +1,5 @@
 import { api, ApiError, type SessionView, type StudioProductionFrameView, type StudioResumeItem, type StudioResumePage } from "../api.ts";
+import { followOnWords } from "../frame/pause.ts";
 import { h } from "../dom.ts";
 import { resumeRefusal } from "../refusals.ts";
 import { workspaceHead } from "../review/notes-calls.ts";
@@ -30,19 +31,20 @@ const COST: Readonly<Record<StudioResumeItem["cost"], string>> = {
 };
 
 /**
- * Review waiting work, the owner's page for a paused production: the work it holds, each piece with what it is, whether
- * Resume starts it and what it may cost; what the production has spent and reserved and what is left to reserve at its
- * limits, a limit and not a quote; then Resume, which sends the hold and the preview the page read and nothing else. A
- * refusal is said above the button. A page that no longer matches the studio puts Refresh where Resume was, so the next
- * Resume is pressed on what the person has read.
+ * Review waiting work, the owner's page for a paused production: how many follow-on steps from approved work its hold
+ * keeps, then the work it holds, each piece with what it is, whether Resume starts it and what it may cost; what the
+ * production has spent and reserved and what is left to reserve at its limits, a limit and not a quote; then Resume,
+ * which sends the hold and the preview the page read and nothing else. A refusal is said above the button. A page that no
+ * longer matches the studio puts Refresh where Resume was, so the next Resume is pressed on what the person has read.
+ * `alreadyPaused` says once that a Pause just pressed changed nothing, on a page whose read found the production paused.
  */
-export function resumeScreen(frame: StudioProductionFrameView, view: StudioResumePage, session: SessionView, hooks: StudioResumeHooks): HTMLElement {
+export function resumeScreen(frame: StudioProductionFrameView, view: StudioResumePage, session: SessionView, hooks: StudioResumeHooks, alreadyPaused = false): HTMLElement {
   const productionId = view.productionId;
   const limits = `/account/limits?${new URLSearchParams({ productionId })}`;
   const toolbar = h("div", { class: "toolbar" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
-    h("p", { class: "meta" }, "Resume makes this waiting work eligible to continue."));
+    h("p", { class: "meta" }, "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included."));
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
@@ -92,10 +94,15 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
     "div",
     { class: "frame-content resume-page" },
     workspaceHead(frame, HEADING, "This production is paused. Nothing on it starts until you resume it."),
+    alreadyPaused ? h("p", { class: "glass-pane page-notice", role: "status", "data-already-paused": true }, `${frame.title} was already paused, so nothing changed.`) : null,
     h(
       "section",
       { class: "glass-pane page-list", "aria-labelledby": "resume-work-title" },
       h("h2", { id: "resume-work-title" }, "Waiting work"),
+      // The steps counted are the hold's own; a check or other work they created is listed below and not counted.
+      view.followOn > 0
+        ? h("p", { class: "held-count" }, h("span", { class: "stamp", "data-status": "waiting_human" }, "Needs your approval"), h("span", null, followOnWords(view.followOn)))
+        : null,
       view.items.length === 0
         ? h("p", { class: "resume-empty" }, "Nothing is waiting. Resume lets new work start on this production again.")
         : h("div", { class: "scrolltable" }, h(
@@ -157,7 +164,7 @@ export function resumeDoneScreen(frame: StudioProductionFrameView): HTMLElement 
     h(
       "p",
       { class: "glass-pane page-notice", role: "status", "data-resumed": true },
-      `${frame.title} is resumed. Its waiting work can start now, and each paid start is checked against your limits. `,
+      `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. `,
       h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}` }, "Open it"),
     ),
   );

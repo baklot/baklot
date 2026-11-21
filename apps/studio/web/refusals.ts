@@ -227,6 +227,26 @@ export function archiveRefusalLinks(error: unknown): readonly StudioLineLink[] {
   });
 }
 
+/** Why Pause waits while work runs on the production; nothing is paused by the refusal. */
+export const PAUSE_BUSY = "Work is running on this production. Pause it once that work has finished.";
+
+/**
+ * What a refused Pause says. Work running says so; a busy answer that names where to resolve it (a request whose answer
+ * was not saved) prints the server's sentence beside its links, as Archive does; any other answer prints the server's
+ * sentence; a production not in the person's studio, a refused token or origin, and a failure with no answer each have
+ * one line.
+ */
+export function pauseRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+    if (error.status === 409 && error.code === "busy" && archiveRefusalLinks(error).length === 0) return PAUSE_BUSY;
+    if (error.status === 409 && message !== "") return message;
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
 /** What a create says when it fails for any reason the server did not put into words. */
 export const CREATE_FAILED = "The production could not be created. Try again.";
 

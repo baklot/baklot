@@ -1,7 +1,8 @@
 import { api, ApiError, archivedFrameOf, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
-import { bindPhasesToggle, frameShell } from "./frame/rail.ts";
+import { bindPhasesToggle, frameShell as frameWithPause } from "./frame/rail.ts";
+import type { StudioPauseHooks } from "./frame/pause.ts";
 import { proposalPath, requestPath, STUDIO_CLIENT_PATHS } from "./paths.ts";
 import { providersApi } from "./providers-api.ts";
 import { NOT_AN_OWNER } from "./refusals.ts";
@@ -43,6 +44,27 @@ type Check = SessionView | null | "unreachable";
 let session: SessionView | null = null;
 /** False until a session check has been made, or after a change that makes the last check stale. */
 let checked = false;
+
+/**
+ * A Pause the server answered, for the Review waiting work it opens: an unchanged pause is said there once, and only if
+ * that page's read finds the production paused (it may have been archived instead).
+ */
+let pauseAnswered: { readonly productionId: string; readonly changed: boolean } | null = null;
+
+/** What Pause and review does on every page of a production: send with this session's token, then open Review waiting work. */
+const PAUSE: StudioPauseHooks = {
+  csrfToken: () => session?.csrfToken ?? "",
+  paused: (productionId, changed) => {
+    pauseAnswered = { productionId, changed };
+    router.navigate(`${productionPath(productionId)}/resume`);
+  },
+  leave: (error) => void failed(error),
+};
+
+/** A production's page in its frame, with Pause and review wired to this session. */
+function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement, showPaused = true): HTMLElement {
+  return frameWithPause(frame, stageId, content, showPaused, PAUSE);
+}
 
 /** One handler for each client path of `paths.ts`, so a path the server serves the shell for always has a screen. */
 const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandler>> = {
@@ -523,10 +545,13 @@ async function renderNotesCalls(context: RouteContext): Promise<void> {
 /**
  * Review waiting work: the owner's page for a paused production, in its frame. An invited member, and anyone the server
  * answers 404, gets the frame's not-found page and nothing of what waits. Refresh reads the page again; Resume answered,
- * the frame is read again and the page says the production is resumed.
+ * the frame is read again and the page says the production is resumed. A Pause that changed nothing is said here once,
+ * and only when this read finds the production paused: archived, its frame answers with the archived page instead.
  */
 async function renderResume(context: RouteContext, signedIn: SessionView, resumed = false): Promise<void> {
   const productionId = context.params.productionId ?? "";
+  const answered = pauseAnswered?.productionId === productionId ? pauseAnswered : null;
+  pauseAnswered = null;
   if (signedIn.standing === "member" || resumed) {
     const frame = await api.productionFrame(productionId);
     if (context.signal.aborted) return;
@@ -549,7 +574,7 @@ async function renderResume(context: RouteContext, signedIn: SessionView, resume
     refresh: () => again(false),
     resumed: () => again(true),
     leave: (error) => void failed(error, context.signal),
-  });
+  }, answered !== null && !answered.changed);
   drawChrome({ place: null, frame });
   show("resume", `Review waiting work · ${frame.title}`, [frameShell(frame, null, page, false)]);
   main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });

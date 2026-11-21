@@ -51,6 +51,16 @@ export interface StudioArchiveReply {
   readonly archived: boolean;
 }
 
+/**
+ * What Pause answers: the production, and whether this press paused it. False when it was already paused, or when it was
+ * archived in the meantime, so the page reads where the production stands before it says anything about it.
+ */
+export interface StudioPauseReply {
+  readonly productionId: string;
+  readonly paused: true;
+  readonly changed: boolean;
+}
+
 /** A paused production's held work, as the server's types (resume-hold.ts). */
 export type { StudioResumeItem, StudioResumeRefusalCode, StudioResumeView };
 
@@ -60,6 +70,8 @@ export type { StudioResumeItem, StudioResumeRefusalCode, StudioResumeView };
  */
 export interface StudioResumePage extends StudioResumeView {
   readonly amounts: { readonly spent: string; readonly reserved: string; readonly remaining: string };
+  /** How many follow-on steps from approved work the hold keeps, for display: its held roots, never work they created. */
+  readonly followOn: number;
 }
 
 /** What Resume answers: the production, the hold it released, and whether this press released it (false for a replay). */
@@ -189,6 +201,8 @@ export const api = {
   archived: () => getJson<StudioArchivedView>("/api/studio/archived"),
   archiveProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/archive`, {}, csrfToken),
   restoreProduction: (csrfToken: string, productionId: string) => postJson<StudioArchiveReply>(`${productionPath(productionId)}/restore`, {}, csrfToken),
+  /** Pause, the owner's alone and sent with an empty body; it holds the production without archiving it. */
+  pauseProduction: (csrfToken: string, productionId: string) => postJson<StudioPauseReply>(`${productionPath(productionId)}/pause`, {}, csrfToken),
   /** Review waiting work, the owner's alone: anyone else is answered 404. A production that is not paused answers 409. */
   resumeView: (productionId: string) => getJson<StudioResumePage>(`${productionPath(productionId)}/resume`),
   /** Resume, bound to the hold and the preview the owner read. Nothing else is sent: no account and no amount. */

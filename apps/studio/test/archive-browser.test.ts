@@ -17,10 +17,11 @@ import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView, Stu
 import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
 /**
- * Archive in an isolated headless browser: the built client against a stub server that keeps which productions are
- * archived and records every archive and restore it is sent. This is acceptance of the screens against the archive
- * routes' shapes (POST archive and restore, GET /api/studio/archived, the frame's 409 `archived`), not proof of the
- * routes: the server's own tests are that.
+ * Archive and Pause in an isolated headless browser: the built client against a stub server that keeps which productions
+ * are archived or paused and records every archive, restore and pause it is sent. This is acceptance of the screens
+ * against the routes' shapes (POST archive, restore and pause, GET /api/studio/archived, the frame's 409 `archived`, the
+ * follow-on counts of the frame, the home and Review waiting work), not proof of the routes: the server's own tests are
+ * that.
  */
 
 const TIMEOUT_MS = 600_000;
@@ -55,6 +56,10 @@ interface Production {
   archivedAt: string | null;
   /** Restored and not yet resumed: its work waits for the owner's Resume. */
   paused?: boolean;
+  /** Follow-on steps from approved work waiting on an active production, as the frame and the home count them. */
+  followOn?: number;
+  /** The follow-on steps its pause holds, as Review waiting work counts them. */
+  heldFollowOn?: number;
 }
 
 /** Two of the owner's own productions, one with a spending limit, and one another studio shares with them. */
@@ -94,9 +99,10 @@ function production(productionId: string): Production {
 
 /** The home as the server sends it: the owner's listed productions with their spend and the archived count; a member's without either. */
 function homeView(): StudioHomeView {
+  // The server counts follow-on only while a production is active; paused, its hold keeps it.
   const listed = [...state.productions.values()].filter((entry) => entry.archivedAt === null).map((entry) => ({
     entry,
-    item: { productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope, waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word }, followOn: 0 },
+    item: { productionId: entry.productionId, title: entry.title, form: null, formWord: entry.formWord, scope: entry.scope, waiting: { id: BRIEF.id, label: BRIEF.label, stamp: BRIEF.stamp, word: BRIEF.word }, followOn: entry.paused === true ? 0 : entry.followOn ?? 0 },
   }));
   const shared = listed.filter(({ entry }) => !entry.own).map(({ item }) => item);
   if (state.standing === "member") return { canCreate: false, items: shared };
@@ -128,14 +134,16 @@ function resumePage(entry: Production): StudioResumePage {
     budget: { spentMicros: 400_000, reservedMicros: 100_000, remainingMicros: resumeStub.changed ? 1_500_000 : 4_500_000 },
     amounts: { spent: "$0.40", reserved: "$0.10", remaining: resumeStub.changed ? "$1.50" : "$4.50" },
     refusal: null,
+    followOn: entry.heldFollowOn ?? 0,
   };
 }
 
 function frameView(entry: Production): StudioProductionFrameView {
   const phases = [{ id: "development", name: "Development", number: "01", stages: [BRIEF] }];
+  const followOn = entry.paused === true ? 0 : entry.followOn ?? 0;
   return state.standing === "member"
-    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, paused: entry.paused === true, followOn: 0, phases }
-    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, paused: entry.paused === true, followOn: 0, phases };
+    ? { viewer: { kind: "member", role: "approver" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, paused: entry.paused === true, followOn, phases }
+    : { viewer: { kind: "owner" }, productionId: entry.productionId, title: entry.title, scope: entry.scope, waiting: BRIEF.id, spend: entry.spend, paused: entry.paused === true, followOn, phases };
 }
 
 /** Brief, waiting on the owner: what the production opens on once it is back. */
@@ -195,8 +203,8 @@ function checkedAssertion(body: unknown, pageOrigin: string): string {
   return verify("sha256", data, state.passkey.publicKey, bytes(signed["signature"])) ? "verified" : "a bad signature";
 }
 
-/** An archive or a restore: recorded, held while the test holds it, then refused as queued, or done. */
-async function act(ctx: StudioContext, kind: "archive" | "restore"): Promise<void> {
+/** An archive, a restore or a pause: recorded, held while the test holds it, then refused as queued, or done. */
+async function act(ctx: StudioContext, kind: "archive" | "restore" | "pause"): Promise<void> {
   const productionId = ctx.params["id"] ?? "";
   state.posts.push({ path: `/api/studio/productions/${productionId}/${kind}`, body: ctx.readJson(), csrf: ctx.headers["x-csrf-token"] });
   const gate = state.gate;
@@ -206,6 +214,12 @@ async function act(ctx: StudioContext, kind: "archive" | "restore"): Promise<voi
   if (refusal !== undefined) return ctx.json(refusal.status, refusal.body);
   const entry = state.productions.get(productionId);
   if (entry === undefined || !entry.own || state.standing === "member") return ctx.json(404, { error: "not_found" });
+  if (kind === "pause") {
+    // Paused already, or archived since the page was read: nothing changes, and the answer says so.
+    const changed = entry.paused !== true && entry.archivedAt === null;
+    if (changed) Object.assign(entry, { paused: true, heldFollowOn: entry.followOn ?? 0, followOn: 0 });
+    return ctx.json(200, { productionId, paused: true, changed });
+  }
   entry.archivedAt = kind === "archive" ? entry.archivedAt ?? ARCHIVED_NOW : null;
   // Restore leaves the work the archive held waiting: the production comes back paused.
   if (kind === "restore") entry.paused = true;
@@ -234,6 +248,7 @@ function stub(): StudioRouteModule {
     },
     { method: "POST", path: "/api/studio/productions/:id/archive", handle: (ctx: StudioContext) => act(ctx, "archive") },
     { method: "POST", path: "/api/studio/productions/:id/restore", handle: (ctx: StudioContext) => act(ctx, "restore") },
+    { method: "POST", path: "/api/studio/productions/:id/pause", handle: (ctx: StudioContext) => act(ctx, "pause") },
     {
       method: "GET",
       path: "/api/studio/productions/:id/resume",
@@ -832,7 +847,7 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
       paused: document.querySelectorAll("main .paused-line").length,
-    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can start now, and each paid start is checked against your limits. Open it", open: "/studio/prod_night", paused: 0 });
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Open it", open: "/studio/prod_night", paused: 0 });
     expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
 
     // A production that is not paused has nothing to resume.
@@ -1075,5 +1090,272 @@ describe("Archive in the browser", () => {
       await page.setViewportSize({ width: 1440, height: 900 });
     }
     expect(state.posts).toEqual([]);
+  }, TIMEOUT_MS);
+});
+
+/** Where the maker's seal sits once the page is scrolled to its end: in the page's flow, over no words and no control. */
+function sealOver(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const seal = document.querySelector(".maker-seal");
+    if (seal === null) return ["the page has no seal"];
+    const found: string[] = [];
+    const position = getComputedStyle(seal).position;
+    if (position !== "relative") found.push(`the seal is ${position}`);
+    scrollTo(0, document.documentElement.scrollHeight);
+    const mark = seal.getBoundingClientRect();
+    const meets = (box: DOMRect): boolean => box.width > 0 && box.left < mark.right - 0.5 && mark.left < box.right - 0.5 && box.top < mark.bottom - 0.5 && mark.top < box.bottom - 0.5;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node !== null; node = walker.nextNode()) {
+      const words = (node.textContent ?? "").trim();
+      if (words === "" || node.parentElement?.closest(".maker-seal, dialog:not([open]), [hidden]")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      if (Array.from(range.getClientRects()).some(meets)) found.push(`the seal is over "${words.slice(0, 40)}"`);
+    }
+    for (const control of Array.from(document.querySelectorAll("a, button, input, select, textarea"))) {
+      if (control.closest(".maker-seal") === null && meets(control.getBoundingClientRect())) found.push(`the seal is over ${control.tagName.toLowerCase()} "${(control.textContent ?? "").trim().slice(0, 40)}"`);
+    }
+    scrollTo(0, 0);
+    return found;
+  });
+}
+
+describe("Pause in the browser", () => {
+  test("follow-on from approved work: the owner's line over the production's page with Pause and review, the count on the owner's own rows, one step said as one", async () => {
+    const page = session.page;
+    production("prod_night").followOn = 2;
+    production("prod_lamp").followOn = 1;
+    production("prod_harbor").followOn = 4;
+    await open(page, "/studio", "studio");
+    expect(await page.$$eval("main .project-row", (rows) => rows.map((row) => [
+      row.querySelector("h2")?.textContent ?? null,
+      row.querySelector(".row-follow-on")?.textContent ?? null,
+      row.querySelector(".row-follow-on .stamp")?.getAttribute("data-status") ?? null,
+    ]))).toEqual([
+      ["Overnight, Episode 2", "Needs approval2 follow-on steps", "waiting_human"],
+      ["Desk lamp, six seconds", "Needs approval1 follow-on step", "waiting_human"],
+      ["Harbor at night", null, null],
+    ]);
+    await open(page, "/studio/prod_night/brief", "brief");
+    expect(await page.evaluate(() => {
+      const line = document.querySelector("main .follow-on-line");
+      return {
+        line: line?.textContent ?? null,
+        stamp: line?.querySelector(".stamp")?.getAttribute("data-status") ?? null,
+        role: line?.getAttribute("role") ?? null,
+        first: document.querySelector("main #work")?.firstElementChild === line,
+        paused: document.querySelectorAll("main .paused-line[data-paused]").length,
+      };
+    })).toEqual({
+      line: "Needs your approval2 follow-on steps from approved work are waiting. Pausing stops new work here until you review it and resume.Pause and review",
+      stamp: "waiting_human",
+      role: "status",
+      first: true,
+      paused: 0,
+    });
+    expect(await page.getByRole("button", { name: "Pause and review", exact: true }).count()).toBe(1);
+    await open(page, "/studio/prod_lamp/brief", "brief");
+    expect(await page.textContent("main .follow-on-line")).toBe("Needs your approval1 follow-on step from approved work is waiting. Pausing stops new work here until you review it and resume.Pause and review");
+    // Nothing waiting: no line.
+    production("prod_night").followOn = 0;
+    await open(page, "/studio/prod_night/brief", "brief");
+    expect(await page.locator("main .follow-on-line").count()).toBe(0);
+    expect(state.posts).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("an invited member reads how many follow-on steps wait for the owner, with no Pause and no mark on the row", async () => {
+    const page = session.page;
+    state.standing = "member";
+    production("prod_harbor").followOn = 3;
+    await open(page, "/studio", "studio");
+    expect(await page.locator("main .row-follow-on").count()).toBe(0);
+    await open(page, "/studio/prod_harbor/brief", "brief");
+    expect(await page.evaluate(() => ({
+      line: document.querySelector("main .follow-on-line")?.textContent ?? null,
+      controls: document.querySelectorAll("main .follow-on-line button, main .follow-on-line a, main [data-action='pause']").length,
+    }))).toEqual({ line: "Needs approval3 follow-on steps are waiting for the owner's approval.", controls: 0 });
+    expect(state.posts).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("Not now, Close and Escape pause nothing and give the keyboard back to Pause and review", async () => {
+    const page = session.page;
+    production("prod_night").followOn = 2;
+    await open(page, "/studio/prod_night/brief", "brief");
+    await page.click('main [data-action="pause"]');
+    expect(await page.evaluate(() => {
+      const dialog = document.querySelector("dialog");
+      if (dialog === null) throw new Error("the page has no dialog");
+      return {
+        open: dialog.open,
+        title: dialog.querySelector(".dialog-head h2")?.textContent ?? null,
+        body: dialog.querySelector(".dialog-body > p")?.textContent ?? null,
+        buttons: Array.from(dialog.querySelectorAll("button"), (button) => button.textContent ?? ""),
+        lit: Array.from(dialog.querySelectorAll("button.lit"), (button) => button.textContent ?? ""),
+      };
+    })).toEqual({
+      open: true,
+      title: "Pause this production?",
+      body: "Overnight, Episode 2 stays in your productions, and nothing new starts on it until you resume it. Next you review its waiting work and what it may spend.",
+      buttons: ["Close", "Pause production", "Not now"],
+      lit: ["Pause production"],
+    });
+    const closedOnPause = () => page.waitForFunction(() => document.querySelector("dialog")?.open === false && document.activeElement?.getAttribute("data-action") === "pause");
+    await page.click('dialog[open] button[data-action="keep"]');
+    await closedOnPause();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("dialog[open]");
+    await page.keyboard.press("Escape");
+    await closedOnPause();
+    await page.keyboard.press("Enter");
+    await page.waitForSelector("dialog[open]");
+    await page.click("dialog[open] .dialog-head button");
+    await closedOnPause();
+    expect([state.posts, new URL(page.url()).pathname]).toEqual([[], "/studio/prod_night/brief"]);
+  }, TIMEOUT_MS);
+
+  test("Pause production is sent once and holds the dialog; Review waiting work then opens with the follow-on count over its list, and nothing is resumed", async () => {
+    const page = session.page;
+    production("prod_night").followOn = 2;
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    await open(page, "/studio/prod_night/brief", "brief");
+    await page.click('main [data-action="pause"]');
+    const { promise: held, resolve: release } = Promise.withResolvers<void>();
+    state.gate = held;
+    const sent = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/studio/productions/prod_night/pause"));
+    await page.dblclick('dialog[open] button[data-action="pause-confirm"]');
+    await sent;
+    expect(await page.evaluate(() => ({
+      confirm: document.querySelector('dialog button[data-action="pause-confirm"]')?.getAttribute("aria-disabled") ?? null,
+      keep: document.querySelector<HTMLButtonElement>('dialog button[data-action="keep"]')?.disabled ?? null,
+      close: document.querySelector<HTMLButtonElement>("dialog .dialog-head button")?.disabled ?? null,
+      focus: document.activeElement?.getAttribute("data-action") ?? null,
+    }))).toEqual({ confirm: "true", keep: true, close: true, focus: "pause-confirm" });
+    // While it is sent, Escape does not take the dialog away.
+    await page.keyboard.press("Escape");
+    expect(await dialogOpen(page)).toBe(true);
+    release();
+    await page.waitForURL(`${origin}/studio/prod_night/resume`);
+    await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+    expect(await dialogOpen(page)).toBe(false);
+    expect(state.posts).toEqual([{ path: "/api/studio/productions/prod_night/pause", body: {}, csrf: CSRF }]);
+    expect(await page.evaluate(() => {
+      const list = document.querySelector('main section[aria-labelledby="resume-work-title"]');
+      return {
+        order: Array.from(list?.children ?? [], (child) => child.tagName === "H2" ? "heading" : child.classList.contains("held-count") ? "count" : child.classList.contains("scrolltable") ? "work" : child.tagName),
+        count: list?.querySelector(".held-count")?.textContent ?? null,
+        stamp: list?.querySelector(".held-count .stamp")?.getAttribute("data-status") ?? null,
+        rows: list?.querySelectorAll(".held-table tbody tr").length ?? 0,
+        notice: document.querySelectorAll("main [data-already-paused]").length,
+        act: document.querySelector("main .resume-act .meta")?.textContent ?? null,
+      };
+    })).toEqual({
+      order: ["heading", "count", "work"],
+      count: "Needs your approval2 follow-on steps from approved work are waiting.",
+      stamp: "waiting_human",
+      rows: 4,
+      notice: 0,
+      act: "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
+    });
+    expect([resumeStub.reads, resumeStub.posts]).toEqual([1, []]);
+    // Paused, every page of the production says so; the hold keeps the follow-on, so no line and no row mark count it.
+    await open(page, "/studio/prod_night/brief", "brief");
+    expect([await page.locator("main .paused-line[data-paused]").count(), await page.locator("main .follow-on-line").count()]).toEqual([1, 0]);
+    await open(page, "/studio", "studio");
+    expect(await page.locator("main .row-follow-on").count()).toBe(0);
+  }, TIMEOUT_MS);
+
+  test("a refused Pause is said under its buttons; the dialog stays and the production is not paused", async () => {
+    const page = session.page;
+    production("prod_night").followOn = 2;
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    await open(page, "/studio/prod_night/brief", "brief");
+    await page.click('main [data-action="pause"]');
+    state.refusals = [
+      { status: 409, body: { error: "busy", message: "The production isn't ready to pause." } },
+      { status: 409, body: { error: "busy", message: MISSING_ANSWER, links: [{ text: "Open the request", path: LOST_REQUEST }] } },
+      { status: 409, body: { error: "not_ready", message: "Pause is unavailable right now." } },
+      { status: 404, body: { error: "not_found" } },
+    ];
+    const said: (string | null)[][] = [];
+    for (let answer = 0; answer < 4; answer += 1) {
+      await page.click('dialog[open] button[data-action="pause-confirm"]');
+      await page.waitForFunction(() => document.querySelector("dialog[open] .call-alert") !== null && !document.querySelector('dialog[open] button[data-action="pause-confirm"]')?.hasAttribute("aria-disabled"));
+      said.push(await page.evaluate(() => [
+        document.querySelector("dialog[open] .call-alert")?.textContent ?? null,
+        document.querySelector("dialog[open] .call-alert a")?.getAttribute("href") ?? null,
+      ]));
+    }
+    expect(said).toEqual([
+      ["Work is running on this production. Pause it once that work has finished.", null],
+      [MISSING_ANSWER, LOST_REQUEST],
+      ["Pause is unavailable right now.", null],
+      ["This production is not in your studio.", null],
+    ]);
+    expect([await dialogOpen(page), await page.locator("dialog[open] .call-alert").count(), new URL(page.url()).pathname, production("prod_night").paused === true]).toEqual([true, 1, "/studio/prod_night/brief", false]);
+    expect(state.posts).toEqual(Array.from({ length: 4 }, () => ({ path: "/api/studio/productions/prod_night/pause", body: {}, csrf: CSRF })));
+    expect([resumeStub.reads, resumeStub.posts]).toEqual([0, []]);
+  }, TIMEOUT_MS);
+
+  test("a Pause that changed nothing says so once on Review waiting work; archived meanwhile, the archived page answers and nothing claims a pause", async () => {
+    const page = session.page;
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    production("prod_night").followOn = 2;
+    await open(page, "/studio/prod_night/brief", "brief");
+    // Another tab paused it after this page was read.
+    Object.assign(production("prod_night"), { paused: true, heldFollowOn: 2, followOn: 0 });
+    await page.click('main [data-action="pause"]');
+    await page.click('dialog[open] button[data-action="pause-confirm"]');
+    await page.waitForURL(`${origin}/studio/prod_night/resume`);
+    await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+    expect(await page.evaluate(() => ({
+      notice: document.querySelector("main [data-already-paused]")?.textContent ?? null,
+      role: document.querySelector("main [data-already-paused]")?.getAttribute("role") ?? null,
+      count: document.querySelector("main .held-count")?.textContent ?? null,
+    }))).toEqual({ notice: "Overnight, Episode 2 was already paused, so nothing changed.", role: "status", count: "Needs your approval2 follow-on steps from approved work are waiting." });
+    // Said once: read again, the page does not repeat it.
+    await page.reload({ waitUntil: "load" });
+    await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+    expect(await page.locator("main [data-already-paused]").count()).toBe(0);
+
+    // Archived after the page was read: the production's archived page answers, and nothing says it was paused.
+    production("prod_lamp").followOn = 1;
+    await open(page, "/studio/prod_lamp/brief", "brief");
+    production("prod_lamp").archivedAt = ARCHIVED_NOW;
+    await page.click('main [data-action="pause"]');
+    await page.click('dialog[open] button[data-action="pause-confirm"]');
+    await page.waitForSelector('main[data-screen="archived-production"][data-ready="true"]');
+    expect(await page.evaluate(() => ({
+      notices: document.querySelectorAll("main [data-already-paused]").length,
+      claim: /already paused/.test(document.querySelector("main")?.textContent ?? ""),
+    }))).toEqual({ notices: 0, claim: false });
+    expect(state.posts.map((post) => post.path)).toEqual(["/api/studio/productions/prod_night/pause", "/api/studio/productions/prod_lamp/pause"]);
+    expect(resumeStub.posts).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("at every studio viewport the rows, the follow-on line, its confirmation and refusal, and Review waiting work measure clean, with the seal after the content over nothing", async () => {
+    const page = session.page;
+    try {
+      for (const viewport of STUDIO_VIEWPORTS) {
+        await page.setViewportSize(viewport);
+        state.productions = freshProductions();
+        production("prod_night").followOn = 2;
+        production("prod_lamp").followOn = 1;
+        await open(page, "/studio", "studio");
+        expect({ viewport, failures: (await measureStudioPage(page, { primary: true, keyboard: true })).failures, seal: await sealOver(page) }).toEqual({ viewport, failures: [], seal: [] });
+        await open(page, "/studio/prod_night/brief", "brief");
+        expect({ viewport, failures: (await measureStudioPage(page, { keyboard: true })).failures, seal: await sealOver(page) }).toEqual({ viewport, failures: [], seal: [] });
+        await page.click('main [data-action="pause"]');
+        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        state.refusals = [{ status: 409, body: { error: "busy", message: "The production isn't ready to pause." } }];
+        await page.click('dialog[open] button[data-action="pause-confirm"]');
+        await page.waitForSelector("dialog[open] .call-alert");
+        expect({ viewport, failures: (await measureStudioPage(page)).failures, overlaps: await overlaps(page) }).toEqual({ viewport, failures: [], overlaps: [] });
+        await page.click('dialog[open] button[data-action="pause-confirm"]');
+        await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+        expect({ viewport, failures: (await measureStudioPage(page, { keyboard: true })).failures, seal: await sealOver(page) }).toEqual({ viewport, failures: [], seal: [] });
+      }
+    } finally {
+      await page.setViewportSize({ width: 1440, height: 900 });
+    }
   }, TIMEOUT_MS);
 });

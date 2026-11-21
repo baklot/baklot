@@ -1,6 +1,7 @@
 import { api, ApiError, type SessionView, type StudioHomeView, type StudioSpendView } from "../api.ts";
 import { h } from "../dom.ts";
 import { showDialog } from "../frame/dialogs.ts";
+import { followOnSteps } from "../frame/pause.ts";
 import { archiveRefusal, archiveRefusalLinks } from "../refusals.ts";
 import { linkedLine } from "../stage/head.ts";
 
@@ -56,11 +57,15 @@ export function studioScreen(view: StudioHomeView, session: SessionView, hooks: 
       view.items.map((item, index) => {
         const spend = "spend" in item ? item.spend : null;
         const titleId = `production-${index}`;
+        // The owner's own row says when approved work set more going, and how many steps wait for their approval.
+        const followOn = spend !== null && item.followOn > 0
+          ? h("p", { class: "row-follow-on" }, h("span", { class: "stamp", "data-status": "waiting_human" }, "Needs approval"), h("span", null, followOnSteps(item.followOn)))
+          : null;
         const row = h(
           "a",
           { class: "project-row", href: `/studio/${encodeURIComponent(item.productionId)}/${encodeURIComponent(item.waiting.id)}` },
           h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.formWord)),
-          h("div", null, h("h2", { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend)),
+          h("div", null, h("h2", { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend), followOn),
           h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
         );
         // A row is one link, so the way to set a limit and, on the person's own production, Archive production sit just under it.

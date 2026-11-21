@@ -2,14 +2,16 @@ import type { StudioProductionFrameView } from "../api.ts";
 import { h } from "../dom.ts";
 import { STUDIO_AUX_LINKS, type StudioAuxLink } from "./aux.ts";
 import { openAllStages } from "./dialogs.ts";
+import { followOnLine, type StudioPauseHooks } from "./pause.ts";
 
 /**
  * The production's frame: the ten phases down the left and the work to their right. `content` is what the page shows in
  * the work column (a stage, a proposal, or the list of stages when the address names none). A paused production says so
- * over every page of it, except Review waiting work, whose own head says it (`showPaused` false).
+ * over every page of it, except Review waiting work, whose own head says it (`showPaused` false). An active production
+ * whose approved work set more going says how much waits, over every page of it, with its owner's Pause and review.
  */
-export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement, showPaused = true): HTMLElement {
-  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, frame.paused && showPaused ? pausedLine(frame) : null, content));
+export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement, showPaused: boolean, pause: StudioPauseHooks): HTMLElement {
+  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, frame.paused && showPaused ? pausedLine(frame) : null, followOnLine(frame, pause), content));
 }
 
 /**

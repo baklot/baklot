@@ -7,11 +7,11 @@
 .account.stack { display: grid; gap: 20px; max-width: 1040px; }
 .account.stack > .screen-head { margin-bottom: 0; }
 
-/* ---- A record: what it is on the left, the fact on the right ------------------------------------------------------- */
-:is(.account, .spend-page) .rules > .rule:first-child { border-top: 0; padding-top: 0; }
-.account .rule, .spend-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
-.account .rule > strong, .spend-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
-.account .rule > div, .spend-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
+/* ---- A record: what it is on the left, the fact on the right (the account screens, Keys & spend, Review waiting work) */
+.account .rules > .rule:first-child, .spend-page .rules > .rule:first-child, .resume-page .rules > .rule:first-child { border-top: 0; padding-top: 0; }
+.account .rule, .spend-page .rule, .resume-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.account .rule > strong, .spend-page .rule > strong, .resume-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
+.account .rule > div, .spend-page .rule > div, .resume-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .account .rule, .spend-page .rule { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
@@ -55,12 +55,11 @@
 .provider .attribution { margin-top: 0; }
 /* A provider the studio cannot send work to takes no key: one sentence where the key would be. */
 .provider .no-key { padding: 18px 24px; }
-.provider :is(.training, .models) { padding: 20px 24px 16px; }
+.provider .training, .provider .models { padding: 20px 24px 16px; }
 .provider .training > h2 { margin-bottom: 12px; }
 .provider .training .meta { margin-top: 6px; }
 .provider .models > h3 { margin: 22px 0 4px; scroll-margin-top: 16px; }
 .provider .models > h2 + h3 { margin-top: 12px; }
-.account .scrolltable { overflow-x: auto; }
 .model-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 500; color: var(--ink-2); }
 .model-table .can-do { margin: 0; padding: 0; list-style: none; }
 .model-table .can-do li + li { margin-top: 4px; }
@@ -103,11 +102,11 @@
 /* ---- A model: its status under its name, what it can do beside its limits, price and terms, the offers, its jobs ---- */
 .model .model-status { margin-top: 2px; }
 /* The status stamp carries the status line, so it may wrap; so does each job's stamp. */
-:is(.model-status, .job-line) .stamp { align-items: flex-start; white-space: normal; }
+.model-status .stamp, .job-line .stamp { align-items: flex-start; white-space: normal; }
 .model .model-note { max-width: 64ch; color: var(--ink-2); }
 .model .model-grid { display: grid; gap: 20px; align-items: start; }
-.model :is(.model-facts, .model-side, .model-jobs) { padding: 20px 24px 16px; }
-.model :is(.model-facts, .model-jobs) > h2 { margin-bottom: 6px; }
+.model .model-facts, .model .model-side, .model .model-jobs { padding: 20px 24px 16px; }
+.model .model-facts > h2, .model .model-jobs > h2 { margin-bottom: 6px; }
 .model .facts li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; padding: 10px 0; }
 .model .facts .answer { font-weight: 650; }
 .model .part h2 { margin-bottom: 8px; font-size: 19px; }
@@ -157,6 +156,6 @@
 
 /* ---- Narrow widths ------------------------------------------------------------------------------------------------- */
 @media (max-width: 760px) {
-  .account .spend-pane, .providers .category, .provider :is(.training, .models, .no-key), .model :is(.model-facts, .model-side, .model-jobs) { padding-left: 18px; padding-right: 18px; }
+  .account .spend-pane, .providers .category, .provider .training, .provider .models, .provider .no-key, .model .model-facts, .model .model-side, .model .model-jobs { padding-left: 18px; padding-right: 18px; }
   .limits-form { padding: 18px 18px 20px; }
 }

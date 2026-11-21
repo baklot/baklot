@@ -5,10 +5,9 @@
 
 /* ---- Keys & spend: the headline and its record, then the spend by stage and by category ----------------------------- */
 .spend-page .page-list > h2 { margin-top: 26px; font-size: var(--size-h3); }
-.spend-page .scrolltable { overflow-x: auto; }
-.spend-page :is(.by-stage, .by-category) { table-layout: fixed; }
-.spend-page :is(.by-stage, .by-category) th:first-child { width: 52%; }
-.spend-page .by-stage tfoot :is(th, td) { font-weight: 700; border-top: 1px solid var(--edge); border-bottom: 0; }
+.spend-page .by-stage, .spend-page .by-category { table-layout: fixed; }
+.spend-page .by-stage th:first-child, .spend-page .by-category th:first-child { width: 52%; }
+.spend-page .by-stage tfoot th, .spend-page .by-stage tfoot td { font-weight: 700; border-top: 1px solid var(--edge); border-bottom: 0; }
 .spend-page .spend-empty { font-size: 18px; line-height: 1.55; }
 
 /* ---- The runs that wait for the owner, and the one action that settles them ---------------------------------------- */
@@ -23,19 +22,18 @@
 .spend-page .settle .hint { margin-top: 10px; }
 
 /* ---- Activity: each recorded run as the server lists it ------------------------------------------------------------ */
-.activity-page .scrolltable { overflow-x: auto; }
 .activity-page .activity { table-layout: fixed; }
 .activity-page .activity th:nth-child(1) { width: 30%; }
 .activity-page .activity th:nth-child(2) { width: 28%; }
 .activity-page .activity th:nth-child(3) { width: 14%; }
 .activity-page .activity th:nth-child(4) { width: 28%; }
-.activity-page .activity :is(th, td) { overflow-wrap: anywhere; }
+.activity-page .activity th, .activity-page .activity td { overflow-wrap: anywhere; }
 
 /* ---- Narrow widths: the tables stack, as every ledger does at 640px ------------------------------------------------ */
 @media (max-width: 640px) {
-  .spend-page :is(.by-stage, .by-category, .settle-table), .activity-page .activity { table-layout: auto; }
-  .spend-page :is(.by-stage, .by-category, .settle-table) th, .activity-page .activity th { width: auto !important; }
-  .spend-page .by-stage tfoot :is(th, td) { border-top: 0; }
+  .spend-page .by-stage, .spend-page .by-category, .spend-page .settle-table, .activity-page .activity { table-layout: auto; }
+  .spend-page .by-stage th, .spend-page .by-category th, .spend-page .settle-table th, .activity-page .activity th { width: auto !important; }
+  .spend-page .by-stage tfoot th, .spend-page .by-stage tfoot td { border-top: 0; }
   /* identity.css stacks a ledger's body rows but not its footer, which would shrink to its words: Total spans the pane too. */
   .spend-page .by-stage tfoot { display: block; }
   .spend-page .by-stage tfoot tr { border-top: 1px solid var(--edge); }
