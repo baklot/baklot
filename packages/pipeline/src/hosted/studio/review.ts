@@ -55,7 +55,7 @@ import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockO
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { prepareStudioActJournal } from "./act-journal.ts";
+import { prepareStudioActJournal } from "./act-journal-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
