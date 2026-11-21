@@ -33,12 +33,14 @@ import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewMediaS
 import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
 import { studioAccountSpend, studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { studioChangeSendPath } from "../../src/hosted/studio/contract.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { OWNER as CHANGE_OWNER, STARTER_SCRIPT, runtimeOver } from "./fixtures/change-harness.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
@@ -59,8 +61,11 @@ async function seedReadiness(db: StateDatabase, address: { readonly accountId: s
   await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });
 }
 
-function runtime(db: StateDatabase): StudioRuntime {
+function runtimeWithoutCutover(db: StateDatabase): StudioRuntime {
   return runtimeWithFixedReadiness({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+}
+function runtime(db: StateDatabase): StudioRuntime {
+  return withSimulatedHoldWriterCutover(runtimeWithoutCutover(db));
 }
 function action(id: string, overrides: Partial<Action> = {}): Action {
   return {
@@ -73,7 +78,7 @@ function observed(db: StateDatabase): { db: StateDatabase; writes: { path: strin
   const reads: string[] = [];
   const directReads: string[] = [];
   return {
-    writes, reads, directReads, db: {
+    writes, reads, directReads, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => { reads.push(path); directReads.push(path); return db.get<T>(path); },
       listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
@@ -82,7 +87,7 @@ function observed(db: StateDatabase): { db: StateDatabase; writes: { path: strin
         set: (path, value) => { writes.push({ path, kind: "set", value }); tx.set(path, value); },
         delete: (path) => { writes.push({ path, kind: "delete" }); tx.delete(path); },
       })),
-    }
+    })
   };
 }
 async function fixture(): Promise<MemoryStateDatabase> {
@@ -126,13 +131,66 @@ function storeSnapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
   if (!(documents instanceof Map)) throw new Error("no document map");
   return structuredClone(documents);
 }
+
+type CutoverCase = "archive" | "legacy-restore" | "modern-restore";
+
+async function cutoverFixture(kind: CutoverCase): Promise<MemoryStateDatabase> {
+  const db = await fixture();
+  if (kind === "modern-restore") await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
+  await db.transaction(async (tx) => {
+    if (kind === "legacy-restore") {
+      tx.set(studioArchivedPath(ACCOUNT), {
+        format: "studio-archived-v1", productions: [
+          { productionId: ADDRESS.productionId, archivedAt: new Date(NOW - 10_000).toISOString(), archivedBy: OWNER },
+        ]
+      });
+    }
+    // This expired marker would be cleaned during Archive if the cutover check ran too late.
+    tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: ["req_cutover"] });
+    tx.set(studioChangeSendPath(ACCOUNT, ADDRESS.productionId, "req_cutover"), {
+      format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000,
+    });
+  });
+  return db;
+}
+
+function cutoverCall(kind: CutoverCase, rt: StudioRuntime): Promise<{ readonly changed: boolean }> {
+  return kind === "archive" ? archiveStudioProduction(rt, ADDRESS, OWNER) : restoreStudioProduction(rt, ADDRESS, OWNER);
+}
+
+// Local simulation only. These labels are not deployed store, service, job, or protocol identifiers.
+const simulatedCutover = {
+  store: { project: "simulated-project", database: "simulated-database" },
+  protocol: "simulated-hold-protocol",
+  writers: ["simulated-service", "simulated-work-job", "simulated-media-job"],
+  oldWritersDrained: true,
+  rollbackBlocked: true,
+};
+
+function simulatedCutoverReader(value: unknown): NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]> {
+  return async (reader) => {
+    if ((await reader.get<Production>(productionPath))?.id !== ADDRESS.productionId) return false;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+    const candidate = value as Record<string, unknown>;
+    if (typeof candidate.store !== "object" || candidate.store === null || Array.isArray(candidate.store)) return false;
+    const store = candidate.store as Record<string, unknown>;
+    const writers = candidate.writers;
+    if (store.project !== simulatedCutover.store.project || store.database !== simulatedCutover.store.database
+      || candidate.protocol !== simulatedCutover.protocol || !Array.isArray(writers)
+      || writers.length !== simulatedCutover.writers.length
+      || new Set(writers).size !== writers.length
+      || !simulatedCutover.writers.every((writer) => writers.includes(writer))
+      || candidate.oldWritersDrained !== true || candidate.rollbackBlocked !== true) return false;
+    return true;
+  };
+}
 async function seedAction(db: StateDatabase, value: Action): Promise<void> {
   await db.transaction(async (tx) => { tx.create(hostedActionPath(ACCOUNT, value.id), value); });
 }
 function raceAfterListing(db: StateDatabase, race: (call: number) => Promise<void>): { db: StateDatabase; calls: () => number } {
   let calls = 0;
   return {
-    calls: () => calls, db: {
+    calls: () => calls, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
       listActions: async (accountKey, productionId) => {
@@ -140,7 +198,7 @@ function raceAfterListing(db: StateDatabase, race: (call: number) => Promise<voi
         await race(++calls);
         return result;
       },
-    }
+    })
   };
 }
 async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
@@ -233,6 +291,138 @@ async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void
 }
 
 describe("production archive", () => {
+  test("a valid v2 coverage receipt alone cannot archive or restore either kind of hold", async () => {
+    for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+      const db = await cutoverFixture(kind);
+      expect(await db.get(studioChangeSendReadinessPath(ADDRESS))).toEqual(TEST_READINESS);
+      const before = storeSnapshot(db);
+      const watched = observed(db);
+      await expect(cutoverCall(kind, runtimeWithoutCutover(watched.db))).rejects.toMatchObject({ code: "not_ready" });
+      expect(watched.writes).toEqual([]);
+      expect(storeSnapshot(db)).toEqual(before);
+    }
+  });
+
+  test("the simulated cutover refuses missing scope, wrong scope, incomplete writers and rollback before any write", async () => {
+    const scenarios: readonly { readonly name: string; readonly value: unknown }[] = [
+      { name: "missing", value: null },
+      { name: "missing store scope", value: { ...simulatedCutover, store: undefined } },
+      { name: "malformed store scope", value: { ...simulatedCutover, store: "simulated-project" } },
+      { name: "other project", value: { ...simulatedCutover, store: { ...simulatedCutover.store, project: "other-project" } } },
+      { name: "other database", value: { ...simulatedCutover, store: { ...simulatedCutover.store, database: "other-database" } } },
+      { name: "wrong protocol", value: { ...simulatedCutover, protocol: "simulated-old-protocol" } },
+      { name: "missing job", value: { ...simulatedCutover, writers: simulatedCutover.writers.slice(0, 2) } },
+      { name: "unknown writer", value: { ...simulatedCutover, writers: [...simulatedCutover.writers, "simulated-unknown"] } },
+      { name: "duplicate writer", value: { ...simulatedCutover, writers: [simulatedCutover.writers[0], simulatedCutover.writers[0], simulatedCutover.writers[2]] } },
+      { name: "old writer not drained", value: { ...simulatedCutover, oldWritersDrained: false } },
+      { name: "pre-hold rollback remains possible", value: { ...simulatedCutover, rollbackBlocked: false } },
+    ];
+    for (const { name, value } of scenarios) {
+      for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+        const db = await cutoverFixture(kind);
+        const before = storeSnapshot(db);
+        const watched = observed(db);
+        let reads = 0;
+        const simulate = simulatedCutoverReader(value);
+        const rt = {
+          ...runtimeWithoutCutover(watched.db),
+          testOnlySimulatedHoldWriterCutover: async (reader: Pick<StateTransaction, "get">) => {
+            reads++;
+            return simulate(reader);
+          },
+        };
+        await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+        expect({ name, kind, reads }).toEqual({ name, kind, reads: 1 });
+        expect(watched.writes).toEqual([]);
+        expect(storeSnapshot(db)).toEqual(before);
+      }
+    }
+  });
+
+  test("an unavailable or malformed simulated reader cannot authorize writes", async () => {
+    for (const reader of [
+      async () => { throw new Error("unavailable"); },
+      async () => ({ ready: true }) as unknown as boolean,
+      async () => "true" as unknown as boolean,
+    ]) {
+      for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+        const db = await cutoverFixture(kind);
+        const before = storeSnapshot(db);
+        const watched = observed(db);
+        const rt = { ...runtimeWithoutCutover(watched.db), testOnlySimulatedHoldWriterCutover: reader };
+        await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+        expect(watched.writes).toEqual([]);
+        expect(storeSnapshot(db)).toEqual(before);
+      }
+    }
+  });
+
+  test("the simulation hook is never consulted for a non-memory database adapter", async () => {
+    for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+      const db = await cutoverFixture(kind);
+      const before = storeSnapshot(db);
+      const watched = observed(db);
+      const other: StateDatabase = {
+        get: <T>(path: string) => watched.db.get<T>(path),
+        listActions: (account, productionId) => watched.db.listActions(account, productionId),
+        transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => watched.db.transaction(body),
+      };
+      let calls = 0;
+      const rt = { ...runtimeWithoutCutover(other), testOnlySimulatedHoldWriterCutover: async () => { calls++; return true; } };
+      await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+      expect(calls).toBe(0);
+      expect(watched.writes).toEqual([]);
+      expect(storeSnapshot(db)).toEqual(before);
+    }
+  });
+
+  test("a simulated cutover is rechecked inside Restore and cannot survive a simulated rollback", async () => {
+    const db = await cutoverFixture("archive");
+    let scenario: unknown = simulatedCutover;
+    let reads = 0;
+    let keys: string[] = [];
+    const rt = {
+      ...runtimeWithoutCutover(db),
+      testOnlySimulatedHoldWriterCutover: async (reader: Pick<StateTransaction, "get">) => {
+        reads++;
+        keys = Object.keys(reader);
+        return simulatedCutoverReader(scenario)(reader);
+      },
+    };
+    expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(keys).toEqual(["get"]);
+    scenario = { ...simulatedCutover, rollbackBlocked: false };
+    const before = storeSnapshot(db);
+    const watched = observed(db);
+    await expect(restoreStudioProduction({ ...rt, db: watched.db }, ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+    expect(reads).toBe(2);
+    expect(watched.writes).toEqual([]);
+    expect(storeSnapshot(db)).toEqual(before);
+  });
+
+  test("a legacy compatibility hold and visibility change commit or roll back together", async () => {
+    const db = await cutoverFixture("legacy-restore");
+    const before = storeSnapshot(db);
+    const failing = wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, productionId) => db.listActions(account, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        set: (path, value) => tx.set(path, value),
+        delete: (path) => tx.delete(path),
+        create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
+      })),
+    });
+    await expect(restoreStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
+    expect(storeSnapshot(db)).toEqual(before);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
+    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "legacy_archive_entry" } });
+    expect(await readStudioWorkFence(db, ADDRESS)).toMatchObject({ state: "paused" });
+  });
+
   test("keeps records, files, ledger and budget, and records immutable acts at the same millisecond", async () => {
     const db = await fixture();
     const before = await records(db);
@@ -300,13 +490,13 @@ describe("production archive", () => {
     const db = await fixture();
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     const before = await records(db);
-    const failing: StateDatabase = {
+    const failing: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path), listActions: (key, id) => db.listActions(key, id),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
         get: <V>(path: string) => tx.get<V>(path), set: (path, value) => tx.set(path, value), delete: (path) => tx.delete(path),
         create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
       })),
-    };
+    });
     await expect(restoreStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
     expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
     expect(await records(db)).toEqual(before);
@@ -314,13 +504,13 @@ describe("production archive", () => {
 
   test("archive marker and immutable act roll back together on an event-write failure", async () => {
     const db = await fixture(); const before = await records(db);
-    const failing: StateDatabase = {
+    const failing: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path), listActions: (key, id) => db.listActions(key, id),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
         get: <V>(path: string) => tx.get<V>(path), set: (path, value) => tx.set(path, value), delete: (path) => tx.delete(path),
         create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
       })),
-    };
+    });
     await expect(archiveStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
     expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
     expect(await records(db)).toEqual(before);
@@ -598,7 +788,7 @@ describe("production archive", () => {
     }
   });
 
-  test("lost readiness never blocks restoration of an already archived production", async () => {
+  test("lost v2 coverage does not block a modern restore when the writer cutover is simulated", async () => {
     const db = await fixture();
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     await db.transaction(async (tx) => { tx.delete(studioChangeSendReadinessPath(ADDRESS)); });
@@ -1245,7 +1435,7 @@ describe("production archive", () => {
       },
     };
     const batches: number[] = [];
-    const counted: StateDatabase = {
+    const counted: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: db.get.bind(db), listActions: db.listActions.bind(db),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
         let writes = 0;
@@ -1258,7 +1448,7 @@ describe("production archive", () => {
         if (writes) batches.push(writes);
         return result;
       }),
-    };
+    });
     try {
       for (let version = 1; version <= STATE_MUTATION_MAX_DOCUMENTS + 1; version++) {
         pending.push(requestStudioReviewMedia(stalled, ADDRESS, { ...world.source, version, label: `Version ${version}` }, null).catch((error) => error));
@@ -1445,7 +1635,7 @@ describe("production archive", () => {
       }),
       quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
     };
-    const rt = runtimeOver(db, interpreter);
+    const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter));
     const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-sending-first");
     const address = { accountId: CHANGE_OWNER.accountId, productionId };
     await seedReadiness(db, address);
@@ -1461,7 +1651,7 @@ describe("production archive", () => {
       await Promise.race([entered.promise, sending.promise.then(() => { throw new Error("send finished before its claim could be inspected"); })]);
     });
     const watched = observed(race.db);
-    const archive = archiveStudioProduction(runtimeOver(watched.db, interpreter), address, CHANGE_OWNER);
+    const archive = archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(watched.db, interpreter)), address, CHANGE_OWNER);
     await Promise.race([entered.promise, archive.then(() => { throw new Error("archive finished before the send claim"); })]);
     try {
       const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
@@ -1521,7 +1711,7 @@ describe("production archive", () => {
       ...scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT)),
       quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
     };
-    const rt = runtimeOver(db, interpreter);
+    const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter));
     const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-archive-first");
     const address = { accountId: CHANGE_OWNER.accountId, productionId };
     await seedReadiness(db, address);

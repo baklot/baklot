@@ -13,6 +13,7 @@ import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hoste
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioResumeHold, readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { armStudioSendPermit, studioSendPermitsBlockArchive, studioSendPermitsPath, type StudioBoundedSendPermit, type StudioSendKind } from "../../src/hosted/studio/send-permit.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
 const ACCOUNT = "permit-owner";
@@ -27,7 +28,7 @@ const OLD_MARKER = { format: "studio-change-request-sent-v1", state: "sending", 
 function observe(db: StateDatabase): { db: StateDatabase; writes: string[]; reads: string[] } {
   const writes: string[] = [], reads: string[] = [];
   return {
-    writes, reads, db: {
+    writes, reads, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path),
       listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
@@ -36,12 +37,12 @@ function observe(db: StateDatabase): { db: StateDatabase; writes: string[]; read
         set: (path, value) => { writes.push(path); tx.set(path, value); },
         delete: (path) => { writes.push(path); tx.delete(path); },
       })),
-    }
+    })
   };
 }
 
 function runtime(db: StateDatabase, clock: () => number): StudioRuntime {
-  return runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: SKEW, isProven: () => false, interpreter: null });
+  return withSimulatedHoldWriterCutover(runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: SKEW, isProven: () => false, interpreter: null }));
 }
 
 async function fixture(withCleanup = false): Promise<MemoryStateDatabase> {
@@ -166,7 +167,7 @@ describe("Studio send permits and Archive", () => {
     await withJobsApi(async (origin, requests) => {
       const db = await fixture(true);
       const armed = Promise.withResolvers<StudioBoundedSendPermit>();
-      const interleaved: StateDatabase = {
+      const interleaved: StateDatabase = wrapSimulatedMemoryDatabase(db, {
         get: <T>(path: string) => db.get<T>(path),
         transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
         listActions: async (accountKey, productionId) => {
@@ -174,7 +175,7 @@ describe("Studio send permits and Archive", () => {
           armed.resolve(await arm(db, () => BASE - SKEW));
           return actions;
         },
-      };
+      });
       const archive = observe(interleaved);
       await expect(archiveStudioProduction(runtime(archive.db, () => BASE + SKEW), ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
       expect(archive.reads).toContain(studioSendPermitsPath(ADDRESS));

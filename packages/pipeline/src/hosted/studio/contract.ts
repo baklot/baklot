@@ -6,7 +6,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { StudioProjectKind } from "../../../../core/src/studio/projects.ts";
 import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { BacklotRunState } from "../../run.ts";
-import { hostedProductionPath, type AccountId, type Json, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, type AccountId, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import type { HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, type JsonValueRef, type StateScope } from "../state-values.ts";
@@ -767,6 +767,8 @@ export interface StudioChangeInterpreter {
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
   db: StateDatabase;
+  /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
+  testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
   clock?: () => number;
   leaseMs: number;
   maxClockSkewMs: number;

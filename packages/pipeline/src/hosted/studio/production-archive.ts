@@ -12,6 +12,7 @@ import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendC
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
@@ -215,6 +216,7 @@ export async function archiveStudioProduction(rt: StudioRuntime, address: Studio
       ]);
       if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
       if (archived.has(address.productionId)) return "unchanged";
+      if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
       if (!verifiedArchiveCoverage) throw new StudioArchiveRefused("not_ready");
       if (!Number.isSafeInteger(before.revision) || before.revision < 0 || !Number.isSafeInteger(production.revision) || production.revision < 0) {
         throw new StudioArchiveRefused("busy");
@@ -352,6 +354,7 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
     if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const entry = archived.get(address.productionId);
     if (entry === undefined) return false;
+    if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
     if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw new StudioArchiveRefused("not_ready");
     try {
       await readStudioWorkFence(tx, address);
