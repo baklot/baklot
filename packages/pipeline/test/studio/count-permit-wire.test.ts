@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { studioTextPortOf } from "../../../../apps/studio/server/interpreter.ts";
 import type { StudioServerDeps } from "../../../../apps/studio/server/deps.ts";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { literalReplaceAnswer, type ScenarioAnswer } from "../../../providers/test/wire-fakes/text-scenarios.ts";
@@ -40,7 +41,7 @@ async function holdAndRelease(db: StateDatabase): Promise<void> {
  await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(ADDRESS), { ...hold, state: "released", release: { previewDigest: `sha256:${"a".repeat(64)}`, at: hold.archivedAt, by: hold.archivedBy }, wake: "done" }); });
 }
 
-function loopbackCounts() {
+function loopbackCounts(provider: "openai" | "gemini") {
  const requests: { path: string; body: string }[] = [];
  const server = Bun.serve({
   hostname: "127.0.0.1", port: 0, async fetch(request) {
@@ -49,11 +50,7 @@ function loopbackCounts() {
    return Response.json(path.endsWith("/input_tokens") ? { object: "response.input_tokens", input_tokens: 42 } : { totalTokens: 42 });
   }
  });
- const fetchImpl: FetchImpl = (url, init) => {
-  const target = new URL(url instanceof Request ? url.url : String(url));
-  if (!["api.openai.com", "generativelanguage.googleapis.com"].includes(target.hostname)) throw new Error("unexpected host");
-  return fetch(new URL(`${target.pathname}${target.search}`, server.url), init);
- };
+ const fetchImpl = bindLoopbackFetch(provider === "openai" ? "https://api.openai.com" : "https://generativelanguage.googleapis.com", server.url);
  return { requests, fetchImpl, close: () => server.stop(true) };
 }
 
@@ -66,7 +63,7 @@ describe("bounded Change count wire", () => {
  for (const { provider, model, key } of cases) {
   test(`${provider}: active quote sends one bounded count and creates no paid reservation`, async () => {
    const db = await seed({ keys: [provider], routing: { mode: "pinned", pin: model, permitted: [model] } });
-   const wire = loopbackCounts();
+   const wire = loopbackCounts(provider);
    try {
     const text = studioTextPortOf({ vendorFetch: wire.fetchImpl } as StudioServerDeps);
     const before = await budgetsOf(db);
@@ -99,7 +96,7 @@ describe("bounded Change count wire", () => {
     }
    });
    try {
-    const vendorFetch: FetchImpl = (url, init) => fetch(new URL(new URL(String(url)).pathname, server.url), init);
+    const vendorFetch = bindLoopbackFetch(provider === "openai" ? "https://api.openai.com" : "https://generativelanguage.googleapis.com", server.url);
     const text = studioTextPortOf({ vendorFetch } as StudioServerDeps);
     const interpreter = createHostedChangeInterpreter({ db, text, keys: async () => key, clock: () => NOW_MS });
     const pending = interpreter.quote(input());
@@ -116,7 +113,7 @@ describe("bounded Change count wire", () => {
 
   test(`${provider}: a hold cycle while the credential is pending refuses with zero writes and zero count requests`, async () => {
    const memory = await seed({ keys: [provider], routing: { mode: "pinned", pin: model, permitted: [model] } });
-   const tracked = trackWrites(memory), wire = loopbackCounts();
+   const tracked = trackWrites(memory), wire = loopbackCounts(provider);
    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
    try {
     const text = studioTextPortOf({ vendorFetch: wire.fetchImpl } as StudioServerDeps);
@@ -136,7 +133,7 @@ describe("bounded Change count wire", () => {
 
   test(`${provider}: a changed credential revision after arming refuses before the wire`, async () => {
    const memory = await seed({ keys: [provider], routing: { mode: "pinned", pin: model, permitted: [model] } });
-   const tracked = trackWrites(memory), wire = loopbackCounts();
+   const tracked = trackWrites(memory), wire = loopbackCounts(provider);
    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
    try {
     const base = studioTextPortOf({ vendorFetch: wire.fetchImpl } as StudioServerDeps);
@@ -169,7 +166,7 @@ describe("bounded Change count wire", () => {
 
   test(`${provider}: the live permit blocks Archive and an expired delayed authorization cannot send`, async () => {
    const memory = await seed({ keys: [provider], routing: { mode: "pinned", pin: model, permitted: [model] } });
-   const tracked = trackWrites(memory), wire = loopbackCounts();
+   const tracked = trackWrites(memory), wire = loopbackCounts(provider);
    let now = NOW_MS;
    const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
    try {
@@ -205,7 +202,7 @@ describe("bounded Change count wire", () => {
  test("a moved target after arming refuses the count before the socket", async () => {
   const model = MODELS.openaiCheap;
   const memory = await seed({ keys: ["openai"], routing: { mode: "pinned", pin: model, permitted: [model] } });
-  const tracked = trackWrites(memory), wire = loopbackCounts();
+  const tracked = trackWrites(memory), wire = loopbackCounts("openai");
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   try {
    const base = studioTextPortOf({ vendorFetch: wire.fetchImpl } as StudioServerDeps);
@@ -237,7 +234,7 @@ describe("bounded Change count wire", () => {
  test("a reprice count cannot cross a later hold after the first paid result", async () => {
   const model = MODELS.openaiCheap;
   const memory = await seed({ keys: ["openai"], routing: { mode: "pinned", pin: model, permitted: [model] } });
-  const tracked = trackWrites(memory), wire = loopbackCounts();
+  const tracked = trackWrites(memory), wire = loopbackCounts("openai");
   let answers = 0, now = NOW_MS, counts = 0;
   const fakes = fakesWith((message): ScenarioAnswer => ++answers === 1 ? ({ status: "unknown" } as unknown as ScenarioAnswer) : literalReplaceAnswer(message));
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();

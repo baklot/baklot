@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { SpendRefused, paidFetch, withHostedExecution, withHostedSpendAuthority, type HostedTransport } from "../../core/src/spend-authority.ts";
+import { bindLoopbackFetch } from "../../core/test/loopback-fetch.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, TEXT_OUTPUT_CAP, type TextInterpretationRequest } from "../src/text-interpretation.ts";
 import { lookupTextModelFacts, type TextModelFacts } from "../src/text-model-facts.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "./wire-fakes/gemini.ts";
@@ -152,13 +153,14 @@ describe("countTextInput", () => {
         return Response.json({ object: "response.input_tokens", input_tokens: 1 });
       }
     });
+    const fetchImpl = bindLoopbackFetch("https://api.openai.com", server.url);
     const controller = new AbortController();
     try {
       const prepared = prepareTextRequest(facts("openai", OPENAI_MODEL), change);
       const pending = withHostedExecution(() => countTextInput(prepared, {
         resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize: async () => { },
         arm: async () => ({ authorize: async () => { }, signal: () => controller.signal, complete: async () => { completions++; } }),
-        fetchImpl: (url, init) => fetch(new URL(new URL(String(url)).pathname, server.url), init),
+        fetchImpl,
       }));
       await Promise.race([entered.promise, pending.then(() => { throw new Error("count did not reach loopback"); })]);
       controller.abort();

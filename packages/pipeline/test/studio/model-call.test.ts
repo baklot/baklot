@@ -9,6 +9,7 @@ import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
 import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
@@ -1679,11 +1680,12 @@ function modelLoopback(fake: FetchImpl, provider: "openai" | "gemini", processin
    return response;
   }
  });
+ const localFetch = bindLoopbackFetch(`https://${host}`, server.url);
  const fetchImpl: FetchImpl = async (input, init) => {
   const target = new URL(input instanceof Request ? input.url : String(input));
-  if (target.hostname !== host) throw new Error("unexpected vendor host");
-  const response = await fetch(new URL(`${target.pathname}${target.search}`, server.url), init);
-  if (afterFinalize && init?.method === "POST" && target.pathname.startsWith("/upload/v1beta/files/fake-")) await afterFinalize();
+  const response = await localFetch(input, init);
+  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+  if (afterFinalize && method === "POST" && target.pathname.startsWith("/upload/v1beta/files/fake-")) await afterFinalize();
   return response;
  };
  return { fetchImpl, requests, close: () => server.stop(true) };
