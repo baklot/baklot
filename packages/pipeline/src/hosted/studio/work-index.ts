@@ -330,21 +330,21 @@ async function deferAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
  });
 }
 /** Independently accepted obligations are distinct from tokens retained across a hold. */
-async function afterWorkAuthority(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null): Promise<{ readonly allowed: boolean; readonly scope?: StudioReplayScope }> {
+async function afterWorkAuthority(reader: Pick<StateTransaction, "get">, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null): Promise<{ readonly allowed: boolean; readonly scope?: StudioReplayScope; readonly release?: StudioReviewedResumeAct }> {
  const obligation = (await readStudioAfterWork(reader, address))?.obligations[actionId];
  if (!obligation || obligation.tokenId !== tokenId) return { allowed: false };
  const release = await readStudioReviewedRelease(reader, address, epoch);
  const action = await reader.get<Action>(hostedActionPath(address.accountId, actionId));
  if (obligation.fingerprint !== undefined && action !== null && obligation.fingerprint !== action.fingerprint) return { allowed: false };
- if (studioReleaseScope(obligation, epoch) === null) return { allowed: true };
+ if (studioReleaseScope(obligation, epoch) === null) return { allowed: true, ...(release === null ? {} : { release }) };
  if (action === null || action.id !== actionId || action.productionId !== address.productionId) return { allowed: false };
  if (!studioAfterWorkHeld(obligation, actionId, action.fingerprint, epoch, release) && release !== null) {
-  return { allowed: true, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
+  return { allowed: true, release, scope: { release, source: { kind: "after_work", actionId, tokenId } } };
  }
  return { allowed: false };
 }
-/** A held continuation keeps its producer origin but needs a new owner-reviewed token. */
-async function rearmAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, epoch: string | null, scope: StudioReplayScope): Promise<void> {
+/** A held continuation needs a new owner-reviewed token, preserving any retained origin. */
+async function rearmAfterWork(rt: StudioWorkRuntime, address: StudioAddress, actionId: string, tokenId: string, epoch: string, expectedRelease: StudioReviewedResumeAct, scope?: StudioReplayScope): Promise<void> {
  await rt.db.transaction(async (tx) => {
   const [before, action, fence] = await Promise.all([
    readStudioAfterWork(tx, address), tx.get<Action>(hostedActionPath(address.accountId, actionId)), readStudioWorkFence(tx, address),
@@ -354,15 +354,16 @@ async function rearmAfterWork(rt: StudioWorkRuntime, address: StudioAddress, act
   const obligation = before?.obligations[actionId];
   if (!obligation || obligation.tokenId !== tokenId || (obligation.fingerprint !== undefined && obligation.fingerprint !== action.fingerprint)) return;
   const release = await readStudioReviewedRelease(tx, address, epoch);
-  if (release === null || JSON.stringify(release) !== JSON.stringify(scope.release)
-   || studioAfterWorkHeld(obligation, actionId, action.fingerprint, epoch, release)) return;
+  if (release === null || JSON.stringify(release) !== JSON.stringify(expectedRelease)
+   || (scope !== undefined && studioAfterWorkHeld(obligation, actionId, action.fingerprint, epoch, release))) return;
   const dueAtMs = rt.clock();
   if (!Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("invalid after-work time");
   let nextToken: string;
   do { nextToken = randomUUID(); } while (nextToken === tokenId);
+  const origin = scope === undefined ? { authorizedEpoch: epoch, releaseHoldId: epoch } : {};
   writeAfterWork(tx, address, before, {
    format: "studio-after-work-v3", obligations: {
-    ...before!.obligations, [actionId]: { ...obligation, tokenId: nextToken, dueAtMs, failures: 0 },
+    ...before!.obligations, [actionId]: { ...obligation, ...origin, tokenId: nextToken, dueAtMs, failures: 0 },
    }
   });
  });
@@ -377,8 +378,8 @@ async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, a
   const result = await rt.afterWork(address, actionId, expectedEpoch, authority.scope);
   if (result === "stopped") return;
   if (result === "held") {
-   if (authority.scope === undefined) throw new StateConflict("unscoped after-work cannot be held");
-   await rearmAfterWork(rt, address, actionId, tokenId, expectedEpoch, authority.scope);
+   if (expectedEpoch === null || authority.release === undefined) throw new StateConflict("pre-hold after-work cannot be held");
+   await rearmAfterWork(rt, address, actionId, tokenId, expectedEpoch, authority.release, authority.scope);
    return;
   }
  } catch (error) {

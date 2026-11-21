@@ -87,6 +87,8 @@ export interface StudioAdvanceRuntime {
  readonly expectedEpoch?: string | null;
  /** Set only for continuation of a retained, owner-reviewed source. */
  readonly scope?: StudioReplayScope;
+ /** A post-release continuation may discover new gates but cannot authorize them. */
+ readonly holdNewGates?: true;
  readonly maxClockSkewMs: number;
 }
 
@@ -129,6 +131,7 @@ interface Loop {
  readonly rt: Resolved;
  readonly epoch: string | null;
  readonly scope?: StudioReplayScope;
+ readonly holdNewGates?: true;
  readonly actions: StudioAdvancedAction[];
  waiting: StudioAdvanceWait[];
  intentStarted: boolean;
@@ -330,8 +333,8 @@ async function outstandingGateActions(loop: Loop): Promise<Action[]> {
 }
 /** A named in-flight gate is already owner-authorized, not new follow-on. */
 async function reviewedGate(loop: Loop, action: Action): Promise<boolean> {
- const release = loop.scope?.release;
- if (release === undefined) return false;
+ const release = loop.scope?.release ?? (loop.holdNewGates ? await readStudioReviewedRelease(loop.db, loop.address, loop.epoch) : null);
+ if (release === null) return false;
  if (release.instrumentGates.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
  if (release.approvalReads?.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
  const payload = payloadOf(action, loop.address.productionId);
@@ -346,6 +349,12 @@ async function reviewedGate(loop: Loop, action: Action): Promise<boolean> {
    && work.inputBindingDigest === item.inputBindingDigest && (work.executor === null || work.executor === item.executor)) return true;
  }
  return false;
+}
+
+/** Do not treat independently accepted current-epoch gates as held follow-on. */
+async function gateNeedsReview(loop: Loop, action: Action): Promise<boolean> {
+ if (loop.scope === undefined && (!loop.holdNewGates || studioReleaseScope(action, loop.epoch) === null)) return false;
+ return !await reviewedGate(loop, action);
 }
 
 /** Claim-time lease epochs cannot authorize an older action. */
@@ -514,21 +523,22 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
   loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
   return null;
  }
+ const holdId = loop.scope?.release.holdId ?? (loop.holdNewGates ? loop.epoch : null);
  try {
   const enqueued = await enqueueStudioGateAction(
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(loop.scope === undefined ? {} : { releaseHoldId: loop.scope.release.holdId }) },
+   { release: loop.rt.release, clock: loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
   );
-  loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: loop.scope === undefined ? "enqueued" : "held", result: null });
+  loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: holdId === null ? "enqueued" : "held", result: null });
   return enqueued.action;
  } catch (error) {
   if (error instanceof StudioWorkStopped) throw error;
   if (error instanceof StudioControllerRefused || error instanceof StateConflict) {
-   if (loop.scope !== undefined && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
+   if ((loop.scope !== undefined || loop.holdNewGates) && error instanceof StateConflict && error.message === "an action is outstanding for this production") {
     const blocker = (await outstandingStudioActions(loop.db, loop.address))[0];
-    if (blocker !== undefined && !await reviewedGate(loop, blocker) && !loop.actions.some((item) => item.actionId === blocker.id && item.step === "held")) {
+    if (blocker !== undefined && await gateNeedsReview(loop, blocker) && !loop.actions.some((item) => item.actionId === blocker.id && item.step === "held")) {
      loop.actions.push({ actionId: blocker.id, gate, authority, step: "held", result: null });
     }
    }
@@ -559,14 +569,14 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
     loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
     continue;
    }
-   if (loop.scope !== undefined) {
+   if (loop.scope !== undefined || loop.holdNewGates) {
     const pending = (await outstandingGateActions(loop)).find((item) => {
      const payload = payloadOf(item, loop.address.productionId);
      return payload?.authority === "instrument" && payload.unitId === INTENT_UNIT.id && payload.gate === gate
       && payload.cost === cost && digestOf(payload.binding) === digestOf(bound.binding);
     });
     if (pending !== undefined) {
-     if (!loop.scope.release.instrumentGates.some((item) => item.actionId === pending.id && item.fingerprint === pending.fingerprint)
+     if (await gateNeedsReview(loop, pending)
       && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
       loop.actions.push({ actionId: pending.id, gate, authority: "instrument", step: "held", result: null });
      }
@@ -575,7 +585,7 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
    }
    const action = await enqueueGate(loop, gate, "instrument", INTENT_UNIT, cost);
    if (action === null) continue;
-   if (loop.scope !== undefined) { changed = true; continue; }
+   if (loop.scope !== undefined || loop.holdNewGates) { changed = true; continue; }
    if (await claimAndRun(loop, action, gate, "instrument")) changed = true;
    else loop.waiting.push({ step: `${gate} instrument`, reasons: ["the action could not be claimed"] });
   }
@@ -611,14 +621,14 @@ async function enqueueAgentGates(loop: Loop): Promise<boolean> {
    return payload !== null && payload.gate === gate && payload.authority === "agent" && digestOf(payload.binding) === key;
   });
   if (pending) {
-   if (loop.scope !== undefined && !await reviewedGate(loop, pending)
+   if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, pending)
     && !loop.actions.some((item) => item.actionId === pending.id && item.step === "held")) {
     loop.actions.push({ actionId: pending.id, gate, authority: "agent", step: "held", result: null });
    }
    continue;
   }
   if (outstanding.length > 0) {
-   if (loop.scope !== undefined && !await reviewedGate(loop, outstanding[0]!) && !loop.actions.some((item) => item.actionId === outstanding[0]!.id && item.step === "held")) {
+   if ((loop.scope !== undefined || loop.holdNewGates) && await gateNeedsReview(loop, outstanding[0]!) && !loop.actions.some((item) => item.actionId === outstanding[0]!.id && item.step === "held")) {
     loop.actions.push({ actionId: outstanding[0]!.id, gate, authority: "agent", step: "held", result: null });
    }
    loop.waiting.push({ step: `${gate} agent`, reasons: ["an action is outstanding for this production"] });
@@ -714,7 +724,7 @@ export async function advanceStudio(db: StateDatabase, address: StudioAddress, r
  const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
  db = runtime.scope === undefined ? fenced.db : (await import("./after-act.ts")).fenceStudioReplayDatabase(fenced.db, address, fenced.epoch, runtime.scope);
  await requireStudio(db, address);
- const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }) };
+ const loop: Loop = { db, address, epoch: fenced.epoch, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false, ...(runtime.scope === undefined ? {} : { scope: runtime.scope }), ...(runtime.holdNewGates && fenced.epoch !== null && runtime.scope === undefined ? { holdNewGates: true as const } : {}) };
  for (let passes = 1; passes <= STUDIO_LOOP_MAX_PASSES; passes++) {
   const changed = await onePass(loop);
   if (!changed) {

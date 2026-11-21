@@ -9,8 +9,9 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { agentExecutorPath, effectiveAgentExecutor, readAgentWork, readAgentWorkOpen } from "./agent-records.ts";
+import { agentWorkAuthority } from "./agent-work-authority.ts";
 import { readStudioListedProductions } from "./production-listing.ts";
-import { readStudioWorkFence } from "./resume-hold.ts";
+import { readStudioReviewedRelease, readStudioWorkFence } from "./resume-hold.ts";
 
 export interface AgentExecutorChoice {
   readonly choice: StudioAgentExecutorChoice;
@@ -41,6 +42,12 @@ export async function listAgentWorkForExecutor(rt: StudioRuntime, accountId: str
       Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(accountId, id)))),
       Promise.all(ids.map((productionId) => readStudioWorkFence(tx, { accountId, productionId }))),
     ]);
+    const releases = await Promise.all(ids.map(async (productionId, i) => {
+      const fence = fences[i];
+      if (!fence || fence.state !== "active" || fence.epoch === null) return null;
+      return readStudioReviewedRelease(tx, { accountId, productionId }, fence.epoch);
+    }));
+    const authority = new Map(ids.map((id, i) => [id, { fence: fences[i]!, release: releases[i] ?? null }]));
     const terminal = new Set(ids.filter((_, i) => productions[i] === null || productions[i]?.status === "cancelled" || productions[i]?.status === "completed"));
     const stopped = new Set(ids.filter((_, i) => fences[i]?.state !== "active"));
     const visible: StudioAgentWorkRecord[] = [];
@@ -48,7 +55,9 @@ export async function listAgentWorkForExecutor(rt: StudioRuntime, accountId: str
       if (terminal.has(items[i]!.productionId) || stopped.has(items[i]!.productionId)) continue;
       const work = records[i];
       if (!work) throw new StateValueIntegrityError("account work index names a missing record");
-      if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === executor) visible.push(work);
+      const state = authority.get(items[i]!.productionId);
+      if (state && effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === executor
+        && agentWorkAuthority(work, state.fence.epoch, executor, state.release) !== null) visible.push(work);
     }
     return visible;
   });

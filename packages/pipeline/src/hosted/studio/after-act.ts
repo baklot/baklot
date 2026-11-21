@@ -77,8 +77,9 @@ export const STUDIO_AFTER_ACT_ORDER = ["intent", "agent", "production", "editori
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
-  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }) });
-  if (scope !== undefined && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
+  const holdNewGates = scope === undefined && expectedEpoch !== null;
+  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}) });
+  if ((scope !== undefined || holdNewGates) && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
 }
 
 /** Request only the current source named by a real pending read, fenced inside the index write. */
@@ -171,26 +172,30 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
   const taskFor = (stageId: CreativeStation) => tasks[stageId];
   const source = rt.agentReviewSource;
   let signalVerified = act.kind !== "media_ready";
+  let mediaReviewRequired = false;
   const reviewSource: StudioAgentReviewSourcePort | undefined = source === undefined ? undefined : async (runtime, target, input) => {
     await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     const answer = await source(runtime, target, input);
     await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     if (act.kind === "media_ready" && input.stageId === act.stageId && answer.kind === "ready" && answer.version === act.version) signalVerified = true;
-    if (scope === undefined && answer.kind === "waiting" && signalVerified) await requestCurrentCopy(runtime, target, input, expectedEpoch);
+    if (scope === undefined && answer.kind === "waiting" && signalVerified) {
+      if (expectedEpoch === null) await requestCurrentCopy(runtime, target, input, expectedEpoch);
+      else mediaReviewRequired = true;
+    }
     if (answer.kind === "failed") throw new StateConflict("review copy failed");
     return answer;
   };
   const ports = reviewSource === undefined ? {} : { reviewSource };
   const work = await advanceAgentWork(rt, address, act, taskFor, ports, expectedEpoch, scope);
   const gates = await advanceAgentGateWork(rt, address, act, taskFor, ports, expectedEpoch, scope);
-  const needsReview = scope !== undefined && (work.incomplete === "review" || gates.incomplete === "review");
+  const needsReview = (scope !== undefined || expectedEpoch !== null) && (work.incomplete === "review" || gates.incomplete === "review" || mediaReviewRequired);
   if ((work.incomplete !== undefined && work.incomplete !== "review") || (gates.incomplete !== undefined && gates.incomplete !== "review")
-    || work.capacity !== undefined || gates.capacity !== undefined || (scope === undefined && (work.incomplete !== undefined || gates.incomplete !== undefined))) {
+    || work.capacity !== undefined || gates.capacity !== undefined || (!needsReview && (work.incomplete !== undefined || gates.incomplete !== undefined))) {
     throw new StateConflict("agent continuation is not fully handed off");
   }
   if (act.kind === "media_ready") {
     const dispositions = [work.mediaDisposition, gates.mediaDisposition];
-    if (dispositions.some((disposition) => disposition === undefined || disposition === "unverified") &&
+    if (!needsReview && dispositions.some((disposition) => disposition === undefined || disposition === "unverified") &&
       !await mediaSignalSuperseded(rt, address, act, expectedEpoch)) {
       throw new StateConflict("review media event is not confirmed");
     }
@@ -215,7 +220,7 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
     // The pinned queue owns recovery even if this process or the launch response is lost.
     void requestAgentWorkDispatch(rt, address, expectedEpoch);
   }
-  if (needsReview) throw new StudioFollowOnHeld();
+  if (needsReview || (expectedEpoch !== null && mediaReviewRequired)) throw new StudioFollowOnHeld();
 }
 
 /** Advance intent before agent work, so gate actions exist before the agent step. */
@@ -268,7 +273,7 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
       try { await step.run(rt, address, act, epoch, scope); }
       catch (error) {
-        if (scope !== undefined && error instanceof StudioFollowOnHeld) { held = true; continue; }
+        if ((scope !== undefined || epoch !== null) && error instanceof StudioFollowOnHeld) { held = true; continue; }
         if (act.kind !== "action_finished" || !(error instanceof StudioRendererWaiting)) throw error;
       }
     }

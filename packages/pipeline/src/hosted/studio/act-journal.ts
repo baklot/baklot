@@ -48,7 +48,7 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       const result = await afterStudioAct(rt, address, entry.act, fence.epoch, scope);
       if (result === "stopped") return "stopped";
       if (result === "held") {
-        if (scope === undefined) throw new StateConflict("unscoped continuation cannot be held");
+        if (scope === undefined && fence.epoch === null) throw new StateConflict("pre-hold continuation cannot be held");
         held = true;
       }
     }
@@ -76,10 +76,10 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
     const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
     if (currentFence.state !== "active" || currentFence.epoch !== fence.epoch) return "stopped";
     const saved = current?.entries[token.key];
-    if (scope !== undefined) {
+    if (scope !== undefined || (held && fence.epoch !== null)) {
       const currentRelease = await readStudioReviewedRelease(tx, address, fence.epoch);
-      if (currentRelease === null || studioDigest(currentRelease) !== studioDigest(scope.release)
-        || !currentRelease.journal.some((item) => item.key === token.key && item.tokenId === token.tokenId)) return "stopped";
+      if (currentRelease === null || release === null || studioDigest(currentRelease) !== studioDigest(release)
+        || (scope !== undefined && !currentRelease.journal.some((item) => item.key === token.key && item.tokenId === token.tokenId))) return "stopped";
     }
     if (!saved || saved.tokenId !== token.tokenId) return "delivered";
     if (held) {
@@ -87,7 +87,8 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       if (!Number.isSafeInteger(dueAtMs) || dueAtMs < 0) throw new StateConflict("invalid act journal time");
       let tokenId: string;
       do { tokenId = randomUUID(); } while (tokenId === saved.tokenId);
-      const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, tokenId, dueAtMs, failures: 0 } } } satisfies StudioActJournal;
+      const origin = scope === undefined && fence.epoch !== null ? { authorizedEpoch: fence.epoch, releaseHoldId: fence.epoch } : {};
+      const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, ...origin, tokenId, dueAtMs, failures: 0 } } } satisfies StudioActJournal;
       assertStateMutationBudget([next]);
       tx.set(studioActJournalPath(address), next);
       return "held";

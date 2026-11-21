@@ -1673,6 +1673,41 @@ describe("held work and resume wake", () => {
   expect(await readStudioOpenWork(h.db)).toHaveLength(1);
  });
 
+ test("an independent post-release after-work root is re-armed for the next owner review", async () => {
+  const h = harness(), a = address("post-release-follow-on"), first = randomUUID(), tokenId = randomUUID();
+  const path = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`;
+  await production(h, a);
+  await enqueue(h, a, [{ ...action(a, "finished", "studio.media"), status: "succeeded", authorizedEpoch: first }]);
+  await h.db.transaction(async (tx) => {
+   tx.set(path, { format: "studio-after-work-v3", obligations: { finished: { tokenId, dueAtMs: INITIAL, failures: 2, fingerprint: "finished", authorizedEpoch: first } } });
+   tx.set(studioResumeHoldPath(a), released(a, first));
+   tx.create(studioResumeActPath(a, first), manifest(a, first));
+  });
+  const calls: (StudioReplayScope | undefined)[] = [];
+  const rt = h.runtime({
+   async afterWork(_address, _actionId, _epoch, scope) {
+    calls.push(scope);
+    return calls.length === 1 ? "held" : "delivered";
+   }
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  const saved = (await h.db.get<{ obligations: Record<string, { tokenId: string }> }>(path))!.obligations["finished"]!;
+  expect(saved.tokenId).not.toBe(tokenId);
+  expect(saved).toMatchObject({ fingerprint: "finished", authorizedEpoch: first, releaseHoldId: first, dueAtMs: INITIAL, failures: 0 });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls).toEqual([undefined]);
+  expect((await h.db.get<{ obligations: Record<string, unknown> }>(path))!.obligations["finished"]).toEqual(saved);
+
+  const second = randomUUID();
+  await h.db.transaction(async (tx) => {
+   tx.set(studioResumeHoldPath(a), released(a, second));
+   tx.create(studioResumeActPath(a, second), { ...manifest(a, second), afterWork: [{ actionId: "finished", tokenId: saved.tokenId, fingerprint: "finished" }] });
+  });
+  await nudgeStudioWork(rt, a, { budgetMs: 10_000 });
+  expect(calls[1]?.source).toEqual({ kind: "after_work", actionId: "finished", tokenId: saved.tokenId });
+  expect(await h.db.get(path)).toBeNull();
+ });
+
  test("renderer follow-on stays held, re-arms without retry, and needs the next exact release", async () => {
   const h = harness(), a = address("renderer-follow-on"), first = randomUUID();
   const path = `${hostedProductionPath(a.accountId, a.productionId)}/studioWork/afterWork`, tokenId = randomUUID();

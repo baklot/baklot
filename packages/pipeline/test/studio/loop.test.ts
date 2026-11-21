@@ -626,6 +626,60 @@ describe("reviewed Resume wake", () => {
     expect(await repo.claim(PRODUCTION, gate.id, laterProduction!.revision, "reviewed", "reviewed", LEASE_MS, later)).not.toBeNull();
   });
 
+  test("a post-release continuation holds a new free gate until another owner release", async () => {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    const first = randomUUID(), digest = studioDigest("post-release root"), at = new Date(clock()).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId: first, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${first}` }, state: "released", wake: "done", release: { previewDigest: digest, at, by: PERSON },
+      });
+      tx.create(studioResumeActPath(ADDRESS, first), {
+        format: "studio-resume-act-v2", act: "resume", holdId: first, previewDigest: digest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: [],
+      });
+    });
+    const token = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, now, first);
+      const saved = journal.append({ kind: "plan_assessed", actionId: "independent-owner-act" });
+      journal.write();
+      return saved;
+    });
+    const rt: StudioRuntime = { db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, isProven, interpreter: null, agentReadiness: fixedAgentReadiness() };
+    expect(await deliverStudioJournalAct(rt, ADDRESS, token, first)).toBe("held");
+    const saved = (await readStudioActJournal(db, ADDRESS))?.entries[token.key];
+    expect(saved).toMatchObject({ authorizedEpoch: first, releaseHoldId: first, failures: 0 });
+    expect(saved?.tokenId).not.toBe(token.tokenId);
+    const gates = (await db.listActions(hostedAccountKey(ACCOUNT), PRODUCTION)).filter((item) =>
+      item.kind === "studio.gate" && (item.payload as { authority?: string; cost?: string } | null)?.authority === "instrument"
+      && (item.payload as { cost?: string } | null)?.cost === "free");
+    expect(gates).toHaveLength(1);
+    const gate = gates[0]!;
+    expect(gate).toMatchObject({ status: "pending", authorizedEpoch: first, releaseHoldId: first, owner: null });
+    const repo = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock });
+    const production = await repo.getProduction(PRODUCTION);
+    expect(await repo.claim(PRODUCTION, gate.id, production!.revision, "unreviewed", "unreviewed", LEASE_MS, first)).toBeNull();
+    expect(await deliverStudioJournalAct(rt, ADDRESS, { key: token.key, tokenId: saved!.tokenId }, first)).toBe("held");
+
+    const second = randomUUID(), nextDigest = studioDigest("gate approved");
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId: second, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${second}` }, state: "released", wake: "pending", release: { previewDigest: nextDigest, at, by: PERSON },
+      });
+      tx.create(studioResumeActPath(ADDRESS, second), {
+        format: "studio-resume-act-v2", act: "resume", holdId: second, previewDigest: nextDigest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [{ key: token.key, tokenId: saved!.tokenId }], afterWork: [], rendererWaits: [], agentWork: [],
+        instrumentGates: [{ actionId: gate.id, fingerprint: gate.fingerprint }],
+      });
+    });
+    await resumeStudioInstrumentGates(db, ADDRESS, [{ actionId: gate.id, fingerprint: gate.fingerprint }], { ...RUNTIME, expectedEpoch: second, untilMs: now + 10_000 });
+    expect((await actionOf(db, gate.id)).status).toBe("succeeded");
+  });
+
   test("an independently accepted post-Resume gate runs under its creation epoch", async () => {
     now = START_MS;
     const db = await seededStarter();
