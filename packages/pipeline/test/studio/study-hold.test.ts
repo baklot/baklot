@@ -24,6 +24,8 @@ import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
+import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -65,10 +67,14 @@ async function world(): Promise<World> {
   const clock = () => now;
   const classRouting = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries }).records;
   await commissionStudioProduction(db, { ...address, budgetLimitMicros: 100_000, policy: f3Policy(), classRouting }, { clock });
+  await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
     await writeStudioArtifact(db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
   }
+  await db.transaction(async (tx) => {
+    tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "study-hold-fixture" } });
+  });
   await db.transaction(async (tx) => {
     tx.create(studioTitlePath(address.accountId, address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Study hold proof" });
     tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
@@ -159,7 +165,8 @@ describe("study holds", () => {
     const w = await world();
     await acceptShotPlan(w.db);
     await requestStoryboard(w.db, null);
-    expect(await advanceStudioStudyRequests(w.rt, address, null)).toBe(false);
+    // The first pass derives the storyboard board from the accepted shot plan (its revision changes) and queues study 1.
+    expect(await advanceStudioStudyRequests(w.rt, address, null)).toBe(true);
     const first = await outstandingStudioActions(w.db, address);
     expect(first).toHaveLength(1);
     expect((await advanceStudioMediaJob(w.db, address, first[0]!.id, w.media)).kind).toBe("finished");

@@ -10,7 +10,7 @@ import { planStudioStudies, type StudioStudyStage } from "./intent-generation.ts
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
 import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
-import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, type StudioStudyRequest } from "./study-request.ts";
+import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 
 /**
  * The study engine. It is loaded on demand from the after-act step and the sweep: a static import would put generation
@@ -59,7 +59,11 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     expectedWorkEpoch: epoch,
     ...(pass !== null && epoch !== null ? { releaseHoldId: epoch, studioStudySource: { stageId: current.stageId, trigger: current.trigger, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest } } : {}),
-    guard: async (tx) => { await assertStudioStudyRequestCurrent(tx, address, current); },
+    guard: async (tx, actionId) => {
+      const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+      const value: StudioStudyRequest = { ...checked, lastActionId: actionId };
+      return () => { tx.set(studioStudyRequestPath(address, current.stageId), value); };
+    },
   });
   const stored = await readStudioStudyRequest(rt.db, address, current.stageId);
   if (stored?.lastActionId !== enqueued.actionId) {

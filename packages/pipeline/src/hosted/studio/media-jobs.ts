@@ -41,7 +41,7 @@ import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBi
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
 import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
-import { markStudioOpenWork } from "./open-work-index.ts";
+import { markStudioOpenWork, prepareStudioOpenWork } from "./open-work-index.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "./stage-calls.ts";
 import { armStudioActionAfterWork, studioActionAdmitted } from "./work-index.ts";
 
@@ -68,7 +68,7 @@ export interface StudioMediaEnqueueOptions {
  readonly releaseHoldId?: string;
  readonly studioStudySource?: StudioStudySource;
  /** Runs inside the enqueue transaction after the media fence and before the action is written; a throw writes nothing. */
- readonly guard?: (tx: StateTransaction, actionId: string) => Promise<void>;
+ readonly guard?: (tx: StateTransaction, actionId: string) => Promise<(() => void) | void>;
 }
 export interface StudioMediaRoute {
  readonly endpointId: string;
@@ -343,8 +343,10 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
     const current = await studioCommitFence(tx, address);
     if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
     if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
-    if (options.guard !== undefined) await options.guard(tx, actionId);
-    await markStudioOpenWork(tx, address, clock());
+    const writeRequest = options.guard === undefined ? undefined : await options.guard(tx, actionId);
+    const markOpen = await prepareStudioOpenWork(tx, address, clock());
+    markOpen();
+    if (typeof writeRequest === "function") writeRequest();
    }
   });
  } catch (error) {
