@@ -5,13 +5,13 @@ import { STUDIO_TECHNIQUE_RUN_FORMAT, validateStudioTechniqueRun, type StudioTec
 import { hostedProductionPath, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, type StudioRuntime } from "./contract.ts";
-import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { studioCandidate } from "./evaluation.ts";
 import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { selectTechnique, studioGuaranteeStatus, studioTechniqueAskSchema, type StudioTechniqueAvailability, type StudioTechniqueBasePublication, type StudioTechniqueControls, type StudioTechniqueImplementation, type StudioTechniqueJob, type StudioTechniqueRegistry, type StudioTechniqueResult } from "./techniques.ts";
-import { studioMediaInputOptions, studioToolArgvWithInputOptions, studioToolInputCoder } from "./tools.ts";
+import { studioMediaInputOptions, studioToolArgvTemplate, studioToolInputCoder } from "./tools.ts";
 
 export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   /** The service supplies these ports. They are never assembled from production text. */
@@ -19,6 +19,8 @@ export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   readonly availability: StudioTechniqueAvailability;
   readonly implementations: Readonly<Record<string, StudioTechniqueImplementation>>;
   readonly controls: StudioTechniqueControls;
+  /** The work epoch this run was authorized under. A later pause, archive or epoch stops the run before its first tool call. */
+  readonly expectedEpoch: string | null;
 }
 export type StudioTechniqueRunResult =
   | { readonly kind: "held"; readonly reason: "no_technique"; readonly missing: string; readonly line: string }
@@ -45,7 +47,7 @@ function requireMeasurementEvidence(
   tools: StudioTechniqueResult["tools"],
 ): void {
   if (measurement.tool !== checker.tool || measurement.command !== checker.command || !measurement.argv ||
-      !measurement.values || (measurement.status === "passed" && Object.keys(measurement.values).length === 0)) {
+    !measurement.values || (measurement.status === "passed" && Object.keys(measurement.values).length === 0)) {
     throw new Error(`measurement evidence missing or mismatched: ${measurement.guarantee}`);
   }
   const command = registry.tools.commandsById[`${checker.tool}/${checker.command}`];
@@ -57,7 +59,7 @@ function requireMeasurementEvidence(
     let options: readonly string[] | null;
     try { options = studioMediaInputOptions(command, "input", mediaType); }
     catch { return false; }
-    const template = studioToolArgvWithInputOptions(command, options);
+    const template = studioToolArgvTemplate(command, [mediaType]);
     return argv.length === template.length && template.every((part, index) => {
       const actual = argv[index];
       if (typeof part === "string") return part === actual;
@@ -111,7 +113,8 @@ async function assertMechanicalBase(rt: StudioRuntime, address: StudioAddress, s
 }
 
 /** Selects again for this request; no person or agent chooses the implementation. */
-export async function runTechnique(rt: StudioRuntime, address: StudioAddress, job: StudioTechniqueRunJob): Promise<StudioTechniqueRunResult> {
+export async function runTechnique(input: StudioRuntime, address: StudioAddress, job: StudioTechniqueRunJob): Promise<StudioTechniqueRunResult> {
+  const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, job.expectedEpoch)).db };
   const ask = studioTechniqueAskSchema.safeParse(job.ask);
   if (!ask.success) throw new Error("invalid technique ask");
   const checkedJob = { ...job, ask: ask.data };
@@ -148,12 +151,12 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
   const runId = `run_${randomBytes(16).toString("hex")}`;
   const clock = rt.clock ?? Date.now;
   const startedAt = new Date(clock()).toISOString();
-  const result = await implementation.run(rt, address, { job: checkedJob, technique: choice.technique, requirements: choice.requirements, runId, basePublication });
+  const result = await implementation.run(rt, address, { job: checkedJob, technique: choice.technique, requirements: choice.requirements, runId, basePublication, expectedEpoch: job.expectedEpoch });
   const measurements = result.measurements.map((measurement) => {
     const guarantee = choice.technique.guarantees.find((entry) => entry.id === measurement.guarantee);
     if (!guarantee) throw new Error(`measurement is not a technique guarantee: ${measurement.guarantee}`);
     if (guarantee.checkedBy.kind === "measurement") requireMeasurementEvidence(measurement, guarantee.checkedBy, job.registry, result.tools);
-    return measurement.status === "passed" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls, job.registry.guarantees) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
+    return measurement.status !== "pending" && studioGuaranteeStatus(guarantee.id, guarantee.checkedBy, job.controls, job.registry.guarantees) === "pending" ? { ...measurement, status: "pending" as const } : measurement;
   });
   for (const guarantee of choice.technique.guarantees) {
     if (!measurements.some((measurement) => measurement.guarantee === guarantee.id)) throw new Error(`technique did not record guarantee ${guarantee.id}`);
@@ -168,5 +171,5 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
     await result.recheck?.(tx);
     tx.create(studioTechniqueRunPath(address, runId), { format: STUDIO_TECHNIQUE_RUN_FORMAT, ...parsed.value });
   });
-  return { kind: "recorded", run: parsed.value, failed: result.measurements.some((measurement) => measurement.status === "failed") };
+  return { kind: "recorded", run: parsed.value, failed: parsed.value.measurements.some((measurement) => measurement.status === "failed") };
 }

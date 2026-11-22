@@ -3,14 +3,14 @@ import { digestSchema, nonNegativeIntegerSchema, positiveIntegerSchema, recordId
 import type { StudioToolCommand } from "./tool-command.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_RENDER_JOB_SCHEMA_SHA256 = "08107734f4186271d3dc87a734b2cd556f2cf0e87c52595797000109f90b35c9";
+export const STUDIO_RENDER_JOB_SCHEMA_SHA256 = "15251bcced5767a459a4f4180a8490243bd3df20142c47ca6fa1f2fd4e8be91d";
 const text = z.string().min(1);
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);
 /** Caller-supplied file parameters are names, never options or paths. */
 export function isSafeStudioToolFileName(value: string): boolean {
   return value !== "" && value !== "." && value !== ".." && !value.startsWith("-") && !/[\/\\\u0000-\u001f\u007f-\u009f]/.test(value);
 }
-export const studioRenderInputSchema = z.object({ name: text, digest: digestSchema, bytes: z.number().int().min(1).max(536870912), mediaType: z.enum(["model/gltf-binary","image/png","image/jpeg","image/webp","image/svg+xml","video/mp4","audio/mp4"]) }).strict();
+export const studioRenderInputSchema = z.object({ name: text, digest: digestSchema, bytes: z.number().int().min(1).max(536870912), mediaType: z.enum(["model/gltf-binary","image/png","image/jpeg","image/webp","image/svg+xml","video/mp4","audio/mp4","audio/wav","audio/x-wav","audio/mpeg","audio/flac","audio/x-flac"]) }).strict();
 const output = z.object({ name: text, digest: digestSchema, bytes: positiveIntegerSchema, mediaType: text }).strict();
 export const studioRenderJobSchema = z.object({ schemaVersion: z.literal(1), jobId: recordIdSchema, command: z.string().regex(/^[a-z][a-z0-9-]*\/[a-z][a-z0-9-]*$/), params: z.record(z.string(), z.union([z.string(), z.number()])), inputs: z.array(studioRenderInputSchema).max(16), deadlineMs: z.number().int().min(1).max(600000) }).strict().superRefine((job, ctx) => {
   if (job.inputs.reduce((sum, input) => sum + input.bytes, 0) > 1073741824) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["inputs"], message: "inputs exceed 1 GiB" });

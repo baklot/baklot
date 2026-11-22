@@ -65,6 +65,7 @@ export interface StudioTechniqueImplementation {
     readonly requirements: readonly TechniqueRequirement[];
     readonly runId: string;
     readonly basePublication: StudioTechniqueBasePublication | null;
+    readonly expectedEpoch: string | null;
   }) => Promise<StudioTechniqueResult>;
 }
 /** The provider lane supplies eligibility and its normalized price, not provider ranking. */

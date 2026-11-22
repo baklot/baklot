@@ -2,8 +2,11 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { createIsProvenFromRegistry, loadControlsRegistry, type IsProvenPredicate } from "../../../packages/core/src/measurability.ts";
 import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.ts";
 import { studioRenderJobSchema } from "../../../packages/core/src/studio/render-job.ts";
-import { asJson } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import type { StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { asJson, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import type { StudioToolOutputOwner, StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { assertStudioWorkActive } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -47,6 +50,14 @@ const healthRoutes: StudioRouteModule = [
 const LEASE_MS = 30_000;
 
 /**
+ * The store a render's outputs are written through. Each output grant is written only while the production is still
+ * active under expectedEpoch, the epoch the caller fenced with, so a pause or archive refuses the grant.
+ */
+export function studioRenderOutputStore(store: StudioMediaStore, address: StudioAddress, owner: StudioToolOutputOwner, expectedEpoch: string | null): ArtifactStore {
+  return store.artifactStore({ ...address, ...owner }, async (tx) => { await assertStudioWorkActive(tx, address, expectedEpoch); });
+}
+
+/**
  * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
  * that never asks a gate reads no file (L101).
  */
@@ -55,8 +66,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   const media = deps.media;
   const renderUrl = deps.renderUrl;
   const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
-    async run(address, job, owner) {
-      const store = media.store.artifactStore({ ...address, ...owner });
+    async run(address, job, owner, expectedEpoch) {
+      const store = studioRenderOutputStore(media.store, address, owner, expectedEpoch);
       const outcome = await new RenderWorkerClient(store, { serviceUrl: renderUrl }).render(studioRenderJobSchema.parse(job));
       return { ...outcome, values: Object.fromEntries(Object.entries(outcome.values).map(([key, value]) => [key, asJson(value)])) };
     },

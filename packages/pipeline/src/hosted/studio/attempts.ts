@@ -5,6 +5,8 @@
  * a held check use no budget. Any change to an input (a contract leaf, a referenced canon entry, a present cast
  * member) moves the digest and so starts a fresh context.
  */
+import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
+import { StateConflict } from "../production-state.ts";
 import { shotUnit, STUDIO_VIDEO_ATTEMPT_BUDGET, type StudioAttempt, type StudioBindingState, type StudioRunValue } from "./contract.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { graphStateOf } from "./evaluation.ts";
@@ -23,6 +25,8 @@ export interface StudioAttemptContext {
  readonly attempts: readonly StudioAttempt[];
  /** Still contexts only: the rejects made on this context's stills, in decision order. Empty for a take. */
  readonly rejects: readonly StudioStillReject[];
+ /** The applied model substitution governing this context, if its routing is still current. */
+ readonly applied: { readonly decisionId: string; readonly afterAttempt: number } | null;
 }
 
 export interface StudioShotAttempts {
@@ -37,6 +41,7 @@ export interface StudioAttemptsInput {
  readonly run: StudioRunValue;
  readonly review: StudioReviewState;
  readonly policy: StudioPolicySnapshot;
+ readonly applied?: readonly StudioEscalationApplied[] | undefined;
  readonly shotId: string;
 }
 
@@ -60,14 +65,19 @@ function contextDigest(state: StudioBindingState, artifactId: string): { readonl
  * candidate falls back to the ledger: the highest-numbered still of the shot with the judged media digest whose attempt
  * finished before the version opened. Null when neither names a still: the caller counts the reject in the current context.
  */
-function rejectedStillInputDigest(state: StudioBindingState, review: StudioReviewState, run: StudioRunValue, reject: StudioStillReject): string | null {
+function rejectedStill(state: StudioBindingState, review: StudioReviewState, run: StudioRunValue, reject: StudioStillReject): { readonly inputDigest: string | null; readonly attempt: number | null } {
+ const unknown = { inputDigest: null, attempt: null };
  const record = review.versions.find((item) => item.version.version === reject.version);
  const item = record?.version.round?.items.find((entry) => entry.shotId === reject.shotId);
- if (record === undefined || item === undefined) return null;
+ if (record === undefined || item === undefined) return unknown;
  const candidates = record.state.candidates;
  if (candidates !== undefined) {
   const artifactId = candidates[reject.shotId];
-  return artifactId === undefined ? null : (state.artifacts.get(artifactId)?.inputDigest ?? null);
+  if (artifactId === undefined) return unknown;
+  const prefix = `shot-still/${reject.shotId}/`;
+  const suffix = artifactId.startsWith(prefix) ? artifactId.slice(prefix.length) : "";
+  const n = /^[1-9][0-9]*$/.test(suffix) ? Number(suffix) : NaN;
+  return { inputDigest: state.artifacts.get(artifactId)?.inputDigest ?? null, attempt: Number.isSafeInteger(n) ? n : null };
  }
  const openedAt = Date.parse(record.version.createdAt);
  const unit = shotUnit(reject.shotId).id;
@@ -78,7 +88,20 @@ function rejectedStillInputDigest(state: StudioBindingState, review: StudioRevie
   if (!(Date.parse(attempt.at) <= openedAt)) continue;
   if (judged === null || attempt.n > judged.n) judged = attempt;
  }
- return judged?.inputDigest ?? null;
+ return { inputDigest: judged?.inputDigest ?? null, attempt: judged?.n ?? null };
+}
+
+function appliedBoundary(state: StudioBindingState, shotId: string, context: "still" | "take", applied: readonly StudioEscalationApplied[] | undefined): StudioAttemptContext["applied"] {
+ const route = state.artifacts.get(`routing/shot/${shotId}`);
+ if (route === undefined) return null;
+ let match: StudioAttemptContext["applied"] = null;
+ for (const marker of applied ?? []) {
+  if (marker.shotId !== shotId || marker.context !== context || marker.outcome.kind !== "execute_substitution" || !("model" in marker.outcome) || marker.outcome.model === undefined || marker.routing === undefined) continue;
+  if (marker.routing.artifactId !== route.artifactId || marker.routing.revision !== route.revision || marker.routing.digest !== route.digest) continue;
+  if (match !== null) throw new StateConflict("multiple escalation applications match the current route");
+  match = { decisionId: marker.decisionId, afterAttempt: marker.afterAttempt };
+ }
+ return match;
 }
 
 function approvedOf(state: StudioBindingState, shotId: string): boolean {
@@ -96,41 +119,51 @@ function acceptedOf(state: StudioBindingState, shotId: string): boolean {
  * exhausted, and the admission that needs it refuses with the reasons.
  */
 export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttempts {
- const { state, run, review, policy, shotId } = input;
+ const { state, run, review, policy, shotId, applied } = input;
  const unit = shotUnit(shotId).id;
  const attempts = run.attempts ?? [];
  const budget = stillBudget(policy);
 
  const still = contextDigest(state, `shot-still/${shotId}/1`);
  const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && item.inputDigest === still.digest && (item.outcome === "result" || item.outcome === "failed"));
- // A reject counts in the context of the still it judged. One whose still cannot be found counts in the current
- // context: over-counting escalates early, which is safer than letting a rejected still go uncounted.
- const stillRejects = still.digest === null ? [] : studioStillRejects(review).filter((reject) => {
-  if (reject.shotId !== shotId) return false;
-  const digest = rejectedStillInputDigest(state, review, run, reject);
-  return digest === null || digest === still.digest;
- });
- const stillUsed = stillAttempts.length + stillRejects.length;
+ const stillApplied = appliedBoundary(state, shotId, "still", applied);
+ // The model choice is presented and priced as two tries, including for a still escalation.
+ const stillLimit = stillApplied === null ? budget : STUDIO_VIDEO_ATTEMPT_BUDGET;
+ // Unknown judged stills count in the current context and after the boundary.
+ const stillRejects: StudioStillReject[] = [];
+ let countedRejects = 0;
+ if (still.digest !== null) for (const reject of studioStillRejects(review)) {
+  if (reject.shotId !== shotId) continue;
+  const judged = rejectedStill(state, review, run, reject);
+  if (judged.inputDigest !== null && judged.inputDigest !== still.digest) continue;
+  stillRejects.push(reject);
+  if (stillApplied === null || judged.attempt === null || judged.attempt > stillApplied.afterAttempt) countedRejects++;
+ }
+ const stillUsed = stillAttempts.filter((attempt) => stillApplied === null || attempt.n > stillApplied.afterAttempt).length + countedRejects;
  const stillContext: StudioAttemptContext = {
   inputDigest: still.digest,
   reasons: still.reasons,
-  budget,
+  budget: stillLimit,
   used: stillUsed,
-  exhausted: stillUsed >= budget,
+  exhausted: stillUsed >= stillLimit,
   attempts: stillAttempts,
   rejects: stillRejects,
+  applied: stillApplied,
  };
 
  const take = contextDigest(state, `take/${shotId}/1`);
  const takeAttempts = take.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "take" && item.inputDigest === take.digest && (item.outcome === "result" || item.outcome === "failed"));
+ const takeApplied = appliedBoundary(state, shotId, "take", applied);
+ const takeUsed = takeAttempts.filter((attempt) => takeApplied === null || attempt.n > takeApplied.afterAttempt).length;
  const takeContext: StudioAttemptContext = {
   inputDigest: take.digest,
   reasons: take.reasons,
   budget: STUDIO_VIDEO_ATTEMPT_BUDGET,
-  used: takeAttempts.length,
-  exhausted: takeAttempts.length >= STUDIO_VIDEO_ATTEMPT_BUDGET,
+  used: takeUsed,
+  exhausted: takeUsed >= STUDIO_VIDEO_ATTEMPT_BUDGET,
   attempts: takeAttempts,
   rejects: [],
+  applied: takeApplied,
  };
 
  const stage: "still" | "take" | null =

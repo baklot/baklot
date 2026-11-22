@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { StudioTechnique } from "../../../core/src/studio/technique.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { loadStudioToolRegistry, readStudioToolRegistry } from "../../src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, readStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, validateStudioCommandSafety } from "../../src/hosted/studio/tools.ts";
 import { buildStudioTechniqueRegistry, loadStudioTechniqueRegistry, selectTechnique, studioGuaranteeStatus, type StudioTechniqueAvailability, type StudioTechniqueJob, type StudioTechniqueResult } from "../../src/hosted/studio/techniques.ts";
 import { readStudioTechniqueRun, runTechnique, studioTechniqueRunCurrent } from "../../src/hosted/studio/technique-runner.ts";
 import { ADDRESS, countingWrites, runtimeOver } from "./fixtures/change-harness.ts";
@@ -82,7 +82,7 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      expect(tools.commands).toHaveLength(44);
+      expect(tools.commands).toHaveLength(51);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);
@@ -102,6 +102,70 @@ describe("tool and technique registries", () => {
       save(other);
       expect(() => readStudioToolRegistry(dir)).toThrow("no safe argument grammar");
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  test("loads the seven production profiles with fixed repeated-input names and bounds", () => {
+    const repeated = {
+      "reel-picture-segment": { min: 1, max: 15, name: "take-%d.mp4" },
+      "reel-picture-join": { min: 2, max: 16, name: "segment-%d.mp4" },
+      "reel-audio-segment": { min: 1, max: 15, name: "clip-%d.audio" },
+      "reel-audio-join": { min: 2, max: 16, name: "segment-%d.m4a" },
+    } as const;
+    for (const id of [...Object.keys(repeated), "loop-palindrome", "loop-seam", "audio-envelope"]) {
+      const command = tools.commandsById[`ffmpeg/${id}`]!;
+      expect(command).toBeDefined();
+      expect(command.timeoutMs).toBe(600000);
+      expect(command.params.graph).toEqual({ kind: "filter", pattern: "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", min: null, max: null });
+      expect(studioRepeatedInput(command)).toEqual(repeated[id as keyof typeof repeated] ?? null);
+      const altered = structuredClone(command);
+      altered.argv.splice(1, 0, "-protocol_whitelist", "file,pipe");
+      expect(() => validateStudioCommandSafety(altered)).toThrow("fixed input grammar");
+      if (Object.hasOwn(repeated, id)) {
+        const wrongName = structuredClone(command);
+        wrongName.params.input!.pattern = "^anything$";
+        expect(() => validateStudioCommandSafety(wrongName)).toThrow("fixed name grammar");
+      }
+    }
+    expect(studioRepeatedInputName("take-%d.mp4", 0)).toBe("take-0.mp4");
+    expect(studioRepeatedInputName("take-%d.mp4", 15)).toBe("take-15.mp4");
+    for (const [name, index] of [["take-%d.mp4", -1], ["take-%d.mp4", 16], ["take-%d.mp4", 1.5], ["take.mp4", 0], ["%d-%d.mp4", 0]] as const) {
+      expect(() => studioRepeatedInputName(name, index)).toThrow();
+    }
+  });
+  test("expands one safe demuxer profile per repeated input and preserves single-file profiles", () => {
+    const audio = tools.commandsById["ffmpeg/reel-audio-segment"]!;
+    expect(studioToolArgvTemplate(audio, ["audio/wav", "audio/mpeg", "audio/flac", "audio/mp4"])).toEqual([
+      "ffmpeg", "-nostdin", "-v", "error", "-xerror",
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "wav", "-f", "wav", "-i", { param: "input", file: 0 },
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mp3", "-f", "mp3", "-i", { param: "input", file: 1 },
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "flac", "-f", "flac", "-i", { param: "input", file: 2 },
+      "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", { param: "input", file: 3 },
+      "-filter_complex", { param: "graph" }, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", { param: "output" },
+    ]);
+    for (const mediaTypes of [[], Array(16).fill("audio/wav"), ["audio/ogg"], ["audio/wav", undefined]]) {
+      expect(() => studioToolArgvTemplate(audio, mediaTypes)).toThrow();
+    }
+    const join = tools.commandsById["ffmpeg/reel-audio-join"]!;
+    expect(() => studioToolArgvTemplate(join, ["audio/mp4"])).toThrow("invalid media input count");
+    expect(() => studioToolArgvTemplate(join, ["audio/mp4", "audio/wav"])).toThrow("unsupported media type");
+    const maxJoin = studioToolArgvTemplate(join, Array(16).fill("audio/mp4"));
+    expect(maxJoin.filter(part => part === "-i")).toHaveLength(16);
+    expect(maxJoin).toContainEqual({ param: "input", file: 15 });
+    expect(() => studioToolArgvTemplate(join, Array(17).fill("audio/mp4"))).toThrow("invalid media input count");
+    const seam = tools.commandsById["ffmpeg/loop-seam"]!;
+    expect(studioToolArgvTemplate(seam, ["video/mp4"])).toEqual([
+      "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+      "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
+      "-i", { param: "input" }, "-filter_complex", { param: "graph" }, "-map", "[out]", "-f", "null", "-",
+    ]);
+    expect(() => studioToolArgvTemplate(seam, ["video/mp4", "video/mp4"])).toThrow("invalid media input count");
+    expect(() => studioToolArgvTemplate(seam, ["audio/mp4"])).toThrow("unsupported media type");
+    const envelope = tools.commandsById["ffmpeg/audio-envelope"]!;
+    for (const mediaType of ["audio/wav", "audio/x-wav", "audio/mpeg", "audio/flac", "audio/x-flac", "audio/mp4", "video/mp4"]) {
+      expect(studioToolArgvTemplate(envelope, [mediaType])).toContain("-format_whitelist");
+    }
+    expect(() => studioToolArgvTemplate(envelope, ["audio/ogg"])).toThrow("unsupported media type");
+    const unprofiled = tools.commandsById["imagemagick/shared-mark-raster"]!;
+    expect(studioToolArgvTemplate(unprofiled, [])).toEqual(unprofiled.argv);
   });
   test("keeps every render media reader closed to its reviewed argv", () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-media-registry-"));
@@ -231,7 +295,7 @@ describe("tool and technique registries", () => {
             measurements: [{ guarantee: "operation-exact", status: "passed" }], outputs: [{ artifactId: "take/shot1", revision: 1, digest: `sha256:${"a".repeat(64)}` }],
           })
         }
-      },
+      }, expectedEpoch: null
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") {
@@ -267,7 +331,7 @@ describe("tool and technique registries", () => {
     const observed = countingWrites(new MemoryStateDatabase());
     const execute = (result: StudioTechniqueResult) => runTechnique(runtimeOver(observed.db, null), ADDRESS, {
       ...job, registry: measuredRegistry, availability, controls: { isRegistered: () => true, isArmed: () => true },
-      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", digest, run: async () => result } },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", digest, run: async () => result } }, expectedEpoch: null
     });
     for (const candidate of invalid) {
       await expect(execute(candidate)).rejects.toThrow(/measurement (evidence|execution) missing or mismatched/);
@@ -294,7 +358,7 @@ describe("tool and technique registries", () => {
               measurements: [{ guarantee: "operation-exact", tool, command, argv, values: { frame: 12 }, status: "passed" }], outputs: [],
             })
           }
-        },
+        }, expectedEpoch: null
       });
     };
     const video = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", "/workspace/take.mp4", "-vf", "select=eq(n\\,12)", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"];
@@ -328,7 +392,7 @@ describe("tool and technique registries", () => {
             tools: [], models: [], measurements: [{ guarantee: "still-approved-first", status: "passed" }], outputs: [],
           })
         }
-      },
+      }, expectedEpoch: null
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") expect(result.run.measurements[0]!.status).toBe("passed");

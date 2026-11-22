@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/source-ledger.schema.json",
+  "title": "Studio source ledger",
+  "description": "A check of the current media revisions and the rights covering source files. Each file is read and hashed before it is listed; matched records the result rather than assuming storage metadata is correct.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "format", "productionId", "rows", "files", "sources", "ranAt"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "format": { "const": "studio-source-ledger-v1" },
+    "productionId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId" },
+    "rows": {
+      "type": "array",
+      "maxItems": 9,
+      "description": "Each kind appears at most once; the mirror checks uniqueness by what.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["what", "count", "madeWith"],
+        "properties": {
+          "what": { "enum": ["Sketches", "Stills", "Takes", "Narration lines", "Music cues", "Sound effects", "Source files", "Picture clips in the cut", "Sound clips in the cut"] },
+          "count": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "madeWith": { "type": "array", "maxItems": 20, "uniqueItems": true, "items": { "type": "string", "minLength": 1, "pattern": "\\S" } }
+        }
+      }
+    },
+    "files": {
+      "type": "array",
+      "maxItems": 5000,
+      "description": "One entry per current artifact revision; identities are unique and source entries refer to listed files.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifactId", "revision", "digest", "bytes", "mediaType", "matched", "checkedAt"],
+        "properties": {
+          "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+          "revision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+          "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
+          "bytes": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
+          "mediaType": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "matched": { "type": "boolean" },
+          "checkedAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "maxItems": 5000,
+      "description": "Each source artifact appears once and identifies the exact revision listed in files. Coverage is assessed against the current production and inherited rights records.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["artifactId", "rights"],
+        "properties": {
+          "artifactId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactId" },
+          "rights": { "enum": ["covered", "rights_missing", "rights_withdrawn"] }
+        }
+      }
+    },
+    "ranAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
+  }
+}
