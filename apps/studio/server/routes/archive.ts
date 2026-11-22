@@ -7,6 +7,7 @@ import { readStudioResumeView, resumeStudioProduction, StudioResumeRefused } fro
 import { studioExactMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioResumePage, StudioResumeReply } from "../../web/api.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
+import { accountPath, type StudioAccountRecord } from "../identity.ts";
 import { studioOwnerActOptions } from "../limits.ts";
 import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -114,6 +115,13 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
             ...view,
             amounts: { spent: studioExactMoney(view.budget.spentMicros), reserved: studioExactMoney(view.budget.reservedMicros), remaining: studioExactMoney(view.budget.remainingMicros) },
           };
+          // The snapshot can outlive the session that authorized it. Do not return its contents after revocation.
+          await rt.db.transaction(async (tx) => {
+            if (!await ownerFence(tx, session.accountId, person)
+              || (await tx.get<StudioAccountRecord>(accountPath(session.accountId)))?.email !== session.email) {
+              throw new HttpError(401, "unauthenticated");
+            }
+          });
           ctx.json(200, page);
         } catch (error) {
           resumeRefusal(ctx, error);

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
-import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
@@ -10,13 +10,42 @@ import { seedStudioStarter } from "../../../packages/pipeline/src/hosted/studio/
 import { TEST_READINESS } from "../proof/archive-readiness-fixture.ts";
 import { ArchiveResumeObserver, type Barrier } from "../proof/archive-resume-observer.ts";
 import { accountPath, mintAccountId, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
-import { openSession, sessionCookieName } from "../server/session.ts";
+import { openSession, sessionCookieName, sessionPath, sessionTokenOf } from "../server/session.ts";
 import { jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack } from "./integration-change-support.ts";
 
 const PRODUCTION_ID = "resume-session-control";
 const TITLE = "Private production title";
 const HOLD_ID = "a4c94f44-49eb-4ff5-910b-8fcbdf0cb1ae";
 const MEMBER_EMAIL = "resume-member@example.test";
+
+/** Pause only after the owner-fenced Resume snapshot has finished, before the handler responds. */
+class ResumeResponseObserver extends ArchiveResumeObserver {
+  private snapshotBarrier: { session: string; hold: string; reached: () => void; wait: Promise<void> } | undefined;
+
+  pauseAfterResumeSnapshot(session: string, hold: string): Barrier {
+    const reached = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    this.snapshotBarrier = { session, hold, reached: reached.resolve, wait: released.promise };
+    return { reached: reached.promise, release: released.resolve };
+  }
+
+  override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    const reads = new Set<string>();
+    const result = await super.transaction((tx) => body({
+      get: <V>(path: string) => { reads.add(path); return tx.get<V>(path); },
+      create: (path, value) => tx.create(path, value),
+      set: (path, value) => tx.set(path, value),
+      delete: (path) => tx.delete(path),
+    }));
+    const barrier = this.snapshotBarrier;
+    if (barrier && reads.has(barrier.session) && reads.has(barrier.hold)) {
+      this.snapshotBarrier = undefined;
+      barrier.reached();
+      await barrier.wait;
+    }
+    return result;
+  }
+}
 
 type Scenario = "preview" | "snapshot refusal" | "preparation refusal" | "standing changed";
 
@@ -161,6 +190,51 @@ for (const scenario of ["preview", "snapshot refusal", "preparation refusal", "s
       expect(jsonOf(reply)).toEqual({ error: "not_found" });
       expect(reply.headers["cache-control"]).toBe("no-store");
       expect(db.writesSince(writeMark)).toEqual([]);
+      expect(db.snapshot()).toBe(beforeRelease);
+      expect(stack.vendor.served()).toBe(vendorCount);
+    } finally {
+      barrier?.release();
+      await stack.close();
+    }
+  }, 300_000);
+}
+
+for (const change of ["sign-out", "standing changed"] as const) {
+  test(`Resume returns no preview when ${change} follows the owner-fenced snapshot`, async () => {
+    const db = new ResumeResponseObserver();
+    const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+    let barrier: Barrier | undefined;
+    try {
+      const session = await signIn(stack, LISTED);
+      const address = { accountId: session.accountId, productionId: PRODUCTION_ID };
+      await seedHeld(db, session.accountId, stack.deps.clock.now());
+      const token = sessionTokenOf({ cookie: session.cookie }, sessionCookieName(stack.deps.config));
+      if (!token) throw new Error("session token missing");
+      barrier = db.pauseAfterResumeSnapshot(sessionPath(token), studioResumeHoldPath(address));
+      const pending = send(stack, "GET", `/api/studio/productions/${PRODUCTION_ID}/resume`, { cookie: session.cookie });
+      void pending.catch(() => undefined);
+      await Promise.race([
+        barrier.reached,
+        pending.then((reply) => { throw new Error(`preview returned ${reply.status} before the snapshot barrier`); }),
+      ]);
+      if (change === "sign-out") {
+        expect((await send(stack, "POST", "/auth/sign-out", session)).status).toBe(200);
+      } else {
+        const account = await db.get<StudioAccountRecord>(accountPath(session.accountId));
+        if (!account) throw new Error("owner account missing");
+        await db.transaction(async (tx) => {
+          tx.set(accountPath(session.accountId), { ...account, email: MEMBER_EMAIL });
+          tx.set(studioInviteeIndexPath(MEMBER_EMAIL), { format: "studio-invitee-v1", entries: [] });
+        });
+      }
+      const beforeRelease = db.snapshot(), mark = db.mark(), vendorCount = stack.vendor.served();
+      barrier.release();
+      barrier = undefined;
+      const reply = await pending;
+      expect(reply.status).toBe(401);
+      expect(jsonOf(reply)).toEqual({ error: "unauthenticated" });
+      expect(reply.headers["cache-control"]).toBe("no-store");
+      expect(db.writesSince(mark)).toEqual([]);
       expect(db.snapshot()).toBe(beforeRelease);
       expect(stack.vendor.served()).toBe(vendorCount);
     } finally {
