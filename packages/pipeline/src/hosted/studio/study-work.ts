@@ -49,8 +49,14 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   const plan = await planStudioStudies(rt, address, current.stageId);
   if (plan.kind === "waiting") return { outcome: "waiting", boardChanged };
   if (plan.kind === "complete") {
+    // The reads are queued before the request is marked complete. A failed read leaves the request active, so the retry queues them.
+    // A held read is raised only after the request is complete, so the owner's review is not repeated on retry.
+    let held: StudioFollowOnHeld | null = null;
+    try { await finishRequest(rt, address, current, epoch); }
+    catch (error) { if (!(error instanceof StudioFollowOnHeld)) throw error; held = error; }
     const lastActionId = current.lastActionId;
     await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "complete", ...(lastActionId === undefined ? {} : { lastActionId }) }));
+    if (held !== null) throw held;
     return { outcome: "complete", boardChanged };
   }
   const job = plan.jobs[0]!;
@@ -95,7 +101,6 @@ export async function advanceStudioStudyRequests(rt: StudioRuntime, address: Stu
     if (request.state !== "active" || request.releaseHoldId !== undefined || request.authorizedEpoch !== epoch) continue;
     const step = await advanceRequest(rt, address, request, epoch, null);
     boardChanged = boardChanged || step.boardChanged;
-    if (step.outcome === "complete") await finishRequest(rt, address, request, epoch);
   }
   return boardChanged;
 }
@@ -121,11 +126,9 @@ export async function resumeStudioStudyRequest(rt: StudioRuntime, address: Studi
   if (STUDIO_AFTER_WORK_LIMIT - obligations < STUDIO_ACT_JOURNAL_OWNER_RESERVE) return "deferred";
   const named = new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`));
   const fencedRt: StudioRuntime = { ...rt, db: fenced.db };
-  const step = await advanceRequest(fencedRt, address, request, epoch, { release, named });
-  if (step.outcome === "complete") {
-    try { await finishRequest(fencedRt, address, request, epoch); }
-    catch (error) { if (!(error instanceof StudioFollowOnHeld)) throw error; }
-  }
+  let step: { readonly outcome: Advance; readonly boardChanged: boolean };
+  try { step = await advanceRequest(fencedRt, address, request, epoch, { release, named }); }
+  catch (error) { if (error instanceof StudioFollowOnHeld) return "done"; throw error; }
   return step.outcome === "queued" || step.outcome === "waiting" ? "waiting" : "done";
 }
 
