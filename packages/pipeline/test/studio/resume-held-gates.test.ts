@@ -171,15 +171,13 @@ async function heldAndResumed(w: World): Promise<string> {
 /**
  * Ever-held production: an earlier hold `first` is released. The shot plan is accepted and a storyboard request is carried
  * (never named). One held follow-on stamped with `first` as both authorization and release is outstanding. The next hold
- * pauses the production. The follow-on is an agent gate (the Resume's approval reads bind it during the sweep) or a judged instrument gate.
+ * pauses the production. The follow-on is an agent gate (the Resume's approval reads bind it during the sweep).
  */
-async function pausedWithCarriedStudyAndHeldFollowOn(w: World, followOn: "agent" | "judged"): Promise<Action> {
+async function pausedWithCarriedStudyAndHeldFollowOn(w: World): Promise<Action> {
   const first = await heldAndResumed(w);
   await recompileStudioPlan(w.db, address, { clock: w.clock });
   await startStudioIntent(w.db, address, { clock: w.clock });
-  const request = followOn === "agent"
-    ? { unit: INTENT_UNIT, gate: "plan", authority: "agent" as const }
-    : { unit: INTENT_UNIT, gate: "plan", authority: "instrument" as const, cost: "judged" as const };
+  const request = { unit: INTENT_UNIT, gate: "plan" as const, authority: "agent" as const };
   const held = await enqueueStudioGateAction(w.db, address, request, { release: f3Release(), expectedEpoch: first, releaseHoldId: first, clock: w.clock, maxClockSkewMs: 0 });
   expect(held.action).toMatchObject({ kind: STUDIO_GATE_ACTION_KIND, status: "pending", authorizedEpoch: first, releaseHoldId: first });
   await acceptShotPlan(w.db, "call_shot_plan");
@@ -220,7 +218,7 @@ describe("resume held gates", () => {
   // it. Nothing is sent or reserved: the preview label "ready" is a mislabel, and the study fails closed.
   test("R1: an unbound held agent gate does not refuse the Resume; the approval-read gate it becomes blocks the study", async () => {
     const w = await world();
-    const gate = await pausedWithCarriedStudyAndHeldFollowOn(w, "agent");
+    const gate = await pausedWithCarriedStudyAndHeldFollowOn(w);
     await resumeAndSweep(w, gate, false);
     expect((await w.db.get<Action>(hostedActionPath(address.accountId, gate.id)))?.studioWorkId).toBeDefined();
     expect(await (await import("../../src/hosted/studio/intent-generation.ts")).planStudioStudies(w.rt, address, "storyboard")).toEqual({ kind: "waiting", reason: "Another action is running." });
