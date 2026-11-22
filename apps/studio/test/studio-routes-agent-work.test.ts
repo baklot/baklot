@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import workFixture from "../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema, type StudioAgentWorkRecord } from "../../../packages/core/src/studio/agent-work.ts";
 import type { CreativeStation } from "../../../packages/core/src/studio/common.ts";
+import { studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../../packages/pipeline/src/hosted/studio/production-index.ts";
 import {
@@ -323,6 +324,119 @@ describe("Make again (L-AGENTS 3.4 item 4, addenda 81 and 84)", () => {
     expect([queued?.state, queued?.attempt, queued?.kind, queued?.startedBy.kind, queued?.startedBy.stageId]).toEqual(["queued", 2, "make", "make_again", PAGES]);
     expect((await readAgentWork(w.rt.db, address, held.workId))?.state).toBe("superseded");
     expect(dispatcher.started).toEqual([address]);
+  });
+
+  test("a no-hold Make again requests the Studio runner with a fenced launch record", async () => {
+    const w = await world();
+    const productionId = await createProduction(w.stack, w.owner, "agent-work-again-launch-record");
+    const address = { accountId: w.owner.accountId, productionId };
+    await heldWork(w, address);
+    expect((await saveExecutor(w, w.owner, { executor: "studio", expectedRevision: 0 })).status).toBe(200);
+    const launches: { address: StudioAddress; attemptId: string; epoch: string | null }[] = [];
+    w.rt.workDispatcher = {
+      async dispatch(target, permit) {
+        await permit.authorize();
+        launches.push({ address: target, attemptId: permit.attemptId, epoch: permit.epoch });
+      },
+    };
+    const reply = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+    expect(reply.status).toBe(200);
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toMatchObject({ address, epoch: null });
+    const launch = (await readAgentWorkIndex(w.rt.db, address)).launch;
+    expect(launch).toMatchObject({ attemptId: launches[0]!.attemptId, state: "requested", epoch: null, executorRevision: 1, consumed: false });
+    expect(launch?.sendPermit?.expiresAtMs).toBeGreaterThan(Date.now());
+  });
+
+  for (const state of ["held", "released"] as const) test(`a ${state} epoch that wins after Make again queues work prevents the direct dispatch`, async () => {
+    const w = await world();
+    const productionId = await createProduction(w.stack, w.owner, "agent-work-again-pause-race");
+    const address = { accountId: w.owner.accountId, productionId };
+    await heldWork(w, address);
+    expect((await saveExecutor(w, w.owner, { executor: "studio", expectedRevision: 0 })).status).toBe(200);
+    const actual = w.rt.db, dispatcher = recordingDispatcher();
+    const holdId = "12345678-1234-4123-8123-123456789abc";
+    let injected = false, queuedWork: StudioAgentWorkRecord | undefined;
+    w.rt.db = {
+      get: <T>(path: string) => actual.get<T>(path),
+      listActions: (accountKey, id) => actual.listActions(accountKey, id),
+      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        let queued = false;
+        const value = await actual.transaction((tx) => body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, data) => {
+            const parsed = studioAgentWorkRecordSchema.safeParse(data);
+            if (path.startsWith(`${hostedProductionPath(address.accountId, address.productionId)}/agentWork/`)
+              && parsed.success && parsed.data.startedBy.kind === "make_again") { queued = true; queuedWork = parsed.data; }
+            tx.create(path, data);
+          },
+          set: (path, data) => tx.set(path, data),
+          delete: (path) => tx.delete(path),
+        }));
+        if (queued && !injected) {
+          injected = true;
+          if (!queuedWork) throw new Error("queued retry missing");
+          const at = new Date().toISOString(), person = { kind: "person" as const, accountId: address.accountId };
+          const previewDigest = studioDigest("concurrent reviewed release");
+          await actual.transaction(async (tx) => {
+            tx.set(studioResumeHoldPath(address), {
+              format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person, source: { kind: "legacy_archive_entry" },
+              ...(state === "held" ? { state: "held" } : { state: "released", release: { previewDigest, at, by: person }, wake: "done" }),
+            });
+            if (state === "released") tx.set(studioResumeActPath(address, holdId), {
+              format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: person,
+              approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [],
+              agentWork: [{ workId: queuedWork!.workId, inputBindingDigest: queuedWork!.inputBindingDigest, executor: "studio" }],
+            });
+          });
+        }
+        return value;
+      },
+    };
+    w.rt.workDispatcher = dispatcher;
+    const reply = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+    expect(injected).toBe(true);
+    expect(reply.status).toBe(409);
+    expect(dispatcher.started).toEqual([]);
+    expect((await readAgentWorkIndex(actual, address)).launch).toBeUndefined();
+  });
+
+  test("Make again on a released epoch goes through its held journal continuation", async () => {
+    const w = await world();
+    const productionId = await createProduction(w.stack, w.owner, "agent-work-again-released");
+    const address = { accountId: w.owner.accountId, productionId };
+    const previous = await heldWork(w, address);
+    expect((await saveExecutor(w, w.owner, { executor: "studio", expectedRevision: 0 })).status).toBe(200);
+    const holdId = "12345678-1234-4123-8123-123456789abc", at = new Date().toISOString();
+    const person = { kind: "person" as const, accountId: address.accountId }, previewDigest = studioDigest("released Make again");
+    await w.rt.db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(address), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: person,
+        source: { kind: "legacy_archive_entry" }, state: "released", release: { previewDigest, at, by: person }, wake: "done"
+      });
+      tx.set(studioResumeActPath(address, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: person,
+        approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [],
+        agentWork: [{ workId: previous.workId, inputBindingDigest: previous.inputBindingDigest, executor: "studio" }]
+      });
+    });
+    const actual = w.rt.db, dispatcher = recordingDispatcher();
+    let journaled = false;
+    w.rt.db = {
+      get: <T>(path: string) => actual.get<T>(path),
+      listActions: (accountKey, id) => actual.listActions(accountKey, id),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => actual.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        create: (path, data) => { if (path === studioActJournalPath(address)) journaled = true; tx.create(path, data); },
+        set: (path, data) => { if (path === studioActJournalPath(address)) journaled = true; tx.set(path, data); },
+        delete: (path) => tx.delete(path),
+      })),
+    };
+    w.rt.workDispatcher = dispatcher;
+    const reply = await send(w.stack, "POST", againPath(productionId, PAGES), { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+    expect(reply.status).toBe(200);
+    expect(journaled).toBe(true);
+    expect(dispatcher.started).toEqual([]);
   });
 
   test("a failed launch keeps the existing queued work while the retry delay is live", async () => {
