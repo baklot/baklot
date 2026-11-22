@@ -29,7 +29,7 @@ import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
 import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
-import { studioResumeActPath } from "../../src/hosted/studio/resume-hold.ts";
+import { readStudioReviewedRelease, studioResumeActPath, studioResumeBalancePath } from "../../src/hosted/studio/resume-hold.ts";
 import { settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -209,6 +209,22 @@ async function nextStudyJob(w: World) {
   return plan.jobs[0]!;
 }
 
+/** Adds the study action the storyboard request last named, once, so the list holds every study the release started. */
+async function recordStarted(db: StateDatabase, started: Action[]): Promise<void> {
+  const named = await readStudioStudyRequest(db, address, "storyboard");
+  if (named?.lastActionId === undefined || started.some((item) => item.id === named.lastActionId)) return;
+  const action = await db.get<Action>(hostedActionPath(address.accountId, named.lastActionId));
+  if (action === null) throw new Error(`the named action ${named.lastActionId} is missing`);
+  started.push(action);
+}
+
+/** The reservation the settle path reads from the production budget, beside the release's own balance. */
+async function reservedThroughBudget(db: StateDatabase, holdId: string): Promise<{ readonly production: number; readonly release: number }> {
+  const budget = await db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId));
+  const balance = await db.get<{ reservedMicros: number }>(studioResumeBalancePath(address, holdId));
+  return { production: budget?.reservedMicros ?? 0, release: balance?.reservedMicros ?? 0 };
+}
+
 describe("study holds", () => {
   test("Restore leaves an active study request held and dispatches nothing; only Resume releases its named study, once", async () => {
     const w = await world();
@@ -251,9 +267,46 @@ describe("study holds", () => {
     expect(finished!.releaseHoldId).toBe(view.holdId);
     expect(finished!.studioStudySource).toMatchObject({ stageId: "storyboard", trigger: "call:call_shot_plan" });
 
-    // The replay adds none.
-    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    // The release names one study per study-needing shot (SH02 to SH04). Each sweep starts one of them, under this release.
+    const manifest = (await readStudioReviewedRelease(w.db, address, view.holdId))?.studies?.find((item) => item.stageId === "storyboard")?.jobs ?? [];
+    expect(manifest).toHaveLength(3);
+    const started: Action[] = [];
+    await recordStarted(w.db, started);
+    const RESERVED_MICROS = 100; // The maximum the test quote gives each study (see world()).
+    expect(started).toHaveLength(1);
+    expect(await reservedThroughBudget(w.db, view.holdId)).toEqual({ production: RESERVED_MICROS, release: RESERVED_MICROS });
+
+    // Replaying the Resume POST with its own token writes nothing, starts nothing and sends nothing.
+    const replayPost = recording(w.db);
+    await expect(resumeStudioProduction({ ...w.rt, db: replayPost.db } as StudioRuntime, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true)).resolves.toMatchObject({ holdId: view.holdId, changed: false });
+    expect(replayPost.writes).toEqual([]);
     expect(w.sent).toHaveLength(2);
+
+    // The replay sweep starts the second named study and no other. An input changed after Resume is not in the release, so it is never dispatched; the existing unnamed-job controls cover that.
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    await recordStarted(w.db, started);
+    expect(w.sent).toHaveLength(3);
+    expect(started).toHaveLength(2);
+    expect(await reservedThroughBudget(w.db, view.holdId)).toEqual({ production: 2 * RESERVED_MICROS, release: 2 * RESERVED_MICROS });
+
+    // The sweep after that starts the third named study.
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    await recordStarted(w.db, started);
+    expect(w.sent).toHaveLength(4);
+    expect(started).toHaveLength(3);
+    expect(await reservedThroughBudget(w.db, view.holdId)).toEqual({ production: 3 * RESERVED_MICROS, release: 3 * RESERVED_MICROS });
+
+    // A sweep with no outstanding named job sends nothing.
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    await recordStarted(w.db, started);
+    expect(w.sent).toHaveLength(4);
+    expect(started).toHaveLength(3);
+
+    // Every send names a manifest job, none repeats, and total sends are the pre-archive study plus the manifest.
+    const steps = started.map((action) => action.studioStudySource!);
+    expect(new Set(steps.map((source) => source.logicalStepId)).size).toBe(manifest.length);
+    for (const source of steps) expect(manifest.some((job) => job.logicalStepId === source.logicalStepId && job.inputDigest === source.inputDigest)).toBe(true);
+    expect(w.sent.length).toBe(1 + manifest.length);
   });
 
   test("while paused, the after-act step, an enqueue and the sweep write nothing and make no image call", async () => {
