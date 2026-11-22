@@ -27,7 +27,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import { readStudioAfterWork } from "./work-index.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
-import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
+import { readStudioStudyRequest, readStudioStudyRequests, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 import type { StudioStudyContinuation } from "./study-work.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
 import { STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
@@ -615,6 +615,17 @@ export async function readStudioResumeView(rt: StudioRuntime, address: StudioAdd
   throw refusal(address, "preview_changed");
 }
 
+/** Stamps the study requests this Resume names with the hold's epoch, in the same commit that releases the hold. The sweep skips them; only the release starts them. */
+async function stampNamedStudyRequests(tx: StateTransaction, address: StudioAddress, studies: readonly StudioResumeStudy[], holdId: string): Promise<readonly { readonly path: string; readonly value: StudioStudyRequest }[]> {
+  const writes: { readonly path: string; readonly value: StudioStudyRequest }[] = [];
+  for (const study of studies) {
+    const request = await readStudioStudyRequest(tx, address, study.stageId);
+    if (request === null || request.trigger !== study.trigger) throw new StateConflict("resume snapshot moved");
+    writes.push({ path: studioStudyRequestPath(address, study.stageId), value: { ...request, authorizedEpoch: holdId, releaseHoldId: holdId } });
+  }
+  return writes;
+}
+
 /** The session and standing callback is supplied by the browser route and is rechecked in the committing transaction. */
 export async function resumeStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, input: { readonly holdId: string; readonly previewDigest: string }, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<{ readonly productionId: string; readonly holdId: string; readonly changed: boolean }> {
   owner(address, person);
@@ -668,10 +679,12 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         executor: current.executor, index: current.agentIndex, open: current.accountOpen, records: current.agentRecords,
         nowMs: now, maxClockSkewMs: rt.maxClockSkewMs,
       });
-      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents]);
+      const studyWrites = await stampNamedStudyRequests(tx, address, current.studies, hold.holdId);
+      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);
       tx.set(studioResumeHoldPath(address), released);
       tx.create(eventPath, event);
       if (balance !== null) tx.create(balancePath, balance);
+      for (const write of studyWrites) tx.set(write.path, write.value);
       markOpen?.();
       approvals.write();
       return { productionId: address.productionId, holdId: hold.holdId, changed: true };
