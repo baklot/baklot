@@ -373,15 +373,24 @@ describe("owner direct study enqueue under a hold", () => {
       expect(logicalStepOf(action!)).toBe(job.logicalStepId);
     }
 
-    // No extras: nothing is outstanding and the planner has no further storyboard study to start.
-    expect(await outstandingIds(w)).toEqual([]);
+    // No extras: no study is outstanding. The only outstanding action is the held hold-id gate the accept's intent step left
+    // (kind studio.gate, authorizedEpoch and releaseHoldId both the hold id), and the claim path refuses it until the next Resume.
+    const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(outstanding.filter((action) => action.kind !== STUDIO_GATE_ACTION_KIND)).toEqual([]);
+    expect(outstanding).toHaveLength(1);
+    const [heldGate] = outstanding;
+    expect(heldGate).toMatchObject({ kind: STUDIO_GATE_ACTION_KIND, status: "pending", paid: false, authorizedEpoch: epoch, releaseHoldId: epoch });
+    const gateRepo = new ProductionRepository(w.db, address.accountId, { clock: w.clock, maxClockSkewMs: 0 });
+    const gateProduction = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    expect(await gateRepo.claim(address.productionId, heldGate!.id, gateProduction!.revision, "study-path", "claim-held-gate", 60_000, epoch)).toBeNull();
     expect((await planStudioStudies(w.rt, address, "storyboard")).kind).toBe("complete");
+    const heldIds = await outstandingIds(w);
 
     // A replay adds none, and reserves nothing more.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(4);
     expect(await reservedMicrosOf(w)).toBe(4 * RESERVED_PER_STUDY_MICROS);
-    expect(await outstandingIds(w)).toEqual([]);
+    expect(await outstandingIds(w)).toEqual(heldIds);
   });
 
   test("continuation control: a storyboard request produced without an owner act is held, is unclaimable, and enqueues nothing under a sweep", async () => {
