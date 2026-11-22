@@ -28,7 +28,8 @@ import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./ki
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind, type StudioQuotedSettlementRate } from "./quotes.ts";
 import { probeCredentialState, readProviderProbe } from "./probe-record.ts";
-import type { StudioReviewHead, StudioReviewState } from "./review.ts";
+import type { StudioReviewHead } from "./review-records.ts";
+import type { StudioReviewState } from "./review.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
 import { isStudioChecks, isStudioLibrary } from "./library.ts";

@@ -54,12 +54,12 @@ type ControlManifest = { controls: { expect: string; reason?: string }[] };
 /** The non-human instruments of the graph, sorted: every instrument that judges a gate. */
 const NON_HUMAN = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.authority !== "human").map((node) => node.instrument))].sort();
 
-/** The inputs with one byte of one repository file changed: the lower-case "r" of "reads" in the file's comment becomes "R". */
-function withChangedByte(path: string, phrase: string): GateReleaseInput {
+/** Change one byte in a source reader without changing the surrounding input. */
+function withChangedByte(path: string, phrase: string, base: GateReleaseInput = BASE_INPUT): GateReleaseInput {
  return {
-  ...BASE_INPUT,
+  ...base,
   read: (file) => {
-   const bytes = readRepo(file);
+   const bytes = base.read(file);
    if (file !== path) return bytes;
    const changed = Buffer.from(bytes);
    const at = changed.indexOf(phrase);
@@ -67,6 +67,14 @@ function withChangedByte(path: string, phrase: string): GateReleaseInput {
    changed[at] = changed[at]! ^ 0x20;
    return changed;
   },
+ };
+}
+
+/** Add a synthetic import to one source for closure and cycle negative controls. */
+function withAddedImport(path: string, line: string): GateReleaseInput {
+ return {
+  ...BASE_INPUT,
+  read: (file) => file === path ? Buffer.concat([Buffer.from(readRepo(file)), Buffer.from(`\n${line}\n`)]) : readRepo(file),
  };
 }
 
@@ -192,6 +200,23 @@ describe("the one-byte change and the failing control (B5)", () => {
   }
  });
 
+ test("control-plane byte changes move exactly the instrument closures that contain them", () => {
+  const files = [
+   ["packages/pipeline/src/hosted/production-state.ts", "Account IDs must come"],
+   ["packages/pipeline/src/hosted/operation-state.ts", "Ordered arrays are significant"],
+  ] as const;
+  for (const [file, phrase] of files) {
+   const affected = Object.entries(INSTRUMENT_MODULES).filter(([, module]) =>
+    SHARED_IMPLEMENTATION_FILES.includes(file) || Object.hasOwn(importClosure(module, readRepo), file)).map(([id]) => id).sort();
+   if (file.endsWith("/production-state.ts")) expect(affected).toEqual(Object.keys(INSTRUMENT_MODULES).sort());
+   const changed = buildGateRelease(withChangedByte(file, phrase));
+   const moved = Object.keys(BASE.instruments).filter((id) =>
+    changed.instruments[id]!.implementationDigest !== BASE.instruments[id]!.implementationDigest).sort();
+   expect(moved).toEqual(affected);
+   for (const id of Object.keys(BASE.instruments)) expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  }
+ });
+
  test("a commercial adapter change moves only new preflight's implementation digest", () => {
   const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
   for (const id of Object.keys(BASE.instruments)) {
@@ -254,6 +279,55 @@ describe("the shared implementation files (B5, lead decision)", () => {
    expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
   }
  });
+
+ test("an executed board dependency contributes to each owning instrument without a release-data cycle", () => {
+  // board-index.ts calls graph.ts:studioArtifactCurrency when a study and its contract exist.
+  const file = "packages/pipeline/src/hosted/studio/graph.ts";
+  const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+  expect(owners).toContain("board-index");
+  const moved = buildGateRelease(withChangedByte(file, "export function studioArtifactCurrency"));
+  for (const id of IMPLEMENTED) {
+   const closure = importClosure(INSTRUMENT_MODULES[id]!, readRepo);
+   expect(Object.keys(closure)).not.toContain(DATA_PATH);
+   if (owners.includes(id)) expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
+  }
+ });
+
+ test("journal leaves affect exactly the closures that import them and cannot introduce a release cycle", () => {
+  const files = [
+   ["packages/pipeline/src/hosted/studio/act.ts", "export type StudioAct"],
+   ["packages/pipeline/src/hosted/studio/act-journal-store.ts", "export interface StudioJournalEntry"],
+   ["packages/pipeline/src/hosted/studio/open-work-index.ts", "export interface StudioOpenWorkEntry"],
+  ] as const;
+  for (const [file, phrase] of files) {
+   expect(Object.keys(importClosure(file, readRepo))).not.toContain(DATA_PATH);
+   const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+   const moved = buildGateRelease(withChangedByte(file, phrase));
+   for (const id of Object.keys(BASE.instruments)) {
+    if (owners.includes(id)) {
+     expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+     expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+    } else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
+   }
+  }
+  const injected = withAddedImport(BOARD_SOURCE, 'import { readStudioActJournal } from "../act-journal-store.ts";');
+  const injectedClosure = importClosure(BOARD_SOURCE, injected.read);
+  for (const [file] of files) expect(Object.keys(injectedClosure)).toContain(file);
+  expect(Object.keys(injectedClosure)).not.toContain(DATA_PATH);
+  const baseline = buildGateRelease(injected);
+  for (const [file, phrase] of files) {
+   const moved = buildGateRelease(withChangedByte(file, phrase, injected));
+   for (const id of Object.keys(BASE.instruments)) {
+    if (id === "board-index") {
+     expect(moved.instruments[id]!.implementationDigest).not.toBe(baseline.instruments[id]!.implementationDigest);
+     expect(moved.instruments[id]!.controls).toEqual(baseline.instruments[id]!.controls);
+    } else expect(moved.instruments[id]).toEqual(baseline.instruments[id]);
+   }
+  }
+  const cycle = withAddedImport(BOARD_SOURCE, 'import { STUDIO_GATE_RELEASE } from "../release-data.ts";');
+  expect(() => buildGateRelease(cycle)).toThrow(`reaches ${DATA_PATH}`);
+ });
 });
 
 describe("registry 8 re-binding", () => {
@@ -295,10 +369,12 @@ describe("registry 8 re-binding", () => {
     artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(doc.content), content: doc.content, inputDigest: null,
    }));
    const placement = { productionId: PRODUCTION, projectId: seriesId, placedAt: POLICY.createdAt, placedBy: OWNER };
-   const projects: StudioProjects = { schemaVersion: 1, projects: [{
-    projectId: seriesId, kind: "series", title: STUDIO_STARTER.series.title, parentId: "own", label: null,
-    plannedEpisodes: STUDIO_STARTER.series.plannedEpisodes, createdAt: POLICY.createdAt, createdBy: OWNER,
-   }], placements: [placement] };
+   const projects: StudioProjects = {
+    schemaVersion: 1, projects: [{
+     projectId: seriesId, kind: "series", title: STUDIO_STARTER.series.title, parentId: "own", label: null,
+     plannedEpisodes: STUDIO_STARTER.series.plannedEpisodes, createdAt: POLICY.createdAt, createdBy: OWNER,
+    }], placements: [placement]
+   };
    const chain = studioProjectChain(projects, seriesId);
    const shared = [{ layer: { kind: "project" as const, projectId: seriesId }, artifactId: "canon", type: "canon" as const, revision: 1, digest: studioDigest(canon), content: canon, inputDigest: null }];
    const layers: StudioLayers = { placement, chain, series: { seriesId, kind: "series", title: STUDIO_STARTER.series.title }, freeze: null, shared, seriesState: [] };

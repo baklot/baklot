@@ -9,7 +9,9 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { agentExecutorPath, effectiveAgentExecutor, readAgentWork, readAgentWorkOpen } from "./agent-records.ts";
+import { agentWorkAuthority } from "./agent-work-authority.ts";
 import { readStudioListedProductions } from "./production-listing.ts";
+import { readStudioReviewedRelease, readStudioWorkFence } from "./resume-hold.ts";
 
 export interface AgentExecutorChoice {
   readonly choice: StudioAgentExecutorChoice;
@@ -35,17 +37,27 @@ export async function listAgentWorkForExecutor(rt: StudioRuntime, accountId: str
     const listed = new Set(listing.map((entry) => entry.productionId));
     const items = open.items.filter((item) => listed.has(item.productionId));
     const ids = [...new Set(items.map((item) => item.productionId))];
-    const [records, productions] = await Promise.all([
+    const [records, productions, fences] = await Promise.all([
       Promise.all(items.map((item) => readAgentWork(tx, { accountId, productionId: item.productionId }, item.workId))),
       Promise.all(ids.map((id) => tx.get<Production>(hostedProductionPath(accountId, id)))),
+      Promise.all(ids.map((productionId) => readStudioWorkFence(tx, { accountId, productionId }))),
     ]);
+    const releases = await Promise.all(ids.map(async (productionId, i) => {
+      const fence = fences[i];
+      if (!fence || fence.state !== "active" || fence.epoch === null) return null;
+      return readStudioReviewedRelease(tx, { accountId, productionId }, fence.epoch);
+    }));
+    const authority = new Map(ids.map((id, i) => [id, { fence: fences[i]!, release: releases[i] ?? null }]));
     const terminal = new Set(ids.filter((_, i) => productions[i] === null || productions[i]?.status === "cancelled" || productions[i]?.status === "completed"));
+    const stopped = new Set(ids.filter((_, i) => fences[i]?.state !== "active"));
     const visible: StudioAgentWorkRecord[] = [];
     for (let i = 0; i < records.length; i++) {
-      if (terminal.has(items[i]!.productionId)) continue;
+      if (terminal.has(items[i]!.productionId) || stopped.has(items[i]!.productionId)) continue;
       const work = records[i];
       if (!work) throw new StateValueIntegrityError("account work index names a missing record");
-      if (effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === executor) visible.push(work);
+      const state = authority.get(items[i]!.productionId);
+      if (state && effectiveAgentExecutor(work, choice.choice, now, rt.maxClockSkewMs) === executor
+        && agentWorkAuthority(work, state.fence.epoch, executor, state.release) !== null) visible.push(work);
     }
     return visible;
   });
@@ -56,7 +68,7 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
   readonly person: StudioPerson;
   readonly executor: StudioAgentExecutorChoice;
   readonly expectedRevision: number;
-}): Promise<{ readonly revision: number; readonly queuedProductionIds: readonly string[] }> {
+}): Promise<{ readonly revision: number; readonly candidates: readonly { readonly productionId: string; readonly epoch: string | null }[] }> {
   const { accountId } = address;
   const person = principalSchema.safeParse(input.person);
   if (!person.success || person.data.kind !== "person" || person.data.accountId !== accountId) throw new StateConflict("account not found");
@@ -64,12 +76,20 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0) throw new StateValueIntegrityError("invalid server clock");
   return rt.db.transaction(async (tx) => {
-    const [current, open] = await Promise.all([readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId)]);
+    const [current, open, listing] = await Promise.all([
+      readAgentExecutor(tx, accountId), readAgentWorkOpen(tx, accountId), readStudioListedProductions(tx, accountId),
+    ]);
     if (current.revision !== input.expectedRevision) throw new StateConflict("executor_changed");
     const next = studioAgentExecutorSchema.parse({ schemaVersion: 1, revision: current.revision + 1, executor: input.executor, setAt: new Date(now).toISOString(), setBy: person.data });
-    const queuedProductionIds = input.executor === "studio" ? [...new Set(open.items.map((item) => item.productionId))] : [];
+    const listed = new Set(listing.map((entry) => entry.productionId));
+    const candidates = input.executor === "studio" ? [...new Set(open.items.filter((item) => listed.has(item.productionId)).map((item) => item.productionId))] : [];
+    const fences = await Promise.all(candidates.map((productionId) => readStudioWorkFence(tx, { accountId, productionId })));
+    const activeCandidates = candidates.flatMap((productionId, i) => {
+      const fence = fences[i];
+      return fence?.state === "active" ? [{ productionId, epoch: fence.epoch }] : [];
+    });
     assertStateMutationBudget([next]);
     tx.set(agentExecutorPath(accountId), next);
-    return { revision: next.revision, queuedProductionIds };
+    return { revision: next.revision, candidates: activeCandidates };
   });
 }

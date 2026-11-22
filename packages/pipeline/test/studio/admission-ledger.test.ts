@@ -18,6 +18,8 @@ import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { ensureStudioChecks, ensureStudioLibrary, isStudioChecks, isStudioLibrary, studioChecksAddress, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { ADDRESS, NOW_MS, PERSON, budgetsOf, changeContext, changeRequest, fakesWith, interpreterFor, newLog, providerPort, requestCounts, seed, storedOperations, testKeys } from "./fixtures/interpretation-harness.ts";
 
 const ACCOUNT = "ledger-account";
@@ -162,6 +164,103 @@ class RetryingMemory implements StateDatabase {
 }
 
 describe("studio admission and lasting operation ledger", () => {
+ test("archived production permits operation replay but refuses new admissions and re-admissions", async () => {
+  const h = await harness({ count: 2 });
+  const first = await begin(h, 0);
+  await settle(h, 0, first.operation.id);
+  await h.db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), {
+    format: STUDIO_ARCHIVED_FORMAT, productions: [{
+     productionId: FILM, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: ACCOUNT },
+    }]
+   });
+  });
+  const budget = await h.budget.getProductionBudget(FILM);
+  const ledger = await readOperationLedger(h.db, ACCOUNT, FILM);
+  const replay = await begin(h, 0);
+  expect(replay.disposition).toBe("reuse");
+  expect(replay.operation.id).toBe(first.operation.id);
+  await expect(h.operations.authorizeDispatch({ productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, operationId: first.operation.id })).rejects.toThrow("production_archived");
+  await expect(begin(h, 1)).rejects.toThrow("production archived");
+  await expect(h.operations.beginOperation({
+   productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, logicalStepId: "step-0", inputBindingDigest: "changed-binding",
+  })).rejects.toThrow("production archived");
+  expect(await h.budget.getProductionBudget(FILM)).toEqual(budget);
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toEqual(ledger);
+  expect(await h.budget.getReservation(hostedOperationId(FILM, "step-1", 0))).toBeNull();
+ });
+
+ test("archived replay requires the exact still-live claim and a settled operation", async () => {
+  const h = await harness({ count: 2 });
+  const settled = await begin(h, 0);
+  await settle(h, 0, settled.operation.id);
+  const pending = await begin(h, 1);
+  await h.db.transaction(async (tx) => {
+   tx.set(studioArchivedPath(ACCOUNT), {
+    format: STUDIO_ARCHIVED_FORMAT, productions: [{
+     productionId: FILM, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: ACCOUNT },
+    }]
+   });
+  });
+  const budget = await h.budget.getProductionBudget(FILM);
+  const ledger = await readOperationLedger(h.db, ACCOUNT, FILM);
+  await expect(begin(h, 1)).rejects.toThrow("production archived");
+  await expect(h.operations.beginOperation({ productionId: FILM, expectedRevision: 0, lease: { ...h.leases[0]!, claimId: "stale" }, logicalStepId: "step-0", inputBindingDigest: "binding-0" })).rejects.toThrow("production archived");
+  expect(await h.budget.getReservation(pending.operation.id)).toMatchObject({ status: "reserved" });
+  expect(await h.budget.getProductionBudget(FILM)).toEqual(budget);
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toEqual(ledger);
+ });
+
+ test("legacy archive arriving after preflight still permits only the recorded settled replay", async () => {
+  const h = await harness();
+  const first = await begin(h, 0);
+  await settle(h, 0, first.operation.id);
+  const before = await h.budget.getProductionBudget(FILM);
+  let quotes = 0, dispatches = 0;
+  const authority: OperationAuthority = {
+   prepare: async () => {
+    await h.db.transaction(async (tx) => {
+     tx.set(studioArchivedPath(ACCOUNT), {
+      format: STUDIO_ARCHIVED_FORMAT, productions: [{
+       productionId: FILM, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: { kind: "person", accountId: ACCOUNT },
+      }]
+     });
+    });
+   },
+   quote: async () => { quotes++; throw new Error("unexpected quote"); },
+   dispatch: async () => { dispatches++; },
+   cost: async () => { throw new Error("unexpected cost"); },
+  };
+  const operations = new OperationRepository(h.db, ACCOUNT, { clock: () => NOW, maxClockSkewMs: 0, authority });
+  const result = await operations.beginOperation({ productionId: FILM, expectedRevision: 0, lease: h.leases[0]!, logicalStepId: "step-0", inputBindingDigest: "binding-0" });
+  expect(result.disposition).toBe("reuse");
+  expect(result.operation.id).toBe(first.operation.id);
+  expect(quotes).toBe(0);
+  expect(dispatches).toBe(0);
+  expect(await h.budget.getProductionBudget(FILM)).toEqual(before);
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toHaveLength(1);
+ });
+
+ test("a modern archive and subsequent pause never replay a pre-hold operation", async () => {
+  const h = await harness();
+  const first = await begin(h, 0);
+  await settle(h, 0, first.operation.id);
+  const address = { accountId: ACCOUNT, productionId: FILM };
+  const holdId = "11111111-1111-4111-8111-111111111111";
+  const person = { kind: "person" as const, accountId: ACCOUNT };
+  const archivedAt = "2026-11-18T00:00:00.000Z";
+  await h.db.transaction(async (tx) => {
+   tx.set(studioResumeHoldPath(address), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt, archivedBy: person, source: { kind: "archive_act", id: "archive" }, state: "held" });
+   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{ productionId: FILM, holdId, archivedAt, archivedBy: person }] });
+  });
+  const budget = await h.budget.getProductionBudget(FILM);
+  const ledger = await readOperationLedger(h.db, ACCOUNT, FILM);
+  await expect(begin(h, 0)).rejects.toThrow("production_archived");
+  await h.db.transaction(async (tx) => { tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [] }); });
+  await expect(begin(h, 0)).rejects.toThrow("production_paused");
+  expect(await h.budget.getProductionBudget(FILM)).toEqual(budget);
+  expect(await readOperationLedger(h.db, ACCOUNT, FILM)).toEqual(ledger);
+ });
  test("candidate preparation binds the created operation id and concurrent loser cannot dispatch", async () => {
   const h = await harness({ count: 2, operationClass: "model-review" });
   const models: ModelRef[] = [{ provider: "gemini", model: "first" }, { provider: "gemini", model: "second" }];

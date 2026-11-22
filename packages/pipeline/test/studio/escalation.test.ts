@@ -16,7 +16,8 @@ import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
-import { loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState, type StudioReviewVersionState } from "../../src/hosted/studio/review.ts";
+import { challengeIdOf, loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "../../src/hosted/studio/review.ts";
+import type { StudioReviewVersionState } from "../../src/hosted/studio/review-records.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { ACCOUNT, ADDRESS, CLOCK_MS, OPTIONS, OWNER, claimAction, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
@@ -154,7 +155,8 @@ describe("escalation application", () => {
   // Seed a structurally valid challenge and consumed decision in the in-memory database. This is not a passkey proof.
   const oldChallenge = await world.db.get<StudioReviewChallengeRecord>(studioReviewChallengePath(ACCOUNT, ADDRESS.productionId, original.challengeId));
   if (!oldChallenge) throw new Error("missing fixture challenge");
-  const challengeId = `challenge-${studioDigest({ accountId: ACCOUNT, productionId: ADDRESS.productionId, version: version.version, actor: OWNER, payload: { outcome: selected.outcome }, createdAt: oldChallenge.createdAt }).slice(7)}`;
+  if (!oldChallenge.preparedWorkEpoch) throw new Error("fixture challenge has no work epoch");
+  const challengeId = challengeIdOf(ADDRESS, version.version, OWNER, { outcome: selected.outcome }, oldChallenge.createdAt, oldChallenge.preparedWorkEpoch);
   const decisionId = `decision-${studioDigest({ challengeId, subjectKey: "escalation|shot:SH03" }).slice(7)}`;
   const challenge: StudioReviewChallengeRecord = { ...oldChallenge, challenge: { ...oldChallenge.challenge, id: challengeId, outcome: selected.outcome } };
   const decision = { ...original, id: decisionId, challengeId, outcome: selected.outcome };

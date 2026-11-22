@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { BudgetRepository, productionBudgetPath, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "./budget-state.ts";
-import type { OperationAccounting, VerifiedAccountingObservation } from "./operation-accounting.ts";
+import { validateAccountedOperation, type OperationAccounting, type VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict } from "./production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, studioGateRetryAuthorizes } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
 import { hostedOperationPath } from "./operation-paths.ts";
 import { parseOpenAIReviewReceipt } from "./review-receipt.ts";
-import { STUDIO_ADMISSION, STUDIO_MEDIA_ACTION_KIND } from "./studio/kind.ts";
+import { isStudioState, STUDIO_ADMISSION, STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./studio/kind.ts";
+import { assertStudioWorkActive, readStudioResumeBalance, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "./studio/resume-hold.ts";
+import { readAgentWork } from "./studio/agent-records.ts";
 import { OPERATION_CLASSES, OPERATION_CLASS_IDS, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
 import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
@@ -132,6 +134,10 @@ export interface ProviderOperation extends TrustedQuote {
  resultDigest: string | null; costEvidenceDigest: string | null; actualMicros: number | null;
  indexOrdinal?: number;
  admissionOrdinal?: number;
+ /** The Studio epoch under which this operation was admitted; absent legacy records mean null. */
+ workEpoch?: string | null;
+ /** Immutable reviewed release whose balance funded this operation, if any. */
+ releaseHoldId?: string;
  dispatchConsumed?: boolean;
  createdAtMs?: number;
  accounting?: OperationAccounting;
@@ -285,6 +291,57 @@ export async function verifyPendingReviewResultInTransaction(tx: StateTransactio
  return operation;
 }
 
+/** The producer record supplies authority; a lease epoch only fences the claim. */
+async function reviewedOperationRelease(tx: StateTransaction, accountId: string, productionId: string, action: OperationContext["action"], lease: Lease, now: number, skew: number): Promise<string | undefined> {
+ const epoch = lease.workEpoch ?? null;
+ const address = { accountId, productionId };
+ const actionScope = studioReleaseScope(action, epoch);
+ const payload = action.payload;
+ if (action.studioWorkId !== undefined) {
+  const work = await readAgentWork(tx, address, action.studioWorkId);
+  if (!work || work.state !== "running" || work.executor !== "studio" || work.lease === null
+   || work.lease.owner !== lease.owner || work.lease.claimId !== lease.claimId || work.lease.expiresAtMs <= now + skew || (work.lease.workEpoch ?? null) !== epoch) {
+   throw new StateConflict("agent work operation provenance unavailable");
+  }
+  if (action.kind === STUDIO_AGENT_WORK_ACTION_KIND) {
+   if (typeof payload !== "object" || payload === null || Array.isArray(payload)
+    || payload["format"] !== STUDIO_AGENT_WORK_ACTION_FORMAT || payload["workId"] !== work.workId) throw new StateConflict("agent work action binding changed");
+  } else if (action.kind !== STUDIO_GATE_ACTION_KIND || work.subject?.kind !== "gate" || work.subject.actionId !== action.id) {
+   throw new StateConflict("agent work action binding changed");
+  }
+  const scope = studioReleaseScope(work, epoch);
+  if (scope === null) {
+   if ((actionScope !== null || action.studioWorkHandoff !== undefined)
+    && !await studioGateRetryAuthorizes(tx, address, action as Action, work, epoch)) throw new StateConflict("agent action release provenance unavailable");
+   return undefined;
+  }
+  const act = await readStudioReviewedRelease(tx, address, epoch);
+  const reviewed = act?.agentWork.find((entry) => entry.workId === work.workId);
+  if (!reviewed || reviewed.inputBindingDigest !== work.inputBindingDigest || reviewed.executor !== "studio") throw new StateConflict("reviewed agent work binding changed");
+  if (action.authorizedEpoch === epoch) {
+   if (action.releaseHoldId !== scope) throw new StateConflict("agent action release provenance unavailable");
+  } else if (action.kind !== STUDIO_GATE_ACTION_KIND || work.subject?.kind !== "gate" || work.subject.actionId !== action.id) {
+   throw new StateConflict("retained agent action is not a gate");
+  }
+  return scope;
+ }
+ if (epoch !== null && (action.kind === STUDIO_AGENT_WORK_ACTION_KIND || (action.kind === STUDIO_GATE_ACTION_KIND
+  && typeof payload === "object" && payload !== null && !Array.isArray(payload) && payload["authority"] === "agent"))) {
+  throw new StateConflict("agent work action binding unavailable");
+ }
+ if (actionScope === null) return undefined;
+ if (action.authorizedEpoch !== epoch || action.releaseHoldId !== actionScope) throw new StateConflict("renderer release provenance unavailable");
+ const act = await readStudioReviewedRelease(tx, address, epoch);
+ const origin = action.studioRendererSource;
+ if (!origin || action.kind !== STUDIO_GENERATE_ACTION_KIND || typeof payload !== "object" || payload === null || Array.isArray(payload)
+  || payload["format"] !== STUDIO_GENERATE_ACTION_FORMAT || payload["mode"] !== "transform"
+  || payload["logicalStepId"] !== origin.logicalStepId || payload["inputDigest"] !== origin.inputDigest
+  || !act?.rendererWaits.some((entry) => entry.logicalStepId === origin.logicalStepId && entry.actionId === origin.actionId && entry.inputDigest === origin.inputDigest)) {
+  throw new StateConflict("renderer release provenance unavailable");
+ }
+ return actionScope;
+}
+
 /** A repository is scoped to the authenticated account, not request-supplied ownership.
  * Authority callbacks are server-owned and perform only transaction reads. */
 export class OperationRepository {
@@ -298,6 +355,70 @@ export class OperationRepository {
  private now(): number {
   const now = this.clock(); if (!Number.isSafeInteger(now) || now < 0) throw new Error("invalid server clock"); return now;
  }
+ private async preflight(productionId: string, lease: Lease): Promise<void> {
+  const production = await this.db.get<Production>(hostedProductionPath(this.accountId, productionId));
+  if (production && isStudioState(production.state)) await assertStudioWorkActive(this.db, { accountId: this.accountId, productionId }, lease.workEpoch ?? null);
+ }
+ /** Legacy archive listings predate hold epochs. They may expose an already
+  * settled result to the same live claim, but never admit or dispatch work. */
+ private async archivedRecordedReplay(request: BeginOperationRequest): Promise<ProviderOperation | null> {
+  return this.db.transaction(async (tx) => {
+   const address = { accountId: this.accountId, productionId: request.productionId };
+   const [production, action, fence] = await Promise.all([
+    tx.get<Production>(hostedProductionPath(this.accountId, request.productionId)),
+    tx.get<Action>(hostedActionPath(this.accountId, request.lease.actionId)),
+    readStudioWorkFence(tx, address),
+   ]);
+   if (fence.state !== "archived" || fence.epoch !== null || (request.lease.workEpoch ?? null) !== null
+    || !production || !isStudioState(production.state) || !Number.isSafeInteger(request.expectedRevision) || production.revision !== request.expectedRevision
+    || request.lease.productionId !== request.productionId || !action || action.id !== request.lease.actionId || action.productionId !== request.productionId
+    || action.kind === "model_review" || action.paid || production.status !== "active"
+    || action.status !== "running" || action.owner !== request.lease.owner || action.claimId !== request.lease.claimId
+    || action.epoch !== request.lease.epoch || (action.workEpoch ?? null) !== null || action.expiresAtMs === null || action.expiresAtMs !== request.lease.expiresAtMs
+    || action.expiresAtMs <= this.now() + this.options.maxClockSkewMs) return null;
+   const admission = admissionRecord(await tx.get<OperationAdmission>(hostedOperationAdmissionPath(this.accountId, request.productionId, request.logicalStepId)), request);
+   const id = admission?.operationId ?? hostedOperationId(request.productionId, request.logicalStepId, 0);
+   const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, id));
+   if (!operation || operation.id !== id || operation.state !== "settled" || operation.productionId !== request.productionId
+    || operation.parentActionId !== action.id || operation.logicalStepId !== request.logicalStepId
+    || operation.inputBindingDigest !== request.inputBindingDigest || (operation.workEpoch ?? null) !== null
+    || operation.releaseHoldId !== undefined || expectedHostedOperationId(operation) !== id) return null;
+   const reservation = await tx.get<Reservation>(reservationPath(this.accountId, id));
+   if (!reservation || reservation.actionId !== id || reservation.productionId !== operation.productionId
+    || reservation.maximumMicros !== operation.maximumMicros || reservation.releaseHoldId !== undefined) return null;
+   validateReservationBudgetKind(reservation);
+   validateAccountedOperation(operation, reservation);
+   await prepareOperationIndexTransition(tx, this.accountId, operation, operation.state);
+   return operation;
+  });
+ }
+ private async assertOperationActive(tx: StateTransaction, operation: ProviderOperation): Promise<void> {
+  const production = await tx.get<Production>(hostedProductionPath(this.accountId, operation.productionId));
+  if (production && isStudioState(production.state)) await assertStudioWorkActive(tx, { accountId: this.accountId, productionId: operation.productionId }, operation.workEpoch ?? null);
+ }
+ private async assertReleaseBacking(tx: StateTransaction, operation: ProviderOperation): Promise<void> {
+  if (operation.releaseHoldId === undefined) return;
+  const address = { accountId: this.accountId, productionId: operation.productionId };
+  const [reservation, balance, act] = await Promise.all([
+   tx.get<Reservation>(reservationPath(this.accountId, operation.id)),
+   readStudioResumeBalance(tx, address, operation.releaseHoldId),
+   readStudioReviewedRelease(tx, address, operation.workEpoch ?? null),
+  ]);
+  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== operation.productionId
+   || reservation.maximumMicros !== operation.maximumMicros || reservation.releaseHoldId !== operation.releaseHoldId
+   || act === null || act.holdId !== operation.releaseHoldId || balance === null || balance.approvedHeadroomMicros !== act.approvedHeadroomMicros) {
+   throw new StateConflict("operation release backing unavailable");
+  }
+  validateReservationBudgetKind(reservation);
+  validateAccountedOperation(operation, reservation);
+  if (reservation.status === "reserved" && balance.reservedMicros < reservation.maximumMicros) throw new StateConflict("operation release backing unavailable");
+ }
+ private async assertOperationRelease(tx: StateTransaction, context: OperationContext, operation: ProviderOperation): Promise<void> {
+  if (!isStudioState(context.production.state)) return;
+  const releaseHoldId = await reviewedOperationRelease(tx, this.accountId, operation.productionId, context.action, context.lease, this.now(), this.options.maxClockSkewMs);
+  if (operation.releaseHoldId !== releaseHoldId) throw new StateConflict("operation release provenance changed");
+  await this.assertReleaseBacking(tx, operation);
+ }
  private async context(tx: StateTransaction, productionId: string, expectedRevision: number, lease: Lease, preparedAuthority: unknown): Promise<OperationContext> {
   const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
   const action = await tx.get<OperationContext["action"]>(hostedActionPath(this.accountId, lease.actionId));
@@ -305,79 +426,102 @@ export class OperationRepository {
   if (lease.productionId !== productionId || !action || action.productionId !== productionId || action.status !== "running" || action.owner !== lease.owner || action.claimId !== lease.claimId || action.epoch !== lease.epoch || action.expiresAtMs === null || action.expiresAtMs <= this.now() + this.options.maxClockSkewMs) throw new StateConflict("stale or expired lease");
   if (action.kind === "model_review" ? production.status !== "awaiting_review" : production.status !== "active") throw new StateConflict("production revision or status conflict");
   if (action.paid) throw new StateConflict("child operation requires unreserved parent action");
+  if (isStudioState(production.state)) {
+   if ((action.workEpoch ?? null) !== (lease.workEpoch ?? null)) throw new StateConflict("stale or expired lease");
+   await assertStudioWorkActive(tx, { accountId: this.accountId, productionId }, lease.workEpoch ?? null);
+  }
   return { production, action, lease, preparedAuthority };
  }
  getOperation(id: string): Promise<ProviderOperation | null> { return this.db.get(hostedOperationPath(this.accountId, id)); }
  async beginOperation(request: BeginOperationRequest): Promise<{ disposition: OperationDisposition; operation: ProviderOperation }> {
   required(request.inputBindingDigest, "input binding digest"); required(request.productionId, "production id"); required(request.logicalStepId, "logical step id");
-  const studio = studioProduction(await this.db.get<Production>(hostedProductionPath(this.accountId, request.productionId)));
-  const admissionPath = studio ? hostedOperationAdmissionPath(this.accountId, request.productionId, request.logicalStepId) : null;
-  const admission = admissionPath ? admissionRecord(await this.db.get<OperationAdmission>(admissionPath), request) : null;
-  const ordinal = studio ? await studioAdmissionOrdinal(this.db, this.accountId, request, admission) : 0;
-  const id = hostedOperationId(request.productionId, request.logicalStepId, ordinal), path = hostedOperationPath(this.accountId, id);
-  const observed = this.options.authority.prepare ? await this.db.get<ProviderOperation>(path) : null;
-  const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
-  const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: id, expectedRevision: request.expectedRevision, lease: request.lease, phase: observed ? "observe" : "begin" });
-  return this.db.transaction(async (tx) => {
-   const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
-   if (studioProduction(context.production) !== studio) throw new StateConflict("operation admission moved");
-   const current = admissionPath ? admissionRecord(await tx.get<OperationAdmission>(admissionPath), request) : null;
-   if (admissionPath && (!sameAdmission(current, admission) || await studioAdmissionOrdinal(tx, this.accountId, request, current) !== ordinal)) throw new StateConflict("operation admission moved");
-   const existing = await tx.get<ProviderOperation>(path);
-   const index = await readActionOperationIndexInTransaction(tx, this.accountId, request.productionId, context.action.id);
-   if (existing) {
-    await prepareOperationIndexTransition(tx, this.accountId, existing, existing.state);
-    if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
-    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID && existing.state === "reserved") {
-     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
-     await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation: existing, membership: feeMembership });
+  try {
+   await this.preflight(request.productionId, request.lease);
+   const studio = studioProduction(await this.db.get<Production>(hostedProductionPath(this.accountId, request.productionId)));
+   const admissionPath = studio ? hostedOperationAdmissionPath(this.accountId, request.productionId, request.logicalStepId) : null;
+   const admission = admissionPath ? admissionRecord(await this.db.get<OperationAdmission>(admissionPath), request) : null;
+   const ordinal = studio ? await studioAdmissionOrdinal(this.db, this.accountId, request, admission) : 0;
+   const id = hostedOperationId(request.productionId, request.logicalStepId, ordinal), path = hostedOperationPath(this.accountId, id);
+   const observed = this.options.authority.prepare ? await this.db.get<ProviderOperation>(path) : null;
+   const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
+   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: id, expectedRevision: request.expectedRevision, lease: request.lease, phase: observed ? "observe" : "begin" });
+   return await this.db.transaction(async (tx) => {
+    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
+    if (studioProduction(context.production) !== studio) throw new StateConflict("operation admission moved");
+    const current = admissionPath ? admissionRecord(await tx.get<OperationAdmission>(admissionPath), request) : null;
+    if (admissionPath && (!sameAdmission(current, admission) || await studioAdmissionOrdinal(tx, this.accountId, request, current) !== ordinal)) throw new StateConflict("operation admission moved");
+    const existing = await tx.get<ProviderOperation>(path);
+    const index = await readActionOperationIndexInTransaction(tx, this.accountId, request.productionId, context.action.id);
+    const releaseHoldId = isStudioState(context.production.state)
+     ? await reviewedOperationRelease(tx, this.accountId, request.productionId, context.action, request.lease, this.now(), this.options.maxClockSkewMs)
+     : undefined;
+    if (existing) {
+     await prepareOperationIndexTransition(tx, this.accountId, existing, existing.state);
+     if (isStudioState(context.production.state) && (existing.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+     if (existing.productionId !== request.productionId || existing.logicalStepId !== request.logicalStepId || existing.parentActionId !== context.action.id || existing.inputBindingDigest !== request.inputBindingDigest) throw new StateConflict("operation binding conflict");
+     if (existing.releaseHoldId !== releaseHoldId) throw new StateConflict("operation release provenance changed");
+     await this.assertReleaseBacking(tx, existing);
+     if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID && existing.state === "reserved") {
+      if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+      await verifyStudioFeeDispatchInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation: existing, membership: feeMembership });
+     }
+     if (context.action.kind === "model_review") await this.options.authority.dispatch(tx, { ...context, operation: existing, phase: "replay" });
+     return { disposition: disposition(existing), operation: existing };
     }
-    if (context.action.kind === "model_review") await this.options.authority.dispatch(tx, { ...context, operation: existing, phase: "replay" });
-    return { disposition: disposition(existing), operation: existing };
-   }
-   const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
-   const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
-   const payload = context.action.payload;
-   const namedClass = typeof payload === "object" && payload !== null && !Array.isArray(payload) ? payload["operationClass"] : undefined;
-   const actionClass = typeof namedClass === "string" && (OPERATION_CLASS_IDS as readonly string[]).includes(namedClass) ? namedClass as OperationClass : undefined;
-   if (quote.operationClass !== undefined && namedClass !== undefined && quote.operationClass !== actionClass) throw new StateConflict("operation class does not match its action");
-   const operationClass = quote.operationClass ?? actionClass;
-   if (isStudioLibrary(context.production) && (operationClass === undefined || !OPERATION_CLASSES[operationClass].sharedLibrary || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the shared library");
-   if (isStudioChecks(context.production) && (operationClass !== "gate-instrument" || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the checks address");
-   quoteValid(quote);
-   const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}) };
-   if (operation.estimateConsent) {
-    if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
-    const valid = isReviewEstimateConsent(operation.estimateConsent)
-     ? validReviewEstimateConsent(this.accountId, operation, operation.estimateConsent.subtype)
-     : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
-    if (!valid) throw new StateConflict("estimate consent invalid");
-   }
-   const scope = (quote as TrustedQuote & { readonly scope?: OperationLedgerLayer | null }).scope;
-   const ledger = await appendOperationLedgerEntry(tx, this.accountId, request.productionId, {
-    operationId: id, actionId: context.action.id, operationClass: operationClass ?? context.action.kind,
-    stationId: quote.stationId ?? null, createdAtMs: operation.createdAtMs!,
-    ...(scope === undefined ? {} : { scope }),
+    const append = await prepareOperationIndexAppend(tx, this.accountId, index, id);
+    const quote = await this.options.authority.quote(tx, { ...context, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest });
+    if ("releaseHoldId" in quote) throw new StateConflict("quote cannot supply release provenance");
+    const payload = context.action.payload;
+    const namedClass = typeof payload === "object" && payload !== null && !Array.isArray(payload) ? payload["operationClass"] : undefined;
+    const actionClass = typeof namedClass === "string" && (OPERATION_CLASS_IDS as readonly string[]).includes(namedClass) ? namedClass as OperationClass : undefined;
+    if (quote.operationClass !== undefined && namedClass !== undefined && quote.operationClass !== actionClass) throw new StateConflict("operation class does not match its action");
+    const operationClass = quote.operationClass ?? actionClass;
+    if (isStudioLibrary(context.production) && (operationClass === undefined || !OPERATION_CLASSES[operationClass].sharedLibrary || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the shared library");
+    if (isStudioChecks(context.production) && (operationClass !== "gate-instrument" || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the checks address");
+    quoteValid(quote);
+    const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
+    if (operation.estimateConsent) {
+     if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");
+     const valid = isReviewEstimateConsent(operation.estimateConsent)
+      ? validReviewEstimateConsent(this.accountId, operation, operation.estimateConsent.subtype)
+      : validMediaEstimateConsent(this.accountId, operation, operation.estimateConsent.operation);
+     if (!valid) throw new StateConflict("estimate consent invalid");
+    }
+    const scope = (quote as TrustedQuote & { readonly scope?: OperationLedgerLayer | null }).scope;
+    const ledger = await appendOperationLedgerEntry(tx, this.accountId, request.productionId, {
+     operationId: id, actionId: context.action.id, operationClass: operationClass ?? context.action.kind,
+     stationId: quote.stationId ?? null, createdAtMs: operation.createdAtMs!,
+     ...(scope === undefined ? {} : { scope }),
+    });
+    if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
+    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
+     const fee = await prepareStudioFeeReservationInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
+     fee.commit();
+    } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) }, isStudioState(context.production.state) ? request.lease.workEpoch ?? null : undefined, releaseHoldId);
+    tx.create(path, operation);
+    if (admissionPath) {
+     const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
+     if (current) tx.set(admissionPath, record); else tx.create(admissionPath, record);
+    }
+    append.commit();
+    ledger.commit();
+    return { disposition: "send", operation };
    });
-   if (!ledger.appended) throw new StateConflict("operation already exists in ledger");
-   if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
-    if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
-    const fee = await prepareStudioFeeReservationInTransaction(tx, this.accountId, { requestId: assetGenerationRequestIdOf(context.action), operation, membership: feeMembership });
-    fee.commit();
-   } else await this.budget.reserveInTransaction(tx, request.productionId, id, quote.maximumMicros, quote.stationId === undefined ? undefined : { stationId: quote.stationId, ...(studio ? { optional: true as const } : {}) });
-   tx.create(path, operation);
-   if (admissionPath) {
-    const record: OperationAdmission = { format: "operation-admission-v1", productionId: request.productionId, logicalStepId: request.logicalStepId, ordinal, operationId: id };
-    if (current) tx.set(admissionPath, record); else tx.create(admissionPath, record);
+  } catch (error) {
+   if (error instanceof StudioWorkStopped && error.fence.state === "archived" && error.fence.epoch === null && (request.lease.workEpoch ?? null) === null) {
+    const operation = await this.archivedRecordedReplay(request);
+    if (operation !== null) return { disposition: "reuse", operation };
+    error.message = "production archived";
+    throw error;
    }
-   append.commit();
-   ledger.commit();
-   return { disposition: "send", operation };
-  });
+   throw error;
+  }
  }
  /** The transaction is the dispatch linearization point. A permit cannot be
   * reissued, even after a crash. Cancellation cannot revoke an issued permit. */
  async authorizeDispatch(request: { operationId: string; productionId: string; expectedRevision: number; lease: Lease }): Promise<DispatchPermit> {
+  await this.preflight(request.productionId, request.lease);
   const nonce = randomUUID(), path = hostedOperationPath(this.accountId, request.operationId);
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
   const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
@@ -385,6 +529,8 @@ export class OperationRepository {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation || operation.id !== request.operationId || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "reserved") throw new StateConflict("operation not dispatchable");
+   if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
     if (!feeMembership || !isStudioLibrary(context.production)) throw new StateConflict("asset generation library is unavailable");
@@ -399,6 +545,7 @@ export class OperationRepository {
  /** Atomically consume the issued nonce only for the exact transport selected
   * by trusted quote authority. This check precedes the external HTTP call. */
  async consumeDispatch(request: { permit: DispatchPermit; productionId: string; expectedRevision: number; lease: Lease; transport: OperationTransport }): Promise<void> {
+  await this.preflight(request.productionId, request.lease);
   const path = hostedOperationPath(this.accountId, request.permit.operationId);
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.permit.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "dispatch" });
   const feeMembership = request.productionId === STUDIO_LIBRARY_PRODUCTION_ID ? await prepareActionOperationMembership(this.db, this.accountId, request.productionId, request.lease.actionId) : undefined;
@@ -406,6 +553,8 @@ export class OperationRepository {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
    const operation = await this.observation(tx, request.permit);
    if (operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "dispatching" || operation.dispatchConsumed !== false) throw new StateConflict("dispatch permit unavailable");
+   if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    if (!operation.transportDigest || operation.transportDigest !== operationTransportDigest(request.transport)) throw new StateConflict("dispatch transport binding conflict");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "dispatching");
    if (request.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
@@ -420,11 +569,14 @@ export class OperationRepository {
  /** Poll only exact acknowledged KIE, Fal or Atlas job routes, never a URL
   * returned by a provider. Each GET receives its own scoped check. */
  async authorizePoll(request: { operationId: string; productionId: string; expectedRevision: number; lease: Lease; transport: OperationTransport }): Promise<void> {
+  await this.preflight(request.productionId, request.lease);
   const prepared = await this.options.authority.prepare?.({ productionId: request.productionId, operationId: request.operationId, expectedRevision: request.expectedRevision, lease: request.lease, phase: "poll" });
   await this.db.transaction(async (tx) => {
    const context = await this.context(tx, request.productionId, request.expectedRevision, request.lease, prepared);
    const operation = await tx.get<ProviderOperation>(hostedOperationPath(this.accountId, request.operationId));
    if (!operation || operation.productionId !== request.productionId || operation.parentActionId !== context.action.id || operation.state !== "acknowledged" || !operation.providerJobId) throw new StateConflict("operation not pollable");
+   if (isStudioState(context.production.state) && (operation.workEpoch ?? null) !== (request.lease.workEpoch ?? null)) throw new StateConflict("operation work epoch changed");
+   await this.assertOperationRelease(tx, context, operation);
    const transport = request.transport;
    let url: URL;
    try { url = new URL(transport.url); } catch { throw new StateConflict("invalid poll URL"); }
@@ -452,6 +604,7 @@ export class OperationRepository {
   required(providerJobId, "provider job id"); required(acknowledgementDigest, "acknowledgement digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   await this.assertOperationActive(tx, operation);
    if (options.guard) await options.guard(tx, operation);
    if (operation.providerJobId !== null) {
     if (operation.providerJobId !== providerJobId || operation.acknowledgementDigest !== acknowledgementDigest) throw new StateConflict("acknowledgement conflict");
@@ -466,6 +619,7 @@ export class OperationRepository {
  async markUnknown(permit: DispatchPermit): Promise<void> {
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   await this.assertOperationActive(tx, operation);
    if (operation.state === "unknown") return;
    if (operation.state !== "dispatching") throw new StateConflict("operation is not awaiting submission");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "unknown");
@@ -478,6 +632,7 @@ export class OperationRepository {
   required(resultDigest, "result digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   await this.assertOperationActive(tx, operation);
    if (options.guard) await options.guard(tx, operation);
    if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("result conflict");
    if (operation.state === "result_ready" || operation.state === "settled") return;
@@ -531,6 +686,7 @@ export class OperationRepository {
   await this.db.transaction(async (tx) => {
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation) throw new StateConflict("operation not found");
+   await this.assertOperationActive(tx, operation);
    if (options.guard) await options.guard(tx, operation);
    if (operation.state === "not_submitted" && operation.costEvidenceDigest === evidence) return;
    const unconsumed = options.unconsumedDispatch === true && operation.state === "dispatching" && operation.dispatchNonce !== null && operation.dispatchConsumed === false;

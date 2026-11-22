@@ -6,6 +6,7 @@ import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { StateDatabase, StateTransaction } from "../src/hosted/production-state.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../src/hosted/studio/resume-hold.ts";
 
 const ACCOUNT = "account";
 const FILM = "film";
@@ -60,6 +61,35 @@ function cases(name: string, database: () => StateDatabase): void {
       expect(await db.get<Budget>(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
       expect(await db.get<Budget>(productionBudgetPath(ACCOUNT, FILM))).toStrictEqual({ limitMicros: 1000, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
       expect(await budget.getStationBudget(FILM, "stage-a")).toStrictEqual({ limitMicros: 500, reservedMicros: 60, spentMicros: 0, breached: false, revision: 1 });
+    });
+    test("a paused or stale Studio reservation writes nothing while explicit accounting remains available", async () => {
+      const db = database();
+      const budget = new BudgetRepository(db, ACCOUNT);
+      const repo = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0 });
+      const address = { accountId: ACCOUNT, productionId: FILM };
+      await repo.create(FILM, { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" });
+      await budget.createProductionBudget(FILM, 1_000);
+      await budget.createStationBudget(FILM, "stage-a", 500);
+      await reserve(db, budget, "authorized-before-hold", 40, "stage-a");
+      const person = { kind: "person" as const, accountId: ACCOUNT };
+      const holdId = "22222222-2222-4222-8222-222222222222";
+      const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: person, source: { kind: "legacy_archive_entry" as const }, state: "held" as const };
+      await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold); });
+      const before = await snapshot(db, "blocked", ["stage-a"]);
+      await expect(db.transaction((tx) => budget.reserveInTransaction(tx, FILM, "blocked", 60, { stationId: "stage-a" }, null))).rejects.toThrow("production_paused");
+      expect(await snapshot(db, "blocked", ["stage-a"])).toEqual(before);
+      await budget.account("authorized-before-hold", { basis: "provider_billed", micros: 30, evidenceDigest: "sha256:bill" });
+      await db.transaction((tx) => budget.setLimitInTransaction(tx, { kind: "production", productionId: FILM }, { revision: 2, limitMicros: 1_200 }));
+      expect((await budget.getProductionBudget(FILM))?.spentMicros).toBe(30);
+
+      await db.transaction(async (tx) => {
+        tx.set(studioResumeHoldPath(address), { ...hold, state: "released", release: { previewDigest: `sha256:${"b".repeat(64)}`, at: "2026-11-20T00:00:01.000Z", by: person }, wake: "pending" });
+      });
+      const released = await snapshot(db, "blocked", ["stage-a"]);
+      await expect(db.transaction((tx) => budget.reserveInTransaction(tx, FILM, "blocked", 60, { stationId: "stage-a" }, null))).rejects.toThrow("work_epoch_changed");
+      expect(await snapshot(db, "blocked", ["stage-a"])).toEqual(released);
+      await db.transaction((tx) => budget.reserveInTransaction(tx, FILM, "current", 60, { stationId: "stage-a" }, holdId));
+      expect((await budget.getReservation("current"))?.maximumMicros).toBe(60);
     });
 
     test("a station budget that cannot take the maximum refuses the reservation, and nothing is written", async () => {

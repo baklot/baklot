@@ -41,11 +41,12 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
 import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
-import type { StudioReviewHead, StudioReviewVersionState } from "./review.ts";
+import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
@@ -302,13 +303,14 @@ export async function prepareStudioArtifactWrite(db: StateDatabase, write: Studi
 }
 
 /** Read and validate a revision without writing, so several revisions can share one transaction. */
-export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string): Promise<StudioPreparedArtifactRevision> {
+export async function prepareStudioArtifactRevision(tx: StateTransaction, prepared: StudioPreparedArtifactWrite, createdAt: string, expectedEpoch?: string | null): Promise<StudioPreparedArtifactRevision> {
   const { write, digest, schemaVersion } = prepared;
   const consumed = preparedCitations.get(prepared);
   const { accountId, productionId, artifactId, type, content } = write;
   const scope = studioProductionScope(accountId, productionId);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   assertWritable(production, content === null && prepared.removed !== true);
+  if (isStudioState(production.state)) await assertStudioWorkActive(tx, { accountId, productionId }, expectedEpoch);
   const pointerPath = studioArtifactPointerPath(accountId, productionId, artifactId);
   const indexPath = studioArtifactIndexPath(accountId, productionId, type);
   const pointer = await tx.get<StudioPointer>(pointerPath);
@@ -365,7 +367,7 @@ export async function prepareStudioArtifactRevision(tx: StateTransaction, prepar
 }
 
 /** Merge same-type index updates before applying the complete, bounded transaction. */
-export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revisions: readonly StudioPreparedArtifactRevision[], extra: readonly { readonly path: string; readonly value: unknown; readonly create: boolean; readonly remove?: true }[] = []): void {
+export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revisions: readonly StudioPreparedArtifactRevision[], extra: readonly { readonly path: string; readonly value: unknown; readonly create: boolean; readonly remove?: true }[] = [], additionalDocuments: readonly unknown[] = []): void {
   const indexes = new Map<string, { previous: StudioArtifactIndex | null; next: StudioArtifactIndex }>();
   const paths = new Set<string>();
   for (const item of revisions) {
@@ -391,7 +393,7 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
     if (paths.has(item.path)) throw new StateValueIntegrityError("duplicate artifact mutation");
     paths.add(item.path);
   }
-  assertStateMutationBudget([...revisions.flatMap((item) => [item.record, item.pointer]), ...[...indexes.values()].map((item) => item.next), ...extra.map((item) => item.value)]);
+  assertStateMutationBudget([...revisions.flatMap((item) => [item.record, item.pointer]), ...[...indexes.values()].map((item) => item.next), ...extra.map((item) => item.value), ...additionalDocuments]);
   for (const item of revisions) {
     tx.create(item.revisionPath, item.record);
     if (item.previousPointer === null) tx.create(item.pointerPath, item.pointer); else tx.set(item.pointerPath, item.pointer);
@@ -408,20 +410,30 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
 
 /** Runs guards before installation. The final argument is internal producer evidence, never request-supplied data. */
 export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioRevision> {
+  const address = { accountId: write.accountId, productionId: write.productionId };
+  const production = await db.get<Production>(hostedProductionPath(write.accountId, write.productionId));
+  const workFence = production !== null && isStudioState(production.state) ? await assertStudioWorkActive(db, address) : null;
+  const guarded: StateDatabase = workFence === null ? db : {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    transaction: (body) => db.transaction(async (tx) => {
+      await assertStudioWorkActive(tx, address, workFence.epoch);
+      return body(tx);
+    }),
+  };
   if (guard !== undefined) {
-    const guardRefusal = await db.transaction((tx) => guard(tx));
+    const guardRefusal = await guarded.transaction((tx) => guard(tx));
     if (guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
   }
-  const prepared = await prepareStudioArtifactWrite(db, write, consumedSharedAssets);
-  const fences = await prepareStudioLayerRefusals(db, write.accountId, write.content === null ? [] : [{
+  const prepared = await prepareStudioArtifactWrite(guarded, write, consumedSharedAssets);
+  const fences = await prepareStudioLayerRefusals(guarded, write.accountId, write.content === null ? [] : [{
     layer: { kind: "production", productionId: write.productionId }, artifactId: write.artifactId, type: write.type,
     baseRevision: write.baseRevision, content: write.content, author: write.author, origin: write.origin, summary: write.summary,
   }]);
   const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
-  return db.transaction(async (tx) => {
+  return guarded.transaction(async (tx) => {
     const guardRefusal = await guard?.(tx);
     if (guardRefusal !== undefined && guardRefusal !== null) throw new StudioArtifactGuardRefused(guardRefusal);
-    const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt);
+    const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt, workFence === null ? undefined : workFence.epoch);
     await assertStudioLayerRefusalsCurrent(tx, fences);
     if (options.guard !== undefined) await options.guard(tx);
     writePreparedStudioArtifactRevisions(tx, [revision]);

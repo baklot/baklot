@@ -4,12 +4,15 @@ import type { StageNote } from "../../../packages/core/src/studio/stage-note.ts"
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
+import { STUDIO_ARCHIVE_BUSY, STUDIO_ARCHIVE_NOT_READY } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { studioPolicyPath, studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { readStudioReviewChallenge, readStudioReviewVersion, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { readStudioReviewChallenge, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { readStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review-records.ts";
 import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath, StudioStageCallRefused } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
@@ -26,9 +29,12 @@ afterEach(async () => {
   for (const stack of started.splice(0)) await stack.close();
 });
 
-async function world(token: string) {
+async function world(token: string, options: { readonly testOnlySimulatedHoldWriterCutover?: boolean } = {}) {
   const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+  const stack = await startChangeStack({
+    db, accounts: [LISTED, OTHER_LISTED],
+    ...(options.testOnlySimulatedHoldWriterCutover === true ? { testOnlySimulatedHoldWriterCutover: async () => true } : {}),
+  });
   started.push(stack);
   const session = await signIn(stack, LISTED);
   const productionId = await createProduction(stack, session, token);
@@ -82,6 +88,111 @@ function refused(reply: LoopbackResponse, status: number, code: string): void {
 }
 
 describe("studio stage routes", () => {
+  test("archive routes fence browser authority, hide members, preserve spend and restore the production", async () => {
+    const { db, stack, session, productionId } = await world("stage-routes-archive", { testOnlySimulatedHoldWriterCutover: true });
+    const root = `/api/studio/productions/${productionId}`;
+    const memberEmail = "archive-member@example.test";
+    expect((await send(stack, "POST", `${root}/invitations`, { ...session, json: { email: memberEmail, role: "approver" } })).status).toBe(200);
+    const member = await signIn(stack, memberEmail);
+    const stranger = await signIn(stack, OTHER_LISTED);
+    const oldFrame = await send(stack, "GET", root, { cookie: session.cookie });
+    expect(oldFrame.status).toBe(200);
+    const before = storedText(db);
+    for (const act of ["archive", "restore", "pause"]) {
+      refused(await send(stack, "POST", `${root}/${act}`, { ...session, origin: "https://elsewhere.example", json: {} }), 403, "origin_refused");
+      refused(await send(stack, "POST", `${root}/${act}`, { ...session, csrf: "wrong", json: {} }), 403, "csrf_refused");
+      refused(await send(stack, "POST", `${root}/${act}`, { ...member, json: {} }), 404, "not_found");
+      refused(await send(stack, "POST", `${root}/${act}`, { ...stranger, json: {} }), 404, "not_found");
+    }
+    expect(storedText(db)).toBe(before);
+    refused(await send(stack, "GET", "/api/studio/archived", { cookie: member.cookie }), 404, "not_found");
+    const notReady = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
+    expect(notReady.status).toBe(409);
+    expect(jsonOf(notReady)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(storedText(db)).toBe(before);
+    await db.transaction(async (tx) => {
+      tx.set(studioChangeSendReadinessPath({ accountId: session.accountId, productionId }), {
+        format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: "2026-11-18T00:00:00.000Z",
+        coverage: { changeSends: true, reviewMedia: true },
+        evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
+      });
+    });
+
+    // The same v2 coverage does not authorize a stack without the explicit local cutover simulation.
+    const withoutCutover = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED], vaultMaster: stack.deps.vaultMaster });
+    started.push(withoutCutover);
+    const withoutCutoverSession = await signIn(withoutCutover, LISTED);
+    const beforeCutoverRefusal = storedText(db);
+    const cutoverRefusal = await send(withoutCutover, "POST", `${root}/archive`, { ...withoutCutoverSession, json: {} });
+    expect(cutoverRefusal.status).toBe(409);
+    expect(jsonOf(cutoverRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(storedText(db)).toBe(beforeCutoverRefusal);
+    const pauseWithoutCutover = await send(withoutCutover, "POST", `${root}/pause`, { ...withoutCutoverSession, json: {} });
+    expect(pauseWithoutCutover.status).toBe(409);
+    expect(jsonOf(pauseWithoutCutover)).toEqual({ error: "not_ready", message: "Pause is unavailable right now." });
+    expect(storedText(db)).toBe(beforeCutoverRefusal);
+    for (const json of [[], { unexpected: true }, "pause"]) {
+      refused(await send(stack, "POST", `${root}/pause`, { ...session, json }), 400, "invalid_body");
+      expect(storedText(db)).toBe(beforeCutoverRefusal);
+    }
+
+    const budgetPath = productionBudgetPath(session.accountId, productionId);
+    const original = await db.get<Record<string, unknown>>(budgetPath);
+    if (original === null) throw new Error("production budget missing");
+    await db.transaction(async (tx) => { tx.set(budgetPath, { ...original, reservedMicros: 1 }); });
+    const beforeBusyPause = storedText(db);
+    const busyPause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(busyPause.status).toBe(409);
+    expect(jsonOf(busyPause)).toEqual({ error: "busy", message: "The production isn't ready to pause." });
+    expect(storedText(db)).toBe(beforeBusyPause);
+    const busy = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
+    expect(busy.status).toBe(409);
+    expect(jsonOf(busy)).toEqual({ error: "busy", message: STUDIO_ARCHIVE_BUSY });
+    await db.transaction(async (tx) => { tx.set(budgetPath, original); });
+    const pause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(pause.status).toBe(200);
+    expect(jsonOf(pause)).toEqual({ productionId, paused: true, changed: true });
+    const afterPause = storedText(db);
+    const repeatedPause = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(repeatedPause.status).toBe(200);
+    expect(jsonOf(repeatedPause)).toEqual({ productionId, paused: true, changed: false });
+    expect(storedText(db)).toBe(afterPause);
+    expect((await send(stack, "GET", root, { cookie: session.cookie })).status).toBe(200);
+    expect((await send(stack, "GET", `${root}/resume`, { cookie: session.cookie })).status).toBe(200);
+    const archived = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
+    expect(archived.status).toBe(200);
+    expect(jsonOf(archived)).toEqual({ productionId, archived: true });
+    const beforeRestoreRefusal = storedText(db);
+    const archivedPause = await send(withoutCutover, "POST", `${root}/pause`, { ...withoutCutoverSession, json: {} });
+    expect(archivedPause.status).toBe(200);
+    expect(jsonOf(archivedPause)).toEqual({ productionId, paused: true, changed: false });
+    expect(storedText(db)).toBe(beforeRestoreRefusal);
+    const restoreRefusal = await send(withoutCutover, "POST", `${root}/restore`, { ...withoutCutoverSession, json: {} });
+    expect(restoreRefusal.status).toBe(409);
+    expect(jsonOf(restoreRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(storedText(db)).toBe(beforeRestoreRefusal);
+    const home = jsonOf(await send(stack, "GET", "/api/studio/home", { cookie: session.cookie })) as StudioHomeView;
+    expect(home.archived).toBe(1);
+    expect(home.items.some((item) => item.productionId === productionId)).toBe(false);
+    const memberHome = jsonOf(await send(stack, "GET", "/api/studio/home", { cookie: member.cookie })) as Record<string, unknown>;
+    expect(Object.hasOwn(memberHome, "archived")).toBe(false);
+    const archivedView = await send(stack, "GET", "/api/studio/archived", { cookie: session.cookie });
+    expect(archivedView.status).toBe(200);
+    expect(jsonOf(archivedView)).toMatchObject({ items: [{ productionId, title: "Summer card", spend: JSON.parse(oldFrame.body).spend }] });
+    const frame = await send(stack, "GET", root, { cookie: session.cookie });
+    expect(frame.status).toBe(409);
+    expect(jsonOf(frame)).toMatchObject({ error: "archived", productionId, title: "Summer card", spend: JSON.parse(oldFrame.body).spend });
+    refused(await send(stack, "GET", root, { cookie: member.cookie }), 404, "not_found");
+    refused(await send(stack, "GET", root, { cookie: stranger.cookie }), 404, "not_found");
+    refused(await send(stack, "POST", `${root}/stages/brief/calls`, { ...session, json: { viewDigest: "old", call: "accept" } }), 404, "not_found");
+    refused(await send(stack, "POST", `${root}/changes`, { ...session, json: { stageId: "pages", artifactId: "script", baseRevision: 1, text: "Change" } }), 404, "not_found");
+    expect((await db.get<Record<string, unknown>>(budgetPath))).toEqual(original);
+    const restored = await send(stack, "POST", `${root}/restore`, { ...session, json: {} });
+    expect(restored.status).toBe(200);
+    expect(jsonOf(restored)).toEqual({ productionId, archived: false });
+    expect((await send(stack, "GET", root, { cookie: session.cookie })).status).toBe(200);
+  });
+
   test("an unparseable raw request target gets a controlled response and leaves the server running", async () => {
     const stack = await startChangeStack({ accounts: [LISTED] });
     started.push(stack);

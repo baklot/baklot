@@ -11,7 +11,7 @@ import type { StudioAgentOutput, StudioAgentReviewSourcePort } from "../../../pa
 import { readAgentWork, readAgentWorkOpen } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { completeStudioAgentOutput, readStudioAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "../../../packages/pipeline/src/hosted/studio/agent-validate.ts";
-import { AGENT_STUDIO_LEASE_MS, agentWorkChallenge, assertAgentWorkFenceInTransaction, claimAgentWork, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, recordConnectedAgentFailure, releaseAgentWorkClaim, supersedeAgentWork, workTaskEnabled, type AgentWorkLease } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { AGENT_STUDIO_LEASE_MS, agentWorkChallenge, assertAgentWorkFenceInTransaction, claimAgentWork, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkSend, recordConnectedAgentFailure, releaseAgentWorkClaim, supersedeAgentWork, workTaskEnabled, type AgentWorkLease, type StudioAgentInputFence } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { readStudioCommission } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { studioDigest, type StudioGateActionPayload, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioProduction, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -21,6 +21,7 @@ import type { StudioMediaStore, StudioStoredMedia } from "../../../packages/pipe
 import { loadStageBindingSource } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, type StudioStageScope } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { readStudioTitle } from "../../../packages/pipeline/src/hosted/studio/views.ts";
+import { readStudioWorkFence, StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { logRequestFailure } from "./http.ts";
 import { StudioAgentWorkRefused, type StudioAgentPrincipal, type StudioAgentWorkPort, type StudioReadAnswer, type StudioReadSubmitted, type StudioWorkAnswer, type StudioWorkMedia, type StudioWorkRead, type StudioWorkSubmitted } from "./agent-work-port.ts";
 
@@ -39,6 +40,7 @@ function nowOf(rt: StudioRuntime): number {
 }
 function refusal(error: unknown): never {
   if (error instanceof StudioAgentWorkRefused) throw error;
+  if (error instanceof StudioWorkStopped) throw new StudioAgentWorkRefused("not_found");
   if (error instanceof StateConflict) {
     if (error.message === "stale or expired work lease") throw new StudioAgentWorkRefused("lease_expired");
     if (error.message === "executor does not match the work claim" || error.message === "stale_challenge") throw new StudioAgentWorkRefused("stale_challenge");
@@ -51,20 +53,21 @@ export function createStudioAgentWorkAdapter(options: {
   readonly rt: StudioRuntime;
   readonly taskFor: StudioAgentTaskLookup;
   readonly reviewSource: StudioAgentReviewSourcePort;
-  readonly onFinished: (address: StudioAddress, workId: string) => Promise<void>;
 }): StudioAgentWorkPort {
-  const { rt, taskFor, reviewSource, onFinished } = options;
+  const { rt, taskFor, reviewSource } = options;
 
-  async function resolve(principal: StudioAgentPrincipal, workId: string): Promise<{ address: StudioAddress; work: StudioAgentWorkRecord }> {
+  async function resolve(principal: StudioAgentPrincipal, workId: string): Promise<{ address: StudioAddress; work: StudioAgentWorkRecord; epoch: string | null }> {
     requirePrincipal(principal);
     if (!studioAgentWorkIdSchema.safeParse(workId).success) throw new StudioAgentWorkRefused("not_found");
     const open = await readAgentWorkOpen(rt.db, principal.onBehalfOf);
     const matches = open.items.filter((item) => item.workId === workId);
     if (matches.length !== 1) throw new StudioAgentWorkRefused("not_found");
     const address = { accountId: principal.onBehalfOf, productionId: matches[0]!.productionId };
+    const fence = await readStudioWorkFence(rt.db, address);
+    if (fence.state !== "active") throw new StudioAgentWorkRefused("not_found");
     const work = await readAgentWork(rt.db, address, workId);
     if (work === null) throw new StudioAgentWorkRefused("not_found");
-    return { address, work };
+    return { address, work, epoch: fence.epoch };
   }
 
   async function releaseWork(address: StudioAddress, workId: string, lease: AgentWorkLease): Promise<void> {
@@ -99,8 +102,12 @@ export function createStudioAgentWorkAdapter(options: {
       const payload = action?.payload as unknown as StudioGateActionPayload | undefined;
       if (!action || action.id !== subject.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GATE_ACTION_KIND || action.paid || payload?.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent") throw new StateConflict("binding_moved");
       try {
-        const claimed = await repository.claim(address.productionId, action.id, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS);
-        if (claimed === null) throw new StudioAgentWorkRefused("busy");
+        const claimed = await repository.claim(address.productionId, action.id, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
+        if (claimed === null) {
+          const fence = await readStudioWorkFence(rt.db, address);
+          if (fence.state !== "active" || fence.epoch !== (lease.workEpoch ?? null)) throw new StudioWorkStopped(fence);
+          throw new StudioAgentWorkRefused("busy");
+        }
         return { repository, lease: claimed };
       } catch (error) {
         if (error instanceof StateConflict && error.message === "production revision conflict") {
@@ -138,10 +145,12 @@ export function createStudioAgentWorkAdapter(options: {
   }
 
   async function read(input: Parameters<StudioAgentWorkPort["read"]>[0]): Promise<StudioWorkRead> {
-    const { address } = await resolve(input.principal, input.workId);
+    const { address, epoch } = await resolve(input.principal, input.workId);
     const owner = `assistant:${input.principal.clientId}`;
-    const claimed = await claimAgentWork(rt, address, { workId: input.workId, owner, taskFor }).catch(refusal);
+    const claimed = await claimAgentWork(rt, address, { workId: input.workId, owner, taskFor, expectedWorkEpoch: epoch }).catch(refusal);
     if (!claimed?.lease) {
+      const currentFence = await readStudioWorkFence(rt.db, address);
+      if (currentFence.state !== "active" || currentFence.epoch !== epoch) throw new StudioAgentWorkRefused("not_found");
       const current = await readAgentWork(rt.db, address, input.workId);
       if (current?.state === "running" && current.executor === "assistant" && current.lease && current.lease.owner.startsWith("assistant:") && current.lease.owner !== owner && current.lease.expiresAtMs > nowOf(rt) + rt.maxClockSkewMs) throw new StudioAgentWorkRefused("claimed");
       throw new StudioAgentWorkRefused("not_found");
@@ -150,7 +159,7 @@ export function createStudioAgentWorkAdapter(options: {
     let resolved = false;
     try {
       const instructions = instructionsFor(claimed, { subjectMaker: SUBJECT_MAKER });
-      let fence;
+      let fence: StudioAgentInputFence;
       try { fence = await prepareAgentWorkFence(rt, address, claimed.workId); }
       catch (error) {
         if (error instanceof StateConflict && error.message === "binding_moved") {
@@ -161,7 +170,7 @@ export function createStudioAgentWorkAdapter(options: {
         throw error;
       }
       let assembled;
-      try { assembled = await assembleAgentContext(rt, address, claimed, { reviewSource }); }
+      try { assembled = await assembleAgentContext(rt, address, claimed, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null }); }
       catch (error) {
         if (!(error instanceof StudioMediaRefused)) throw error;
         await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY });
@@ -193,7 +202,11 @@ export function createStudioAgentWorkAdapter(options: {
         const ref = "input" in part ? part.input : part.rendition;
         if (ref.digest !== manifest.digest) throw new StateValueIntegrityError("agent media digest does not match its manifest");
         let metadata: StudioStoredMedia | null = null;
-        try { metadata = store ? await store.stat(address, ref.digest) : null; } catch { /* A missing review copy is held. */ }
+        if (store) {
+          await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease));
+          try { metadata = await store.stat(address, ref.digest); }
+          catch (error) { if (error instanceof StudioWorkStopped) throw error; /* A missing review copy is held. */ }
+        }
         const bytesCount = "bytes" in ref ? ref.bytes : metadata?.bytes;
         if (part.kind === "video" || (part.kind === "audio" && ref.mediaType !== "audio/mp4") || !store || !metadata || metadata.digest !== ref.digest || metadata.mediaType !== ref.mediaType || typeof bytesCount !== "number" || metadata.bytes !== bytesCount || !Number.isSafeInteger(bytesCount) || bytesCount <= 0 || bytesCount > MAX_MEDIA_BYTES) {
           await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY });
@@ -201,7 +214,9 @@ export function createStudioAgentWorkAdapter(options: {
           throw new StudioAgentWorkRefused("review_not_ready");
         }
         let bytes: Uint8Array | null = null;
-        try { bytes = await store.readRange(address, ref.digest, { start: 0, end: bytesCount - 1 }); } catch { /* A missing review copy is held, not presented as material. */ }
+        await rt.db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease));
+        try { bytes = await store.readRange(address, ref.digest, { start: 0, end: bytesCount - 1 }); }
+        catch (error) { if (error instanceof StudioWorkStopped) throw error; /* A missing review copy is held, not presented as material. */ }
         if (!bytes || bytes.byteLength !== bytesCount || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== ref.digest) {
           await holdAgentWork(rt, address, { workId: claimed.workId, lease, reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY });
           resolved = true;
@@ -229,9 +244,10 @@ export function createStudioAgentWorkAdapter(options: {
   }
 
   async function submit(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string } & ({ readonly tool: "work"; readonly answer: StudioWorkAnswer } | { readonly tool: "read"; readonly answer: StudioReadAnswer })): Promise<StudioWorkSubmitted | StudioReadSubmitted> {
-    const { address, work } = await resolve(input.principal, input.workId);
+    const { address, work, epoch } = await resolve(input.principal, input.workId);
     const lease = work.lease;
     if (work.state !== "running" || work.executor !== "assistant" || !lease || lease.owner !== `assistant:${input.principal.clientId}`) throw new StudioAgentWorkRefused("not_claimed");
+    if ((lease.workEpoch ?? null) !== epoch) throw new StudioAgentWorkRefused("not_found");
     if (lease.expiresAtMs <= nowOf(rt) + rt.maxClockSkewMs) throw new StudioAgentWorkRefused("lease_expired");
     if (agentWorkChallenge(work) !== input.challengeId) throw new StudioAgentWorkRefused("stale_challenge");
     const instructions = instructionsFor(work, { subjectMaker: SUBJECT_MAKER });
@@ -246,7 +262,7 @@ export function createStudioAgentWorkAdapter(options: {
     let gate: { repository: ProductionRepository; lease: Lease } | null = null;
     try {
       let fence = await prepareAgentWorkFence(rt, address, work.workId);
-      const assembled = await assembleAgentContext(rt, address, work, { reviewSource });
+      const assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null });
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
       fence = await fenceAgentReviewMedia(rt, address, fence, assembled.parts, assembled.evidence, assembled.items);
       const checked = instructions.answerSchemaName === "agent_read" ? validateAgentRead(work, answer, work.context)
@@ -274,8 +290,6 @@ export function createStudioAgentWorkAdapter(options: {
       if (gate !== null) await releaseGate(address, gate.repository, gate.lease);
       return refusal(error);
     }
-    try { await onFinished(address, work.workId); }
-    catch (error) { logRequestFailure("POST", "/mcp work finished", error); }
     if (input.tool === "work") return { workId: work.workId, result: "candidate" };
     const finished = await readAgentWork(rt.db, address, work.workId);
     if (!finished?.resultId) throw new StateValueIntegrityError("completed read has no result");

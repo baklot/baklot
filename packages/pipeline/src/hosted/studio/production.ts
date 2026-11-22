@@ -15,6 +15,8 @@ import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, studioPolicyPath } from "./contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT, isStudioState } from "./kind.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
 
@@ -189,6 +191,7 @@ export async function commissionStudioProduction(db: StateDatabase, input: Commi
         storedBudget !== null &&
         storedBudget.limitMicros === budgetLimitMicros;
       if (!same) throw new StateConflict("production already commissioned with a different input");
+      await assertStudioWorkActive(tx, { accountId, productionId });
       return { production: existing, created: false };
     }
     if (storedPolicy !== null || storedBudget !== null) throw new StateConflict("production records exist without their production");
@@ -296,6 +299,7 @@ export async function amendStudioPolicy(db: StateDatabase, input: AmendPolicyInp
     if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
     if (policyVersionOf(production.state) !== expectedVersion) throw new StateConflict("policy version is not the expected version");
     if (production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is terminal");
+    if (await isStudioProductionArchived(tx, { accountId, productionId })) throw new StateConflict("production archived");
     if (existing !== null) throw new StateConflict("policy version already exists");
     const state = production.state as { [key: string]: Json };
     const next: Production = { ...production, revision: production.revision + 1, state: { ...state, policyVersion: nextVersion }, updatedAtMs: nowMs };
@@ -427,6 +431,7 @@ export async function amendStudioMemberships(
     if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
     if (policyVersionOf(production.state) !== input.expectedVersion) throw new StateConflict("policy version is not the expected version");
     if (!isStudioState(production.state) && !isMembershipImport(production.state)) throw new StateConflict("studio production not found");
+    if (isStudioState(production.state) && await isStudioProductionArchived(tx, input.address)) throw new StateConflict("production archived");
     const isImported = isMembershipImport(production.state);
     if (production.status === "cancelled" || (isImported ? production.status !== "completed" : production.status === "completed")) {
       throw new StateConflict("production is terminal");

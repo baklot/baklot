@@ -1,5 +1,6 @@
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
 import { holdArtifactScope, withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
+import { StudioWorkStopped } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StudioServerDeps } from "./deps.ts";
 
 /** L73: every response carries this policy. */
@@ -425,6 +426,11 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
       await match.route.handle(ctx);
     } catch (error) {
       if (ctx.signal.aborted) return;
+      const stopped = workStoppedAnswer(error, url.pathname, match.params);
+      if (stopped !== null) {
+        if (!res.headersSent) sendJson(res, stopped.status, stopped.body);
+        return;
+      }
       if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
       if (!res.headersSent) {
         if (error instanceof HttpError) sendJson(res, error.status, { error: error.code });
@@ -445,4 +451,32 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
       await runHandler();
     });
   }
+}
+
+const STUDIO_API = "/api/studio/";
+const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
+/** What a paused production's workflow refusal says; the client says the same where the answer has no words. */
+export const PRODUCTION_PAUSED_MESSAGE = "This production is paused. Nothing new starts until it is resumed.";
+
+/**
+ * The answer a studio route gives when the production's work fence stopped it (resume-hold.ts): a paused production's
+ * workflow is refused with the way to its Resume view, an archived one is not found, as archived mutations are, and a
+ * hold that came and went while the request ran asks for a reload. The link names the route's own `:id` or
+ * `:productionId` once it passes the production id pattern, never any other path segment; without one there is no link.
+ * A path outside /api/studio/ (the agent endpoints among them) gets null and keeps its own handling.
+ */
+export function workStoppedAnswer(error: unknown, pathname: string, params: Readonly<Record<string, string>>): { readonly status: 404 | 409; readonly body: Readonly<Record<string, unknown>> } | null {
+  if (!(error instanceof StudioWorkStopped) || !pathname.startsWith(STUDIO_API)) return null;
+  if (error.fence.state === "archived") return { status: 404, body: { error: "not_found" } };
+  if (error.fence.state === "active") return { status: 409, body: { error: "production_changed", message: "This production changed while the request was made. Reload and try again." } };
+  const candidate = params["id"] ?? params["productionId"];
+  const productionId = candidate !== undefined && PRODUCTION_ID.test(candidate) ? candidate : null;
+  return {
+    status: 409,
+    body: {
+      error: "production_paused",
+      message: PRODUCTION_PAUSED_MESSAGE,
+      ...(productionId === null ? {} : { links: [{ text: "Review waiting work", path: `/studio/${productionId}/resume` }] }),
+    },
+  };
 }

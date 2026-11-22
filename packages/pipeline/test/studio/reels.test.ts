@@ -42,6 +42,9 @@ function inertStore(): StudioMediaStore {
     async stat() { throw new Error("unexpected media read"); },
     async readRange() { throw new Error("unexpected media read"); },
     async put() { throw new Error("unexpected media write"); },
+    async putLayer() { throw new Error("unexpected media write"); },
+    async statLayer() { throw new Error("unexpected media read"); },
+    async readRangeLayer() { throw new Error("unexpected media read"); },
     artifactStore() { throw new Error("unexpected media write"); },
   };
 }
@@ -145,6 +148,22 @@ async function reelWorld(count: number) {
       files.set(digest, stored);
       payloads.set(digest, bytes);
       return stored;
+    },
+    async putLayer() { throw new Error("unexpected layer media write"); },
+    async statLayer() { throw new Error("unexpected layer media read"); },
+    async readRangeLayer() { throw new Error("unexpected layer media read"); },
+    staging: {
+      async stageSource(_owner, bytes, mediaType) {
+        const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+        payloads.set(digest, bytes);
+        return { digest, bytes: bytes.byteLength, mediaType, generation: 1 };
+      },
+      async commitSource() { },
+      async remove() { throw new Error("unexpected review staging remove"); },
+      async stored() { throw new Error("unexpected review staging read"); },
+      async storedMetadata() { throw new Error("unexpected review staging read"); },
+      async source() { throw new Error("unexpected review staging read"); },
+      async promote() { throw new Error("unexpected review promotion"); },
     },
     artifactStore() { throw new Error("unexpected artifact store"); },
   };

@@ -73,6 +73,15 @@ export async function refusals<T>(action: () => Promise<T>): Promise<T> {
  }
 }
 
+/** The owner-act refusals with `not_owner` answered as a miss, so a person who may not act learns nothing of the record. */
+export async function ownerRefusals<T>(action: () => Promise<T>): Promise<T> {
+ try { return await refusals(action); }
+ catch (error) {
+  if (error instanceof HttpError && error.code === "not_owner") throw new HttpError(404, "not_found");
+  throw error;
+ }
+}
+
 /** The reply of a prepared passkey step: the id to post back and the WebAuthn challenge the browser signs. */
 export function stepReply(prepared: { readonly stepId: string; readonly webAuthnChallenge: string; readonly expiresAt: number }) {
  return { stepId: prepared.stepId, webAuthnChallenge: prepared.webAuthnChallenge, expiresAt: prepared.expiresAt };

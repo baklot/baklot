@@ -56,7 +56,7 @@ describe("tools routes", () => {
     expect(reply.body).toEqual(studioToolView("blender", { registry }));
     const remotion = await get("/api/studio/tools/remotion", owner);
     expect(remotion.status).toBe(200);
-    expect(JSON.stringify(remotion.body)).toContain("Not confirmed. A company licence is needed unless Baklot qualifies for Remotion's free licence.");
+    expect(remotion.body).toMatchObject({ facts: expect.arrayContaining([{ label: "Commercial work", value: "Allowed" }]) });
   });
 
   test("GET technique returns the server's pending controls and never writes", async () => {

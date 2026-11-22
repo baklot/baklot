@@ -8,7 +8,7 @@
 .stage-page .canvas { min-width: 0; display: grid; gap: 20px; align-content: start; }
 .stage-page .canvas > * { min-width: 0; }
 .stage-page .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-.stage-page :is(.canvas, .context-panel, .stage-call, .stage-status) a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
+.stage-page .canvas a, .stage-page .context-panel a, .stage-page .stage-call a, .stage-page .stage-status a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 
 /* ---- The stage's call ---------------------------------------------------------------------------------------- */
 .stage-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "phase phase" "title title" "craft craft" "purpose purpose" "status status" "call details"; column-gap: 24px; padding: 22px 28px 24px 30px; }
@@ -23,6 +23,8 @@
 .call-question { font-size: var(--size-h3); line-height: 1.4; font-weight: 650; max-width: 62ch; overflow-wrap: anywhere; }
 .call-then { margin-top: 4px; max-width: 64ch; color: var(--ink-2); }
 .stage-call .toolbar { margin-top: 14px; }
+.share-offer { padding: 20px 24px 24px 26px; }
+.share-offer > .toolbar { margin-top: 14px; }
 .stage-page .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
 .stage-page .call-alert[hidden] { display: none; }
 
@@ -51,17 +53,16 @@
 .stage-page .rule { display: grid; grid-template-columns: minmax(8.5rem, 12rem) minmax(0, 1fr); gap: 4px 20px; padding: 14px 0; border-top: 1px solid var(--hair); }
 .stage-page .rule > strong { color: var(--ink-2); font-weight: 650; overflow-wrap: break-word; }
 .stage-page .rule > div { min-width: 0; overflow-wrap: anywhere; }
-.stage-page .scrolltable { overflow-x: auto; }
 .read-points { margin: 0; padding: 0; list-style: none; }
 .read-points > li { padding: 14px 0; border-top: 1px solid var(--hair); }
 .read-points > li:first-child { border-top: 0; padding-top: 0; }
 .read-points > li > * + * { margin-top: 6px; }
-.stage-page :is(.gate-list, .file-list, .version-list) { margin: 0; padding: 0; list-style: none; }
+.stage-page .gate-list, .stage-page .file-list, .stage-page .version-list { margin: 0; padding: 0; list-style: none; }
 .stage-page .gate-list > li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--hair); }
 .stage-page .gate-list > li:first-child { border-top: 0; }
-.stage-page :is(.file-list, .version-list) > li { padding: 12px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
-.stage-page :is(.file-list, .version-list) > li:first-child { border-top: 0; padding-top: 0; }
-.stage-page :is(.file-list, .version-list) > li > * + * { margin-top: 4px; }
+.stage-page .file-list > li, .stage-page .version-list > li { padding: 12px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
+.stage-page .file-list > li:first-child, .stage-page .version-list > li:first-child { border-top: 0; padding-top: 0; }
+.stage-page .file-list > li > * + *, .stage-page .version-list > li > * + * { margin-top: 4px; }
 .stage-page pre { margin: 0; padding: 14px 16px; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: 500 var(--size-small)/1.6 var(--face-code); color: var(--ink); background: rgb(0 0 0 / 0.4); border-radius: var(--r-control); box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45); }
 
 /* ---- A client's mark and colours: on the grading surround, as stills are -------------------------------------- */
@@ -152,6 +153,7 @@
 
 /* ---- Narrow widths: tabs choose the stage or its Details ----------------------------------------------------- */
 @media (max-width: 700px) {
+  .share-offer { padding: 18px 16px 20px 18px; }
   .stage-page, .stage-page .workgrid, .stage-page .canvas { gap: 14px; }
   .stage-head { padding: 18px 18px 20px 22px; grid-template-columns: minmax(0, 1fr); grid-template-areas: "phase" "title" "craft" "purpose" "status" "call" "details"; }
   .stage-head h1 { font-size: 27px; }

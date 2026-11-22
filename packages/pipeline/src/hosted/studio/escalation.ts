@@ -18,7 +18,8 @@ import { readStudioProductionView, type StudioProductionView } from "./controlle
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioCheckCalls } from "./control-standing.ts";
 import { studioRequestShape } from "./request-shape.ts";
-import { readStudioReviewVersion, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewHead, type StudioReviewState } from "./review.ts";
+import { challengeIdOf, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "./review.ts";
+import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 import type { StudioReads } from "./views.ts";
 
 export interface StudioEscalationChoice {
@@ -209,10 +210,10 @@ async function choicesFrom(rt: StudioRuntime, reader: Reader, address: StudioAdd
  const stillWhy = !stillPermitted ? "The shot list does not allow this shot to be a held still." : "unavailable" in approved ? "There is no approved still for this shot." : "The still-hold tool is unavailable.";
  const stockWhy = !stockPermitted ? "The shot list names no licensed footage for this shot." : "The licensed footage transform is unavailable.";
  return [...models,
-  { id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: false, why: stillWhy, link: null, maximumMicros: null },
-  { id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: false, why: stockWhy, link: null, maximumMicros: null },
-  { id: "amend_contract", label: "Change the shot on Shot list", line: "No cost. The shot's still and takes are made again after the change.", enabled: true, why: null, link: { href: `/studio/${encodeURIComponent(address.productionId)}/shot-plan`, label: "Shot list" }, maximumMicros: null },
-  { id: "stop_shot", label: "Stop this shot", line: "Nothing more is made for this shot until the shot list changes.", enabled: true, why: null, link: null, maximumMicros: null },
+ { id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: false, why: stillWhy, link: null, maximumMicros: null },
+ { id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: false, why: stockWhy, link: null, maximumMicros: null },
+ { id: "amend_contract", label: "Change the shot on Shot list", line: "No cost. The shot's still and takes are made again after the change.", enabled: true, why: null, link: { href: `/studio/${encodeURIComponent(address.productionId)}/shot-plan`, label: "Shot list" }, maximumMicros: null },
+ { id: "stop_shot", label: "Stop this shot", line: "Nothing more is made for this shot until the shot list changes.", enabled: true, why: null, link: null, maximumMicros: null },
  ];
 }
 
@@ -260,13 +261,15 @@ async function selectionFrom(rt: StudioRuntime, address: StudioAddress, snapshot
  const expected = studioEscalationOutcomeOf(id, choices, snapshot.failedModel, catalogOf(rt));
  if (studioDigest(expected) !== studioDigest(outcome)) throw new StudioEscalationRefused("model_not_eligible", "The selected model identity changed.");
  const choice = choices.find((item) => item.id === id)!;
- return { outcome: expected, choice, choicesDigest, guard: async (tx) => {
-  await assertSnapshot(tx, address, snapshot);
-  const fresh = await choicesFrom(rt, tx, address, snapshot);
-  if (studioEscalationChoicesDigest(fresh) !== choicesDigest) throw new StudioEscalationRefused("view_changed", "The choices or their ceilings changed.");
-  const current = studioEscalationOutcomeOf(id, fresh, snapshot.failedModel, catalogOf(rt));
-  if (studioDigest(current) !== studioDigest(expected)) throw new StudioEscalationRefused("model_not_eligible", "That model cannot make this shot on your keys.");
- } };
+ return {
+  outcome: expected, choice, choicesDigest, guard: async (tx) => {
+   await assertSnapshot(tx, address, snapshot);
+   const fresh = await choicesFrom(rt, tx, address, snapshot);
+   if (studioEscalationChoicesDigest(fresh) !== choicesDigest) throw new StudioEscalationRefused("view_changed", "The choices or their ceilings changed.");
+   const current = studioEscalationOutcomeOf(id, fresh, snapshot.failedModel, catalogOf(rt));
+   if (studioDigest(current) !== studioDigest(expected)) throw new StudioEscalationRefused("model_not_eligible", "That model cannot make this shot on your keys.");
+  }
+ };
 }
 /** Reconstruct from the signed outcome at both prepare and record, never from an untrusted model selection. */
 export async function prepareStudioEscalationSelection(rt: StudioRuntime, address: StudioAddress, shotId: string, outcome: StudioReviewOutcome, reads: StudioReads, expectedChoicesDigest: string): Promise<StudioEscalationSelection> {
@@ -293,13 +296,11 @@ async function signedDecision(reader: Reader, address: StudioAddress, decisionId
  const consumed = await reader.get<StudioReviewConsumed>(studioReviewConsumedPath(address.accountId, address.productionId, decision.challengeId));
  const subjectKey = studioSubjectKey("escalation", decision.subject);
  const expectedDecisionId = `decision-${studioDigest({ challengeId: decision.challengeId, subjectKey }).slice("sha256:".length)}`;
- const expectedChallengeId = challenge === null || challenge.challenge.outcome === undefined ? null : `challenge-${studioDigest({
-  accountId: address.accountId, productionId: address.productionId, version: challenge.challenge.version, actor: challenge.actor,
-  payload: { outcome: challenge.challenge.outcome, ...(challenge.reason === undefined ? {} : { reason: challenge.reason }),
-   ...(challenge.viewDigest === undefined ? {} : { viewDigest: challenge.viewDigest }),
-   ...(challenge.candidateBinding === undefined ? {} : { candidateBinding: challenge.candidateBinding }) },
-  createdAt: challenge.createdAt,
- }).slice("sha256:".length)}`;
+ const expectedChallengeId = challenge === null || challenge.challenge.outcome === undefined || challenge.preparedWorkEpoch === undefined ? null : challengeIdOf(address, challenge.challenge.version, challenge.actor, {
+  outcome: challenge.challenge.outcome, ...(challenge.reason === undefined ? {} : { reason: challenge.reason }),
+  ...(challenge.viewDigest === undefined ? {} : { viewDigest: challenge.viewDigest }),
+  ...(challenge.candidateBinding === undefined ? {} : { candidateBinding: challenge.candidateBinding }),
+ }, challenge.createdAt, challenge.preparedWorkEpoch);
  if (version === null || version.version.stage !== "escalation" || studioDigest(version.version.subject) !== studioDigest(decision.subject)
   || head?.current[subjectKey] !== decision.version || !version.state.decisionIds.includes(decisionId) || expectedDecisionId !== decisionId
   || challenge === null || challenge.challenge.id !== decision.challengeId || expectedChallengeId !== decision.challengeId || challenge.challenge.stage !== "escalation" || challenge.challenge.version !== decision.version

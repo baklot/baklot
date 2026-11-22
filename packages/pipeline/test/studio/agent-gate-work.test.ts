@@ -2,10 +2,14 @@ import { describe, expect, test } from "bun:test";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import type { CreativeStation } from "../../../core/src/studio/common.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Production, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, type OperationAuthority } from "../../src/hosted/operation-state.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
-import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, assertAgentWorkFenceInTransaction, claimAgentWork, holdAgentWork, prepareAgentWorkFence, queueMakeAgain, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, claimAgentRunner, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, prepareStudioApprovalReads, queueMakeAgain, releaseAgentRunner, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { listAgentWorkForExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioCommissionPath, type StudioCommissionRecord } from "../../src/hosted/studio/commission-store.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
@@ -14,12 +18,15 @@ import { STUDIO_COMMISSION_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, readStudioReviewedRelease, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
+import { recordStageCall } from "../../src/hosted/studio/stage-calls.ts";
 import { ADDRESS, CLOCK_MS, OWNER, clock, countingWrites, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "../../src/hosted/studio/artifact-store.ts";
 import { readStudioLayerArtifact } from "../../src/hosted/studio/scope-store.ts";
 import { placeStudioProduction, readStudioPlacement, readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, proposeStudioSharedChange, readStudioAssetState } from "../../src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall } from "../../src/hosted/studio/shared-change.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { validateBrief } from "../../../core/src/studio/documents/brief.ts";
@@ -28,7 +35,15 @@ import { validateConstraints } from "../../../core/src/studio/documents/constrai
 const taskFor = (stage: CreativeStation) => stage === "script-review" ? loadStudioAgentTasks()[stage] : null;
 const viewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
-async function pendingGate(setup?: (db: MemoryStateDatabase) => Promise<void>) {
+async function installGateRelease(db: MemoryStateDatabase, epoch: string): Promise<void> {
+  const at = new Date(CLOCK_MS).toISOString(), previewDigest = studioDigest("gate follow-on release");
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: epoch, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "released", release: { previewDigest, at, by: OWNER }, wake: "pending" });
+    tx.set(studioResumeActPath(ADDRESS, epoch), { format: "studio-resume-act-v2", act: "resume", holdId: epoch, previewDigest, at, by: OWNER, approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [], agentWork: [] });
+  });
+}
+
+async function pendingGate(setup?: (db: MemoryStateDatabase) => Promise<void>, releaseBeforeGate?: string) {
   const db = await startedProduction();
   const brief = validateBrief((await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" }))?.content);
   const constraints = validateConstraints((await readStudioArtifact(db, { ...ADDRESS, artifactId: "constraints" }))?.content);
@@ -53,6 +68,7 @@ async function pendingGate(setup?: (db: MemoryStateDatabase) => Promise<void>) {
   const lease = await repository.claim(ADDRESS.productionId, instrument.action.id, instrument.production.revision, "test", "plan-instrument", 60_000);
   if (lease === null) throw new Error("instrument claim failed");
   await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: instrument.production.revision, outcome: { result: "pass", evidenceId: "plan-instrument", instrumentAvailable: true, detail: "Fixture" } }, options);
+  if (releaseBeforeGate !== undefined) await installGateRelease(db, releaseBeforeGate);
   const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
   return { db, gate };
 }
@@ -73,6 +89,24 @@ async function queuedGate(setup?: (db: MemoryStateDatabase) => Promise<void>) {
   return { db, gate, work };
 }
 
+async function heldGateForRetry(executor: "assistant" | "studio") {
+  const { db, gate, work } = await queuedGate();
+  const rt = runtimeOver(db, null);
+  if (executor === "studio") await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+  const runner = executor === "studio" ? await claimAgentRunner(rt, ADDRESS) : undefined;
+  if (executor === "studio" && !runner) throw new Error("runner claim unavailable");
+  const owner = executor === "studio" ? "studio-work" : "assistant:one";
+  const claim = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner, taskFor, ...(runner ? { runner } : {}) });
+  if (!claim?.lease) throw new Error("gate work claim unavailable");
+  const repository = new ProductionRepository(db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 });
+  const actionLease = await repository.claim(ADDRESS.productionId, gate.action.id, gate.production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS);
+  if (!actionLease) throw new Error("gate action claim unavailable");
+  await repository.release(ADDRESS.productionId, gate.production.revision, actionLease);
+  await holdAgentWork(rt, ADDRESS, { workId: work.workId, lease: claim.lease, reason: "spend_refused", detail: "cap", ...(runner ? { runner } : {}) });
+  if (runner) await releaseAgentRunner(rt, ADDRESS, runner);
+  return { db, rt, gate, work, lease: claim.lease };
+}
+
 async function acceptReferenceCopy(db: MemoryStateDatabase, role: "fact-checker" | "story-editor"): Promise<void> {
   const placement = await readStudioPlacement(db, ADDRESS);
   if (!placement?.seriesId) throw new Error("shared references placement unavailable");
@@ -90,7 +124,7 @@ async function acceptReferenceCopy(db: MemoryStateDatabase, role: "fact-checker"
     writes: [{ layer, artifactId: "references", type: "references", baseRevision: current?.pointer.revision ?? null, content }], request: null,
   });
   const state = await readStudioAssetState(db, ADDRESS.accountId, asset);
-  await acceptStudioSharedProposal(rt, ADDRESS.accountId, OWNER, { asset, proposalId: proposal.proposalId, viewDigest: state.viewDigest });
+  await acceptStudioSharedProposal(rt, ADDRESS.accountId, OWNER, { asset, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: (await readStudioSharedCall(rt, ADDRESS.accountId, asset, state))!.acceptDigest });
 }
 
 async function placedGateSource(db: MemoryStateDatabase): Promise<void> {
@@ -114,6 +148,41 @@ async function unplacedGateSource(db: MemoryStateDatabase): Promise<void> {
 }
 
 describe("agent gate work admission", () => {
+  test("a new owner act cannot sweep up an older gate or authorize its newly derived read", async () => {
+    const epoch = "22222222-2222-4222-8222-222222222222";
+    for (const mode of ["retained", "fresh"] as const) {
+      const { db, gate } = await pendingGate(undefined, mode === "fresh" ? epoch : undefined);
+      if (mode === "retained") await installGateRelease(db, epoch);
+      const rt = runtimeOver(db, null);
+      const view = await readStudioStageCallView(rt, ADDRESS, OWNER, "brief", viewOptions);
+      const call = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view, expectedEpoch: epoch });
+      await db.transaction(async (tx) => tx.set(studioIndexPath(ADDRESS.accountId), {
+        format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(CLOCK_MS).toISOString() }],
+      }));
+      const before = await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id));
+      const observed = countingWrites(db);
+      const result = await advanceAgentGateWork(runtimeOver(observed.db, null), ADDRESS, { kind: "stage_call", stageId: "brief", callId: call.callId }, taskFor, {}, epoch);
+      if (mode === "retained") {
+        expect(result.workIds).toEqual([]);
+        expect(observed.writes()).toBe(0);
+        expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id))).toEqual(before);
+      } else {
+        expect(result).toMatchObject({ workIds: [], dispatch: false, incomplete: "review" });
+        const entries = (await readAgentWorkIndex(db, ADDRESS)).open;
+        expect(entries).toHaveLength(1);
+        const id = entries[0]!.workId;
+        expect(await readAgentWork(db, ADDRESS, id)).toMatchObject({
+          kind: "read", subject: { kind: "gate", actionId: gate.action.id }, authorizedEpoch: epoch, releaseHoldId: epoch, state: "queued",
+        });
+        expect((await readStudioReviewedRelease(db, ADDRESS, epoch))?.agentWork.some((item) => item.workId === id)).toBe(false);
+        expect((await readAgentWorkOpen(db, ADDRESS.accountId)).items).toContainEqual({ productionId: ADDRESS.productionId, workId: id });
+        expect((await listAgentWorkForExecutor(rt, ADDRESS.accountId, "assistant")).map((item) => item.workId)).not.toContain(id);
+        expect(await claimAgentWork(rt, ADDRESS, { workId: id, owner: "assistant:one", taskFor, expectedWorkEpoch: epoch })).toBeNull();
+        expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, gate.action.id))).toEqual(before);
+      }
+    }
+  });
+
   test("a recorded commission queues one gate read and no generic gate make", async () => {
     const { db, gate } = await pendingGate();
     const rt = runtimeOver(db, null);
@@ -126,6 +195,111 @@ describe("agent gate work admission", () => {
     });
     expect((await advanceAgentGateWork(rt, ADDRESS, { kind: "commission" }, taskFor)).workIds).toEqual([]);
     expect<readonly string[]>((await readAgentWorkIndex(db, ADDRESS)).open.map((work) => work.workId)).toEqual(created.workIds);
+  });
+
+  test("approval read preparation atomically links the gate and refuses changed or forged inputs", async () => {
+    const holdId = "22222222-2222-4222-8222-222222222222", at = new Date(CLOCK_MS).toISOString();
+    for (const mode of ["valid", "valid-studio", "fingerprint", "forged-id", "claimed", "linked", "handoff"] as const) {
+      const { db, gate } = await pendingGate();
+      const rt = runtimeOver(db, null);
+      if (mode === "valid-studio") await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+      const effect = (await prepareStudioAgentContinuation(rt, ADDRESS, null, taskFor)).effects.find((item) => item.actionId === gate.action.id);
+      if (!effect?.workId || !effect.inputBindingDigest || !effect.executor || !effect.approval) throw new Error("approval projection missing");
+      const read = {
+        workId: mode === "forged-id" ? `work_${"f".repeat(64)}` : effect.workId,
+        actionId: gate.action.id, fingerprint: mode === "fingerprint" ? "changed" : gate.action.fingerprint,
+        inputBindingDigest: effect.inputBindingDigest, executor: effect.executor, ...effect.approval,
+      };
+      const named = { workId: read.workId, inputBindingDigest: read.inputBindingDigest, executor: read.executor };
+      const actionPath = hostedActionPath(ADDRESS.accountId, gate.action.id);
+      await db.transaction(async (tx) => {
+        const action = await tx.get<Action>(actionPath);
+        if (!action) throw new Error("gate missing");
+        tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held" });
+        if (mode === "claimed") tx.set(actionPath, { ...action, status: "running", owner: "runner", claimId: "claim", expiresAtMs: CLOCK_MS + 60_000 });
+        if (mode === "linked") tx.set(actionPath, { ...action, studioWorkId: `work_${"e".repeat(64)}` });
+        if (mode === "handoff") tx.set(actionPath, { ...action, studioWorkHandoff: { invalid: true } });
+      });
+      const index = await readAgentWorkIndex(db, ADDRESS), open = await readAgentWorkOpen(db, ADDRESS.accountId);
+      const actionBefore = await db.get<Action>(actionPath), observed = countingWrites(db);
+      const prepare = (tx: StateTransaction) => prepareStudioApprovalReads(tx, ADDRESS, {
+        reads: [read], agentWork: [named], holdId, at, by: OWNER, executor: mode === "valid-studio" ? { choice: "studio", revision: 1 } : { choice: "assistant", revision: 0 },
+        index, open, records: [], nowMs: CLOCK_MS, maxClockSkewMs: 1_000,
+      });
+      if (mode !== "valid" && mode !== "valid-studio") {
+        await expect(observed.db.transaction(prepare)).rejects.toThrow();
+        expect(observed.writes()).toBe(0);
+        expect(await db.get<Action>(actionPath)).toEqual(actionBefore);
+        expect(await readAgentWork(db, ADDRESS, effect.workId)).toBeNull();
+        continue;
+      }
+      const previewDigest = studioDigest("approved read");
+      await observed.db.transaction(async (tx) => {
+        const prepared = await prepare(tx);
+        expect(prepared.documents).toHaveLength(4);
+        tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "released", release: { previewDigest, at, by: OWNER }, wake: "pending" });
+        tx.create(studioResumeActPath(ADDRESS, holdId), { format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: OWNER, approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [], agentWork: [named], approvalReads: [read] });
+        prepared.write();
+      });
+      const approved = await readAgentWork(db, ADDRESS, effect.workId);
+      expect(approved).toMatchObject({ state: "queued", startedBy: { kind: "approval", id: holdId, at, person: OWNER, stageId: read.stageId }, authorizedEpoch: holdId, releaseHoldId: holdId });
+      expect(await db.get<Action>(actionPath)).toEqual({ ...actionBefore!, studioWorkId: effect.workId });
+      expect((await readAgentWorkIndex(db, ADDRESS)).open.map((item) => item.workId)).toEqual([effect.workId]);
+      expect((await readAgentWorkOpen(db, ADDRESS.accountId)).items).toEqual([{ productionId: ADDRESS.productionId, workId: effect.workId }]);
+      const attemptId = "d".repeat(32);
+      if (mode === "valid-studio") await db.transaction(async (tx) => {
+        const current = await readAgentWorkIndex(tx, ADDRESS);
+        tx.set(agentWorkIndexPath(ADDRESS), { ...current, launch: { attemptId, epoch: holdId, executorRevision: 1, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at } });
+      });
+      const runner = mode === "valid-studio" ? await claimAgentRunner(rt, ADDRESS, { attemptId, epoch: holdId }, taskFor) : undefined;
+      if (mode === "valid-studio" && !runner) throw new Error("approved read did not launch");
+      const claim = await claimAgentWork(rt, ADDRESS, { workId: effect.workId, owner: mode === "valid-studio" ? "studio-work" : "assistant:approval", ...(runner ? { runner } : {}), taskFor, expectedWorkEpoch: holdId });
+      if (!claim?.lease) throw new Error("approved read did not claim");
+      const production = await db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+      if (!production) throw new Error("production missing");
+      expect(await new ProductionRepository(db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(ADDRESS.productionId, gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS, holdId)).not.toBeNull();
+    }
+  });
+
+  test("an unlinked gate preview offers an explicit approval-origin read", async () => {
+    const { db, gate } = await pendingGate();
+    const observed = countingWrites(db);
+    const rt = runtimeOver(observed.db, null);
+    const orphan = await prepareStudioAgentContinuation(rt, ADDRESS, null, taskFor);
+    expect(orphan.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "assistant", approval: { stageId: "script-review", role: "story-editor" }, inputBindingDigest: studioDigest({ actionId: gate.action.id, binding: gate.binding }) });
+    expect(orphan.gateOrigin).toBe("none");
+    expect(await orphan.revalidate(db)).toBe(true);
+    expect(observed.writes()).toBe(0);
+    const backed = await prepareStudioAgentContinuation(rt, ADDRESS, { kind: "commission" }, taskFor);
+    expect(backed.gateOrigin).toBe("valid");
+    expect(backed.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "assistant", operationClass: null });
+    expect(orphan.effects.find((effect) => effect.actionId === gate.action.id)?.workId).toBe(backed.effects.find((effect) => effect.actionId === gate.action.id)?.workId);
+    const mediaOnly = await prepareStudioAgentContinuation(rt, ADDRESS, { kind: "media_ready", stageId: "script-review", version: 1 }, taskFor);
+    expect(mediaOnly.gateOrigin).toBe("none");
+    expect(mediaOnly.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "orphan", workId: null });
+    expect(observed.writes()).toBe(0);
+    expect((await advanceAgentGateWork(rt, ADDRESS, { kind: "commission" }, taskFor)).workIds).toHaveLength(1);
+    expect(await orphan.revalidate(db)).toBe(false);
+  });
+
+  test("gate preview binds executor revision and leaves held work blocked", async () => {
+    const { db, gate, work } = await queuedGate();
+    const rt = runtimeOver(db, null);
+    const observed = countingWrites(db);
+    const before = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(before.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "assistant", operationClass: null, workId: work.workId });
+    expect(observed.writes()).toBe(0);
+    await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    expect(await before.revalidate(db)).toBe(false);
+    const hosted = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(hosted.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "ready", executor: "studio", operationClass: "model-review", stationId: "script-review" });
+    await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "assistant", expectedRevision: 1 });
+    const claim = await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:gate", taskFor });
+    if (!claim?.lease) throw new Error("gate work was not claimed");
+    await holdAgentWork(rt, ADDRESS, { workId: work.workId, lease: claim.lease, reason: "binding_unavailable", detail: "Waiting for the bound source." });
+    const blocked = await prepareStudioAgentContinuation(runtimeOver(observed.db, null), ADDRESS, null, taskFor);
+    expect(blocked.effects.find((effect) => effect.actionId === gate.action.id)).toMatchObject({ state: "blocked", operationClass: null, workId: work.workId });
+    expect(observed.writes()).toBe(0);
   });
 
   test("media readiness cannot invent a human origin and resumes no hold on a gate that needs no media", async () => {
@@ -161,6 +335,22 @@ describe("agent gate work admission", () => {
 });
 
 describe("gate maker independence at claim and send", () => {
+  test("prospective compile skips only the future plan maker and still checks shared source provenance", async () => {
+    const { db } = await queuedGate(placedGateSource);
+    const observed = countingWrites(db);
+    const rt = runtimeOver(observed.db, null);
+    const input = { gate: "plan" as const, unit: INTENT_UNIT, stageId: "script-review" as const, role: "story-editor" as const, compiledPlanWillChange: true };
+    const before = await prepareStudioAgentGateProvenance(rt, ADDRESS, input);
+    expect(before.state).toBe("eligible");
+    expect(await before.revalidate(db)).toBe(true);
+    expect(observed.writes()).toBe(0);
+    await acceptReferenceCopy(db, "story-editor");
+    expect(await before.revalidate(db)).toBe(false);
+    const after = await prepareStudioAgentGateProvenance(rt, ADDRESS, input);
+    expect(after.state).toBe("self");
+    expect(observed.writes()).toBe(0);
+  });
+
   test("a shared maker re-accepting identical content stops a claim and a renewal", async () => {
     for (const running of [false, true]) {
       const { db, gate, work } = await queuedGate(placedGateSource);
@@ -306,6 +496,354 @@ describe("agent gate work leases", () => {
       if (running) expect(await readAgentWork(db, ADDRESS, work.workId)).toEqual(before);
       else expect((await readAgentWork(db, ADDRESS, work.workId))?.state).toBe("superseded");
     }
+  });
+
+  test("Make again refuses a live or wrongly bound predecessor without writes", async () => {
+    for (const defect of ["work-lease", "action-claim", "action-work"] as const) {
+      const f = await heldGateForRetry("assistant");
+      const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+      await f.db.transaction(async (tx) => {
+        const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
+        const action = await tx.get<Action>(actionPath);
+        if (!previous || !action) throw new Error("gate fixture missing");
+        if (defect === "work-lease") tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, lease: f.lease });
+        if (defect === "action-claim") tx.set(actionPath, { ...action, status: "running", owner: f.lease.owner, claimId: f.lease.claimId, expiresAtMs: f.lease.expiresAtMs });
+        if (defect === "action-work") tx.set(actionPath, { ...action, studioWorkId: `work_${"f".repeat(64)}` });
+      });
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const paths = [agentWorkPath(ADDRESS, f.work.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), actionPath];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db);
+      await expect(queueMakeAgain(runtimeOver(observed.db, null), ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions })).rejects.toThrow("gate retry binding or claim changed");
+      expect(observed.writes()).toBe(0);
+      expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+    }
+  });
+
+  test("gate retry claim refuses a forged handoff or a live predecessor", async () => {
+    for (const defect of ["marker-work", "previous-subject", "previous-lease", "changed-origin"] as const) {
+      const f = await heldGateForRetry("assistant");
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+      if (!retry.workId) throw new Error("retry missing");
+      const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+      await f.db.transaction(async (tx) => {
+        const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
+        const next = await readAgentWork(tx, ADDRESS, retry.workId!);
+        const action = await tx.get<Action>(actionPath);
+        if (!previous || !next || !action?.studioWorkHandoff) throw new Error("handoff missing");
+        if (defect === "marker-work") tx.set(actionPath, { ...action, studioWorkHandoff: { ...action.studioWorkHandoff, workId: `work_${"f".repeat(64)}` } });
+        if (defect === "previous-subject") tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, subject: { kind: "gate", actionId: "another-action" } });
+        if (defect === "previous-lease") tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, lease: f.lease });
+        if (defect === "changed-origin") tx.set(agentWorkPath(ADDRESS, next.workId), { ...next, startedBy: { ...next.startedBy, kind: "commission" } });
+      });
+      const paths = [agentWorkPath(ADDRESS, f.work.workId), agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), actionPath];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db);
+      expect(await claimAgentWork(runtimeOver(observed.db, null), ADDRESS, { workId: retry.workId, owner: "assistant:one", taskFor })).toBeNull();
+      expect(observed.writes()).toBe(0);
+      expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+    }
+  });
+
+  test("pre-hold gate retries follow the current executor across switches and switch-backs", async () => {
+    for (const mode of ["assistant-to-studio", "studio-to-assistant", "assistant-roundtrip", "studio-roundtrip"] as const) {
+      const initial = mode.startsWith("assistant") ? "assistant" : "studio";
+      const f = await heldGateForRetry(initial);
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+      if (!retry.workId) throw new Error("retry missing");
+      const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+      expect((await f.db.get<Action>(actionPath))?.studioWorkHandoff).toMatchObject({
+        workId: retry.workId, previousWorkId: f.work.workId, executor: initial,
+        executorRevision: initial === "studio" ? 1 : 0, viewDigest: view.viewDigest, ownerAccountId: ADDRESS.accountId,
+      });
+      let revision = initial === "studio" ? 1 : 0;
+      let selected: "assistant" | "studio" = initial === "studio" ? "assistant" : "studio";
+      await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: selected, expectedRevision: revision++ });
+      if (mode.endsWith("roundtrip")) {
+        selected = initial;
+        await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: selected, expectedRevision: revision++ });
+      }
+      const attemptId = "b".repeat(32);
+      if (selected === "studio") await f.db.transaction(async (tx) => {
+        const index = await readAgentWorkIndex(tx, ADDRESS);
+        tx.set(agentWorkIndexPath(ADDRESS), { ...index, launch: { attemptId, epoch: null, executorRevision: revision, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at: new Date(CLOCK_MS).toISOString() } });
+      });
+      const paths = [agentWorkPath(ADDRESS, f.work.workId), agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), actionPath];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db), rt = runtimeOver(observed.db, null);
+      const otherOwner = selected === "studio" ? "assistant:one" : "studio-work";
+      expect(await claimAgentWork(rt, ADDRESS, { workId: retry.workId, owner: otherOwner, taskFor })).toBeNull();
+      expect(await claimAgentWork(rt, ADDRESS, { workId: f.work.workId, owner: "assistant:one", taskFor })).toBeNull();
+      expect(observed.writes()).toBe(0);
+      expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+      const runner = selected === "studio" ? await claimAgentRunner(rt, ADDRESS, { attemptId, epoch: null }, taskFor) : undefined;
+      if (selected === "studio" && !runner) throw new Error("current executor did not launch");
+      const claim = await claimAgentWork(rt, ADDRESS, { workId: retry.workId, owner: selected === "studio" ? "studio-work" : "assistant:one", taskFor, ...(runner ? { runner } : {}) });
+      if (!claim?.lease) throw new Error("current executor did not claim");
+      const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+      if (!production) throw new Error("production missing");
+      expect(await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(
+        ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS,
+      )).not.toBeNull();
+      expect(await f.db.transaction((tx) => agentWorkFinishedOrigin(tx, rt, ADDRESS, { workId: retry.workId!, lease: claim.lease!, ...(runner ? { runner } : {}) })))
+        .toMatchObject({ retained: false, work: { workId: retry.workId } });
+    }
+  });
+
+  test("a live pre-hold retry retains its claim if the executor choice changes", async () => {
+    const f = await heldGateForRetry("assistant");
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("retry missing");
+    const claim = await claimAgentWork(f.rt, ADDRESS, { workId: retry.workId, owner: "assistant:one", taskFor });
+    if (!claim?.lease) throw new Error("retry did not claim");
+    await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    const observed = countingWrites(f.db), rt = runtimeOver(observed.db, null);
+    expect(await claimAgentWork(rt, ADDRESS, { workId: retry.workId, owner: "studio-work", taskFor })).toBeNull();
+    expect(observed.writes()).toBe(0);
+    const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+    if (!production) throw new Error("production missing");
+    expect(await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(
+      ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS,
+    )).not.toBeNull();
+    expect(await f.db.transaction((tx) => agentWorkFinishedOrigin(tx, rt, ADDRESS, { workId: retry.workId!, lease: claim.lease! })))
+      .toMatchObject({ retained: false, work: { workId: retry.workId } });
+  });
+
+  test("released gate retries retain the executor and revision pin across switches", async () => {
+    const epoch = "22222222-2222-4222-8222-222222222222";
+    for (const mode of ["assistant-to-studio", "studio-to-assistant", "assistant-roundtrip", "studio-roundtrip"] as const) {
+      const initial = mode.startsWith("assistant") ? "assistant" : "studio";
+      const f = await heldGateForRetry(initial);
+      await installGateRelease(f.db, epoch);
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions }, epoch);
+      if (!retry.workId) throw new Error("retry missing");
+      let revision = initial === "studio" ? 1 : 0;
+      let selected: "assistant" | "studio" = initial === "studio" ? "assistant" : "studio";
+      await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: selected, expectedRevision: revision++ });
+      if (mode.endsWith("roundtrip")) {
+        selected = initial;
+        await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: selected, expectedRevision: revision++ });
+      }
+      const attemptId = "c".repeat(32);
+      if (selected === "studio") await f.db.transaction(async (tx) => {
+        const index = await readAgentWorkIndex(tx, ADDRESS);
+        tx.set(agentWorkIndexPath(ADDRESS), { ...index, launch: { attemptId, epoch, executorRevision: revision, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at: new Date(CLOCK_MS).toISOString() } });
+      });
+      const paths = [agentWorkPath(ADDRESS, f.work.workId), agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), hostedActionPath(ADDRESS.accountId, f.gate.action.id)];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db), rt = runtimeOver(observed.db, null);
+      if (selected === "studio") expect(await claimAgentRunner(rt, ADDRESS, { attemptId, epoch }, taskFor)).toBeNull();
+      else expect(await claimAgentWork(rt, ADDRESS, { workId: retry.workId, owner: "assistant:one", taskFor, expectedWorkEpoch: epoch })).toBeNull();
+      expect(await claimAgentWork(rt, ADDRESS, { workId: f.work.workId, owner: "assistant:one", taskFor, expectedWorkEpoch: epoch })).toBeNull();
+      expect(observed.writes()).toBe(0);
+      expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+    }
+  });
+
+  test("released retries refuse gate claim and finish if the executor changes after work is claimed", async () => {
+    const epoch = "22222222-2222-4222-8222-222222222222";
+    for (const initial of ["assistant", "studio"] as const) {
+      const f = await heldGateForRetry(initial);
+      await installGateRelease(f.db, epoch);
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions }, epoch);
+      if (!retry.workId) throw new Error("retry missing");
+      const attemptId = "d".repeat(32);
+      if (initial === "studio") await f.db.transaction(async (tx) => {
+        const index = await readAgentWorkIndex(tx, ADDRESS);
+        tx.set(agentWorkIndexPath(ADDRESS), { ...index, launch: { attemptId, epoch, executorRevision: 1, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at: new Date(CLOCK_MS).toISOString() } });
+      });
+      const runner = initial === "studio" ? await claimAgentRunner(f.rt, ADDRESS, { attemptId, epoch }, taskFor) : undefined;
+      if (initial === "studio" && !runner) throw new Error("runner missing");
+      const claim = await claimAgentWork(f.rt, ADDRESS, { workId: retry.workId, owner: initial === "studio" ? "studio-work" : "assistant:one", taskFor, expectedWorkEpoch: epoch, ...(runner ? { runner } : {}) });
+      if (!claim?.lease) throw new Error("retry did not claim before switch");
+      await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: initial === "studio" ? "assistant" : "studio", expectedRevision: initial === "studio" ? 1 : 0 });
+      const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+      const paths = [agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), actionPath];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db), rt = runtimeOver(observed.db, null);
+      const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+      if (!production) throw new Error("production missing");
+      expect(await new ProductionRepository(observed.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(
+        ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS, epoch,
+      )).toBeNull();
+      await expect(observed.db.transaction((tx) => agentWorkFinishedOrigin(tx, rt, ADDRESS, { workId: retry.workId!, lease: claim.lease!, ...(runner ? { runner } : {}) })))
+        .rejects.toThrow("gate retry authorization changed");
+      expect(observed.writes()).toBe(0);
+      expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+    }
+  });
+
+  test("released retry operation admission refuses an executor switch without writes", async () => {
+    const epoch = "22222222-2222-4222-8222-222222222222";
+    const f = await heldGateForRetry("studio");
+    await installGateRelease(f.db, epoch);
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions }, epoch);
+    if (!retry.workId) throw new Error("retry missing");
+    const attemptId = "e".repeat(32);
+    await f.db.transaction(async (tx) => {
+      const index = await readAgentWorkIndex(tx, ADDRESS);
+      tx.set(agentWorkIndexPath(ADDRESS), { ...index, launch: { attemptId, epoch, executorRevision: 1, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at: new Date(CLOCK_MS).toISOString() } });
+    });
+    const runner = await claimAgentRunner(f.rt, ADDRESS, { attemptId, epoch }, taskFor);
+    if (!runner) throw new Error("runner missing");
+    const claim = await claimAgentWork(f.rt, ADDRESS, { workId: retry.workId, owner: "studio-work", runner, taskFor, expectedWorkEpoch: epoch });
+    if (!claim?.lease) throw new Error("retry claim missing");
+    const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+    if (!production) throw new Error("production missing");
+    const actionLease = await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(
+      ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS, epoch,
+    );
+    if (!actionLease) throw new Error("gate claim missing");
+    const indexPath = hostedActionOperationIndexPath(ADDRESS.accountId, f.gate.action.id);
+    await f.db.transaction(async (tx) => tx.set(indexPath, emptyActionOperationIndex(ADDRESS.productionId, f.gate.action.id)));
+    await setAgentExecutor(f.rt, ADDRESS, { person: OWNER, executor: "assistant", expectedRevision: 1 });
+    const paths = [agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), hostedActionPath(ADDRESS.accountId, f.gate.action.id), indexPath];
+    const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+    const beforeLedger = await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId);
+    const observed = countingWrites(f.db);
+    const authority: OperationAuthority = {
+      async quote() { throw new Error("unexpected quote"); },
+      async dispatch() { throw new Error("unexpected dispatch"); },
+      async cost() { throw new Error("unexpected cost"); },
+    };
+    const operations = new OperationRepository(observed.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000, authority });
+    await expect(operations.beginOperation({
+      productionId: ADDRESS.productionId, expectedRevision: production.revision, lease: actionLease,
+      logicalStepId: "retry-operation", inputBindingDigest: "fixture-input",
+    })).rejects.toThrow("agent action release provenance unavailable");
+    expect(observed.writes()).toBe(0);
+    expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+    expect(await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId)).toEqual(beforeLedger);
+  });
+
+  test("legacy pre-hold retries without a handoff can claim, claim their gate, and finish", async () => {
+    for (const defect of ["none", "different-work", "released-crossing", "released-created", "held"] as const) {
+      const f = await heldGateForRetry("assistant");
+      const epoch = "22222222-2222-4222-8222-222222222222";
+      if (defect === "released-created") await installGateRelease(f.db, epoch);
+      const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+      const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions }, defect === "released-created" ? epoch : undefined);
+      if (!retry.workId) throw new Error("retry missing");
+      const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+      await f.db.transaction(async (tx) => {
+        const action = await tx.get<Action>(actionPath);
+        const next = await readAgentWork(tx, ADDRESS, retry.workId!);
+        if (!action || !next) throw new Error("retry records missing");
+        const { studioWorkHandoff: _handoff, studioWorkId: _workId, ...legacyAction } = action;
+        const { authorizedEpoch: _epoch, ...legacyWork } = next;
+        tx.set(actionPath, defect === "different-work" ? { ...legacyAction, studioWorkId: `work_${"f".repeat(64)}` } : legacyAction);
+        tx.set(agentWorkPath(ADDRESS, next.workId), legacyWork);
+      });
+      if (defect === "released-crossing" || defect === "held") {
+        await installGateRelease(f.db, epoch);
+        if (defect === "held") await f.db.transaction(async (tx) => {
+          tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: epoch, archivedAt: new Date(CLOCK_MS).toISOString(), archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held" });
+        });
+      }
+      const paths = [agentWorkPath(ADDRESS, f.work.workId), agentWorkPath(ADDRESS, retry.workId), agentWorkIndexPath(ADDRESS), agentWorkOpenPath(ADDRESS.accountId), actionPath];
+      const before = JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))));
+      const observed = countingWrites(f.db), rt = runtimeOver(observed.db, null);
+      const claim = await claimAgentWork(rt, ADDRESS, { workId: retry.workId, owner: "assistant:one", taskFor });
+      if (defect !== "none") {
+        expect(claim).toBeNull();
+        expect(observed.writes()).toBe(0);
+        expect(JSON.stringify(await Promise.all(paths.map((path) => f.db.get(path))))).toBe(before);
+        continue;
+      }
+      if (!claim?.lease) throw new Error("legacy retry did not claim");
+      const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+      if (!production) throw new Error("production missing");
+      expect(await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(
+        ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS,
+      )).not.toBeNull();
+      expect(await f.db.transaction((tx) => agentWorkFinishedOrigin(tx, rt, ADDRESS, { workId: retry.workId!, lease: claim.lease! })))
+        .toMatchObject({ retained: false, work: { workId: retry.workId } });
+    }
+  });
+
+  test("a pre-hold legacy retry with a missing gate is superseded rather than stranded", async () => {
+    const f = await heldGateForRetry("assistant");
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("retry missing");
+    await f.db.transaction(async (tx) => tx.delete(hostedActionPath(ADDRESS.accountId, f.gate.action.id)));
+    expect(await claimAgentWork(f.rt, ADDRESS, { workId: retry.workId, owner: "assistant:one", taskFor })).toBeNull();
+    expect(await readAgentWork(f.db, ADDRESS, retry.workId)).toMatchObject({ state: "superseded", lease: null });
+    expect((await readAgentWorkIndex(f.db, ADDRESS)).open).toEqual([]);
+    expect((await readAgentWorkOpen(f.db, ADDRESS.accountId)).items).toEqual([]);
+  });
+
+  test("owner Make again can hand an earlier-release gate to current-epoch work", async () => {
+    const f = await heldGateForRetry("studio");
+    const earlier = "11111111-1111-4111-8111-111111111111", current = "22222222-2222-4222-8222-222222222222";
+    const at = new Date(CLOCK_MS).toISOString(), previewDigest = studioDigest("later release");
+    const actionPath = hostedActionPath(ADDRESS.accountId, f.gate.action.id);
+    await f.db.transaction(async (tx) => {
+      const previous = await readAgentWork(tx, ADDRESS, f.work.workId);
+      const action = await tx.get<Action>(actionPath);
+      if (!previous || !action) throw new Error("held gate missing");
+      tx.set(agentWorkPath(ADDRESS, previous.workId), { ...previous, authorizedEpoch: earlier, releaseHoldId: earlier });
+      tx.set(actionPath, { ...action, authorizedEpoch: earlier, releaseHoldId: earlier, studioWorkId: previous.workId });
+      tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: current, archivedAt: at, archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "released", release: { previewDigest, at, by: OWNER }, wake: "pending" });
+      tx.set(studioResumeActPath(ADDRESS, current), { format: "studio-resume-act-v2", act: "resume", holdId: current, previewDigest, at, by: OWNER, approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [], agentWork: [] });
+    });
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions }, current);
+    if (!retry.workId) throw new Error("retry missing");
+    expect(await readAgentWork(f.db, ADDRESS, f.work.workId)).toMatchObject({ state: "superseded", authorizedEpoch: earlier, releaseHoldId: earlier });
+    const next = await readAgentWork(f.db, ADDRESS, retry.workId);
+    expect(next).toMatchObject({ state: "queued", authorizedEpoch: current });
+    expect(next?.releaseHoldId).toBeUndefined();
+    expect(await f.db.get<Action>(actionPath)).toMatchObject({
+      authorizedEpoch: earlier, releaseHoldId: earlier, studioWorkId: retry.workId,
+      studioWorkHandoff: { previousWorkId: f.work.workId, workId: retry.workId, authorizedEpoch: current, executor: "studio", executorRevision: 1 },
+    });
+    const attemptId = "c".repeat(32);
+    await f.db.transaction(async (tx) => {
+      const index = await readAgentWorkIndex(tx, ADDRESS);
+      tx.set(agentWorkIndexPath(ADDRESS), { ...index, launch: { attemptId, epoch: current, executorRevision: 1, sendPermit: { expiresAtMs: CLOCK_MS + 30_000 }, state: "starting", at } });
+    });
+    const runner = await claimAgentRunner(f.rt, ADDRESS, { attemptId, epoch: current }, taskFor);
+    if (!runner) throw new Error("owner retry did not launch");
+    const claim = await claimAgentWork(f.rt, ADDRESS, { workId: retry.workId, owner: "studio-work", runner, taskFor, expectedWorkEpoch: current });
+    if (!claim?.lease) throw new Error("owner retry did not claim");
+    const production = await f.db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId));
+    if (!production) throw new Error("production missing");
+    expect(await new ProductionRepository(f.db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 }).claim(ADDRESS.productionId, f.gate.action.id, production.revision, claim.lease.owner, claim.lease.claimId, AGENT_ASSISTANT_LEASE_MS, current)).not.toBeNull();
+  });
+
+  test("pre-hold Make again queues only the requested gate retry without a continuation scan", async () => {
+    const f = await heldGateForRetry("assistant");
+    const beforeActions = await f.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId);
+    const beforeLedger = await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId);
+    const beforeJournal = await readStudioActJournal(f.db, ADDRESS);
+    const view = await readStudioStageCallView(f.rt, ADDRESS, OWNER, "script-review", viewOptions);
+    const retry = await queueMakeAgain(f.rt, ADDRESS, { person: OWNER, stageId: "script-review", viewDigest: view.viewDigest, options: viewOptions });
+    if (!retry.workId) throw new Error("gate retry missing");
+    expect(retry.dispatch).toBe(false);
+    const next = await readAgentWork(f.db, ADDRESS, retry.workId);
+    expect(next).toMatchObject({
+      state: "queued", attempt: f.work.attempt + 1, subject: f.work.subject, inputBindingDigest: f.work.inputBindingDigest,
+      authorizedEpoch: null, startedBy: { kind: "make_again", person: OWNER },
+    });
+    expect(next?.releaseHoldId).toBeUndefined();
+    expect((await readAgentWorkIndex(f.db, ADDRESS)).open.map((item) => item.workId)).toEqual([retry.workId]);
+    expect((await readAgentWorkOpen(f.db, ADDRESS.accountId)).items).toEqual([{ productionId: ADDRESS.productionId, workId: retry.workId }]);
+    expect(await readStudioActJournal(f.db, ADDRESS)).toEqual(beforeJournal);
+    expect(await readOperationLedger(f.db, ADDRESS.accountId, ADDRESS.productionId)).toEqual(beforeLedger);
+    const afterActions = await f.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId);
+    expect(afterActions.map((action) => action.id).sort()).toEqual(beforeActions.map((action) => action.id).sort());
+    expect(afterActions.filter((action) => action.id !== f.gate.action.id)).toEqual(beforeActions.filter((action) => action.id !== f.gate.action.id));
+    expect(afterActions.find((action) => action.id === f.gate.action.id)).toMatchObject({
+      status: "pending", studioWorkId: retry.workId,
+      studioWorkHandoff: { workId: retry.workId, previousWorkId: f.work.workId, authorizedEpoch: null, executor: "assistant" },
+    });
   });
 
   test("Make again retries an unpaid gate read only while its action is outstanding", async () => {

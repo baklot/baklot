@@ -235,16 +235,18 @@ function holdDerivation(sourceDigest: string): DerivationHold {
   };
 }
 
-function disableWorker(w: World): () => void {
-  const tool = Object.getOwnPropertyDescriptor(w.media, "tool");
-  const start = Object.getOwnPropertyDescriptor(w.media.jobs, "start");
-  if (tool === undefined || start === undefined) throw new Error("local media runtime properties missing");
-  Object.defineProperty(w.media, "tool", { ...tool, value: null });
-  Object.defineProperty(w.media.jobs, "start", { ...start, value: async () => false });
-  return () => {
-    Object.defineProperty(w.media, "tool", tool);
-    Object.defineProperty(w.media.jobs, "start", start);
+/**
+ * Fails the derivation of one program inside the tool, the way a worker that answers with an error does, so the copy fails in its
+ * own run. A launch the runner refuses stays queued instead: an ambiguous launch is not a failed copy.
+ */
+function failDerivation(sourceDigest: string): () => void {
+  const decoder = IsolatedMediaClient.prototype;
+  const original = decoder.reviewMedia;
+  decoder.reviewMedia = async function(this: IsolatedMediaClient, ...args: Parameters<IsolatedMediaClient["reviewMedia"]>) {
+    if (args[0].sourceDigest === sourceDigest) throw new Error("The media tool did not answer.");
+    return original.apply(this, args);
   };
+  return () => { decoder.reviewMedia = original; };
 }
 
 test("a missing generic review copy refuses both calls", async () => {
@@ -284,7 +286,7 @@ test("a preparing generic review copy refuses both calls", async () => {
 test("a failed generic review copy refuses both calls", async () => {
   for (const call of ["accept", "send_back"] as const) {
     await withWorld(`failed-${call}`, async (w) => {
-      const restore = disableWorker(w);
+      const restore = failDerivation(fixture.versions[0].digest);
       try {
         const id = await w.requestCopy();
         const copy = await w.settled(1, id);
@@ -338,7 +340,7 @@ test("a finished current copy releases only the media hold", async () => {
       await w.seed(2);
       let id: string | undefined;
       const hold = state === "preparing" ? holdDerivation(fixture.versions[1].digest) : null;
-      const restore = state === "failed" ? disableWorker(w) : null;
+      const restore = state === "failed" ? failDerivation(fixture.versions[1].digest) : null;
       try {
         if (state !== "missing") id = await w.requestCopy();
         if (hold !== null) await hold.entered;

@@ -9,7 +9,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Json, type Pr
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
-import { studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
+import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
@@ -21,6 +21,9 @@ import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from 
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioPlacement } from "./projects.ts";
+import { isStudioProductionArchived } from "./production-listing.ts";
+import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, readStudioReviewChallenge, studioReviewSequence, type PreparedStudioDecision, type StudioDecisionWritePreparation } from "./review.ts";
 import { studioLayerArtifactIndexPath } from "./scope-store.ts";
@@ -514,11 +517,19 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string }> {
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+ if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
+ const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
+  if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
+  throw error;
+ });
  await checkView(rt.db, address, input.person, input.clientViewDigest, input.view);
  if (input.view.decisionStage) refuse("passkey_required", "this stage needs a passkey decision");
- const callId = nextId("call"); const createdAt = iso(nowOf(rt));
+ if (await isStudioProductionArchived(rt.db, address)) refuse("not_found", "studio production not found");
+ const callId = nextId("call"); const now = nowOf(rt); const createdAt = iso(now);
  return rt.db.transaction(async function recordStageCallMutation(tx) {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+  await assertStudioWorkActive(tx, address, workFence.epoch);
   if (input.guard !== undefined) await input.guard(tx);
   const current = await stageContext(tx, address, input.view);
   checkWaiting(input.view, current.calls);
@@ -529,14 +540,18 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const checked = validateStageCall(candidate);
   if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
-  assertStateMutationBudget([head, checked.value]);
+  const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
+  const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
+  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments()]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
-  return { callId };
+  journal.write();
+  return { callId, continuation, epoch: workFence.epoch };
  });
 }
 export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, input: {
  readonly person: StudioPerson; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly body: string;
+ readonly expectedEpoch: string | null;
  readonly anchor?: StageNoteAnchor | null; readonly access?: StudioAccess; readonly targets?: StudioAnchorTargets;
  readonly candidateTarget?: NonNullable<StageNote["target"]>;
  readonly authorize?: (tx: StateTransaction) => Promise<void>;
@@ -547,7 +562,7 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  const candidate = {
   schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: input.view.stageId,
   madeOn: input.candidateTarget === undefined
-   ? { version: input.view.version, bindingDigest: input.view.binding.digest }
+   ? { version: isStudioMediaAnchor(input.anchor) ? input.targets?.version ?? null : input.view.version, bindingDigest: input.view.binding.digest }
    : { version: null, bindingDigest: input.candidateTarget.digest },
   anchor: input.anchor ?? null, ...(input.candidateTarget === undefined ? {} : { target: input.candidateTarget }),
   author: input.person, body: input.body, createdAt
@@ -555,7 +570,10 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
  const checked = validateStageNote(candidate);
  if (!checked.valid) refuse("invalid_body", "a note needs 1 to 2000 characters and a valid anchor");
  return rt.db.transaction(async function pinStageNoteMutation(tx) {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
   if (input.access !== undefined) await assertStudioAccessCurrent(tx, input.access);
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   if (input.authorize !== undefined) await input.authorize(tx);
   const current = await stageContext(tx, address, input.view);
   if (input.candidateTarget === undefined) checkWaiting(input.view, current.calls);
@@ -575,10 +593,13 @@ export async function pinStageNote(rt: StudioRuntime, address: StudioAddress, in
   return { noteId };
  });
 }
-export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string }): Promise<{ readonly noteId: string }> {
+export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly stageId: StageId; readonly noteId: string; readonly expectedEpoch: string | null }): Promise<{ readonly noteId: string }> {
  validStage(input.stageId); validRecord(input.noteId, "note");
  const at = iso(nowOf(rt));
  return rt.db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");
@@ -594,12 +615,15 @@ export async function withdrawStageNote(rt: StudioRuntime, address: StudioAddres
   return { noteId: input.noteId };
  });
 }
-export async function answerStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly noteId: string; readonly author: Exclude<Principal, { kind: "system" }>; readonly body: string; readonly version: number | null }): Promise<{ readonly noteId: string }> {
+export async function answerStageNote(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StageId; readonly noteId: string; readonly author: Exclude<Principal, { kind: "system" }>; readonly body: string; readonly version: number | null; readonly expectedEpoch: string | null }): Promise<{ readonly noteId: string }> {
  validStage(input.stageId); validRecord(input.noteId, "note");
  const answer = validateStageNoteAnswer({ author: input.author, body: input.body, version: input.version, createdAt: iso(nowOf(rt)) });
  if (!answer.valid) refuse("invalid_body", "an answer needs 1 to 2000 characters");
  if ((input.author.kind === "person" ? input.author.accountId : input.author.onBehalfOf) !== address.accountId) refuse("not_found", "note not found");
  return rt.db.transaction(async (tx) => {
+  if (await isStudioProductionArchived(tx, address)) refuse("not_found", "studio production not found");
+  if (input.expectedEpoch === undefined) throw new StateValueIntegrityError("note work epoch is required");
+  await assertStudioWorkActive(tx, address, input.expectedEpoch);
   const head = await readStageNotesHead(tx, address, input.stageId);
   const entry = head?.notes.find((item) => item.id === input.noteId);
   if (head === null || entry === undefined) refuse("not_found", "note not found");

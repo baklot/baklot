@@ -1,4 +1,5 @@
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -11,13 +12,16 @@ import { prepareStudioDecision, studioEligibility } from "../../src/hosted/studi
 import { advanceStudio, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioAgentReadDetails } from "../../src/hosted/studio/agent-reads.ts";
 import { completeStudioPlanAssessment, readStudioPlanBound, StudioPlanRefusal, type StudioAgentPrincipal, type StudioPlanCompleteRequest } from "../../src/hosted/studio/plan-assessment.ts";
-import { STUDIO_AFTER_ACT_STEPS, type StudioAct } from "../../src/hosted/studio/after-act.ts";
+import { STUDIO_AFTER_ACT_STEPS } from "../../src/hosted/studio/after-act.ts";
+import type { StudioAct } from "../../src/hosted/studio/act.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 /**
  * Phase D slice AG1: the plan assessment by a connected agent (L87), on the starter in MemoryStateDatabase. The loop
@@ -193,6 +197,53 @@ describe("readStudioPlanBound: the pending assessment and its challenge (L87)", 
 });
 
 describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
+  test("an archived production refuses both pending and expired assessment claims without changing them", async () => {
+    for (const expired of [false, true]) {
+      const db = await starterWithPendingAssessment();
+      const { action } = await pendingAssessment(db);
+      const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+      if (expired) await db.transaction(async (tx) => {
+        tx.set(hostedActionPath(ACCOUNT, action.id), {
+          ...action, status: "running", paid: false, owner: "old-agent", claimId: "old-claim",
+          expiresAtMs: START_MS - SKEW_MS - 1,
+        });
+      });
+      await db.transaction(async (tx) => {
+        tx.set(studioArchivedPath(ACCOUNT), {
+          format: STUDIO_ARCHIVED_FORMAT, productions: [{
+            productionId: PRODUCTION, archivedAt: new Date(START_MS).toISOString(), archivedBy: PERSON,
+          }]
+        });
+      });
+      const before = await actionOf(db, action.id);
+      const writes: string[] = [];
+      expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS))).toBe("not_found");
+      expect(await actionOf(db, action.id)).toEqual(before);
+      expect(writes).toEqual([]);
+    }
+  });
+
+  test("a pre-hold assessment cannot use the direct claim path after Resume", async () => {
+    const db = await starterWithPendingAssessment();
+    const { action } = await pendingAssessment(db);
+    const bound = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: AGENT });
+    const holdId = randomUUID(), previewDigest = studioDigest("reviewed assessment"), at = new Date(START_MS).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: PERSON,
+        source: { kind: "archive_act", id: `archive-${holdId}` }, state: "released", wake: "done", release: { previewDigest, at, by: PERSON }
+      });
+      tx.create(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: PERSON,
+        approvedHeadroomMicros: 0, journal: [], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: []
+      });
+    });
+    const writes: string[] = [];
+    expect(await refusalOf(completeStudioPlanAssessment(recording(db, writes), ADDRESS, completion(action.id, bound.challengeId), COMPLETE_OPTIONS))).toBe("binding_moved");
+    expect(await actionOf(db, action.id)).toEqual(action);
+    expect(writes).toEqual([]);
+  });
+
   test("a connected pass is recorded as advice while the plan gate passes on its instruments", async () => {
     const db = await starterWithPendingAssessment();
     const { action } = await pendingAssessment(db);

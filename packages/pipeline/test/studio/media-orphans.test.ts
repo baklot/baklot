@@ -1,15 +1,17 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryGcsStorageDriver, type GcsDeleteOptions } from "../../../core/src/gcs-driver.ts";
+import { MemoryGcsStorageDriver, type GcsDeleteOptions, type GcsSendBoundary, type GcsUploadOptions } from "../../../core/src/gcs-driver.ts";
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, parseStudioReviewStagingName, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
+import { createStudioMediaStore, parseStudioReviewStagingName, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName, studioReviewStagingObjectName, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner } from "../../src/hosted/studio/media-ports.ts";
 import { reclaimStudioReviewStaging, studioReviewMediaFor, studioReviewRecordFiles, type StudioReviewReclaimRuntime } from "../../src/hosted/studio/review-media.ts";
+import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 const BUCKET = "orphan-test";
 const NOW = Date.UTC(2026, 10, 15, 12);
@@ -20,15 +22,42 @@ const id = `rm_${createHash("sha256").update(`review-h264-v1\n${sourceDigest}`).
 const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
 const claimPath = `${root}/claim/current`, statePath = `${root}/state/current`;
 const objectOf = (digest: string) => `${STUDIO_MEDIA_PREFIX}/sha256/${digest.slice(7, 9)}/${digest.slice(7)}`;
+const resumed = (holdId: string) => {
+  const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+  return {
+    format: "studio-resume-hold-v1", holdId, archivedAt: new Date(NOW).toISOString(), archivedBy: person,
+    source: { kind: "legacy_archive_entry" }, state: "released",
+    release: { previewDigest: `sha256:${"0".repeat(64)}`, at: new Date(NOW).toISOString(), by: person }, wake: "pending"
+  };
+};
 
 class CountingDriver extends MemoryGcsStorageDriver {
   dataReads = 0;
   readonly deletes: Array<{ readonly name: string; readonly generation: number | null }> = [];
   beforeDelete: ((name: string) => Promise<void>) | null = null;
-  override async delete(bucket: string, name: string, options?: GcsDeleteOptions): Promise<boolean> {
-    this.deletes.push({ name, generation: options?.precondition?.ifGenerationMatch ?? null });
+  readonly uploads: string[] = [];
+  beforeUpload: ((name: string) => Promise<void>) | null = null;
+  override async guardedUpload(bucket: string, name: string, data: Uint8Array | string, options: GcsUploadOptions, boundary: GcsSendBoundary) {
+    if (this.beforeUpload) await this.beforeUpload(name);
+    const result = await super.guardedUpload(bucket, name, data, options, boundary);
+    this.uploads.push(name);
+    return result;
+  }
+  override async guardedUploadFile(bucket: string, name: string, path: string, options: GcsUploadOptions, boundary: GcsSendBoundary) {
+    if (this.beforeUpload) await this.beforeUpload(name);
+    const bytes = await readFile(path);
+    const result = await super.guardedUpload(bucket, name, bytes, options, boundary);
+    this.uploads.push(name);
+    return result;
+  }
+  override async guardedDelete(bucket: string, name: string, options: GcsDeleteOptions, boundary: GcsSendBoundary): Promise<boolean> {
     if (this.beforeDelete) await this.beforeDelete(name);
-    return super.delete(bucket, name, options);
+    await boundary.authorize();
+    boundary.signal().throwIfAborted();
+    this.deletes.push({ name, generation: options.precondition?.ifGenerationMatch ?? null });
+    const deleted = await MemoryGcsStorageDriver.prototype.delete.call(this, bucket, name, options);
+    await boundary.complete?.();
+    return deleted;
   }
   override async downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, generation: number, signal?: AbortSignal) {
     this.dataReads++;
@@ -43,7 +72,7 @@ describe("review staging and metadata-only reclamation", () => {
   async function world(generation = 1) {
     const dir = await mkdtemp(join(tmpdir(), "review-stage-")); dirs.push(dir);
     const db = new MemoryStateDatabase(), driver = new CountingDriver();
-    const store = createStudioMediaStore({ db, driver, bucket: BUCKET, cacheDir: dir, probe: async () => ({ durationSeconds: 1 }) });
+    const store = createStudioMediaStore({ db, driver, bucket: BUCKET, cacheDir: dir, probe: async () => ({ durationSeconds: 1 }), clock: () => NOW });
     const owner: StudioMediaOwner = { ...ADDRESS, unitId: "review-media/animatic", operation: id, staging: { recordId: id, generation } };
     const starts: string[] = [], logs: string[] = [];
     const rt: StudioReviewReclaimRuntime = { db, clock: () => NOW, media: { store, jobs: { async start(target) { starts.push(target.id); return true; } } }, log: (line) => logs.push(line) };
@@ -63,6 +92,137 @@ describe("review staging and metadata-only reclamation", () => {
     expect(parseStudioReviewStagingName(name.replace("/3/", "/03/"))).toBeNull();
     expect(parseStudioReviewStagingName(name.replace("/3/", "/9007199254740992/"))).toBeNull();
     expect(parseStudioReviewStagingName(`${name}/extra`)).toBeNull();
+  });
+
+  for (const kind of ["source", "output"] as const) {
+    test(`${kind} orphan delete remains archive-visible until its actual send`, async () => {
+      const w = await world();
+      let name: string, generation: number;
+      if (kind === "source") {
+        const bytes = Buffer.from('{"source":"orphan"}'), digest = digestOf(bytes);
+        name = studioReviewSourceStagingObjectName(w.owner, digest);
+        generation = (await w.driver.upload(BUCKET, name, bytes, { contentType: "application/json" })).generation;
+        await w.db.transaction(async (tx) => {
+          tx.set(studioReviewSourcePath(ADDRESS, id), { format: "studio-review-source-v1", digest, bytes: bytes.length, mediaType: "application/json", staged: generation, state: "reclaimed", reclaimed: { generation, atMs: NOW } });
+          tx.set(studioReviewSourceFencePath(ADDRESS, id, generation), { generation, atMs: NOW });
+        });
+      } else {
+        name = w.name; generation = (await w.stage()).generation;
+        await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 2 }); });
+      }
+      const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+      w.driver.beforeDelete = async () => { entered.resolve(); await release.promise; };
+      const removal = w.store.staging!.remove(name, generation, null);
+      try {
+        await entered.promise;
+        expect(await w.db.transaction((tx) => studioSendPermitsBlockArchive(tx, ADDRESS, NOW, 1000))).toBe(true);
+        const holdId = "00000000-0000-4000-8000-000000000041";
+        const person = { kind: "person" as const, accountId: ADDRESS.accountId };
+        await w.db.transaction(async (tx) => {
+          tx.set(studioResumeHoldPath(ADDRESS), {
+            format: "studio-resume-hold-v1", holdId, archivedAt: new Date(NOW).toISOString(), archivedBy: person,
+            source: { kind: "legacy_archive_entry" }, state: "released",
+            release: { previewDigest: `sha256:${"0".repeat(64)}`, at: new Date(NOW).toISOString(), by: person }, wake: "pending",
+          });
+        });
+        release.resolve();
+        await expect(removal).rejects.toThrow();
+        expect(w.driver.deletes).toHaveLength(0);
+        expect((await w.driver.stat(BUCKET, name))?.generation).toBe(generation);
+        w.driver.beforeDelete = null;
+        expect(await w.store.staging!.remove(name, generation, holdId)).toBe("deleted");
+        expect(w.driver.deletes).toHaveLength(1);
+      } finally { release.resolve(); await removal.catch(() => undefined); }
+    });
+  }
+
+  test("a source upload losing its epoch at the adapter writes no object", async () => {
+    const w = await world(), staging = w.store.staging!, bytes = Buffer.from('{"source":"new"}'), token = "attempt-one";
+    await w.db.transaction(async (tx) => { tx.set(`${root}/sourceAttempt/current`, { token }); });
+    const guard = async (tx: StateTransaction) => {
+      if ((await tx.get<{ token: string }>(`${root}/sourceAttempt/current`))?.token !== token) throw new Error("attempt lost");
+    };
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    w.driver.beforeUpload = async () => { entered.resolve(); await release.promise; };
+    const pending = staging.stageSource!(w.owner, bytes, "application/json", guard, token);
+    try {
+      await entered.promise;
+      expect(await w.db.transaction((tx) => studioSendPermitsBlockArchive(tx, ADDRESS, NOW, 1000))).toBe(true);
+      const next = "00000000-0000-4000-8000-000000000042";
+      await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(ADDRESS), resumed(next)); });
+      release.resolve();
+      await expect(pending).rejects.toThrow();
+      expect(w.driver.uploads).toHaveLength(0);
+      expect(await w.driver.stat(BUCKET, studioReviewSourceStagingObjectName(w.owner, digestOf(bytes)))).toBeNull();
+      w.driver.beforeUpload = null;
+      const fresh = await staging.stageSource!({ ...w.owner, workEpoch: next }, bytes, "application/json", guard, token);
+      expect(fresh.digest).toBe(digestOf(bytes));
+      expect(w.driver.uploads).toHaveLength(1);
+    } finally { release.resolve(); await pending.catch(() => undefined); }
+  });
+
+  test("staged output is not uploaded after its claim crosses an epoch", async () => {
+    const w = await world(), entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    w.driver.beforeUpload = async () => { entered.resolve(); await release.promise; };
+    const pending = w.stage();
+    try {
+      await entered.promise;
+      expect(await w.db.transaction((tx) => studioSendPermitsBlockArchive(tx, ADDRESS, NOW, 1000))).toBe(true);
+      const next = "00000000-0000-4000-8000-000000000043";
+      await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(ADDRESS), resumed(next)); });
+      release.resolve();
+      await expect(pending).rejects.toThrow();
+      expect(w.driver.uploads).toHaveLength(0);
+      expect(await w.driver.stat(BUCKET, w.name)).toBeNull();
+      w.driver.beforeUpload = null;
+      await w.store.put({ ...w.owner, workEpoch: next }, w.bytes, "image/png", async () => { });
+      expect(w.driver.uploads).toEqual([w.name]);
+    } finally { release.resolve(); await pending.catch(() => undefined); }
+  });
+
+  test("promotion rechecks the committed generation at the upload edge", async () => {
+    const w = await world(), object = await w.stage();
+    const source = { generation: object.generation, bytes: w.bytes.length, mediaType: "image/png" };
+    const outputs = { rate: 30, frames: 1, timeline: { digest: w.digest, bytes: w.bytes.length }, proxies: [], windows: [], tool: { name: "ffmpeg", version: "test" }, preview: null, strip: null };
+    await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 1, committed: { outputs, sources: { [w.digest]: source } } }); });
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>(), before = w.driver.uploads.length;
+    w.driver.beforeUpload = async () => { entered.resolve(); await release.promise; };
+    const pending = w.store.staging!.promote(w.owner, w.digest, source, false, null);
+    try {
+      await entered.promise;
+      expect(await w.db.transaction((tx) => studioSendPermitsBlockArchive(tx, ADDRESS, NOW, 1000))).toBe(true);
+      const next = "00000000-0000-4000-8000-000000000044";
+      await w.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(ADDRESS), resumed(next)); });
+      release.resolve();
+      expect(await pending).toBeNull();
+      expect(w.driver.uploads).toHaveLength(before);
+      expect(await w.driver.stat(BUCKET, objectOf(w.digest))).toBeNull();
+      w.driver.beforeUpload = null;
+      expect(await w.store.staging!.promote({ ...w.owner, workEpoch: next }, w.digest, source, false, null)).not.toBeNull();
+      expect(w.driver.uploads).toHaveLength(before + 1);
+    } finally { release.resolve(); await pending.catch(() => undefined); }
+  });
+
+  test("an adapter without bounded writes leaves staging intact and sends nothing", async () => {
+    const w = await world(), object = await w.stage(), dir = await mkdtemp(join(tmpdir(), "review-unbounded-"));
+    dirs.push(dir);
+    let writes = 0;
+    const driver = {
+      download: w.driver.download.bind(w.driver), downloadRange: w.driver.downloadRange.bind(w.driver),
+      downloadToFile: w.driver.downloadToFile.bind(w.driver), stat: w.driver.stat.bind(w.driver), list: w.driver.list.bind(w.driver),
+      async upload(...args: Parameters<typeof w.driver.upload>) { writes++; return w.driver.upload(...args); },
+      async uploadFile(...args: Parameters<typeof w.driver.uploadFile>) { writes++; return w.driver.uploadFile(...args); },
+      async delete(...args: Parameters<typeof w.driver.delete>) { writes++; return w.driver.delete(...args); },
+    };
+    const store = createStudioMediaStore({ db: w.db, bucket: BUCKET, driver, cacheDir: dir, clock: () => NOW, probe: async () => ({ durationSeconds: 1 }) });
+    await expect(store.staging!.stageSource!(w.owner, Buffer.from("{}"), "application/json", async () => { }, "attempt")).rejects.toMatchObject({ code: "storage_unavailable" });
+    await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 2 }); });
+    await expect(store.staging!.remove(w.name, object.generation, null)).rejects.toMatchObject({ code: "storage_unavailable" });
+    const source = { generation: object.generation, bytes: w.bytes.length, mediaType: "image/png" };
+    await w.db.transaction(async (tx) => { tx.set(claimPath, { schemaVersion: 1, generation: 1, committed: { outputs: {}, sources: { [w.digest]: source } } }); });
+    expect(await store.staging!.promote(w.owner, w.digest, source, true, null)).toBeNull();
+    expect(writes).toBe(0);
+    expect((await w.driver.stat(BUCKET, w.name))?.generation).toBe(object.generation);
   });
 
   test("guarded derivatives stay outside store-v2 before commit; a live lease protects staging", async () => {
@@ -345,8 +505,8 @@ describe("review staging and metadata-only reclamation", () => {
 
   test("a store with no list capability reports unavailable without touching state", async () => {
     const w = await world();
-    const { put, stat, readRange, artifactStore } = w.store;
-    const rt: StudioReviewReclaimRuntime = { ...w.rt, media: { ...w.rt.media, store: { put, stat, readRange, artifactStore } } };
+    const { put, stat, readRange, putLayer, statLayer, readRangeLayer, artifactStore } = w.store;
+    const rt: StudioReviewReclaimRuntime = { ...w.rt, media: { ...w.rt.media, store: { put, stat, readRange, putLayer, statLayer, readRangeLayer, artifactStore } } };
     expect(await reclaimStudioReviewStaging(rt, { untilMs: NOW + 60_000 })).toEqual({ state: "unavailable", deleted: 0, promoted: 0, finished: 0, kept: 0, skipped: 0, complete: false });
     expect(await w.db.get("studioReviewStaging/cursor")).toBeNull();
   });

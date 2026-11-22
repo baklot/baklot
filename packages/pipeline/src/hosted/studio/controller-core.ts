@@ -17,6 +17,7 @@ import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studi
 import { studioArtifactFence } from "./artifact-store.ts";
 import { isStudioState } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 
 export interface StudioAddress {
  readonly accountId: string;
@@ -25,6 +26,8 @@ export interface StudioAddress {
 
 export interface StudioClockOptions {
  readonly clock?: () => number;
+ /** An asynchronous turn is bound to the epoch it started in, including null. */
+ readonly expectedEpoch?: string | null;
 }
 
 export interface StudioLeaseOptions extends StudioClockOptions {
@@ -43,11 +46,35 @@ export class StudioControllerRefused extends Error {
  }
 }
 
+/** The exact artifact revision bound to a quoted change is no longer current. */
+export class StudioQuotedTargetMoved extends StateConflict {
+ constructor() {
+  super("the quoted change target moved");
+  this.name = "StudioQuotedTargetMoved";
+ }
+}
+
 /** The artifact whose current revision is the production's plan pointer. */
 export const PLAN_ARTIFACT = "production-plan";
 
 /** Reads the state a controller decision depends on. Both the database and a transaction satisfy this. */
 export type StudioReader = Pick<StateTransaction, "get">;
+
+/** Fence every transaction, including content-addressed publication before a controller commit. */
+export async function fenceStudioWorkDatabase(db: StateDatabase, address: StudioAddress, expectedEpoch?: string | null): Promise<{ readonly db: StateDatabase; readonly epoch: string | null }> {
+ const { epoch } = await assertStudioWorkActive(db, address, expectedEpoch);
+ return {
+  epoch,
+  db: {
+   get: db.get.bind(db),
+   listActions: db.listActions.bind(db),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
+    return body(tx);
+   }),
+  },
+ };
+}
 
 export const asJson = (value: unknown): Json => JSON.parse(canonicalStateJson(value)) as Json;
 export const iso = (ms: number): string => new Date(ms).toISOString();
@@ -93,6 +120,7 @@ export function assertStudioLease(action: Action | null, lease: Lease, productio
   action.epoch !== lease.epoch ||
   action.owner !== lease.owner ||
   action.claimId !== lease.claimId ||
+  (action.workEpoch ?? null) !== (lease.workEpoch ?? null) ||
   action.expiresAtMs === null ||
   action.expiresAtMs !== lease.expiresAtMs ||
   action.expiresAtMs <= now + skew
@@ -171,6 +199,8 @@ function fenceCommit(production: Production, head: StudioControllerHead, commit:
 export async function commitStudioTransition(db: StateDatabase, address: StudioAddress, commit: StudioCommit, options: StudioLeaseOptions): Promise<StudioCommitted> {
  const { eventId, kind, payload, run, action, lease } = commit;
  if (action !== undefined && lease === undefined) throw new StudioControllerRefused("an action can only be finished under its lease", ["action has no lease"]);
+ db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ if (lease !== undefined) await assertStudioWorkActive(db, address, lease.workEpoch ?? null);
  const scope = scopeOf(address);
  const productionPath = productionPathOf(address);
  const headPath = headPathOf(address);

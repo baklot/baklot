@@ -612,13 +612,34 @@ export interface AgentAccess {
   readonly expiresAt: number;
 }
 
+export class AgentAccessLost extends Error {
+  constructor() {
+    super("Agent access is no longer current");
+    this.name = "AgentAccessLost";
+  }
+}
+
+async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number): Promise<AgentAccess | null> {
+  const record = await reader.get<TokenRecord>(tokenPath(token));
+  if (record === null || record.kind !== "access" || now >= record.expiresAt) return null;
+  const grant = await reader.get<AgentGrantRecord>(grantPath(record.grantId));
+  if (grant === null || grant.revokedAt !== null || grant.grantId !== record.grantId ||
+      grant.accountId !== record.accountId || grant.clientId !== record.clientId) return null;
+  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt };
+}
+
 /** The access token's grant when the token is live: unexpired, an access token, and its grant not revoked. Otherwise null. */
 export async function verifyAccessToken(deps: StudioServerDeps, token: string): Promise<AgentAccess | null> {
-  const record = await deps.db.get<TokenRecord>(tokenPath(token));
-  if (record === null || record.kind !== "access" || deps.clock.now() >= record.expiresAt) return null;
-  const grant = await deps.db.get<AgentGrantRecord>(grantPath(record.grantId));
-  if (grant === null || grant.revokedAt !== null) return null;
-  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt };
+  return agentAccessFrom(deps.db, token, deps.clock.now());
+}
+
+/** Recheck the authenticated token through the transaction that protects its operation. */
+export async function assertAgentAccessCurrent(reader: Pick<StateTransaction, "get">, agent: AgentAccess, now: number): Promise<void> {
+  const current = await agentAccessFrom(reader, agent.token, now);
+  if (current === null || current.accountId !== agent.accountId || current.clientId !== agent.clientId ||
+      current.grantId !== agent.grantId || current.scope !== agent.scope || current.expiresAt !== agent.expiresAt) {
+    throw new AgentAccessLost();
+  }
 }
 
 export interface AgentGrantView {

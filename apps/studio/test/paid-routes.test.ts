@@ -83,7 +83,7 @@ async function world(options: { readonly key?: boolean; readonly lost?: boolean;
   db, clock, maxClockSkewMs: 0, workerId: "paid-routes-sweep-fake", leaseMs: 60_000, releaseKey: studioDigest({ release: "fake" }),
   stepMedia: async (address, actionId) => (await advanceStudioMediaJob(db, address, actionId, media)).kind,
   stepGeneration: async () => { throw new Error("generation is not enabled in this fixture"); },
-  afterWork: async () => { },
+  afterWork: async () => "delivered",
   reconcileUnknown: async () => "held",
   settle: async () => 0,
   productions: async () => [ADDRESS.productionId],
@@ -179,14 +179,14 @@ async function mediaWireWorld(kind: "kie-music" | "elevenlabs-speech" | "elevenl
   db, clock, maxClockSkewMs: 0, workerId: "paid-routes-media-sweep", leaseMs: 60_000, releaseKey: studioDigest({ release: "fake-media" }),
   stepMedia: async (address, actionId) => (await advanceStudioMediaJob(db, address, actionId, media)).kind,
   stepGeneration: async () => { throw new Error("shot generation is not enabled"); },
-  afterWork: async () => {},
+  afterWork: async () => "delivered",
   reconcileUnknown: async () => "held",
   settle: async (address) => (await settleStudioOpenOperations(db, address, {
    store: artifacts, readBytes: async (digest) => artifacts.bytesOf(digest).bytes,
    resolveCredential: async (name) => keyFor(name), fetchImpl: fetcher, catalog: () => catalog, clock,
   })).filter((result) => result.status === "settled").length,
   productions: async () => [ADDRESS.productionId],
-  log: () => {},
+  log: () => { },
  };
  const input: PaidRouteRun = {
   db, address: ADDRESS, proofEmail: EMAIL, proofAccountId: ACCOUNT, productionAllocationMicros: 1_000_000,

@@ -1,11 +1,43 @@
 import { CHANGE_REFUSAL_MESSAGES } from "../../../packages/core/src/studio/change-refusals-data.ts";
-import { ApiError, type StudioCreateRefusalCode } from "./api.ts";
+import { ApiError, type StudioCreateRefusalCode, type StudioLineLink } from "./api.ts";
 import { PasskeyCancelled } from "./webauthn.ts";
 
 const UNREACHABLE = "The studio could not be reached. Try again.";
 
+/** What a paused production's refused workflow change says (409 `production_paused`); the frame's line leads to Resume. */
+export const PRODUCTION_PAUSED = "This production is paused. Nothing new starts until it is resumed.";
+
+/** A refusal the work fence answers on any workflow route (server http.ts), or null for anything else. */
+function fenceRefusal(error: unknown): string | null {
+  if (!(error instanceof ApiError) || error.status !== 409) return null;
+  if (error.code === "production_paused") return PRODUCTION_PAUSED;
+  if (error.code === "production_changed") return "This production changed while the request was made. Reload and try again.";
+  return null;
+}
+
+/** What a changed preview or hold says on Resume: the page is read again before the next press. */
+export const RESUME_CHANGED = "The work or the spending limits changed after this page was read. Refresh to see them as they are now, then resume.";
+
+/**
+ * What a refused Resume says. A changed preview or hold asks for Refresh; any other refusal the resume route answers
+ * prints the sentence it sent (limits that leave no room, work that could not be verified); a production not in the
+ * person's studio, a refused token or origin, and a failure with no answer each have one line.
+ */
+export function resumeRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "preview_changed" || error.code === "hold_changed") return RESUME_CHANGED;
+    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+    if (error.status === 409 && message !== "") return message;
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused" || error.code === "invalid_body") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
 /** What a refused passkey-confirmed change says. The codes are the server's (routes/browser-act.ts, forms, owner acts). */
 export function passkeyRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof PasskeyCancelled) return "No change was made. The passkey was cancelled.";
   if (error instanceof ApiError) {
     switch (error.code) {
@@ -37,6 +69,18 @@ export function passkeyRefusal(error: unknown): string {
 }
 
 /**
+ * What a refused Stop waiting says. A refused token, origin or body asks for a reload; an invited member reads that the
+ * request is the owner's; anything else, a cancelled passkey among them, is the passkey step's own refusal.
+ */
+export function stopWaitingRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.code === "csrf_refused" || error.code === "origin_refused" || error.code === "invalid_body") return "The studio refused this change. Reload the page and try again.";
+    if (error.code === "not_an_owner") return NOT_AN_OWNER;
+  }
+  return passkeyRefusal(error);
+}
+
+/**
  * What a refused limits save says (L-PROV 8.5). A budget below what its target has already spent and reserved, and a
  * stage with too many runs in progress to add a budget, each have their own code; anything else is the passkey step's.
  */
@@ -65,6 +109,8 @@ function isRegisteredChangeRefusal(code: string): code is keyof typeof CHANGE_RE
  * an answer and not a refusal: the change control and the quote print the server's line for it.
  */
 export function changeRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     if (isRegisteredChangeRefusal(error.code)) return CHANGE_REFUSAL_MESSAGES[error.code];
     switch (error.code) {
@@ -90,6 +136,8 @@ export function changeRefusal(error: unknown): string {
 
 /** What a refused proposal decision says. */
 export function proposalRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     switch (error.code) {
       case "expired":
@@ -104,6 +152,9 @@ export function proposalRefusal(error: unknown): string {
       case "not_owner":
       case "forbidden":
         return "You cannot decide this proposal.";
+      case "not_permitted":
+        // The proposal was decided, applied or archived since this page drew it.
+        return "This proposal can no longer be decided this way. Reload to see where it stands.";
       case "not_found":
         return "This proposal is not in your studio.";
     }
@@ -135,6 +186,67 @@ export function revokeRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
+/** Why an archive is refused while work runs (production-archive.ts STUDIO_ARCHIVE_BUSY), said when the answer has no words. */
+export const ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+/** Why an archive is refused (409 `not_ready`) until the production's existing work is checked, said when the answer has no words. */
+export const ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
+
+/**
+ * What a refused archive or restore says. Busy and not ready (its existing work not yet checked) each print the
+ * sentence the server sent with them; a production the person's studio no longer holds, a refused token or origin, and a
+ * failure with no answer each have one line.
+ */
+export function archiveRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 409 && (error.code === "busy" || error.code === "not_ready")) {
+      const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+      if (message !== "") return message;
+      return error.code === "busy" ? ARCHIVE_BUSY : ARCHIVE_NOT_READY;
+    }
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
+/**
+ * The links a busy archive's answer carries (a request whose answer was not saved), each to a page of this studio. Only a
+ * link with words and a path under /studio/ that leaves no room for another host, query or fragment is drawn; anything
+ * else is left as words.
+ */
+export function archiveRefusalLinks(error: unknown): readonly StudioLineLink[] {
+  if (!(error instanceof ApiError) || error.status !== 409 || error.code !== "busy") return [];
+  const links = error.body["links"];
+  if (!Array.isArray(links)) return [];
+  return links.flatMap((link: unknown): StudioLineLink[] => {
+    if (typeof link !== "object" || link === null || Array.isArray(link)) return [];
+    const text: unknown = Reflect.get(link, "text");
+    const path: unknown = Reflect.get(link, "path");
+    if (typeof text !== "string" || text.trim() === "" || typeof path !== "string" || !path.startsWith("/studio/") || /\/\/|\\|\?|#/.test(path)) return [];
+    return [{ text, path }];
+  });
+}
+
+/** Why Pause waits while work runs on the production; nothing is paused by the refusal. */
+export const PAUSE_BUSY = "Work is running on this production. Pause it once that work has finished.";
+
+/**
+ * What a refused Pause says. Work running says so; a busy answer that names where to resolve it (a request whose answer
+ * was not saved) prints the server's sentence beside its links, as Archive does; any other answer prints the server's
+ * sentence; a production not in the person's studio, a refused token or origin, and a failure with no answer each have
+ * one line.
+ */
+export function pauseRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
+    if (error.status === 409 && error.code === "busy" && archiveRefusalLinks(error).length === 0) return PAUSE_BUSY;
+    if (error.status === 409 && message !== "") return message;
+    if (error.status === 404) return "This production is not in your studio.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this change. Reload the page and try again.";
+  }
+  return UNREACHABLE;
+}
+
 /** What a create says when it fails for any reason the server did not put into words. */
 export const CREATE_FAILED = "The production could not be created. Try again.";
 
@@ -160,7 +272,7 @@ export function creationRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     const message = typeof error.body["message"] === "string" ? error.body["message"].trim() : "";
     if ((isCreateRefusal(error.code) || error.code === "invalid_input" || error.code === "conflict") && message !== "") return message;
-    if (error.code === "csrf_refused" || error.code === "origin_refused") return "The studio refused this request. Reload the page and try again.";
+    if (error.code === "csrf_refused" || error.code === "origin_refused") return REQUEST_REFUSED;
   }
   return CREATE_FAILED;
 }
@@ -171,11 +283,16 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 /** What an invited member reads where a page or an action is the production owner's alone (`not_an_owner`). */
 export const NOT_AN_OWNER = "This is for the production's owner.";
 
+/** What a write refused for its CSRF token or its origin says: the page is read again before the write is sent again. */
+export const REQUEST_REFUSED = "The studio refused this request. Reload the page and try again.";
+
 /**
  * What a refused stage call or note says (section 7.5): the front door's refusals, and a decision handler's own refusals
  * passed through (the greenlight's prepare and record). Anything else is the passkey ceremony's own refusal.
  */
 export function stageRefusal(error: unknown): string {
+  const fenced = fenceRefusal(error);
+  if (fenced !== null) return fenced;
   if (error instanceof ApiError) {
     switch (error.code) {
       case "choice_unavailable":

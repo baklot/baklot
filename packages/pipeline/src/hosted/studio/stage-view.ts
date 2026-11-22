@@ -32,6 +32,7 @@ import { outstandingStudioActions, type StudioAddress } from "./controller-core.
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
+import { studioContinuationCounts } from "./follow-on.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
@@ -40,6 +41,7 @@ import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider
 import { HUMAN_CURRENCY_KEYS, studioReviewSequence } from "./review.ts";
 import type { StudioPlayerSource } from "./review-media.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
+import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
   assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, noteStates, readStageCalls,
@@ -52,7 +54,8 @@ import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStatio
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
-import { readStudioListedProductions } from "./production-listing.ts";
+import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
+import { readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -83,9 +86,11 @@ export interface StudioSpendView {
 }
 export interface StudioHomeView {
   readonly canCreate: boolean;
+  readonly archived: number;
   readonly items: readonly {
     readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
+    readonly followOn: number;
     readonly spend: StudioSpendView;
   }[];
 }
@@ -94,6 +99,12 @@ export interface StudioProductionFrameView {
   readonly productionId: string; readonly title: string; readonly scope: string;
   readonly waiting: StageId;
   readonly spend: StudioSpendView;
+  /**
+   * True while the production's work is held: restored from the archive and not yet resumed (resume-hold.ts). A page
+   * says so; it authorizes nothing, since every write reads the fence again in its own transaction.
+   */
+  readonly paused: boolean;
+  readonly followOn: number;
   readonly phases: readonly {
     readonly id: string; readonly name: string; readonly number: string;
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
@@ -363,7 +374,10 @@ export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   no_technique: "Nothing the studio can use can do this yet.",
 };
 
-export interface StudioStageViewOptions { readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string; readonly includeCandidate?: boolean }
+export interface StudioStageViewOptions {
+  readonly reads: StudioReads; readonly hasPasskey: boolean; readonly timeZone: string; readonly includeCandidate?: boolean;
+  readonly allowTimelineSource?: (stageId: StageId, version: number) => Promise<boolean>;
+}
 
 interface DecisionView {
   readonly ready: boolean;
@@ -689,6 +703,14 @@ export function studioMoney(micros: number): string {
   return `$${Math.floor(units / 10_000)}.${String(units % 10_000).padStart(4, "0")}`;
 }
 
+/** Formats a micro-dollar amount exactly, retaining at least two decimal places. */
+export function studioExactMoney(micros: number): string {
+  if (!Number.isSafeInteger(micros) || micros < 0) throw new StateValueIntegrityError("invalid money amount");
+  const dollars = Math.floor(micros / 1_000_000);
+  const fraction = String(micros % 1_000_000).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+  return `$${dollars}.${fraction}`;
+}
+
 async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: StageId): Promise<StudioSpendView> {
   const budgets = new BudgetRepository(db, address.accountId);
   const budget = stageId === undefined ? await budgets.getProductionBudget(address.productionId)
@@ -736,7 +758,7 @@ export function readStudioProductionSpend(db: StateDatabase, address: StudioAddr
   return spendOf(db, address);
 }
 
-function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): StudioProductionFrameView {
+function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): Omit<StudioProductionFrameView, "paused" | "followOn"> {
   const ordered = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!);
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
     ?? ordered.find((stage) => stage.status.stamp !== "passed" && stage.status.word !== "Not needed");
@@ -752,30 +774,54 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
 
 export async function readStudioProductionFrame(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioProductionFrameView> {
-  return withProjection(rt, address, person, options, null, true, async (projection) => {
+  const frame = await withProjection(rt, address, person, options, null, true, async (projection) => {
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
     return frameOf(projection, address, projection.spend);
+  });
+  return { ...frame, ...await studioWorkSummary(rt.db, address) };
+}
+
+/**
+ * Read the hold and its follow-on count in one snapshot, so a paused frame never reports running follow-on work.
+ * Invalid hold metadata still reads as paused; an invalid count is not silently reported as zero.
+ */
+async function studioWorkSummary(db: StateDatabase, address: StudioAddress): Promise<{ readonly paused: boolean; readonly followOn: number }> {
+  return db.transaction(async (tx) => {
+    let fence: StudioWorkFence;
+    try {
+      fence = await readStudioWorkFence(tx, address);
+    } catch (error) {
+      if (error instanceof StateConflict) return { paused: true, followOn: 0 };
+      throw error;
+    }
+    if (fence.state !== "active") return { paused: true, followOn: 0 };
+    if (fence.epoch === null) return { paused: false, followOn: 0 };
+    return { paused: false, followOn: (await studioContinuationCounts(tx, address)).held };
   });
 }
 
 export async function readStudioHomeView(rt: StudioRuntime, accountId: string, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioHomeView> {
   if (person.kind !== "person" || person.accountId !== accountId) throw new StudioViewRefused("not_found", "studio production not found");
-  const index = await readStudioListedProductions(rt.db, accountId);
+  const { index, archived } = await rt.db.transaction(async (tx) => ({
+    index: await readStudioListedProductions(tx, accountId),
+    archived: (await readStudioArchived(tx, accountId)).size,
+  }));
   const items = await Promise.all(index.map(async ({ productionId }) => {
     const address = { accountId, productionId };
     return withProjection(rt, address, person, options, null, true, async (projection) => {
       if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
       const spend = projection.spend;
       const frame = frameOf(projection, address, spend);
+      const { followOn } = await studioWorkSummary(rt.db, address);
       return {
         productionId, title: frame.title, form: projection.brief?.form ?? null,
         formWord: projection.brief === null ? "" : projection.registry.frame.formWords[projection.brief.form], scope: frame.scope,
-        waiting: statusLink(projection, frame.waiting), spend
+        waiting: statusLink(projection, frame.waiting), spend, followOn
       };
     });
   }));
-  return { items, canCreate: true };
+  return { items, canCreate: true, archived };
 }
 
 function playerDigest(made: StudioStageMade | null, pins: StudioStagePinsFence | null): string | null {
@@ -962,7 +1008,8 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
 }
 
 async function noteViews(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, reads: StudioReads,
-  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>): Promise<StudioStageNote[]> {
+  stage: StageProjection, formatter: Intl.DateTimeFormat, made: Promise<StudioStageMade>,
+  allowTimelineSource?: StudioStageViewOptions["allowTimelineSource"]): Promise<StudioStageNote[]> {
   const notes = stage.notes, version = stage.version;
   const artifacts = stage.binding?.artifacts ?? [];
   const revisions = new Map(artifacts.map((ref) => [ref.artifactId, ref.revision]));
@@ -1012,7 +1059,8 @@ async function noteViews(rt: StudioRuntime, address: StudioAddress, person: Stud
     for (const { note } of notes) if (note.anchor?.kind === "timeline" && note.anchor.item !== null && note.madeOn.version !== null) versions.add(note.madeOn.version);
   }
   const sources = new Map(await Promise.all([...versions].map(async (number) => {
-    const source = await hook?.(rt, address, number, stage.definition.id) ?? null;
+    const permitted = allowTimelineSource === undefined || await allowTimelineSource(stage.definition.id, number);
+    const source = permitted ? await hook?.(rt, address, number, stage.definition.id) ?? null : null;
     return [number, source !== null && source.productionId === address.productionId && source.stageId === stage.definition.id && source.version === number ? source : null] as const;
   })));
   return Promise.all(notes.map(async ({ note, answer, state }) => {
@@ -1695,7 +1743,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const measurements = selected.notApplicable !== null || module.measurements === undefined
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
-    noteViews(rt, address, person, options.reads, selected, formatter, made), changeOf(rt, address, selected, projection.placement),
+    noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, person, projection, selected, options, formatter), measurements,
@@ -1717,7 +1765,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const sends = await readStageNoteSends(rt.db, address, sourceStage.definition.id, calls);
       const sourceNotes = noteStates(records.filter(({ note }) => note.target === undefined), sends).filter((entry) => entry.note.anchor?.kind === "timeline");
       const sourcePins = await noteViews(rt, address, person, options.reads, { ...sourceStage, notes: sourceNotes },
-        formatter, Promise.resolve(madeResult));
+        formatter, Promise.resolve(madeResult), options.allowTimelineSource);
       pins = [...sourcePins, ...pagePins];
       sourceFence = { stageId: sourceStage.definition.id, notesHead: studioDigest(notesHead), callsHead: studioDigest(callsHead), review };
     }
@@ -1805,7 +1853,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       const candidate = candidateView.candidate;
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
-        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made),
+        notes: await noteViews(rt, address, person, options.reads, { ...selected, notes: candidateView.notes, version: null }, formatter, made, options.allowTimelineSource),
         role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
@@ -1865,7 +1913,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       id: stageId, label: selected.definition.label, phase: { id: phase.id, name: phase.name, number: String(phaseIndex + 1).padStart(2, "0") },
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
-    status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: null,
+    status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: await readStudioShareOffer(rt.db, address, stageId),
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null || madeResult.madeBy.at === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

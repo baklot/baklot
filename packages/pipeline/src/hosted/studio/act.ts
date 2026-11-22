@@ -1,0 +1,13 @@
+import type { CreativeStation } from "../../../../core/src/studio/common.ts";
+
+export type StudioAct =
+  | { readonly kind: "commission" }
+  | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly callId: string }
+  | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
+  | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
+  | { readonly kind: "proposal_accepted"; readonly proposalId: string }
+  | { readonly kind: "plan_assessed"; readonly actionId: string }
+  | { readonly kind: "make_again"; readonly stageId: CreativeStation; readonly workId: string }
+  | { readonly kind: "work_finished"; readonly workId: string }
+  | { readonly kind: "action_finished"; readonly actionId: string }
+  | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number };

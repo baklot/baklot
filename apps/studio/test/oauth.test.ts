@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
-import { tokenPath, verifyAccessToken, type AgentGrantRecord } from "../server/oauth.ts";
+import { AgentAccessLost, assertAgentAccessCurrent, revokeAgentGrant, tokenPath, verifyAccessToken, type AgentAccess, type AgentGrantRecord } from "../server/oauth.ts";
 import { digestOf } from "../server/identity.ts";
 import {
   ACCOUNT,
@@ -309,6 +309,72 @@ describe("agent OAuth surface (L88)", () => {
       expect((await refresh(port, clientId, attackerRefresh)).status).toBe(400);
       expect(await verifyAccessToken(deps, attackerAccess)).toBeNull();
       expect(await verifyAccessToken(deps, legitimate.access)).toBeNull();
+    });
+  });
+
+  test("the transactional access check rejects changed identities, refresh tokens, scope changes and expiry", async () => {
+    let now = Date.UTC(2026, 10, 19);
+    const { deps } = countingDeps({ clock: { now: () => now } });
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const tokens = await connectAgent(port, deps, session, clientId, verifierOf());
+      const agent = await verifyAccessToken(deps, tokens.access);
+      if (agent === null) throw new Error("missing live agent");
+      const check = (access: AgentAccess = agent) => deps.db.transaction((tx) => assertAgentAccessCurrent(tx, access, now));
+      await expect(check()).resolves.toBeUndefined();
+      for (const access of [
+        { ...agent, accountId: OTHER_ACCOUNT },
+        { ...agent, clientId: "another-client" },
+        { ...agent, grantId: "another-grant" },
+        { ...agent, scope: "another-scope" },
+        { ...agent, expiresAt: agent.expiresAt + 1 },
+        { ...agent, token: tokens.refresh },
+      ]) {
+        await expect(check(access)).rejects.toBeInstanceOf(AgentAccessLost);
+      }
+      const path = `studioAgentGrants/${agent.grantId}`;
+      const grant = await deps.db.get<AgentGrantRecord>(path);
+      if (grant === null) throw new Error("missing grant record");
+      for (const changed of [
+        { ...grant, accountId: OTHER_ACCOUNT },
+        { ...grant, clientId: "another-client" },
+        { ...grant, grantId: "another-grant" },
+        { ...grant, scope: "another-scope" },
+      ]) {
+        await deps.db.transaction(async (tx) => tx.set(path, changed));
+        await expect(check()).rejects.toBeInstanceOf(AgentAccessLost);
+        await deps.db.transaction(async (tx) => tx.set(path, grant));
+      }
+      await expect(check()).resolves.toBeUndefined();
+      now = agent.expiresAt;
+      await expect(check()).rejects.toBeInstanceOf(AgentAccessLost);
+    });
+  });
+
+  test("both grant revocation paths invalidate a previously authenticated agent inside a transaction", async () => {
+    const { deps } = countingDeps();
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const session = await signIn(deps, ACCOUNT);
+      const clientId = await registeredClient(port);
+      const directTokens = await connectAgent(port, deps, session, clientId, verifierOf());
+      const direct = await verifyAccessToken(deps, directTokens.access);
+      if (direct === null) throw new Error("missing direct grant");
+      const check = (agent: AgentAccess) => deps.db.transaction((tx) => assertAgentAccessCurrent(tx, agent, deps.clock.now()));
+      await expect(check(direct)).resolves.toBeUndefined();
+      expect(await revokeAgentGrant(deps, ACCOUNT, direct.grantId)).toBe("revoked");
+      await expect(check(direct)).rejects.toBeInstanceOf(AgentAccessLost);
+
+      const endpointTokens = await connectAgent(port, deps, session, clientId, verifierOf());
+      const endpoint = await verifyAccessToken(deps, endpointTokens.access);
+      if (endpoint === null) throw new Error("missing endpoint grant");
+      await expect(check(endpoint)).resolves.toBeUndefined();
+      const response = await loopbackRequest(port, {
+        method: "POST", path: "/oauth/revoke", headers: { "content-type": TOKEN_FORM },
+        body: form({ token: endpointTokens.access, client_id: clientId }),
+      });
+      expect(response.status).toBe(200);
+      await expect(check(endpoint)).rejects.toBeInstanceOf(AgentAccessLost);
     });
   });
 

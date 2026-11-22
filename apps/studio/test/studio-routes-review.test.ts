@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { REVIEW_PROFILE_ID } from "../../../packages/bridge/src/review-profile.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { validateReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
@@ -14,9 +16,13 @@ import { studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/h
 import { createStudioProduction, studioPinStageNote } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
+import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_MAX, writeStudioReviewWorkIndex } from "../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
+import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { openStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { studioReviewTargetUrl } from "../../../packages/pipeline/src/hosted/studio/review-timeline.ts";
 import { writeStudioNoteAnswer, writeStudioNoteWithdrawal } from "../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStageNotesHead, studioStageNoteAnswerPath, studioStageNotePath, studioStageNotesHeadPath, type StageId } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, readStudioStageView, type StudioStageViewOptions } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -168,7 +174,7 @@ describe("review routes", () => {
     await withServer(w.deps, [studioReviewRoutes(w.rt)], async (port) => {
       const base = baseOf(w.productionId);
       const view = await readStudioStageView(w.rt, w.address, PERSON, "brief", options);
-      const { noteId } = await studioPinStageNote(w.rt, w.address, { person: PERSON, stageId: "brief", viewDigest: view.viewDigest, body: "Please revise." }, options);
+      const { noteId } = await studioPinStageNote(w.rt, w.address, { expectedEpoch: null, person: PERSON, stageId: "brief", viewDigest: view.viewDigest, body: "Please revise." }, options);
       const withdrawn = await request(port, "POST", `${base}/notes/${noteId}/withdraw`, w.owner, {});
       expect(withdrawn.status).toBe(200);
       const fresh = await readStudioStageView(w.rt, w.address, PERSON, "brief", options);
@@ -302,7 +308,7 @@ describe("review routes", () => {
     expect(memberView.notes.map((note) => note.id)).not.toContain("note_candidate_private");
     const ownerCall = await readStudioStageCallView(w.rt, w.address, PERSON, "brief", options);
     await expect(w.db.transaction((tx) => writeStudioNoteAnswer(tx, delegate.access, {
-      stageId: "brief", noteId: "note_candidate_private", body: "Answer.", at: new Date(NOW).toISOString(), view: ownerCall,
+      expectedEpoch: null, stageId: "brief", noteId: "note_candidate_private", body: "Answer.", at: new Date(NOW).toISOString(), view: ownerCall,
     }))).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(studioStageNoteAnswerPath(w.address, "brief", "note_candidate_private"))).toBeNull();
   });
@@ -314,10 +320,10 @@ describe("review routes", () => {
     await w.addNote("brief", "note_member", DELEGATE);
     await w.addNote("brief", "note_member_withdraw", DELEGATE);
     await expect(w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_owned", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_owned", at: new Date(NOW).toISOString(),
     }))).rejects.toMatchObject({ code: "not_author" });
     expect(await w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_member_withdraw", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_member_withdraw", at: new Date(NOW).toISOString(),
     }))).toEqual({ noteId: "note_member_withdraw" });
     const view = await readStudioStageCallView(w.rt, w.address, PERSON, "brief", options);
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -329,13 +335,13 @@ describe("review routes", () => {
     });
     await entered.promise;
     const answer = w.db.transaction((tx) => writeStudioNoteAnswer(tx, delegate.access, {
-      stageId: "brief", noteId: "note_owned", body: "Revoked.", at: new Date(NOW).toISOString(), view,
+      expectedEpoch: null, stageId: "brief", noteId: "note_owned", body: "Revoked.", at: new Date(NOW).toISOString(), view,
     }));
     release.resolve();
     await revocation;
     await expect(answer).rejects.toMatchObject({ code: "not_found" });
     await expect(w.db.transaction((tx) => writeStudioNoteWithdrawal(tx, delegate.access, {
-      stageId: "brief", noteId: "note_member", at: new Date(NOW).toISOString(),
+      expectedEpoch: null, stageId: "brief", noteId: "note_member", at: new Date(NOW).toISOString(),
     }))).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(studioStageNoteAnswerPath(w.address, "brief", "note_owned"))).toBeNull();
     expect((await readStageNotesHead(w.db, w.address, "brief"))?.notes.find((item) => item.id === "note_member")?.withdrawal).toBe(false);
@@ -383,6 +389,11 @@ describe("review routes", () => {
       await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
         const base = baseOf(w.productionId);
         const view = await readStudioStageView(rt, w.address, PERSON, "brief", options);
+        const full = Array.from({ length: STUDIO_REVIEW_WORK_MAX }, (_, i) => `rm_${(i + 1).toString(16).padStart(40, "0")}`);
+        await w.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, w.address, full); });
+        expectError(await request(port, "POST", `${base}/review-media`, w.owner, { viewDigest: view.viewDigest }), 409, "review_work_full");
+        expect(starts).toEqual([]);
+        await w.db.transaction(async (tx) => { writeStudioReviewWorkIndex(tx, w.address, []); });
         const first = await request(port, "POST", `${base}/review-media`, w.owner, { viewDigest: view.viewDigest });
         expect(first.status).toBe(200);
         const opened = JSON.parse(first.body) as { ids: string[]; started: boolean };
@@ -417,6 +428,170 @@ describe("review routes", () => {
       if (original === undefined) Reflect.deleteProperty(STUDIO_STAGE_MODULES.brief, "reviewSource");
       else Object.defineProperty(STUDIO_STAGE_MODULES.brief, "reviewSource", original);
       if (originalMade !== undefined) Object.defineProperty(STUDIO_STAGE_MODULES.brief, "made", originalMade);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a review source prepared before a hold cannot enqueue after Resume", async () => {
+    const w = await world(), dir = await mkdtemp(join(tmpdir(), "review-route-epoch-"));
+    const original = Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES.brief, "reviewSource");
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    try {
+      const fixture: unknown = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8"));
+      const parsed = validateReviewSource(fixture);
+      if (!parsed.valid) throw new Error("invalid review source fixture");
+      const source = { ...parsed.value, productionId: w.productionId, stageId: "brief" as const, version: 1 };
+      const driver = new MemoryGcsStorageDriver(), starts: string[] = [];
+      const media = {
+        store: createStudioMediaStore({ db: w.db, bucket: "route-fixture", driver, cacheDir: dir, clock: () => NOW, probe: async () => ({ durationSeconds: 6 }) }),
+        tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } }, async notify() { }
+      };
+      const rt = { ...w.rt, media };
+      const view = await readStudioStageView(rt, w.address, PERSON, "brief", options);
+      let blocked = true;
+      Object.defineProperty(STUDIO_STAGE_MODULES.brief, "reviewSource", {
+        configurable: true, value: async () => {
+          if (blocked) { entered.resolve(); await release.promise; }
+          return source;
+        }
+      });
+      await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
+        const url = `${baseOf(w.productionId)}/review-media`;
+        const old = request(port, "POST", url, w.owner, { viewDigest: view.viewDigest });
+        await entered.promise;
+        const holdId = "00000000-0000-4000-8000-000000000051";
+        await w.db.transaction(async (tx) => {
+          tx.set(studioResumeHoldPath(w.address), {
+            format: "studio-resume-hold-v1", holdId, archivedAt: new Date(NOW).toISOString(), archivedBy: PERSON,
+            source: { kind: "legacy_archive_entry" }, state: "released",
+            release: { previewDigest: `sha256:${"0".repeat(64)}`, at: new Date(NOW).toISOString(), by: PERSON }, wake: "pending",
+          });
+        });
+        blocked = false; release.resolve();
+        const refused = await old;
+        expect(refused.status).toBe(409);
+        expect(JSON.parse(refused.body).error).toBe("production_changed");
+        expect(starts).toEqual([]);
+        expect(await readStudioReviewWorkIndex(w.db, w.address)).toEqual([]);
+        expect(await driver.list("route-fixture", { prefix: "review-staging/", limit: 100 })).toEqual([]);
+        const fresh = await request(port, "POST", url, w.owner, { viewDigest: view.viewDigest });
+        expect(fresh.status).toBe(200);
+        expect(starts).toHaveLength(1);
+        expect(await readStudioReviewWorkIndex(w.db, w.address)).toHaveLength(1);
+      });
+    } finally {
+      release.resolve();
+      if (original === undefined) Reflect.deleteProperty(STUDIO_STAGE_MODULES.brief, "reviewSource");
+      else Object.defineProperty(STUDIO_STAGE_MODULES.brief, "reviewSource", original);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  test("a member requests only an eligible timeline and never starts a hidden previous version", async () => {
+    const w = await world();
+    const screener = await w.member(SCREENER, "screener");
+    const dir = await mkdtemp(join(tmpdir(), "studio-member-review-media-"));
+    const original = Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES.screening, "reviewSource");
+    const originalMade = Object.getOwnPropertyDescriptor(STUDIO_STAGE_MODULES.screening, "made");
+    try {
+      const fixture: unknown = JSON.parse(readFileSync(new URL("../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8"));
+      const parsed = validateReviewSource(fixture);
+      if (!parsed.valid) throw new Error("invalid review source fixture");
+      const source = { ...parsed.value, productionId: w.productionId, stageId: "screening" as const, version: 2 };
+      const sourceDigest = studioDigest(source);
+      const id = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${sourceDigest}`).digest("hex").slice(0, 40)}`;
+      const timelineDigest = studioDigest("visible timeline"), videoDigest = studioDigest("visible video");
+      const root = hostedProductionPath(OWNER, w.productionId);
+      const state = {
+        schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), failure: null,
+        outputs: {
+          rate: 30, frames: 30, timeline: { digest: timelineDigest, bytes: 100 },
+          proxies: [{ key: "DEFAULT_MEDIA", digest: videoDigest, bytes: 100, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }],
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null
+        },
+      };
+      await w.db.transaction(async (tx) => {
+        tx.create(`${root}/reviewMedia/${id}`, { schemaVersion: 1, id, productionId: w.productionId, stageId: "screening", version: 2, sourceDigest, profile: REVIEW_PROFILE_ID, requestedAt: new Date(NOW).toISOString(), requestedBy: null });
+        tx.create(`${root}/reviewMedia/${id}/state/current`, state);
+        tx.create(studioStageNotePath(w.address, "screening", "note_hidden_v1"), {
+          schemaVersion: 1, id: "note_hidden_v1", productionId: w.productionId, stageId: "screening",
+          madeOn: { version: 1, bindingDigest: sourceDigest },
+          anchor: { kind: "timeline", start: 12, duration: 2, rate: 24, track: "V1", trackLabel: "PRIVATE TRACK V1", item: "private", itemLabel: "PRIVATE SHOT V1" },
+          author: PERSON, body: "PRIVATE HIDDEN VERSION ONE NOTE", createdAt: new Date(NOW).toISOString(),
+        });
+        tx.create(studioStageNotesHeadPath(w.address, "screening"), {
+          format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: w.productionId, stageId: "screening",
+          notes: [{ id: "note_hidden_v1", answer: false, withdrawal: false }],
+        });
+        tx.create(`${root}/reviewMediaIndex/screening/versions/${String(2).padStart(20, "0")}`, { schemaVersion: 1, id });
+      });
+      const binding = { artifactDigest: sourceDigest, inputDigest: sourceDigest, rubricDigest: sourceDigest, configDigest: sourceDigest, controlDigest: sourceDigest, implementationDigest: sourceDigest };
+      await openStudioReviewVersion(w.db, w.address, {
+        stage: "screening", subject: { kind: "production" }, binding,
+        eligibleReviewersByRole: { screener: [{ kind: "person", accountId: SCREENER }] },
+        viewingDigests: [timelineDigest, videoDigest].sort(), workingDocumentsShown: [], openedAtProductionRevision: 0
+      }, { clock: () => NOW });
+      const ref = (digest: string, kind: "timeline" | "video") => studioMediaRef({ productionId: w.productionId, stageId: "screening", artifactId: id, revision: 2, digest, kind });
+      const target = studioReviewTargetUrl(videoDigest, "video/mp4");
+      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "made", {
+        configurable: true, value: async () => ({
+          kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
+          player: {
+            stageId: "screening", title: "Screening", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 2, focus: "screening", range: null,
+            timelines: [{ version: 2, label: "Current", otio: ref(timelineDigest, "timeline"), media: { [target]: ref(videoDigest, "video") } }]
+          }, blocks: [],
+        })
+      });
+      const calls: number[] = [], starts: string[] = [];
+      Object.defineProperty(STUDIO_STAGE_MODULES.screening, "reviewSource", {
+        configurable: true, value: async (_rt: unknown, _address: unknown, version: number) => {
+          calls.push(version); return { ...source, version };
+        }
+      });
+      const store = createStudioMediaStore({ db: w.db, bucket: "member-review-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
+      const rt = { ...w.rt, media: { store, tool: null, jobs: { async start(target: { readonly id: string }) { starts.push(target.id); return true; } }, async notify() { } } };
+      await withServer(w.deps, [studioReviewRoutes(rt)], async (port) => {
+        const view = await readScopedStudioStageView(rt, screener.access, "screening", options, async () => []);
+        expect(view.made.kind).toBe("player");
+        const hiddenAnswer = await request(port, "POST", `${baseOf(w.productionId, "screening")}/notes/note_hidden_v1/answer`,
+          screener.session, { viewDigest: view.viewDigest, body: "Trying to answer." });
+        expectError(hiddenAnswer, 404, "not_found");
+        expect(await w.db.get(studioStageNoteAnswerPath(w.address, "screening", "note_hidden_v1"))).toBeNull();
+        const response = await request(port, "POST", `${baseOf(w.productionId, "screening")}/review-media`, screener.session, { viewDigest: view.viewDigest });
+        expect(response.status).toBe(200);
+        expect(calls).toEqual([2]);
+        expect(JSON.parse(response.body)).toEqual({ ids: [id], started: false });
+        expect(starts).toEqual([]);
+        expect(await w.db.get(`${root}/reviewMediaIndex/screening/versions/${String(1).padStart(20, "0")}`)).toBeNull();
+        for (const path of [baseOf(w.productionId, "screening"), `/api/studio/productions/${w.productionId}/notes-calls`]) {
+          const memberResponse = await request(port, "GET", path, screener.session);
+          expect(memberResponse.status).toBe(200);
+          expect(memberResponse.body).not.toContain("PRIVATE HIDDEN VERSION ONE NOTE");
+          expect(memberResponse.body).not.toContain("PRIVATE TRACK V1");
+          expect(memberResponse.body).not.toContain("note_hidden_v1");
+        }
+        const ownerNotes = await request(port, "GET", `/api/studio/productions/${w.productionId}/notes-calls`, w.owner);
+        expect(ownerNotes.status).toBe(200);
+        expect(ownerNotes.body).toContain("PRIVATE HIDDEN VERSION ONE NOTE");
+        const outsider = await w.member(OUTSIDER, "screener");
+        for (const path of [baseOf(w.productionId, "screening"), `/api/studio/productions/${w.productionId}/notes-calls`]) {
+          const noEligible = await request(port, "GET", path, outsider.session);
+          expect(noEligible.status).toBe(200);
+          expect(noEligible.body).not.toContain("PRIVATE HIDDEN VERSION ONE NOTE");
+          expect(noEligible.body).not.toContain("PRIVATE TRACK V1");
+          expect(noEligible.body).not.toContain("note_hidden_v1");
+        }
+        const outsiderView = await readScopedStudioStageView(rt, outsider.access, "screening", options, async () => []);
+        expect(outsiderView.made.kind).toBe("nothing");
+        const previousCalls = [...calls];
+        expectError(await request(port, "POST", `${baseOf(w.productionId, "screening")}/review-media`, outsider.session,
+          { viewDigest: outsiderView.viewDigest }), 404, "not_found");
+        expect(calls).toEqual(previousCalls);
+        expect(starts).toEqual([]);
+      });
+    } finally {
+      if (original === undefined) Reflect.deleteProperty(STUDIO_STAGE_MODULES.screening, "reviewSource");
+      else Object.defineProperty(STUDIO_STAGE_MODULES.screening, "reviewSource", original);
+      if (originalMade !== undefined) Object.defineProperty(STUDIO_STAGE_MODULES.screening, "made", originalMade);
       await rm(dir, { recursive: true, force: true });
     }
   });

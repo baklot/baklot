@@ -17,6 +17,9 @@ async function world(options: { readonly damaged?: string; readonly unavailable?
     async stat() { throw new Error("ledger must use the integrity result"); },
     async readRange() { throw new Error("ledger must not read raw media"); },
     async put() { throw new Error("unexpected media write"); },
+    async putLayer() { throw new Error("unexpected media write"); },
+    async statLayer() { throw new Error("unexpected media read"); },
+    async readRangeLayer() { throw new Error("unexpected media read"); },
     artifactStore() { throw new Error("unexpected media write"); },
     ...(options.noIntegrity ? {} : {
       async checkIntegrity(_address: { readonly accountId: string; readonly productionId: string }, digest: string) {

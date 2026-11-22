@@ -5,7 +5,11 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
-import { StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
+import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
+import { readStudioArchivedView } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { assertStudioNoteStageAccess, StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { StudioRoundRefused } from "../../../../packages/pipeline/src/hosted/studio/rounds.ts";
 import {
   studioPinStageNote,
@@ -92,6 +96,7 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
   await studioProductionOf(rt.db, address);
+  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
   return address;
 }
 
@@ -140,8 +145,8 @@ function candidateOf(body: Record<string, unknown>): { readonly candidateId: str
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
   const fields = value as Record<string, unknown>;
   if (Object.keys(fields).some((key) => key !== "candidateId" && key !== "viewDigest") ||
-      typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
-      typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
+    typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
+    typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
   return { candidateId: fields["candidateId"], viewDigest: fields["viewDigest"] };
 }
 
@@ -170,7 +175,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
           const options = await optionsOf(rt, session.accountId, timeZoneOf(ctx.url.searchParams.get("tz")));
-          ctx.json(200, await readScopedStudioHome(rt, session, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+          const home = await readScopedStudioHome(rt, session, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+          const grouping = session.standing === "owner" ? await readStudioHomeGroups(rt.db, session.accountId, personOf(session.accountId), home.items) : undefined;
+          ctx.json(200, grouping === undefined ? home : { ...home, grouping });
         });
       },
     },
@@ -179,7 +186,17 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx, { members: true });
         await guarded(async () => {
-          const access = await accessOf(rt, ctx, session);
+          const productionId = ctx.params["id"] ?? "";
+          if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
+          const ownAddress = { accountId: session.accountId, productionId };
+          if (session.standing === "owner" && await isStudioProductionArchived(rt.db, ownAddress)) {
+            const archived = (await readStudioArchivedView(rt, session.accountId, personOf(session.accountId))).items.find((item) => item.productionId === productionId);
+            if (archived !== undefined) {
+              ctx.json(409, { error: "archived", productionId: archived.productionId, title: archived.title, archivedAt: archived.archivedAt, spend: archived.spend });
+              return;
+            }
+          }
+          const access = await studioAccessOf(rt.db, session, productionId);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
           ctx.json(200, await readScopedStudioFrame(rt, access, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
         });
@@ -206,9 +223,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const body = objectBody(ctx, ["viewDigest", "body", "anchor", "candidate", "tz"]);
           const input = noteBodyOf(body);
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(body["tz"]), session.accountId);
           ctx.json(200, await studioPinStageNote(rt, access.address, {
-            person: access.person, access, stageId, ...input,
+            person: access.person, access, stageId, expectedEpoch, ...input,
             ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
           }, options));
         });
@@ -224,7 +245,15 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           objectBody(ctx, []);
-          ctx.json(200, await studioWithdrawStageNote(rt, access.address, { person: access.person, stageId, noteId, access }));
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
+          const options = await optionsOf(rt, access.address.accountId, "UTC", session.accountId);
+          ctx.json(200, await studioWithdrawStageNote(rt, access.address, {
+            person: access.person, stageId, noteId, access, options, expectedEpoch,
+            ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
+          }));
         });
       },
     },
@@ -235,9 +264,10 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "candidate"]);
           const candidate = candidateOf(body);
-          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), ...(candidate === undefined ? {} : { candidate }) };
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), expectedEpoch, ...(candidate === undefined ? {} : { candidate }) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);

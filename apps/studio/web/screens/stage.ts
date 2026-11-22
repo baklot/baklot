@@ -1,4 +1,4 @@
-import type { SessionView, StudioMadeBy, StudioStageView } from "../api.ts";
+import { api, type SessionView, type StudioMadeBy, type StudioStageView } from "../api.ts";
 import { type Child, h } from "../dom.ts";
 import { providerPath } from "../paths.ts";
 import { stagePlayerOf } from "../player/mount.ts";
@@ -10,6 +10,7 @@ import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
 import { type ComposerState, stageNotes } from "../stage/notes.ts";
+import { shareOffer } from "../stage/share.ts";
 import { STUDIO_CLIENT_STAGE_MODULES } from "../stages/index.ts";
 
 export interface StageScreenActions {
@@ -73,8 +74,9 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
 
 /**
  * The stage page: the head with the call, where inherited content comes from, an agent's proposal when one waits on the
- * owner's page, What was made, Notes, How it was checked, and Details beside them (closed by default), with the Stage and
- * Details tabs on a small window. Every call goes to the server and then `actions.reload`.
+ * owner's page, What was made with the share offer under it, Notes, How it was checked, and Details beside them (closed by
+ * default), with the Stage and Details tabs on a small window. Every call goes to the server and then `actions.reload`; a
+ * share opens the shared asset's page.
  */
 export function stageScreen(view: StudioStageView, session: SessionView, actions: StageScreenActions): HTMLElement {
   const candidate = candidateOf(view);
@@ -139,7 +141,9 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
     });
   };
 
-  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), notesNode, stageEvidence(view));
+  // Sharing posts the state the page shows, so a stage that changed since it was read is refused, not shared.
+  const share = shareOffer(view, () => api.shareStage(session.csrfToken, view.productionId, { stageId: view.stage.id, viewDigest: view.viewDigest }), (path) => actions.go(path));
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), share, notesNode, stageEvidence(view));
   drawNotes();
   attachRegionPickers(canvas, (pending) => showComposer(null, pending), () => {
     if (composer.pending === null) return;

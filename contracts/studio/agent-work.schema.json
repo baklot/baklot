@@ -83,7 +83,8 @@
             "stage_call",
             "decision",
             "version",
-            "make_again"
+            "make_again",
+            "approval"
           ]
         },
         "stageId": {
@@ -214,6 +215,16 @@
     },
     "inputBindingDigest": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+    },
+    "authorizedEpoch": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+        { "type": "null" }
+      ]
+    },
+    "releaseHoldId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "instructionsDigest": {
       "anyOf": [
@@ -350,6 +361,12 @@
             },
             "expiresAtMs": {
               "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+            },
+            "workEpoch": {
+              "anyOf": [
+                { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                { "type": "null" }
+              ]
             }
           }
         },
@@ -382,6 +399,16 @@
     }
   },
   "allOf": [
+    {
+      "$comment": "The runtime mirror also requires approval id, authorizedEpoch, and releaseHoldId to match.",
+      "if": { "type": "object", "required": ["startedBy"], "properties": { "startedBy": { "type": "object", "required": ["kind"], "properties": { "kind": { "const": "approval" } } } } },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "required": ["authorizedEpoch", "releaseHoldId"], "properties": { "authorizedEpoch": { "type": "string" }, "releaseHoldId": { "type": "string" }, "startedBy": { "type": "object", "additionalProperties": true, "description": "The root startedBy schema governs the other fields.", "properties": { "id": { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" }, "person": { "type": "object", "additionalProperties": true, "description": "The principal schema governs the other fields.", "required": ["kind"], "properties": { "kind": { "const": "person" } } } } } } }
+    },
+    {
+      "$comment": "The runtime mirror also requires releaseHoldId to equal authorizedEpoch.",
+      "if": { "type": "object", "properties": { "releaseHoldId": { "type": "string" } }, "required": ["releaseHoldId"] },
+      "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "required": ["authorizedEpoch"], "properties": { "authorizedEpoch": { "type": "string" } } }
+    },
     {
       "if": { "required": ["connectedFailures"], "properties": { "connectedFailures": { "const": 2 } } },
       "then": { "type": "object", "additionalProperties": true, "description": "The root schema governs the other fields.", "properties": { "state": { "enum": ["unusable", "superseded"] } } }
@@ -492,6 +519,12 @@
                 },
                 "expiresAtMs": {
                   "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+                },
+                "workEpoch": {
+                  "anyOf": [
+                    { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                    { "type": "null" }
+                  ]
                 }
               }
             },
@@ -503,9 +536,28 @@
         "launch": {
           "type": "object",
           "additionalProperties": false,
+          "dependentRequired": { "epoch": ["sendPermit"], "sendPermit": ["epoch"] },
           "required": ["attemptId", "state", "at"],
           "properties": {
+            "epoch": {
+              "anyOf": [
+                { "type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$" },
+                { "type": "null" }
+              ]
+            },
+            "sendPermit": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["expiresAtMs"],
+              "properties": {
+                "expiresAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+                "nonce": { "type": "string", "pattern": "^[a-f0-9]{32}$" }
+              }
+            },
             "attemptId": { "type": "string", "pattern": "^[a-f0-9]{32}$" },
+            "executorRevision": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+            "nextAttemptAtMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+            "consumed": { "type": "boolean" },
             "state": { "enum": ["starting", "requested", "failed"] },
             "at": {
               "type": "string",

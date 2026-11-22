@@ -5,6 +5,7 @@
    times (with :-webkit-any() and :-moz-any() copies for old browsers), and each list here has one specificity. */
 
 /* ---- Connected agents: who does the agent work ------------------------------------------------------------------------ */
+.agents .agent-address { overflow-wrap: anywhere; }
 .executor-pane { margin-bottom: 20px; padding: 0 24px 22px; }
 .executor-head { padding: 18px 0 16px; border-bottom: 1px solid var(--hair); }
 .executor-head .meta { margin-top: 4px; max-width: 64ch; }

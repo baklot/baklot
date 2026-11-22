@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { digestBytes } from "../../../core/src/fingerprint.ts";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -6,14 +7,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
-import { CloudGcsStorageDriver, MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { CloudGcsStorageDriver, GcsPreconditionError, MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore, withArtifactScope } from "../../../core/src/gcs-store.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { createStudioMediaStore, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
-import type { StudioMediaOwner } from "../../src/hosted/studio/media-ports.ts";
+import { hostedProductionPath, StateConflict, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { createStudioMediaStore, parseStudioReviewSourceStagingName, readStudioReviewSourceRecord, STUDIO_MEDIA_PREFIX, STUDIO_MEDIA_TYPES, StudioMediaRefused, studioMediaRef, studioMediaUrl, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName, type StudioMediaProbe } from "../../src/hosted/studio/media-store.ts";
+import type { StudioMediaOwner, StudioReviewSourceSlot } from "../../src/hosted/studio/media-ports.ts";
+import { archiveStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
+import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
+import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 
 const BUCKET = "media-test";
 const OWNER: StudioMediaOwner = { accountId: "account", productionId: "production", unitId: "unit", operation: "operation" };
@@ -71,6 +81,12 @@ class ObservedDriver extends MemoryGcsStorageDriver {
     if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
     this.uploads++;
     return super.upload(bucket, objectPath, bytes, options);
+  }
+
+  override async guardedUpload(bucket: string, objectPath: string, bytes: Uint8Array | string, options: Parameters<MemoryGcsStorageDriver["guardedUpload"]>[3], boundary: Parameters<MemoryGcsStorageDriver["guardedUpload"]>[4]) {
+    if (this.failUpload) throw new Error(`upload failed for ${bucket}/${objectPath}`);
+    this.uploads++;
+    return super.guardedUpload(bucket, objectPath, bytes, options, boundary);
   }
 
   override async stat(bucket: string, objectPath: string) {
@@ -135,6 +151,372 @@ describe("studio media store", () => {
     const store = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, probe });
     return { db, driver, store, dir };
   }
+
+  const recordId = `rm_${"a".repeat(40)}`;
+  const sourceOwner: StudioMediaOwner = { ...OWNER, unitId: "review-media/animatic", operation: recordId };
+  const workerOwner = (generation: number): StudioMediaOwner => ({
+    ...sourceOwner, staging: { recordId, generation },
+  });
+  const claimPath = `${hostedProductionPath(sourceOwner.accountId, sourceOwner.productionId)}/reviewMedia/${recordId}/claim/current`;
+  const guard = async () => { };
+
+  async function fenceSource(db: MemoryStateDatabase, slot: StudioReviewSourceSlot) {
+    await db.transaction(async (tx) => {
+      tx.set(studioReviewSourcePath(sourceOwner, recordId), {
+        format: "studio-review-source-v1", digest: slot.digest, bytes: slot.bytes, mediaType: slot.mediaType,
+        state: "reclaimed", staged: slot.generation, reclaimed: { generation: slot.generation, atMs: 123 },
+      });
+      tx.set(studioReviewSourceFencePath(sourceOwner, recordId, slot.generation), { generation: slot.generation, atMs: 123 });
+    });
+  }
+
+  async function commitClaim(db: MemoryStateDatabase, generation: number, slot: StudioReviewSourceSlot) {
+    await db.transaction(async (tx) => {
+      tx.set(claimPath, {
+        schemaVersion: 1, generation,
+        committed: { sources: { [slot.digest]: { generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source" } } },
+      });
+      tx.set(`${hostedProductionPath(sourceOwner.accountId, sourceOwner.productionId)}/reviewMedia/${recordId}/state/current`,
+        { schemaVersion: 1, state: "running", runner: "worker", attempt: 1 });
+    });
+  }
+
+  test("source slots stage without permanent bytes and commit metadata and both grants together", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"review":"source"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    const name = studioReviewSourceStagingObjectName(sourceOwner, slot.digest);
+    expect(slot).toEqual({ digest: digestOf(bytes), bytes: bytes.length, mediaType: "application/json", generation: expect.any(Number) });
+    expect(parseStudioReviewSourceStagingName(name)).toEqual({
+      accountId: sourceOwner.accountId, productionId: sourceOwner.productionId, recordId, digest: slot.digest,
+    });
+    expect(parseStudioReviewSourceStagingName(name.replace("/source/", "/1/"))).toBeNull();
+    expect(parseStudioReviewSourceStagingName(`${name}/extra`)).toBeNull();
+    expect(await staging.sourceMetadata!(name)).toMatchObject({ generation: slot.generation, size: bytes.length, contentType: "application/json" });
+    expect(await staging.readSource!(sourceOwner, slot)).toBeNull();
+    expect(await driver.list(BUCKET, { prefix: `${STUDIO_MEDIA_PREFIX}/`, limit: 100 })).toEqual([]);
+    expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toBeNull();
+    expect(await db.get(hostedArtifactPath(sourceOwner.accountId, slot.digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(sourceOwner.accountId, slot.digest, sourceOwner.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(sourceOwner.accountId, slot.digest, sourceOwner))).toBeNull();
+
+    await staging.commitSource!(sourceOwner, slot, guard);
+    expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toEqual({
+      format: "studio-review-source-v1", digest: slot.digest, bytes: slot.bytes, mediaType: slot.mediaType,
+      state: "staged", staged: slot.generation,
+    });
+    expect(await db.get(hostedArtifactPath(sourceOwner.accountId, slot.digest))).toMatchObject({
+      digest: slot.digest, bytes: slot.bytes, mediaType: slot.mediaType, durationSeconds: null,
+    });
+    expect(await db.get(hostedArtifactProductionGrantPath(sourceOwner.accountId, slot.digest, sourceOwner.productionId)))
+      .toEqual({ digest: slot.digest, productionId: sourceOwner.productionId });
+    expect(await db.get(hostedArtifactSourceGrantPath(sourceOwner.accountId, slot.digest, sourceOwner)))
+      .toEqual({ digest: slot.digest, productionId: sourceOwner.productionId, unitId: sourceOwner.unitId, operation: recordId });
+    expect(Buffer.from((await staging.readSource!(sourceOwner, slot))!)).toEqual(bytes);
+    expect(await staging.sourceSlot!(workerOwner(3), slot)).toEqual({
+      generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source",
+    });
+    expect(await staging.sourceSlot!({ ...sourceOwner, productionId: "other" }, slot)).toBeNull();
+    expect(await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt")).toEqual(slot);
+    await staging.commitSource!(sourceOwner, slot, guard);
+    expect(await driver.list(BUCKET, { prefix: `${STUDIO_MEDIA_PREFIX}/`, limit: 100 })).toEqual([]);
+  });
+
+  for (const outcome of ["precondition", "lost-response"] as const) {
+    test(`review source ${outcome} replay retains its permit and blocks Archive`, async () => {
+      dir = await mkdtemp(join(tmpdir(), "studio-media-replay-"));
+      const db = new MemoryStateDatabase(), now = Date.UTC(2026, 10, 18, 12);
+      const clock = () => now, skew = 1_000;
+      const owner = { kind: "person" as const, accountId: sourceOwner.accountId };
+      await db.transaction(async (tx) => {
+        tx.create(hostedProductionPath(sourceOwner.accountId, sourceOwner.productionId), {
+          id: sourceOwner.productionId, revision: 1, status: "active", state: { format: "fixture" }, updatedAtMs: now,
+        });
+        tx.create(studioIndexPath(sourceOwner.accountId), {
+          format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: sourceOwner.productionId, createdAt: new Date(now).toISOString() }],
+        });
+        tx.create(productionBudgetPath(sourceOwner.accountId, sourceOwner.productionId), {
+          limitMicros: 1_000_000, spentMicros: 0, reservedMicros: 0, breached: false, revision: 1,
+        });
+        tx.create(studioChangeSendReadinessPath(sourceOwner), TEST_READINESS);
+      });
+      const runtime = withSimulatedHoldWriterCutover(runtimeWithFixedReadiness({
+        db, clock, leaseMs: 60_000, maxClockSkewMs: skew, isProven: () => false, interpreter: null,
+      }));
+      const bytes = Buffer.from('{"review":"existing source"}'), digest = digestOf(bytes);
+      const name = studioReviewSourceStagingObjectName(sourceOwner, digest);
+      const existing = new MemoryGcsStorageDriver(), generations: number[] = [];
+      const { generation } = await existing.upload(BUCKET, name, bytes, {
+        contentType: "application/json", metadata: { digest, mediaType: "application/json", bytes: String(bytes.length) },
+      });
+      const requests: { method: string; match: string | null }[] = [];
+      let stopped = false;
+      const server = Bun.serve({
+        hostname: "127.0.0.1", port: 0,
+        async fetch(request, current) {
+          const url = new URL(request.url);
+          requests.push({ method: request.method, match: url.searchParams.get("ifGenerationMatch") });
+          await request.arrayBuffer();
+          if (outcome === "precondition") return new Response("object already exists", { status: 412 });
+          stopped = true;
+          current.stop(true);
+          return new Response("connection closed");
+        },
+      });
+      const fetchLoopback = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.origin !== server.url.origin) throw new Error("test fetch requires this loopback server");
+        return Bun.fetch(url, { ...init, redirect: "error", proxy: false });
+      };
+      class ReplayDriver extends CloudGcsStorageDriver {
+        override stat(bucket: string, path: string) { return existing.stat(bucket, path); }
+        override list(bucket: string, options: Parameters<MemoryGcsStorageDriver["list"]>[1]) { return existing.list(bucket, options); }
+        override downloadRange(bucket: string, path: string, range: { readonly start: number; readonly end: number }, version: number, signal?: AbortSignal) {
+          generations.push(version);
+          return existing.downloadRange(bucket, path, range, version, signal);
+        }
+      }
+      const driver = new ReplayDriver(undefined, { origin: server.url.origin, fetch: fetchLoopback, getAccessToken: async () => "fixture" });
+      const store = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, clock, maxClockSkewMs: skew, probe: async () => { throw new Error("unexpected probe"); } });
+      try {
+        const slot = await store.staging!.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+        expect(slot).toEqual({ digest, bytes: bytes.length, mediaType: "application/json", generation });
+        expect(generations).toEqual([generation]);
+        await store.staging!.commitSource!(sourceOwner, slot, guard);
+        expect((await readStudioReviewSourceRecord(db, sourceOwner, recordId))?.staged).toBe(generation);
+        expect(requests).toEqual([{ method: "POST", match: "0" }]);
+        const index = await db.get<{ entries: Record<string, unknown> }>(studioSendPermitsPath(sourceOwner));
+        expect(Object.keys(index!.entries)).toHaveLength(1);
+        expect(Object.values(index!.entries)[0]).toMatchObject({ kind: "gcs", epoch: null });
+        await expect(archiveStudioProduction(runtime, sourceOwner, owner)).rejects.toMatchObject({ code: "busy" });
+        expect(await db.get(studioArchivedPath(sourceOwner.accountId))).toBeNull();
+      } finally {
+        await store.dispose!();
+        if (!stopped) server.stop(true);
+      }
+    });
+  }
+
+  test("source staging rejects invalid identities, empty content, media types, and oversized JSON before upload", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!;
+    await expect(staging.stageSource!(sourceOwner, new Uint8Array(), "application/json", guard, "fixture-attempt")).rejects.toThrow("Invalid review source");
+    await expect(staging.stageSource!(sourceOwner, Buffer.from("{}"), "image/png", guard, "fixture-attempt")).rejects.toThrow("Invalid review source");
+    await expect(staging.stageSource!(sourceOwner, new Uint8Array(64 * 1024 * 1024 + 1), "application/json", guard, "fixture-attempt"))
+      .rejects.toThrow("Invalid review source");
+    await expect(staging.stageSource!({ ...sourceOwner, operation: "bad/id" }, Buffer.from("{}"), "application/json", guard, "fixture-attempt"))
+      .rejects.toThrow("invalid review source identity");
+    expect(await driver.list(BUCKET, { prefix: "", limit: 100 })).toEqual([]);
+    expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toBeNull();
+  });
+
+  test("source commit guard and conflicting grants refuse every metadata write", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"guarded":true}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    await expect(staging.commitSource!(sourceOwner, slot, async () => { throw new StateConflict("source lease lost"); }))
+      .rejects.toThrow("source lease lost");
+    expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toBeNull();
+    expect(await db.get(hostedArtifactPath(sourceOwner.accountId, slot.digest))).toBeNull();
+    expect(await db.get(hostedArtifactProductionGrantPath(sourceOwner.accountId, slot.digest, sourceOwner.productionId))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(sourceOwner.accountId, slot.digest, sourceOwner))).toBeNull();
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+
+    const productionGrant = hostedArtifactProductionGrantPath(sourceOwner.accountId, slot.digest, sourceOwner.productionId);
+    await db.transaction(async (tx) => { tx.create(productionGrant, { digest: slot.digest, productionId: "another" }); });
+    await expect(staging.commitSource!(sourceOwner, slot, guard)).rejects.toThrow("artifact production grant conflict");
+    expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toBeNull();
+    expect(await db.get(hostedArtifactPath(sourceOwner.accountId, slot.digest))).toBeNull();
+    expect(await db.get(hostedArtifactSourceGrantPath(sourceOwner.accountId, slot.digest, sourceOwner))).toBeNull();
+    expect(await driver.list(BUCKET, { prefix: `${STUDIO_MEDIA_PREFIX}/`, limit: 100 })).toEqual([]);
+  });
+
+  test("source reads refuse a replaced generation, altered bytes, or mismatched file facts", async () => {
+    const { driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"valid":true}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    await staging.commitSource!(sourceOwner, slot, guard);
+    expect(await staging.readSource!(sourceOwner, { ...slot, generation: slot.generation + 1 })).toBeNull();
+    expect(await staging.readSource!(sourceOwner, { ...slot, bytes: slot.bytes + 1 })).toBeNull();
+    expect(await staging.sourceSlot!(sourceOwner, { ...slot, mediaType: "image/png" })).toBeNull();
+    const name = studioReviewSourceStagingObjectName(sourceOwner, slot.digest);
+    const download = driver.downloadRange.bind(driver);
+    const corrupt = spyOn(driver, "downloadRange").mockImplementation(async (bucket, path, range, generation, signal) => {
+      const chunk = await download(bucket, path, range, generation, signal);
+      if (path === name && chunk !== null && chunk.length > 0) chunk[0] = chunk[0]! ^ 1;
+      return chunk;
+    });
+    try {
+      expect(await staging.readSource!(sourceOwner, slot)).toBeNull();
+      expect(await staging.sourceSlot!(sourceOwner, slot)).toBeNull();
+      await expect(staging.commitSource!(sourceOwner, slot, guard)).rejects.toThrow("review source generation changed");
+    } finally {
+      corrupt.mockRestore();
+    }
+    driver.replaceOnNextRead = '{"other":true}';
+    expect(await staging.readSource!(sourceOwner, slot)).toBeNull();
+    expect(await staging.sourceSlot!(sourceOwner, slot)).toBeNull();
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+  });
+
+  test("source promotion requires the matching committed worker claim and immutable proof", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"promote":"source"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    await staging.commitSource!(sourceOwner, slot, guard);
+    const worker = workerOwner(4);
+    const source = { generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source" as const };
+    expect(await staging.promote(worker, slot.digest, source, true)).toBeNull();
+    await commitClaim(db, 3, slot);
+    expect(await staging.promote(worker, slot.digest, source, true)).toBeNull();
+    await commitClaim(db, 4, slot);
+    expect(await staging.promote(worker, slot.digest, { ...source, generation: source.generation + 1 }, true)).toBeNull();
+    const statePath = `${hostedProductionPath(sourceOwner.accountId, sourceOwner.productionId)}/reviewMedia/${recordId}/state/current`;
+    await db.transaction(async (tx) => { tx.set(statePath, { schemaVersion: 1, state: "finished", runner: "worker", attempt: 1 }); });
+    expect(await staging.promote(worker, slot.digest, source, true)).toBeNull();
+    await commitClaim(db, 4, slot);
+    const archivedPath = studioArchivedPath(sourceOwner.accountId);
+    await db.transaction(async (tx) => {
+      tx.set(archivedPath, {
+        format: "studio-archived-v1", productions: [{
+          productionId: sourceOwner.productionId, archivedAt: "2026-01-01T00:00:00.000Z",
+          archivedBy: { kind: "person", accountId: sourceOwner.accountId },
+        }],
+      });
+    });
+    expect(await staging.promote(worker, slot.digest, source, true)).toBeNull();
+    await db.transaction(async (tx) => { tx.delete(archivedPath); });
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+    const proof = await staging.promote(worker, slot.digest, source, true);
+    expect(proof).not.toBeNull();
+    expect(proof!.bytes).toBe(slot.bytes);
+    expect(proof!.mediaType).toBe(slot.mediaType);
+    expect(Number.isSafeInteger(proof!.storeGeneration)).toBe(true);
+    expect(Number.isSafeInteger(proof!.verifiedAtMs)).toBe(true);
+    const storeGeneration = proof!.storeGeneration;
+    expect((await driver.stat(BUCKET, objectOf(slot.digest)))?.generation).toBe(storeGeneration);
+    expect(Buffer.from((await store.readRange(sourceOwner, slot.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
+    expect((await staging.promote(worker, slot.digest, source, true))?.storeGeneration).toBe(storeGeneration);
+  });
+
+  test("source promotion requires the captured active epoch, including the initial null epoch", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"promote":"held"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    await staging.commitSource!(sourceOwner, slot, guard);
+    await commitClaim(db, 1, slot);
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const person = { kind: "person", accountId: sourceOwner.accountId };
+    const held = { format: "studio-resume-hold-v1", holdId: epoch, archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: person, source: { kind: "legacy_archive_entry" }, state: "held" };
+    const source = { generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source" as const };
+    await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(sourceOwner), held); });
+    await expect(staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt")).rejects.toThrow("production_paused");
+    expect(await staging.promote(workerOwner(1), slot.digest, source, true)).toBeNull();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(sourceOwner), { ...held, state: "released", release: { previewDigest: `sha256:${"0".repeat(64)}`, at: held.archivedAt, by: person }, wake: "pending" });
+    });
+    expect(await staging.promote(workerOwner(1), slot.digest, source, true)).toBeNull();
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+    expect(await staging.promote({ ...workerOwner(1), workEpoch: epoch }, slot.digest, source, true)).not.toBeNull();
+  });
+
+  test("source reclaim cannot delete an object using an epoch from before Resume", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"reclaim":"held"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    const name = studioReviewSourceStagingObjectName(sourceOwner, slot.digest);
+    await fenceSource(db, slot);
+    const epoch = "00000000-0000-4000-8000-000000000001";
+    const person = { kind: "person", accountId: sourceOwner.accountId };
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(sourceOwner), {
+        format: "studio-resume-hold-v1", holdId: epoch, archivedAt: "2026-01-01T00:00:00.000Z", archivedBy: person,
+        source: { kind: "legacy_archive_entry" }, state: "released", wake: "pending",
+        release: { previewDigest: `sha256:${"0".repeat(64)}`, at: "2026-01-01T00:00:00.000Z", by: person },
+      });
+    });
+    await expect(staging.remove(name, slot.generation, null)).rejects.toThrow("work_epoch_changed");
+    expect((await driver.stat(BUCKET, name))?.generation).toBe(slot.generation);
+    expect(await staging.remove(name, slot.generation, epoch)).toBe("deleted");
+  });
+
+  test("source slots and promotion work with a scoped artifact cache without a cache scope", async () => {
+    const { db, driver, dir } = await setup();
+    const store = createStudioMediaStore({
+      db, driver, bucket: BUCKET, cacheDir: join(dir, "source-cache"), probe: async () => ({ durationSeconds: 1 }),
+      cache: { maxBytes: 1024 * 1024, requireScope: true },
+    });
+    const staging = store.staging!, bytes = Buffer.from('{"scoped":"source"}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    await staging.commitSource!(sourceOwner, slot, guard);
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+    await commitClaim(db, 1, slot);
+    const proof = await staging.promote(workerOwner(1), slot.digest, {
+      generation: slot.generation, bytes: slot.bytes, mediaType: slot.mediaType, slot: "source",
+    }, true);
+    expect(proof).not.toBeNull();
+    expect(Buffer.from((await store.readRange(sourceOwner, slot.digest, { start: 0, end: bytes.length - 1 }))!)).toEqual(bytes);
+    await store.dispose!();
+  });
+
+  test("source removal requires a durable reclaim fence and preserves replacement generations", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"reclaim":true}');
+    const slot = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    const name = studioReviewSourceStagingObjectName(sourceOwner, slot.digest);
+    await expect(staging.remove(name, slot.generation)).rejects.toThrow("review source removal is not fenced");
+    await fenceSource(db, slot);
+    await expect(staging.commitSource!(sourceOwner, slot, guard)).rejects.toThrow("review source generation reclaimed");
+    expect(await staging.readSource!(sourceOwner, slot)).toBeNull();
+    const replacement = await driver.upload(BUCKET, name, bytes, {
+      contentType: slot.mediaType, metadata: { digest: slot.digest, mediaType: slot.mediaType, bytes: String(slot.bytes) },
+    });
+    await expect(staging.remove(name, slot.generation)).rejects.toBeInstanceOf(GcsPreconditionError);
+    expect((await driver.stat(BUCKET, name))?.generation).toBe(replacement.generation);
+    expect(await driver.stat(BUCKET, objectOf(slot.digest))).toBeNull();
+  });
+
+  test("an old verified source cannot commit after two later generations are fenced", async () => {
+    const { db, driver, store } = await setup();
+    const staging = store.staging!, bytes = Buffer.from('{"delayed":"source"}');
+    const first = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+    const name = studioReviewSourceStagingObjectName(sourceOwner, first.digest);
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const stat = driver.stat.bind(driver);
+    let reads = 0;
+    const gate = spyOn(driver, "stat").mockImplementation(async (bucket, path) => {
+      const snapshot = await stat(bucket, path);
+      // commitSource stats once, then verifyNamedGeneration stats before and after hashing.
+      if (path === name && ++reads === 3) {
+        entered.resolve();
+        await release.promise;
+      }
+      return snapshot;
+    });
+    const oldCommit = staging.commitSource!(sourceOwner, first, guard);
+    const oldResult = oldCommit.then(() => null, (error: unknown) => error);
+    try {
+      const reached = await Promise.race([entered.promise.then(() => true), oldResult.then(() => false)]);
+      expect(reached).toBe(true);
+      await fenceSource(db, first);
+      expect(await staging.remove(name, first.generation)).toBe("deleted");
+      const second = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+      await fenceSource(db, second);
+      expect(await staging.remove(name, second.generation)).toBe("deleted");
+      const third = await staging.stageSource!(sourceOwner, bytes, "application/json", guard, "fixture-attempt");
+      await staging.commitSource!(sourceOwner, third, guard);
+      release.resolve();
+      const error = await oldResult;
+      expect(error).toBeInstanceOf(StateConflict);
+      expect((error as Error).message).toBe("review source generation reclaimed");
+      expect(await readStudioReviewSourceRecord(db, sourceOwner, recordId)).toMatchObject({ state: "staged", staged: third.generation });
+      expect(await driver.stat(BUCKET, objectOf(first.digest))).toBeNull();
+    } finally {
+      release.resolve();
+      gate.mockRestore();
+      await oldResult;
+    }
+  });
 
   test("stores immutable media with its owned record and source and production grants", async () => {
     const { db, driver, store } = await setup();

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { SpendRefused, paidFetch, withHostedExecution, withHostedSpendAuthority, type HostedTransport } from "../../core/src/spend-authority.ts";
+import { bindLoopbackFetch } from "../../core/test/loopback-fetch.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, TEXT_OUTPUT_CAP, type TextInterpretationRequest } from "../src/text-interpretation.ts";
 import { lookupTextModelFacts, type TextModelFacts } from "../src/text-model-facts.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "./wire-fakes/gemini.ts";
@@ -35,6 +36,7 @@ const change: TextInterpretationRequest = {
 function hostedScope<T>(seen: HostedTransport[], fn: () => Promise<T>): Promise<T> {
   return withHostedExecution(() => withHostedSpendAuthority(async (transport) => { seen.push(transport); }, fn));
 }
+const armCount = (authorize: () => Promise<void>) => async () => ({ authorize, signal: () => AbortSignal.timeout(30_000), complete: async () => { } });
 
 describe("prepareTextRequest", () => {
   test("prepare makes no network call and binds model, instructions digest, schema digest and parameters into the transport digest", () => {
@@ -47,6 +49,9 @@ describe("prepareTextRequest", () => {
       const base = prepareTextRequest(facts("openai", OPENAI_MODEL), change);
       expect(fetched).toBe(0);
       expect(base.bodyDigest).toBe(sha256Hex(base.body));
+      expect(Object.isFrozen(base)).toBe(true);
+      expect(Object.isFrozen(base.parameters)).toBe(true);
+      expect(Reflect.set(base, "countBody", "{}")).toBe(false);
       expect(prepareTextRequest(facts("openai", OPENAI_MODEL), change).transportDigest).toBe(base.transportDigest);
 
       const otherModel = prepareTextRequest(facts("openai", "gpt-5.6-terra"), change);
@@ -102,10 +107,10 @@ describe("countTextInput", () => {
 
     await hostedScope(permitCalls, async () => {
       const openaiCount = await countTextInput(prepareTextRequest(facts("openai", OPENAI_MODEL), change), {
-        resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize, fetchImpl: openaiFake.fetch,
+        resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize, arm: armCount(authorize), fetchImpl: openaiFake.fetch,
       });
       const geminiCount = await countTextInput(prepareTextRequest(facts("gemini", GEMINI_MODEL), change), {
-        resolveCredential: async () => GEMINI_FAKE_API_KEY, authorize, fetchImpl: geminiFake.fetch,
+        resolveCredential: async () => GEMINI_FAKE_API_KEY, authorize, arm: armCount(authorize), fetchImpl: geminiFake.fetch,
       });
       expect(openaiCount.ok).toBe(true);
       expect(geminiCount.ok).toBe(true);
@@ -122,7 +127,7 @@ describe("countTextInput", () => {
     const permitCalls: HostedTransport[] = [];
     const prepared = prepareTextRequest(facts("openai", OPENAI_MODEL), change);
     await hostedScope(permitCalls, async () => {
-      await countTextInput(prepared, { resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize: async () => { }, fetchImpl: fake.fetch });
+      await countTextInput(prepared, { resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize: async () => { }, arm: armCount(async () => { }), fetchImpl: fake.fetch });
       const sent = await sendTextRequest(prepared, { apiKey: OPENAI_FAKE_API_KEY, fetchImpl: fake.fetch });
       expect(sent.ok).toBe(true);
     });
@@ -132,9 +137,37 @@ describe("countTextInput", () => {
   test("a refused count reports its status so admission can exclude that provider", async () => {
     const fake = createOpenAIWireFake();
     const result = await hostedScope([], () => countTextInput(prepareTextRequest(facts("openai", OPENAI_MODEL), change), {
-      resolveCredential: async () => "wrong-key", authorize: async () => { }, fetchImpl: fake.fetch,
+      resolveCredential: async () => "wrong-key", authorize: async () => { }, arm: armCount(async () => { }), fetchImpl: fake.fetch,
     }));
     expect(result).toEqual({ ok: false, status: 401, reason: "count refused" });
+  });
+
+  test("a revoked wire signal aborts an in-flight count without a retry", async () => {
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let requests = 0, completions = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1", port: 0, async fetch() {
+        requests++;
+        entered.resolve();
+        await release.promise;
+        return Response.json({ object: "response.input_tokens", input_tokens: 1 });
+      }
+    });
+    const fetchImpl = bindLoopbackFetch("https://api.openai.com", server.url);
+    const controller = new AbortController();
+    try {
+      const prepared = prepareTextRequest(facts("openai", OPENAI_MODEL), change);
+      const pending = withHostedExecution(() => countTextInput(prepared, {
+        resolveCredential: async () => OPENAI_FAKE_API_KEY, authorize: async () => { },
+        arm: async () => ({ authorize: async () => { }, signal: () => controller.signal, complete: async () => { completions++; } }),
+        fetchImpl,
+      }));
+      await Promise.race([entered.promise, pending.then(() => { throw new Error("count did not reach loopback"); })]);
+      controller.abort();
+      await expect(pending).rejects.toThrow();
+      expect(requests).toBe(1);
+      expect(completions).toBe(0);
+    } finally { release.resolve(); server.stop(true); }
   });
 });
 
