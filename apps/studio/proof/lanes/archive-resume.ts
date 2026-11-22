@@ -318,7 +318,7 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   const response = await browserRequest(page, "POST", `${root}/resume`, { holdId: view.holdId, previewDigest: view.previewDigest });
   requireThat(response.status === 200 && response.body.changed === true, "the reviewed gate control did not Resume");
   const manifest = await readStudioResumeAct(db, target, view.holdId);
-  requireThat(manifest?.instrumentGates.length === 1 && manifest.instrumentGates[0]?.actionId === gate.action.id
+  requireThat(manifest?.format === "studio-resume-act-v2" && manifest.instrumentGates.length === 1 && manifest.instrumentGates[0]?.actionId === gate.action.id
     && manifest.instrumentGates[0]?.fingerprint === gate.action.fingerprint, "Resume did not persist the exact reviewed gate");
   // Reuse loop.test.ts's additional judged-action input after the owner's preview.
   const otherId = `${gate.action.id}-unreviewed`;
@@ -360,8 +360,34 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   requireThat(linked !== undefined && linked !== null && linked.stageId === "script-review", "the actual agent gate did not produce its enabled Script review");
   const tasks = loadStudioAgentTasks();
   const taskFor = (stage: keyof typeof tasks) => tasks[stage];
+  const beforeApproval = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:hold-proof", taskFor });
+  requireThat(linked.startedBy.kind === "stage_call" && linked.authorizedEpoch === view.holdId && linked.releaseHoldId === view.holdId
+    && !manifest.agentWork.some((item) => item.workId === linked.workId) && beforeApproval === null && linked.operationIds.length === 0,
+    `the post-Resume gate read was not held as an unreviewed follow-on: ${JSON.stringify({ linked, beforeApproval, release: view.holdId })}`);
+  await page.goto(`${local.origin}/studio/${target.productionId}/brief`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="brief"][data-ready="true"] [data-follow-on]');
+  const followOn = page.locator('[data-follow-on]');
+  requireThat((await followOn.innerText()).includes("Needs your approval"), "the owner was not shown the held follow-on");
+  await followOn.locator('button[data-action="pause"]').click();
+  const paused = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/pause`);
+  await page.locator('dialog button[data-action="pause-confirm"]').click();
+  requireThat((await paused).status() === 200, "the owner could not Pause the follow-on");
+  await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
+  requireThat((await page.locator(".held-count").innerText()).includes("follow-on"), "Review waiting work omitted the held follow-on count");
+  const reviewed = await preview(page, root);
+  requireThat(reviewed.refusal === null && reviewed.items.some((item) => item.id === `agent:${linked.workId}` && item.availability === "ready" && item.cost === "external"),
+    `the Resume preview did not name the connected gate read: ${JSON.stringify(reviewed.refusal)}`);
+  const resume = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/resume`);
+  await page.locator('button[data-action="resume"]').click();
+  requireThat((await resume).status() === 200, "the owner could not Resume the reviewed gate read");
+  const approved = await readStudioResumeAct(db, target, reviewed.holdId);
+  requireThat(approved?.format === "studio-resume-act-v2" && approved.agentWork.some((item) =>
+    item.workId === linked.workId && item.inputBindingDigest === linked.inputBindingDigest && item.executor === "assistant"),
+    "Resume did not bind the exact connected gate read");
   const claim = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:hold-proof", taskFor });
-  requireThat(claim?.lease !== null && claim?.lease !== undefined, "the linked gate read was not claimable");
+  requireThat(claim?.lease !== null && claim?.lease !== undefined, "the reviewed gate read was not claimable");
+  const duplicate = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:duplicate", taskFor });
+  requireThat(duplicate === null, "a second assistant claimed the same reviewed gate read");
   await holdAgentWork(runtime, target, { workId: linked.workId, lease: claim.lease, reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY });
   const heldBefore = await readAgentWork(db, target, linked.workId);
   const plain = await prepareStudioAgentContinuation(runtime, target, null, taskFor);
@@ -962,6 +988,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "cost: expired assistant work followed the Studio authoring cap; an unrelated review cap did not authorize it",
       "settled: connected-only continuation and a metered debit released at zero room without a vendor request",
       "gate: the real runtime ran the reviewed instrument once and left an unreviewed judged action pending",
+      "gate follow-on: unreviewed read could not claim; the owner saw it, paused and resumed it, then exactly one assistant claimed it",
       "held gate: mismatched and non-media events left the real Script review blocked; no enabled timed-media gate is available for the matching-event control",
       "launch: a lost response retried the same ticket after restart; one delayed job reached the fake provider and its duplicate reached nothing",
       "network: 0 non-loopback requests, 0 refused vendor requests",
