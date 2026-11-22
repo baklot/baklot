@@ -24,6 +24,8 @@ export const studioStudyRequestSchema = z.object({
   authorizedEpoch: z.string().regex(uuid).nullable(),
   /** Present only on a request released by a Resume, and then equal to authorizedEpoch. */
   releaseHoldId: z.string().regex(uuid).optional(),
+  /** The stage whose accepted call started this request. A finished batch's reads replay that call. */
+  callStageId: z.enum(["shot-plan", "directions", "proof-of-concept"]).optional(),
 }).strict().refine((value) => value.releaseHoldId === undefined || value.releaseHoldId === value.authorizedEpoch, { message: "release must match the authorizing epoch" });
 export type StudioStudyRequest = z.infer<typeof studioStudyRequestSchema>;
 
@@ -62,11 +64,11 @@ export async function readStudioStudyRouteHold(reader: Pick<StateTransaction, "g
 }
 
 /** The study an owner's stage call starts. Pure: the caller has already validated the call. */
-export function studioStudyForCall(input: { readonly stageId: string; readonly call: "accept" | "send_back"; readonly callId: string }): { readonly stageId: StudioStudyStage; readonly trigger: string } | null {
+export function studioStudyForCall(input: { readonly stageId: string; readonly call: "accept" | "send_back"; readonly callId: string }): { readonly stageId: StudioStudyStage; readonly trigger: string; readonly callStageId: "shot-plan" | "directions" | "proof-of-concept" } | null {
   const trigger = `call:${input.callId}`;
-  if (input.stageId === "shot-plan" && input.call === "accept") return { stageId: "storyboard", trigger };
-  if (input.stageId === "directions" && input.call === "accept") return { stageId: "proof-of-concept", trigger };
-  if (input.stageId === "proof-of-concept" && input.call === "send_back") return { stageId: "proof-of-concept", trigger };
+  if (input.stageId === "shot-plan" && input.call === "accept") return { stageId: "storyboard", trigger, callStageId: "shot-plan" };
+  if (input.stageId === "directions" && input.call === "accept") return { stageId: "proof-of-concept", trigger, callStageId: "directions" };
+  if (input.stageId === "proof-of-concept" && input.call === "send_back") return { stageId: "proof-of-concept", trigger, callStageId: "proof-of-concept" };
   return null;
 }
 
@@ -85,10 +87,10 @@ export interface PreparedStudioStudyRequest {
  * Prepared inside an owner act's transaction, after its work-fence check, and written in that same commit. It is stamped
  * as direct for the act's epoch, so it may start without a release. The act's journal entry already marks discovery.
  */
-export async function prepareStudioStudyRequest(reader: Pick<StateTransaction, "get">, address: StudioAddress, input: { readonly stageId: StudioStudyStage; readonly trigger: string; readonly authorizedEpoch: string | null }): Promise<PreparedStudioStudyRequest> {
+export async function prepareStudioStudyRequest(reader: Pick<StateTransaction, "get">, address: StudioAddress, input: { readonly stageId: StudioStudyStage; readonly trigger: string; readonly authorizedEpoch: string | null; readonly callStageId?: "shot-plan" | "directions" | "proof-of-concept" }): Promise<PreparedStudioStudyRequest> {
   const before = await readStudioStudyRequest(reader, address, input.stageId);
   if (before?.trigger === input.trigger) return { documents: [], write() { } };
-  const next: StudioStudyRequest = { format: STUDIO_STUDY_REQUEST_FORMAT, stageId: input.stageId, trigger: input.trigger, state: "active", authorizedEpoch: input.authorizedEpoch };
+  const next: StudioStudyRequest = { format: STUDIO_STUDY_REQUEST_FORMAT, stageId: input.stageId, trigger: input.trigger, state: "active", authorizedEpoch: input.authorizedEpoch, ...(input.callStageId === undefined ? {} : { callStageId: input.callStageId }) };
   assertStateMutationBudget([next]);
   return {
     documents: [next],
