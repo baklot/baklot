@@ -279,7 +279,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  * renderer source, and no reviewed agent work. Only a caller that names the current hold id (or names none) can use it. A
  * stale caller, a paused production and an archived production exempt nothing.
  */
-async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined): Promise<readonly Action[]> {
+export async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined): Promise<readonly Action[]> {
  if (!outstanding.some((action) => action.releaseHoldId !== undefined)) return outstanding;
  const fence = await readStudioWorkFence(db, address);
  if (fence.state !== "active" || fence.epoch === null || (expectedWorkEpoch !== undefined && expectedWorkEpoch !== fence.epoch)) return outstanding;

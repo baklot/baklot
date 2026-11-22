@@ -13,7 +13,7 @@ import { studioDigest, type StudioMediaActionPayload, type StudioRuntime, type S
 import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
-import { enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
+import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, stageCallState } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -91,7 +91,8 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
   const initialAcceptance = await acceptedInput(rt, address, stageId === "storyboard" ? "shot-plan" : "directions");
   if (initialAcceptance === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
   const startedBy = { stageId: initialAcceptance.stageId, callId: initialAcceptance.callId };
-  if ((await outstandingStudioActions(rt.db, address)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  const outstanding = await outstandingStudioActions(rt.db, address);
+  if ((await blockingStudioActions(rt.db, address, outstanding, undefined)).length > 0) return { kind: "waiting", reason: "Another action is running." };
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
   const rawConstraints = state.artifacts.get("constraints");
   const checkedConstraints = rawConstraints?.content == null ? null : validateConstraints(rawConstraints.content);
