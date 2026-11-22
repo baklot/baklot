@@ -68,7 +68,7 @@ export async function deriveStudioBoard(rt: StudioRuntime, address: StudioAddres
   };
   const bytes = new TextEncoder().encode(canonicalStateJson(index));
   await assertStudioWorkActive(rt.db, address, expectedEpoch);
-  const stored = await withArtifactScope({ untilMs: Date.now() + rt.leaseMs }, () => rt.media!.store.put({ ...address, unitId: "storyboard", operation: "studio-records" }, bytes, "application/json", guard));
+  const stored = await withArtifactScope({ untilMs: Date.now() + rt.leaseMs }, () => rt.media!.store.put({ ...address, unitId: "storyboard", operation: "studio-records" }, bytes, "application/json", guard, undefined, expectedEpoch));
   if (stored.digest !== digest) throw new StateConflict("board content digest changed");
   const revision = await writeStudioArtifact(rt.db, {
     ...address, artifactId: "board", type: "board", baseRevision: current?.pointer.revision ?? null,

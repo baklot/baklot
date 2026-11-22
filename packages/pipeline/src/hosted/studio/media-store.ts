@@ -921,6 +921,22 @@ export function createStudioMediaStore(input: {
     }));
   }
 
+  /** A board object is uploaded only under a send permit for its work epoch, so a Pause cannot commit between the check and the write. */
+  async function fencedObjectWrite(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard: StudioMediaWriteGuard, epoch: string | null): Promise<void> {
+    const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+    const name = objectPath(digest);
+    if (await storageCall(() => driver.stat(bucket, name)) !== null) return;
+    if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable");
+    const send = await permit({ ...owner, workEpoch: epoch }, { operation: "object", digest, bytes: bytes.byteLength, mediaType }, guard);
+    try {
+      await driver.guardedUpload(bucket, name, bytes, {
+        contentType: mediaType, metadata: { digest, mediaType, bytes: String(bytes.byteLength) }, precondition: { ifGenerationMatch: 0 },
+      }, send);
+    } catch (error) {
+      if (!(error instanceof GcsPreconditionError) && await driver.stat(bucket, name) === null) throw error;
+    }
+  }
+
   async function putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia> {
     if (!studioLayerSchema.safeParse(owner.layer).success || typeof owner.requestId !== "string" ||
       !owner.requestId.trim() || Buffer.byteLength(owner.requestId, "utf8") > 500) throw new StateConflict("invalid layer media owner");
@@ -1003,7 +1019,8 @@ export function createStudioMediaStore(input: {
       })();
       return disposing;
     },
-    put: (owner, bytes, mediaType, guard, reviewSend) => tracked(async () => {
+    put: (owner, bytes, mediaType, guard, reviewSend, fenceEpoch) => tracked(async () => {
+      if (fenceEpoch !== undefined && guard) await fencedObjectWrite(owner, bytes, mediaType, guard, fenceEpoch);
       const stored = await artifactStore(owner, guard, reviewSend === undefined ? undefined : { reviewSend }).put(bytes, mediaType);
       const media = await stat(owner, stored.digest);
       if (!media) throw new StudioMediaRefused("storage_unavailable");

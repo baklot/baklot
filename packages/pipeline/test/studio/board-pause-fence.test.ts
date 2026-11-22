@@ -32,7 +32,7 @@ import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } fro
 
 // Board fence controls. The world and accepted shot plan follow study-hold.test.ts. The media store is wrapped so that the
 // owner's real Pause (pauseStudioProduction, as the owner runs it) commits inside put: after the derive's own check and
-// before the real store's writes.
+// before the real store's writes. The wrapper forwards every argument it receives.
 
 const BUCKET = "board-pause-fence";
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
@@ -51,7 +51,7 @@ let dir: string | undefined;
 afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = undefined; });
 
 /** The F3 production with its shot contracts and a real media store, as study-hold.test.ts commissions it. */
-async function world(): Promise<{ readonly db: MemoryStateDatabase; readonly rt: StudioRuntime; readonly clock: () => number }> {
+async function world(): Promise<{ readonly db: MemoryStateDatabase; readonly rt: StudioRuntime; readonly driver: MemoryGcsStorageDriver; readonly clock: () => number }> {
   const db = new MemoryStateDatabase();
   const now = Date.now();
   const clock = () => now;
@@ -70,10 +70,11 @@ async function world(): Promise<{ readonly db: MemoryStateDatabase; readonly rt:
     tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
   });
   dir = await mkdtemp(join(tmpdir(), "board-pause-fence-"));
-  const store = createStudioMediaStore({ db, bucket: BUCKET, driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
+  const driver = new MemoryGcsStorageDriver();
+  const store = createStudioMediaStore({ db, bucket: BUCKET, driver, cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
   const base = runtimeOver(db, null, clock);
   const rt = withSimulatedHoldWriterCutover({ ...base, release: f3Release(), media: { store, tool: null, jobs: { start: async () => true }, notify: async () => { } } } as StudioRuntime);
-  return { db, rt, clock };
+  return { db, rt, driver, clock };
 }
 
 /** Accept the shot plan, as the stage-call commit writes it. */
@@ -88,7 +89,7 @@ async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
 }
 
 describe("board derive fence", () => {
-  test("a Pause that commits after the board's check and before the store writes leaves no owned-media record, grant or board revision", async () => {
+  test("a Pause that commits after the board's check and before the store writes leaves no object, owned-media record, grant or board revision", async () => {
     const w = await world();
     await acceptShotPlan(w.db);
     expect((await recompileStudioPlan(w.db, address, { clock: w.clock })).failures).toEqual([]);
@@ -97,13 +98,14 @@ describe("board derive fence", () => {
     const seen: { putEntered: boolean; digest: string | null; fenceAtPut: string | null } = { putEntered: false, digest: null, fenceAtPut: null };
     const store: StudioMediaStore = {
       ...real,
-      async put(owner, bytes, mediaType, guard, reviewSend) {
+      async put(...args) {
+        const [, bytes] = args;
         seen.putEntered = true;
         seen.digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
         // The owner's Pause commits here: after the derive's check, before the real store writes.
         await pauseStudioProduction(w.rt, address, person, async () => true);
         seen.fenceAtPut = (await readStudioWorkFence(w.db, address)).state;
-        return real.put(owner, bytes, mediaType, guard, reviewSend);
+        return real.put(...args);
       },
     };
     const rt = { ...w.rt, media: { ...w.rt.media!, store } } as StudioRuntime;
@@ -113,6 +115,8 @@ describe("board derive fence", () => {
     expect(seen.putEntered).toBe(true);
     expect(seen.fenceAtPut).toBe("paused");
     const digest = seen.digest!;
+    const hex = digest.slice("sha256:".length);
+    expect(await w.driver.stat(BUCKET, `store-v2/sha256/${hex.slice(0, 2)}/${hex}`)).toBeNull();
     expect(await w.db.get(hostedArtifactPath(address.accountId, digest))).toBeNull();
     expect(await w.db.get(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId))).toBeNull();
     expect(await readStudioArtifact(w.db, { ...address, artifactId: "board" })).toBeNull();
