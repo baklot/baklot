@@ -176,6 +176,20 @@ export function studioAgentGates(): readonly string[] {
  return [...new Set(EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.authority === "agent").map((node) => node.gate))];
 }
 
+/** Include the unresolved reference when the compiler names a field but omits its value. */
+function contextualCompileFailure(binding: StudioBindingState, failure: StudioCompileFailure): StudioCompileFailure {
+ if (!failure.artifactId || !failure.reason.startsWith("names no ")
+  || !/^[A-Za-z_][A-Za-z0-9_]*(?:(?:\[\d+\])|(?:\.[A-Za-z_][A-Za-z0-9_]*))*$/.test(failure.field)) return failure;
+ let value: unknown = binding.artifacts.get(failure.artifactId)?.content;
+ for (const part of failure.field.replace(/\[(\d+)\]/g, ".$1").split(".")) {
+  if (value === null || typeof value !== "object" || !Object.hasOwn(value, part)) return failure;
+  value = Reflect.get(value, part);
+ }
+ if (typeof value !== "string") return failure;
+ const shown = JSON.stringify(value);
+ return { ...failure, reason: `${failure.reason}: ${shown.slice(1, -1)}` };
+}
+
 export interface StudioIntentContinuationProjection {
  readonly state: "none" | "possible" | "unresolved";
  readonly compiler: { readonly compiledDigest: string | null; readonly effectiveDigest: string | null; readonly pointer: { readonly revision: number; readonly digest: string } | null; readonly willChange: boolean; readonly inputDigest: string | null; readonly inputFailures: readonly string[]; readonly failures: readonly StudioCompileFailure[]; readonly placed: boolean; readonly sharedEditable: boolean; readonly inputsChanged: boolean | null } | null;
@@ -242,7 +256,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
     pointer: pointer === null ? null : { revision: pointer.revision, digest: pointer.digest },
     willChange: compiledPlanWillChange, inputDigest: inputs !== null && inputs.ok ? inputs.digest : null,
     inputFailures: inputs !== null && !inputs.ok ? [...inputs.reasons] : [],
-    failures: compiled.ok ? [] : [...compiled.failures], placed: binding.layers !== undefined,
+    failures: compiled.ok ? [] : compiled.failures.map((failure) => contextualCompileFailure(binding, failure)), placed: binding.layers !== undefined,
     sharedEditable: binding.layers !== undefined && binding.layers.freeze === null,
     inputsChanged: currency !== null && currency.recorded !== null && currency.recomputed !== null ? currency.recorded !== currency.recomputed : null,
    };
