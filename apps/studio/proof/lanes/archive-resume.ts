@@ -18,6 +18,7 @@ import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
 import { seedLocalStarterProduction } from "../local-starter.ts";
 import { addVirtualPasskey, inviteAndSignIn, type InvitedReviewer } from "../review-helpers.ts";
 import type { LaneStack } from "../lanes.ts";
+import type { StudioResumePage } from "../../web/api.ts";
 import { seedF3, F3_ACCOUNT_ID, F3_PRODUCTION_ID, F3_SEED_CONSTANTS } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { hostedCredentialDocumentId } from "../../../../packages/pipeline/src/hosted/credential-identity.ts";
 import { claimAction, clock, lockIntent, runtimeOf } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
@@ -369,21 +370,37 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   const followOn = page.locator('[data-follow-on]');
   requireThat((await followOn.innerText()).includes("Needs your approval"), "the owner was not shown the held follow-on");
   await followOn.locator('button[data-action="pause"]').click();
+  const displayedRead = page.waitForResponse((item) => item.request().method() === "GET" && new URL(item.url()).pathname === `${root}/resume`);
   const paused = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/pause`);
   await page.locator('dialog button[data-action="pause-confirm"]').click();
   requireThat((await paused).status() === 200, "the owner could not Pause the follow-on");
+  const displayedResponse = await displayedRead;
+  requireThat(displayedResponse.status() === 200 && displayedResponse.headers()["cache-control"]?.includes("no-store"),
+    "the displayed Resume preview was not a private, successful read");
+  const reviewed = await displayedResponse.json() as StudioResumePage;
   await page.waitForSelector('main[data-screen="resume"][data-ready="true"]');
   requireThat((await page.locator(".held-count").innerText()).includes("follow-on"), "Review waiting work omitted the held follow-on count");
-  const reviewed = await preview(page, root);
-  requireThat(reviewed.refusal === null && reviewed.items.some((item) => item.id === `agent:${linked.workId}` && item.availability === "ready" && item.cost === "external"),
-    `the Resume preview did not name the connected gate read: ${JSON.stringify(reviewed.refusal)}`);
+  const reviewedItem = reviewed.items.find((item) => item.id === `agent:${linked.workId}`);
+  requireThat(reviewed.refusal === null && reviewedItem?.availability === "ready" && reviewedItem.cost === "external",
+    `the displayed Resume preview did not name the connected gate read: ${JSON.stringify(reviewed.refusal)}`);
+  const row = page.locator(`tr[data-item=${JSON.stringify(reviewedItem.id)}]`);
+  requireThat(await row.count() === 1 && await row.locator("th").innerText() === reviewedItem.label
+    && await row.locator(".held-when .stamp").innerText() === "Ready"
+    && await row.locator('td[data-label="Cost"]').innerText() === "Outside Studio: your connected agent's own costs",
+    "the connected gate read and its cost were not shown on the Resume page");
+  const displayedAmounts = await page.locator('section[aria-labelledby="resume-spend-title"] .num').allInnerTexts();
+  requireThat(JSON.stringify(displayedAmounts) === JSON.stringify([reviewed.amounts.spent, reviewed.amounts.reserved, reviewed.amounts.remaining]),
+    "the Resume page did not show the amounts in the displayed preview");
   const resume = page.waitForResponse((item) => item.request().method() === "POST" && new URL(item.url()).pathname === `${root}/resume`);
   await page.locator('button[data-action="resume"]').click();
-  requireThat((await resume).status() === 200, "the owner could not Resume the reviewed gate read");
+  const resumeResponse = await resume;
+  const submitted = resumeResponse.request().postDataJSON() as { readonly holdId?: unknown; readonly previewDigest?: unknown };
+  requireThat(resumeResponse.status() === 200 && submitted.holdId === reviewed.holdId && submitted.previewDigest === reviewed.previewDigest,
+    "Resume did not submit the hold and digest shown in the owner's preview");
   const approved = await readStudioResumeAct(db, target, reviewed.holdId);
-  requireThat(approved?.format === "studio-resume-act-v2" && approved.agentWork.some((item) =>
+  requireThat(approved?.format === "studio-resume-act-v2" && approved.previewDigest === reviewed.previewDigest && approved.agentWork.some((item) =>
     item.workId === linked.workId && item.inputBindingDigest === linked.inputBindingDigest && item.executor === "assistant"),
-    "Resume did not bind the exact connected gate read");
+    "Resume did not bind the displayed preview and exact connected gate read");
   const claim = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:hold-proof", taskFor });
   requireThat(claim?.lease !== null && claim?.lease !== undefined, "the reviewed gate read was not claimable");
   const duplicate = await claimAgentWork(runtime, target, { workId: linked.workId, owner: "assistant:duplicate", taskFor });
