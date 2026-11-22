@@ -797,7 +797,27 @@ describe("studio archive holds and owner Resume", () => {
     const failure = failFirstPlanWrite(db);
     await nudgeStudioWork(wakeRuntime(failure.db), ADDRESS, { budgetMs: 10_000 });
     expect(failure.failures()).toBe(1);
-    expect(snapshot(db)).toEqual(before);
+    const after = snapshot(db);
+    const scope = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
+    const digest = act.intent.compile.compiledDigest;
+    const manifestPath = `${scope}/stateValues/studio-document-${digest.slice(7)}`;
+    const pagePath = `${manifestPath}/pages/000000000000`;
+    expect([...after.keys()].filter((path) => !before.has(path)).sort()).toEqual([manifestPath, pagePath].sort());
+    const existing = new Map(after);
+    existing.delete(manifestPath);
+    existing.delete(pagePath);
+    expect(existing).toEqual(before);
+    const page = after.get(pagePath) as { readonly data: string };
+    const bytes = Buffer.from(page.data, "base64");
+    expect(`sha256:${createHash("sha256").update(bytes).digest("hex")}`).toBe(digest);
+    expect(after.get(manifestPath)).toEqual({
+      format: "json-pages-manifest-v1", scope,
+      ref: { format: "json-pages-v1", kind: "studio-document", digest, bytes: bytes.length, pageCount: 1 },
+    });
+    expect(page).toEqual({
+      format: "json-page-v1", scope, kind: "studio-document", digest, ordinal: 0,
+      bytes: bytes.length, chunkDigest: digest, data: bytes.toString("base64"),
+    });
     expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
     expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
