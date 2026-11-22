@@ -118,7 +118,7 @@ interface PreparedResumeSnapshot {
   readonly rendererEffects: readonly { readonly key: string; readonly projection: StudioRendererWaitProjection }[];
   readonly intentProjection: StudioIntentContinuationProjection;
   readonly afterWorkDigest: string;
-  readonly studyEffects: readonly { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null }[];
+  readonly studyEffects: readonly { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[];
   readonly studyRequestsDigest: string;
 }
 
@@ -169,12 +169,18 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     throw error;
   }
   const studyRequests = await readStudioStudyRequests(rt.db, address);
-  const studyEffects: { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null }[] = [];
+  const studyEffects: { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[] = [];
   if (studyRequests.some((request) => request.state !== "complete")) {
     // The study engine loads on demand, as the other read-only selectors here do, to keep the front-door closure clean.
     const { prepareStudioStudyContinuation } = await import("./study-work.ts");
+    // The sweep walks each plan in its own order, so a named prefix must follow that order, not the projection's identity sort.
+    const { planStudioStudies } = await import("./intent-generation.ts");
     for (const request of studyRequests) {
-      if (request.state !== "complete") studyEffects.push({ request, projection: await prepareStudioStudyContinuation(rt, address, request) });
+      if (request.state === "complete") continue;
+      const projection = await prepareStudioStudyContinuation(rt, address, request);
+      const plan = projection?.availability === "ready" ? await planStudioStudies(rt, address, request.stageId) : null;
+      const order = plan?.kind === "jobs" ? plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest })) : null;
+      studyEffects.push({ request, projection, order });
     }
   }
   return {
@@ -321,29 +327,45 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       }
     });
   }
-  // Study requests: one row each. A ready request names its jobs in the release; capacity keeps the owner's journal reserve free.
+  // Study requests: one row each. A ready request names the leading jobs in plan order that fit the free study capacity, which keeps
+  // the owner's journal reserve free. The sweep walks the plan in that order and stops at the first unnamed job, so the rest stay
+  // outstanding in the request and appear on the next review.
+  const freeStudySlots = Math.max(0, STUDIO_AFTER_WORK_LIMIT - Object.keys(afterWork?.obligations ?? {}).length - STUDIO_ACT_JOURNAL_OWNER_RESERVE);
   const studies: StudioResumeStudy[] = [];
   let studyJobs = 0;
-  for (const { request, projection } of prepared.studyEffects) {
+  for (const { request, projection, order } of prepared.studyEffects) {
     if (projection === null) continue;
     await projection.revalidate(tx);
     const storyboard = request.stageId === "storyboard";
     const count = projection.jobs.length;
-    const label = projection.availability === "ready"
-      ? (storyboard ? `Storyboard: ${count} ${count === 1 ? "study" : "studies"}` : "Proof of concept: 1 study")
-      : `${storyboard ? "Storyboard" : "Proof of concept"}: ${projection.availability === "waiting" ? "study waiting for the current action" : "study blocked"}`;
+    // The projection's jobs are sorted by identity. Only the planned order can be named as a prefix, so the planned set must be the same.
+    const planned = order ?? [];
+    const sameJobs = planned.length === count && planned.every((job) => projection.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
+    if (projection.availability === "ready" && !sameJobs) unresolved = true;
+    const named = projection.availability === "ready" && sameJobs ? planned.slice(0, Math.max(0, freeStudySlots - studyJobs)) : [];
+    const noun = storyboard ? "Storyboard" : "Proof of concept";
+    let availability: "ready" | "waiting" | "blocked" = projection.availability;
+    let cost: "priced_at_start" | "no_studio_charge" = "priced_at_start";
+    let label: string;
+    if (projection.availability !== "ready") label = `${noun}: ${projection.availability === "waiting" ? "study waiting for the current action" : "study blocked"}`;
+    else if (named.length === 0) {
+      availability = "waiting";
+      cost = "no_studio_charge";
+      label = `${noun}: study waiting for capacity`;
+    } else if (named.length < count) label = `${noun}: ${named.length} of ${count} ${count === 1 ? "study" : "studies"}`;
+    else label = storyboard ? `Storyboard: ${count} ${count === 1 ? "study" : "studies"}` : "Proof of concept: 1 study";
     rows.push({
       stageId: storyboard ? "storyboard" : "proof-of-concept", operationClass: storyboard ? "board-study" : "poc-study", item: {
-        id: `study:${request.stageId}`, kind: "study", label, availability: projection.availability, cost: "priced_at_start",
+        id: `study:${request.stageId}`, kind: "study", label, availability, cost,
       },
     });
-    if (projection.availability === "ready") {
-      studies.push({ stageId: request.stageId, trigger: request.trigger, jobs: projection.jobs });
-      studyJobs += count;
+    if (named.length > 0) {
+      studies.push({ stageId: request.stageId, trigger: request.trigger, jobs: [...named].sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0)) });
+      studyJobs += named.length;
     }
   }
   studies.sort((a, b) => (`${a.stageId}\n${a.trigger}` < `${b.stageId}\n${b.trigger}` ? -1 : 1));
-  if (studies.length > STUDIO_RESUME_STUDY_LIMIT || studyJobs > STUDIO_AFTER_WORK_LIMIT - Object.keys(afterWork?.obligations ?? {}).length - STUDIO_ACT_JOURNAL_OWNER_RESERVE) unresolved = true;
+  if (studies.length > STUDIO_RESUME_STUDY_LIMIT || studyJobs > freeStudySlots) unresolved = true;
   const continuationScopes: { operationClass: OperationClass; stationId: string }[] = [];
   const continuing = Object.keys(journal?.entries ?? {}).length > 0 || obligationIds.length > 0;
   const intent: { compile: StudioResumeIntent["compile"]; start: StudioResumeIntent["start"]; replan: StudioResumeIntent["replan"] } = { compile: null, start: null, replan: null };
