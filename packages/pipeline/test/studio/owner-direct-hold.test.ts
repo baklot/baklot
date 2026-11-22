@@ -151,7 +151,7 @@ async function heldAndResumed(w: World): Promise<string> {
 /** The owner's shot-plan accept with the study path off, so the request is written and nothing is enqueued by the study step. */
 async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
   const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as unknown as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
   return callId;
 }
 
@@ -160,7 +160,7 @@ async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
  * Every enqueue runs against the real store.
  */
 async function plannedStudyJobs(w: World): Promise<readonly StudioStudyJobPlan[]> {
-  const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] });
+  const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] } as unknown as Parameters<typeof wrapSimulatedMemoryDatabase>[1]);
   const plan = await planStudioStudies({ ...w.rt, db: planDb } as StudioRuntime, address, "storyboard");
   if (plan.kind !== "jobs" || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}${plan.kind === "waiting" ? `: ${plan.reason}` : ""}`);
   return plan.jobs;
