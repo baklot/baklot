@@ -259,4 +259,34 @@ describe("study work liveness", () => {
     await advanceStudioStudyRequests(w.rt, address, null);
     expect(await openReadIds(w.db)).toEqual(referenceReads);
   }, 120_000);
+
+  // Finding 3. In an ever-held production, a storyboard batch completes and its reads are held. The direct proof-of-concept
+  // request that waited behind the study must still start under the direct stamp, and the held signal is raised afterwards.
+  test("finding 3: held reads on a completing storyboard batch do not skip a waiting direct proof-of-concept request", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await writeDirections(w);
+    await acceptStage(w.db, "shot-plan", "call_shot_plan");
+    await acceptStage(w.db, "directions", "call_directions");
+    await writeDirectRequest(w.db, "storyboard", "call_shot_plan", epoch, "shot-plan");
+    await writeDirectRequest(w.db, "proof-of-concept", "call_directions", epoch, "directions");
+
+    const start = await afterStudioAct(w.rt, address, { kind: "stage_call", stageId: "shot-plan", callId: "call_shot_plan" }, epoch);
+    const results: string[] = [start];
+    for (let i = 0; i < 12 && (await readStudioStudyRequest(w.db, address, "storyboard"))?.state !== "complete"; i++) {
+      const [queued] = (await outstandingStudioActions(w.db, address)).filter((action) => action.kind === STUDIO_MEDIA_ACTION_KIND);
+      if (queued === undefined) throw new Error("no storyboard study is outstanding");
+      expect((await advanceStudioMediaJob(w.db, address, queued.id, w.media)).kind).toBe("finished");
+      results.push(await afterStudioAct(w.rt, address, { kind: "action_finished", actionId: queued.id }, epoch));
+    }
+    expect(await readStudioStudyRequest(w.db, address, "storyboard")).toMatchObject({ state: "complete" });
+    expect(results.at(-1)).toBe("held");
+
+    const poc = await readStudioStudyRequest(w.db, address, "proof-of-concept");
+    expect(poc?.lastActionId).toBeDefined();
+    const pocAction = await w.db.get<Action>(hostedActionPath(address.accountId, poc!.lastActionId!));
+    expect(pocAction).toMatchObject({ authorizedEpoch: epoch });
+    expect(pocAction?.releaseHoldId).toBeUndefined();
+    expect(pocAction?.studioStudySource).toBeUndefined();
+  }, 120_000);
 });

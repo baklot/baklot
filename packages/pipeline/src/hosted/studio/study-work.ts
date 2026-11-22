@@ -25,7 +25,7 @@ interface NamedPass { readonly release: StudioReviewedResumeAct; readonly named:
  * Advance one request by at most one job. A direct request (pass is null) enqueues the next job of this epoch; a released
  * request enqueues only a job its release names. Every write is fenced by the request's own trigger and stamp.
  */
-async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, pass: NamedPass | null): Promise<{ readonly outcome: Advance; readonly boardChanged: boolean }> {
+async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, pass: NamedPass | null): Promise<{ readonly outcome: Advance; readonly boardChanged: boolean; readonly heldReads?: boolean }> {
   const current = await readStudioStudyRequest(rt.db, address, request.stageId);
   if (current === null || current.state !== "active" || current.trigger !== request.trigger || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId) {
     return { outcome: "done", boardChanged: false };
@@ -50,14 +50,13 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   if (plan.kind === "waiting") return { outcome: "waiting", boardChanged };
   if (plan.kind === "complete") {
     // The reads are queued before the request is marked complete. A failed read leaves the request active, so the retry queues them.
-    // A held read is raised only after the request is complete, so the owner's review is not repeated on retry.
-    let held: StudioFollowOnHeld | null = null;
+    // A held read is the normal outcome in an ever-held production: it is reported to the caller, not thrown here.
+    let heldReads = false;
     try { await finishRequest(rt, address, current, epoch); }
-    catch (error) { if (!(error instanceof StudioFollowOnHeld)) throw error; held = error; }
+    catch (error) { if (!(error instanceof StudioFollowOnHeld)) throw error; heldReads = true; }
     const lastActionId = current.lastActionId;
     await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "complete", ...(lastActionId === undefined ? {} : { lastActionId }) }));
-    if (held !== null) throw held;
-    return { outcome: "complete", boardChanged };
+    return { outcome: "complete", boardChanged, heldReads };
   }
   const job = plan.jobs[0]!;
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "done", boardChanged };
@@ -90,19 +89,32 @@ async function finishRequest(rt: StudioRuntime, address: StudioAddress, request:
   }
 }
 
+/** What one pass did: whether the board changed, and whether a request's reads were held for owner review. */
+export interface StudioStudyPass { readonly boardChanged: boolean; readonly held: boolean }
+
 /**
  * After an act: each direct request of this epoch starts its next job. A request stamped for an earlier epoch, or released
- * by a Resume, is the sweep's to advance, so this step starts nothing under a scope. Returns whether the board changed.
+ * by a Resume, is the sweep's to advance, so this step starts nothing under a scope. Every direct request is advanced even
+ * when another request's reads are held; the held signal is returned so the caller can finish its own step first.
  */
-export async function advanceStudioStudyRequests(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<boolean> {
-  if (scope !== undefined) return false;
+export async function advanceStudioStudyPass(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<StudioStudyPass> {
+  if (scope !== undefined) return { boardChanged: false, held: false };
   let boardChanged = false;
+  let held = false;
   for (const request of await readStudioStudyRequests(rt.db, address)) {
     if (request.state !== "active" || request.releaseHoldId !== undefined || request.authorizedEpoch !== epoch) continue;
     const step = await advanceRequest(rt, address, request, epoch, null);
     boardChanged = boardChanged || step.boardChanged;
+    held = held || step.heldReads === true;
   }
-  return boardChanged;
+  return { boardChanged, held };
+}
+
+/** The boolean form of the pass: it raises the held signal after every request has been advanced. */
+export async function advanceStudioStudyRequests(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<boolean> {
+  const pass = await advanceStudioStudyPass(rt, address, epoch, scope);
+  if (pass.held) throw new StudioFollowOnHeld();
+  return pass.boardChanged;
 }
 
 /**
@@ -126,9 +138,7 @@ export async function resumeStudioStudyRequest(rt: StudioRuntime, address: Studi
   if (STUDIO_AFTER_WORK_LIMIT - obligations < STUDIO_ACT_JOURNAL_OWNER_RESERVE) return "deferred";
   const named = new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`));
   const fencedRt: StudioRuntime = { ...rt, db: fenced.db };
-  let step: { readonly outcome: Advance; readonly boardChanged: boolean };
-  try { step = await advanceRequest(fencedRt, address, request, epoch, { release, named }); }
-  catch (error) { if (error instanceof StudioFollowOnHeld) return "done"; throw error; }
+  const step = await advanceRequest(fencedRt, address, request, epoch, { release, named });
   return step.outcome === "queued" || step.outcome === "waiting" ? "waiting" : "done";
 }
 

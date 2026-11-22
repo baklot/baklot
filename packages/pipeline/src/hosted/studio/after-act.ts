@@ -231,8 +231,11 @@ export async function advanceStudioStageReads(rt: StudioRuntime, address: Studio
 /** Start the direct study requests of this epoch, or advance a released pass. Dynamic on purpose: a static import of the engine would put generation on the front-door closure, an exception to the static-import rule. */
 async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   if (rt.media === undefined) return;
-  const { advanceStudioStudyRequests } = await import("./study-work.ts");
-  if (await advanceStudioStudyRequests(rt, address, expectedEpoch, scope)) await advanceIntent(rt, address, act, expectedEpoch, scope);
+  const { advanceStudioStudyPass } = await import("./study-work.ts");
+  const pass = await advanceStudioStudyPass(rt, address, expectedEpoch, scope);
+  if (pass.boardChanged) await advanceIntent(rt, address, act, expectedEpoch, scope);
+  // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
+  if (pass.held) throw new StudioFollowOnHeld();
 }
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
