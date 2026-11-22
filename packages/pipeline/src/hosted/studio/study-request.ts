@@ -85,12 +85,13 @@ export interface PreparedStudioStudyRequest {
 
 /**
  * Prepared inside an owner act's transaction, after its work-fence check, and written in that same commit. It is stamped
- * as direct for the act's epoch, so it may start without a release. The act's journal entry already marks discovery.
+ * as direct for the act's epoch, so it may start without a release, unless the caller names the release (an approver's
+ * rejection in a held production). The act's journal entry already marks discovery.
  */
-export async function prepareStudioStudyRequest(reader: Pick<StateTransaction, "get">, address: StudioAddress, input: { readonly stageId: StudioStudyStage; readonly trigger: string; readonly authorizedEpoch: string | null; readonly callStageId?: "shot-plan" | "directions" | "proof-of-concept" }): Promise<PreparedStudioStudyRequest> {
+export async function prepareStudioStudyRequest(reader: Pick<StateTransaction, "get">, address: StudioAddress, input: { readonly stageId: StudioStudyStage; readonly trigger: string; readonly authorizedEpoch: string | null; readonly releaseHoldId?: string; readonly callStageId?: "shot-plan" | "directions" | "proof-of-concept" }): Promise<PreparedStudioStudyRequest> {
   const before = await readStudioStudyRequest(reader, address, input.stageId);
   if (before?.trigger === input.trigger) return { documents: [], write() { } };
-  const next: StudioStudyRequest = { format: STUDIO_STUDY_REQUEST_FORMAT, stageId: input.stageId, trigger: input.trigger, state: "active", authorizedEpoch: input.authorizedEpoch, ...(input.callStageId === undefined ? {} : { callStageId: input.callStageId }) };
+  const next: StudioStudyRequest = { format: STUDIO_STUDY_REQUEST_FORMAT, stageId: input.stageId, trigger: input.trigger, state: "active", authorizedEpoch: input.authorizedEpoch, ...(input.releaseHoldId === undefined ? {} : { releaseHoldId: input.releaseHoldId }), ...(input.callStageId === undefined ? {} : { callStageId: input.callStageId }) };
   assertStateMutationBudget([next]);
   return {
     documents: [next],

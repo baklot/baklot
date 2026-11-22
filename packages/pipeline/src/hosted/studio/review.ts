@@ -51,7 +51,7 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { prepareStudioStudyRequest, readStudioStudyRequest, STUDIO_STUDY_REQUEST_FORMAT, studioStudyForRejection, studioStudyRequestPath, type PreparedStudioStudyRequest, type StudioStudyRequest } from "./study-request.ts";
+import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
@@ -574,26 +574,6 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
 }
 
 /**
- * The storyboard request an approver's rejection writes in a production that has been held. It is stamped with the hold id
- * and released by it, the same shape the continuation requests carry, so the sweep starts nothing until a Resume names it.
- * prepareStudioStudyRequest cannot name a release, so this writes the record itself with the same idempotence and budget.
- */
-async function prepareHeldRejectionStudyRequest(reader: Pick<StateTransaction, "get">, address: StudioAddress, decisionId: string, epoch: string): Promise<PreparedStudioStudyRequest> {
- const { stageId, trigger } = studioStudyForRejection(decisionId);
- const before = await readStudioStudyRequest(reader, address, stageId);
- if (before?.trigger === trigger) return { documents: [], write() { } };
- const next: StudioStudyRequest = { format: STUDIO_STUDY_REQUEST_FORMAT, stageId, trigger, state: "active", authorizedEpoch: epoch, releaseHoldId: epoch };
- assertStateMutationBudget([next]);
- return {
-  documents: [next],
-  write(tx) {
-   const path = studioStudyRequestPath(address, stageId);
-   if (before === null) tx.create(path, next); else tx.set(path, next);
-  },
- };
-}
-
-/**
  * Records one assertion's decisions. It refuses an unknown, other-actor, consumed or expired challenge, and a verifier that
  * throws, before anything is written. The transaction then reads the clock again (an expired challenge is refused there
  * too), requires every subject current, recomputes the artifact fence and the live bindings when `live` is given (a moved
@@ -688,9 +668,9 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   // recordStageCall applies: the deciding person belongs to the production's own account.
   const rejected = options.live !== undefined && record.version.stage === "board" ? decisions.find((decision) => decision.decision === "reject" && decision.actor.kind === "person") : undefined;
   const ownerRejected = rejected !== undefined && rejected.actor.kind === "person" && rejected.actor.accountId === address.accountId;
+  const approverHoldId = ownerRejected ? null : workFence.epoch;
   const studyWrite = rejected === undefined ? null
-   : !ownerRejected && workFence.epoch !== null ? await prepareHeldRejectionStudyRequest(tx, address, rejected.id, workFence.epoch)
-   : await prepareStudioStudyRequest(tx, address, { ...studioStudyForRejection(rejected.id), authorizedEpoch: workFence.epoch });
+   : await prepareStudioStudyRequest(tx, address, { ...studioStudyForRejection(rejected.id), authorizedEpoch: workFence.epoch, ...(approverHoldId === null ? {} : { releaseHoldId: approverHoldId }) });
   const consumed: StudioReviewConsumed = { format: STUDIO_REVIEW_CONSUMED_FORMAT, consumedAt: iso(at), credentialId, decisionIds };
   const writes: StudioDecisionExtraWrite[] = [
    { path: consumedPath, value: asJson(consumed), create: true },
