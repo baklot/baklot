@@ -53,12 +53,17 @@ export interface StudioReviewStagingStore {
   sourceMetadata?(name: string): Promise<GcsObjectMetadata | null>;
   promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared?: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
 }
+export type StudioMediaIntegrity =
+  | { readonly kind: "matched" | "mismatch"; readonly bytes: number; readonly mediaType: string }
+  | { readonly kind: "unavailable"; readonly reason: "not_granted" | "object_missing" | "unreadable" };
+
 export interface StudioMediaStore {
   put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard, reviewSend?: StudioReviewSend, fenceEpoch?: string | null): Promise<StudioStoredMedia>;
   putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia>;
   statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null>;
   readRangeLayer(accountId: string, layer: StudioLayer, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
+  checkIntegrity?(address: StudioAddress, digest: string, signal?: AbortSignal): Promise<StudioMediaIntegrity>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish"; readonly reviewSend?: StudioReviewSend }): ArtifactStore;
   readonly staging?: StudioReviewStagingStore;

@@ -1,0 +1,218 @@
+import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
+import type { Cast } from "../../../../core/src/studio/documents/cast.ts";
+import type { Json } from "../production-state.ts";
+
+/** A line is identified by its authored id, not its position in an audio track. */
+export interface StudioProductionVoiceLine {
+ readonly id: string;
+ readonly speakerId: string;
+ readonly text: string;
+ readonly languageCode: string | null;
+ readonly shotId: string;
+ /** Null when the plan has no timed placement for the line. */
+ readonly startFrame: number | null;
+}
+
+export interface StudioProductionMusicCue {
+ readonly number: number;
+ readonly startFrame: number;
+ readonly endFrame: number;
+ readonly durationSeconds: number;
+}
+
+/** Supplied by the animatic timing reader; frame positions bind to this exact animatic revision. */
+export interface StudioAnimaticHoldTiming {
+ readonly animatic: { readonly artifactId: string; readonly revision: number; readonly digest: string };
+ readonly framesByHoldId: Readonly<Record<string, number>>;
+}
+
+export type StudioProductionScorePlan =
+ | { readonly kind: "ready"; readonly cues: readonly StudioProductionMusicCue[] }
+ | { readonly kind: "held"; readonly reason: "waits for the animatic's timing" };
+
+export interface StudioProductionSoundBed {
+ readonly sceneId: string;
+ readonly startFrame: number;
+ readonly endFrame: number;
+ readonly description: string;
+ readonly durationSeconds: number;
+}
+
+type SpeechDraft = {
+ readonly kind: "speech";
+ readonly text: string;
+ readonly voice: { readonly provider: "elevenLabs" | "atlasCloud"; readonly id: string };
+ readonly languageCode: string | null;
+ readonly settings: Json | null;
+};
+
+type VoiceDraftResult =
+ | { readonly kind: "ready"; readonly draft: SpeechDraft }
+ | { readonly kind: "held"; readonly reason: "rights_missing" | "route_unavailable"; readonly detail: string };
+
+interface ShotSpan {
+ readonly shot: ProductionPlanV3["shots"][number];
+ readonly start: number;
+ readonly end: number;
+}
+
+function spansOf(plan: ProductionPlanV3): readonly ShotSpan[] {
+ let frame = 0;
+ return plan.shots.map((shot) => {
+  const start = frame;
+  frame += shot.targetFrames;
+  if (!Number.isSafeInteger(frame)) throw new Error("production duration exceeds safe frame precision");
+  return { shot, start, end: frame };
+ });
+}
+
+/** Narration is followed by shot dialogue in plan order, with no repeated output for a repeated line. */
+export function studioProductionVoiceLines(plan: ProductionPlanV3): readonly StudioProductionVoiceLine[] {
+ const spans = spansOf(plan);
+ const starts = new Map(spans.map(({ shot, start }) => [shot.id, start] as const));
+ const lines: StudioProductionVoiceLine[] = [];
+ const seen = new Map<string, StudioProductionVoiceLine>();
+ const append = (line: StudioProductionVoiceLine) => {
+  const prior = seen.get(line.id);
+  if (prior !== undefined) {
+   if (prior.speakerId !== line.speakerId || prior.text !== line.text || prior.languageCode !== line.languageCode) {
+    throw new Error(`line ${line.id} has conflicting speech`);
+   }
+   return;
+  }
+  seen.set(line.id, line);
+  lines.push(line);
+ };
+ for (const cue of plan.narration) {
+  const start = starts.get(cue.placement.shotId);
+  const shot = spans.find((item) => item.shot.id === cue.placement.shotId);
+  if (start === undefined || shot === undefined || cue.placement.offsetFrames >= shot.shot.targetFrames) {
+   throw new Error(`line ${cue.id} has an invalid shot placement`);
+  }
+  append({ id: cue.id, speakerId: cue.speakerId, text: cue.text, languageCode: null, shotId: cue.placement.shotId, startFrame: start + cue.placement.offsetFrames });
+ }
+ for (const { shot } of spans) {
+  if (!("dialogue" in shot.performance.audio)) continue;
+  for (const line of shot.performance.audio.dialogue) append({
+   id: line.id, speakerId: line.speakerId, text: line.text, languageCode: line.language, shotId: shot.id, startFrame: null,
+  });
+ }
+ return lines;
+}
+
+/** A cast voice must explicitly name both its provider and voice id; this function makes no rights decision. */
+export function studioProductionSpeechDraft(line: StudioProductionVoiceLine, cast: Cast): VoiceDraftResult {
+ const member = cast.members.find((item) => item.id === line.speakerId);
+ const voice = member?.role === "narrator"
+  ? { provider: member.provider, id: member.voiceId, settings: member.settings ?? null }
+  : member?.role === "character" && member.voice !== undefined
+   ? { provider: member.voice.provider, id: member.voice.voiceId, settings: member.voice.settings }
+   : null;
+ if (voice === null || !voice.provider || !voice.id) return { kind: "held", reason: "rights_missing", detail: "This speaker has no voice on record." };
+ if (voice.provider !== "elevenLabs" && voice.provider !== "atlasCloud") return { kind: "held", reason: "route_unavailable", detail: "This speaker's voice provider has no speech route." };
+ return { kind: "ready", draft: { kind: "speech", text: line.text, voice: { provider: voice.provider, id: voice.id }, languageCode: line.languageCode, settings: voice.settings as Json | null } };
+}
+
+/** Authored hold ids require measured positions from the matching animatic; they are not shot ids. */
+export function studioProductionScorePlan(plan: ProductionPlanV3, music: unknown, timing: StudioAnimaticHoldTiming | null): StudioProductionScorePlan {
+ if (music === null) return { kind: "ready", cues: studioProductionMusicCues(plan, null) };
+ if (typeof music !== "object" || Array.isArray(music)) throw new Error("invalid animatic music policy");
+ const value = "cueBreaks" in music ? music.cueBreaks : undefined;
+ if (value === undefined) return { kind: "ready", cues: studioProductionMusicCues(plan, null) };
+ if (!Array.isArray(value) || value.some((id) => typeof id !== "string" || !id)) throw new Error("invalid score cue break ids");
+ if (value.length === 0) return { kind: "ready", cues: studioProductionMusicCues(plan, []) };
+ if (timing === null) return { kind: "held", reason: "waits for the animatic's timing" };
+ const frames: number[] = [];
+ for (const id of value) {
+  const frame = timing.framesByHoldId[id];
+  if (frame === undefined) return { kind: "held", reason: "waits for the animatic's timing" };
+  frames.push(frame);
+ }
+ return { kind: "ready", cues: studioProductionMusicCues(plan, frames) };
+}
+
+/**
+ * Resolve score intervals in program frames. Explicit breaks are measured animatic hold positions,
+ * not hold ids or shot numbers. If no breaks were authored, group scenes without exceeding the
+ * provider's 240 second limit, splitting an oversized scene only at shot starts.
+ */
+export function studioProductionMusicCues(plan: ProductionPlanV3, explicitBreakFrames: readonly number[] | null): readonly StudioProductionMusicCue[] {
+ const spans = spansOf(plan);
+ const end = spans.at(-1)?.end ?? 0;
+ if (end === 0 || !Number.isSafeInteger(plan.fps) || plan.fps < 1) throw new Error("the picture plan has no timed shots");
+ const limit = 240 * plan.fps;
+ const breaks: number[] = [];
+ if (explicitBreakFrames !== null) {
+  let previous = 0;
+  for (const frame of explicitBreakFrames) {
+   if (!Number.isSafeInteger(frame) || frame <= previous || frame >= end) throw new Error("score cue breaks must be ordered program frames");
+   if (frame - previous > limit) throw new Error("a score cue exceeds 240 seconds");
+   breaks.push(frame);
+   previous = frame;
+  }
+  if (end - previous > limit) throw new Error("a score cue exceeds 240 seconds");
+ } else {
+  let cueStart = 0;
+  let sceneStart = 0;
+  let sceneId = spans[0]!.shot.sceneId;
+  const seenScenes = new Set([sceneId]);
+  for (let i = 0; i < spans.length; i++) {
+   const span = spans[i]!;
+   if (span.shot.sceneId !== sceneId) {
+    if (seenScenes.has(span.shot.sceneId)) throw new Error(`scene ${span.shot.sceneId} is not contiguous`);
+    if (span.end - cueStart > limit && span.start > cueStart) {
+     breaks.push(span.start);
+     cueStart = span.start;
+    }
+    sceneStart = span.start;
+    sceneId = span.shot.sceneId;
+    seenScenes.add(sceneId);
+   }
+   if (span.end - cueStart > limit) {
+    if (sceneStart > cueStart) {
+     breaks.push(sceneStart);
+     cueStart = sceneStart;
+    }
+    if (span.end - cueStart > limit && span.start > cueStart) {
+     breaks.push(span.start);
+     cueStart = span.start;
+    }
+    if (span.end - cueStart > limit) throw new Error(`shot ${span.shot.id} exceeds the score duration limit`);
+   }
+  }
+ }
+ const edges = [0, ...breaks, end];
+ return edges.slice(0, -1).map((startFrame, index) => {
+  const endFrame = edges[index + 1]!;
+  return { number: index + 1, startFrame, endFrame, durationSeconds: Math.max(5, Math.ceil((endFrame - startFrame) / plan.fps)) };
+ });
+}
+
+/** A sound bed is made only for a scene with authored sound, in the same order as the picture. */
+export function studioProductionSoundBeds(plan: ProductionPlanV3): readonly StudioProductionSoundBed[] {
+ const scenes = new Map<string, { start: number; end: number; sounds: string[] }>();
+ let last: string | null = null;
+ for (const { shot, start, end } of spansOf(plan)) {
+  const scene = scenes.get(shot.sceneId);
+  if (scene !== undefined && last !== shot.sceneId) throw new Error(`scene ${shot.sceneId} is not contiguous`);
+  const current = scene ?? { start, end, sounds: [] };
+  current.end = end;
+  if (shot.sound?.trim()) current.sounds.push(shot.sound.trim());
+  scenes.set(shot.sceneId, current);
+  last = shot.sceneId;
+ }
+ return [...scenes].flatMap(([sceneId, scene]) => scene.sounds.length === 0 ? [] : [{
+  sceneId, startFrame: scene.start, endFrame: scene.end, description: scene.sounds.join("; ").slice(0, 450),
+  durationSeconds: Math.max(1, Math.min(22, (scene.end - scene.start) / plan.fps)),
+ }]);
+}
+
+export function studioProductionMusicDraft(plan: ProductionPlanV3, cue: StudioProductionMusicCue, direction: string, theme: string | null) {
+ const brief = [direction.trim(), ...(theme === null || theme.trim() === "" ? [] : [`Theme: ${theme.trim()}`])].filter(Boolean).join("\n").slice(0, 1000);
+ if (!brief) throw new Error("a music cue needs a direction");
+ return { kind: "music" as const, brief, title: `${plan.title}, cue ${cue.number}`.slice(0, 80), durationSeconds: cue.durationSeconds, instrumental: true as const };
+}
+
+export function studioProductionSoundDraft(bed: StudioProductionSoundBed) {
+ return { kind: "sound_effect" as const, description: bed.description, durationSeconds: bed.durationSeconds };
+}

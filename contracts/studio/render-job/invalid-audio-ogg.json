@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "jobId": "job_audio",
+  "command": "ffmpeg/transcribe-audio",
+  "params": { "format": "mp3", "input": "clip.ogg", "output": "sound.wav" },
+  "inputs": [
+    {
+      "name": "clip.ogg",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bytes": 10,
+      "mediaType": "audio/ogg"
+    }
+  ],
+  "deadlineMs": 600000
+}

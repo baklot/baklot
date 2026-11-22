@@ -171,7 +171,7 @@ async function heldAndResumed(w: World): Promise<string> {
 /**
  * Ever-held production: an earlier hold `first` is released. The shot plan is accepted and a storyboard request is carried
  * (never named). One held follow-on stamped with `first` as both authorization and release is outstanding. The next hold
- * pauses the production. The follow-on is an agent gate (the Resume's approval reads bind it during the sweep).
+ * pauses the production. The follow-on is an agent gate, which the Resume POST binds through its approval reads.
  */
 async function pausedWithCarriedStudyAndHeldFollowOn(w: World): Promise<Action> {
   const first = await heldAndResumed(w);
@@ -214,8 +214,8 @@ async function resumeAndSweep(w: World, gate: Action, expectStart: boolean): Pro
 describe("resume held gates", () => {
   // Control R1 (P1, approvalReads). An unbound held agent gate from an earlier hold beside a carried ready study. Before the fix
   // the Resume GET showed unresolved_work and the POST refused. After it, the GET shows the study ready and the POST releases.
-  // The Resume's approval reads then bind the agent gate during the sweep, so the gate blocks the study until an agent completes
-  // it. Nothing is sent or reserved: the preview label "ready" is a mislabel, and the study fails closed.
+  // The Resume POST binds the agent gate through its approval reads, so from the first sweep the gate blocks the study until an
+  // agent completes it. Nothing is sent or reserved: the study is deferred, and the preview label "ready" is a mislabel.
   test("R1: an unbound held agent gate does not refuse the Resume; the approval-read gate it becomes blocks the study", async () => {
     const w = await world();
     const gate = await pausedWithCarriedStudyAndHeldFollowOn(w);

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
+import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
@@ -27,6 +28,18 @@ async function imageWorkspace() {
   await writeFile(path, bytes);
   const digest = sha(bytes);
   return { directory, path, digest, resolveInput: async (requested: string) => requested === "image.png" ? { path, digest, mediaType: "image/png" } : null };
+}
+
+function fixtureTool(executable: string, args: string[]): Buffer {
+  const result = Bun.spawnSync([executable, ...args], { stdout: "pipe", stderr: "pipe" });
+  if (result.exitCode !== 0) throw new Error(`${executable}: ${result.stderr.toString()}`);
+  return Buffer.from(result.stdout);
+}
+
+async function boundFile(directory: string, name: string, bytes: Buffer, mediaType: string) {
+  const path = join(directory, name);
+  await writeFile(path, bytes);
+  return { path, digest: sha(bytes), mediaType };
 }
 
 describe("declared tool command boundary", () => {
@@ -329,6 +342,215 @@ describe("declared tool command boundary", () => {
         expect(decoded.argv).toEqual(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", format, "-format_whitelist", format, ...movOptions, "-i", input, "-map", "0:a:0", "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", "-fs", "536870912", "-f", "wav", "-y", join(await realpath(directory), "out.wav")]);
         await expect(buildToolCommand(registry, "ffmpeg", "transcribe-audio", { input: "audio.bin", output: "out.wav", format: format === "mp3" ? "wav" : "mp3" }, workspace)).rejects.toThrow("media format does not match its type");
       }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("renders two picture inputs and a planned gap through the command boundary", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-reel-picture-"));
+    try {
+      const files: { path: string; digest: string; mediaType: string }[] = [];
+      for (let index = 0; index < 2; index++) {
+        const path = join(directory, `take-${index}.mp4`);
+        fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+          `testsrc2=size=64x64:rate=10:duration=1`, "-c:v", "libx264", "-pix_fmt", "yuv420p", path]);
+        files.push({ path, digest: sha(await readFile(path)), mediaType: "video/mp4" });
+      }
+      const graph = studioPictureSegmentGraph({ width: 64, height: 64, fps: 10, clips: [
+        { start: 1, frames: 4, before: 0, after: 3 }, { start: 0, frames: 4, before: 0, after: 0 },
+      ] });
+      const params = { input: "take-%d.mp4", output: "segment.mp4", graph };
+      const workspace = { directory, resolveInput: async (name: string) => name === params.input ? { sequence: files } : null };
+      const root = await realpath(directory);
+      const options = ["-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"];
+      const expected = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", ...options, "-i", join(root, "take-0.mp4"),
+        ...options, "-i", join(root, "take-1.mp4"), "-filter_complex", graph, "-map", "[out]", "-an", "-c:v", "libx264",
+        "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", join(root, "segment.mp4")];
+      expect((await buildToolCommand(registry, "ffmpeg", "reel-picture-segment", params, workspace)).argv).toEqual(expected);
+      const result = await runToolCommand(registry, "ffmpeg", "reel-picture-segment", params, workspace);
+      expect(result.exitCode).toBe(0);
+      expect(result.argv).toEqual(expected);
+      const frames = fixtureTool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=noprint_wrappers=1:nokey=1", result.outputs.output!]);
+      expect(frames.toString().trim()).toBe("11");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  for (const format of [
+    { mediaType: "audio/wav", muxer: "wav", codec: "pcm_s16le" },
+    { mediaType: "audio/mpeg", muxer: "mp3", codec: "libmp3lame" },
+    { mediaType: "audio/flac", muxer: "flac", codec: "flac" },
+    { mediaType: "audio/mp4", muxer: "mp4", codec: "aac" },
+  ] as const) {
+    test(`renders ${format.mediaType} with sample-aligned timestamps`, async () => {
+      const directory = await mkdtemp(join(tmpdir(), "studio-reel-format-"));
+      try {
+        const path = join(directory, "clip-0.audio");
+        fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+          "sine=frequency=440:sample_rate=48000:duration=0.25", "-c:a", format.codec, "-f", format.muxer, path]);
+        const params = {
+          input: "clip-%d.audio", output: "segment.m4a",
+          graph: studioAudioSegmentGraph({ samples: 49152, clips: [{ startSample: 0, endSample: 12000, delaySamples: 0 }] }),
+        };
+        const file = { path, digest: sha(await readFile(path)), mediaType: format.mediaType };
+        const result = await runToolCommand(registry, "ffmpeg", "reel-audio-segment", params, {
+          directory, resolveInput: async (name) => name === params.input ? { sequence: [file] } : null,
+        });
+        if (result.exitCode !== 0) throw new Error(result.stderr.toString("utf8"));
+        const pcm = fixtureTool("ffmpeg", ["-nostdin", "-v", "error", "-i", result.outputs.output!, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);
+        expect(pcm.length / 4).toBe(49152);
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+  }
+  test("mixes WAV, MPEG, FLAC and MP4 audio with each file's own demuxer", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-reel-audio-"));
+    try {
+      const formats = [
+        { mediaType: "audio/wav", muxer: "wav", codec: "pcm_s16le" },
+        { mediaType: "audio/mpeg", muxer: "mp3", codec: "libmp3lame" },
+        { mediaType: "audio/flac", muxer: "flac", codec: "flac" },
+        { mediaType: "audio/mp4", muxer: "mp4", codec: "aac" },
+      ] as const;
+      const files: { path: string; digest: string; mediaType: string }[] = [];
+      for (const [index, format] of formats.entries()) {
+        const path = join(directory, `clip-${index}.audio`);
+        fixtureTool("ffmpeg", ["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
+          `sine=frequency=${440 + index * 110}:sample_rate=48000:duration=0.25`, "-c:a", format.codec, "-f", format.muxer, path]);
+        files.push({ path, digest: sha(await readFile(path)), mediaType: format.mediaType });
+      }
+      const graph = studioAudioSegmentGraph({ samples: 49152, clips: formats.map((_, index) => ({
+        startSample: 0, endSample: 12000, delaySamples: index * 12000,
+      })) });
+      const params = { input: "clip-%d.audio", output: "segment.m4a", graph };
+      const workspace = { directory, resolveInput: async (name: string) => name === params.input ? { sequence: files } : null };
+      const root = await realpath(directory);
+      const prefix = (format: string) => ["-protocol_whitelist", "file,pipe", "-format_whitelist", format, "-f", format];
+      const expected = ["ffmpeg", "-nostdin", "-v", "error", "-xerror",
+        ...prefix("wav"), "-i", join(root, "clip-0.audio"), ...prefix("mp3"), "-i", join(root, "clip-1.audio"),
+        ...prefix("flac"), "-i", join(root, "clip-2.audio"),
+        ...prefix("mov"), "-enable_drefs", "0", "-use_absolute_path", "0", "-i", join(root, "clip-3.audio"),
+        "-filter_complex", graph, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", join(root, "segment.m4a")];
+      expect((await buildToolCommand(registry, "ffmpeg", "reel-audio-segment", params, workspace)).argv).toEqual(expected);
+      const result = await runToolCommand(registry, "ffmpeg", "reel-audio-segment", params, workspace);
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString("utf8"));
+      expect(result.exitCode).toBe(0);
+      expect(result.argv).toEqual(expected);
+      const pcm = fixtureTool("ffmpeg", ["-nostdin", "-v", "error", "-i", result.outputs.output!, "-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);
+      expect(pcm.length / 4).toBe(49152);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("refuses bad repeated bindings, bytes, types, filters and arguments before execution", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-reel-refusal-"));
+    try {
+      const wav = Buffer.from("RIFF\0\0\0\0WAVE", "ascii"), mp3 = Buffer.from("ID3\0", "ascii");
+      const first = await boundFile(directory, "clip-0.audio", wav, "audio/wav");
+      const second = await boundFile(directory, "clip-1.audio", mp3, "audio/mpeg");
+      const third = await boundFile(directory, "clip-2.audio", mp3, "audio/mpeg");
+      const clips = [{ startSample: 0, endSample: 10, delaySamples: 0 }, { startSample: 0, endSample: 10, delaySamples: 10 }];
+      const graph = studioAudioSegmentGraph({ samples: 20, clips });
+      const params = { input: "clip-%d.audio", output: "segment.m4a", graph };
+      const scope = (sequence: readonly { path: string; digest: string; mediaType?: string }[]) => ({
+        directory, resolveInput: async () => ({ sequence }),
+      });
+      const refuses = async (job: ReturnType<typeof scope>, request: typeof params, reason: string) => {
+        await expect(buildToolCommand(registry, "ffmpeg", "reel-audio-segment", request, job)).rejects.toThrow(reason);
+        await expect(runToolCommand(registry, "ffmpeg", "reel-audio-segment", request, job)).rejects.toThrow(reason);
+      };
+      await refuses(scope([]), params, "invalid input sequence");
+      await refuses(scope(Array(16).fill(first)), params, "invalid input sequence");
+      await refuses(scope([first, third]), params, "not the bound set");
+      await refuses(scope([second, first]), params, "not the bound set");
+      await refuses(scope([first, { ...second, mediaType: "audio/wav" }]), params, "media content does not match its type");
+      await refuses(scope([{ ...first, mediaType: "audio/mpeg" }, second]), params, "media content does not match its type");
+      await refuses(scope([first, { ...second, mediaType: "audio/ogg" }]), params, "unsupported media type");
+      await refuses(scope([first, { path: second.path, digest: second.digest }]), params, "unsupported media type");
+      await refuses(scope([first, { ...second, digest: `sha256:${"0".repeat(64)}` }]), params, "input digest mismatch");
+      await refuses(scope([first, second]), { ...params, graph: studioAudioSegmentGraph({ samples: 20, clips: clips.slice(0, 1) }) }, "unsafe filter parameter: graph");
+      await refuses(scope([first]), params, "unsafe filter parameter: graph");
+      await refuses(scope([first, second]), { ...params, graph: `${graph},movie=file` }, "unsafe filter parameter: graph");
+      await refuses(scope([first, second]), { ...params, graph: graph.replace("[1:a:0]", "[2:a:0]") }, "unsafe filter parameter: graph");
+      await refuses(scope([first, second]), { ...params, input: "-i" }, "parameter does not match its pattern");
+      await refuses(scope([first, second]), { ...params, output: "../segment.m4a" }, "parameter does not match its pattern");
+      await expect(runToolCommand(registry, "ffmpeg", "reel-audio-segment", { ...params, extra: "-report" }, scope([first, second])))
+        .rejects.toThrow("undeclared command parameter");
+      await expect(runToolCommand(registry, "ffmpeg", "reel-audio-segment", params, { directory, resolveInput: async () => first }))
+        .rejects.toThrow("invalid input sequence");
+      const link = join(directory, "link.audio");
+      await symlink(first.path, link);
+      await refuses(scope([{ ...first, path: link }, second]), params, "not a regular file");
+      const nested = join(directory, "nested"); await mkdir(nested);
+      const nestedFirst = await boundFile(nested, "clip-0.audio", wav, "audio/wav");
+      await refuses(scope([nestedFirst, second]), params, "not the bound set");
+      const forgedCommand = structuredClone(registry.commandsById["ffmpeg/reel-audio-segment"]!);
+      forgedCommand.argv.splice(1, 0, "-protocol_whitelist", "file,pipe");
+      const forgedRegistry = { ...registry, commandsById: { ...registry.commandsById, "ffmpeg/reel-audio-segment": forgedCommand } };
+      await expect(runToolCommand(forgedRegistry, "ffmpeg", "reel-audio-segment", params, scope([first, second])))
+        .rejects.toThrow("fixed input grammar");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("accepts guarded joins, loop commands and envelopes with the right input count", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-production-profiles-"));
+    try {
+      const mov = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const picture = await Promise.all([0, 1].map(index => boundFile(directory, `segment-${index}.mp4`, mov, "video/mp4")));
+      const audio = await Promise.all([0, 1].map(index => boundFile(directory, `segment-${index}.m4a`, mov, "audio/mp4")));
+      const single = await boundFile(directory, "take.mp4", mov, "video/mp4");
+      const wave = await boundFile(directory, "voice.audio", Buffer.from("RIFF\0\0\0\0WAVE", "ascii"), "audio/wav");
+      const sequence = (files: typeof picture) => ({ directory, resolveInput: async () => ({ sequence: files }) });
+      const pictureJoin = { input: "segment-%d.mp4", output: "reel.mp4", graph: studioPictureJoinGraph([10, 20]) };
+      const audioJoin = { input: "segment-%d.m4a", output: "reel.m4a", graph: studioAudioJoinGraph([480, 960]) };
+      const joinedPicture = await buildToolCommand(registry, "ffmpeg", "reel-picture-join", pictureJoin, sequence(picture));
+      const joinedAudio = await buildToolCommand(registry, "ffmpeg", "reel-audio-join", audioJoin, sequence(audio));
+      for (const [built, files, graph] of [[joinedPicture, picture, pictureJoin.graph], [joinedAudio, audio, audioJoin.graph]] as const) {
+        expect(built.argv.filter(arg => arg === "-i")).toHaveLength(2);
+        for (const file of files) expect(built.argv).toContain(await realpath(file.path));
+        expect(built.argv).toContain(graph);
+      }
+      await expect(runToolCommand(registry, "ffmpeg", "reel-picture-join", pictureJoin, sequence(picture.slice(0, 1))))
+        .rejects.toThrow("invalid input sequence");
+      await expect(runToolCommand(registry, "ffmpeg", "reel-audio-join", audioJoin, sequence([{ ...audio[0]!, mediaType: "audio/wav" }, audio[1]!])))
+        .rejects.toThrow("unsupported media type");
+      const videoWorkspace = { directory, resolveInput: async () => single };
+      const palindrome = { input: "take.mp4", output: "loop.mp4", graph: studioLoopPalindromeGraph({ frames: 24, fps: 24 }) };
+      const seam = { input: "take.mp4", graph: studioLoopSeamGraph({ quarterWidth: 16, quarterHeight: 16 }) };
+      for (const [id, params] of [["loop-palindrome", palindrome], ["loop-seam", seam]] as const) {
+        const built = await buildToolCommand(registry, "ffmpeg", id, params, videoWorkspace);
+        expect(built.argv).toContain(await realpath(single.path));
+        expect(built.argv).toContain(params.graph);
+        await expect(runToolCommand(registry, "ffmpeg", id, { ...params, graph: `${params.graph};movie=file` }, videoWorkspace))
+          .rejects.toThrow("unsafe filter parameter: graph");
+      }
+      const envelope = { input: "voice.audio", graph: STUDIO_AUDIO_ENVELOPE_GRAPH };
+      const audioWorkspace = { directory, resolveInput: async () => wave };
+      const built = await buildToolCommand(registry, "ffmpeg", "audio-envelope", envelope, audioWorkspace);
+      expect(built.argv).toContain(await realpath(wave.path));
+      expect(built.argv).toContain("-format_whitelist");
+      expect(built.argv).toContain("wav");
+      await expect(runToolCommand(registry, "ffmpeg", "audio-envelope", { ...envelope, graph: `${envelope.graph};movie=file` }, audioWorkspace))
+        .rejects.toThrow("unsafe filter parameter: graph");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("refuses external MP4 data references in repeated inputs before execution", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-reel-external-"));
+    try {
+      const box = (type: string, payload: Buffer) => {
+        const header = Buffer.alloc(8);
+        header.writeUInt32BE(8 + payload.length); header.write(type, 4, "ascii");
+        return Buffer.concat([header, payload]);
+      };
+      const ftyp = box("ftyp", Buffer.from("isom\0\0\0\0", "ascii"));
+      const count = Buffer.alloc(8); count.writeUInt32BE(1, 4);
+      const entry = box("url ", Buffer.concat([Buffer.alloc(4), Buffer.from("file:///etc/passwd\0")]));
+      const dref = box("dref", Buffer.concat([count, entry]));
+      const bytes = Buffer.concat([ftyp, box("moov", box("trak", box("mdia", box("minf", box("dinf", dref)))))]);
+      const file = await boundFile(directory, "take-0.mp4", bytes, "video/mp4");
+      const workspace = { directory, resolveInput: async () => ({ sequence: [file] }) };
+      const params = { input: "take-%d.mp4", output: "segment.mp4", graph: studioPictureSegmentGraph({
+        width: 64, height: 64, fps: 24, clips: [{ start: 0, frames: 1, before: 0, after: 0 }],
+      }) };
+      await expect(runToolCommand(registry, "ffmpeg", "reel-picture-segment", params, {
+        directory, resolveInput: async () => ({ sequence: Array(16).fill(file) }),
+      })).rejects.toThrow("invalid input sequence");
+      await expect(buildToolCommand(registry, "ffmpeg", "reel-picture-segment", params, workspace))
+        .rejects.toThrow("External ISO-BMFF data references");
+      await expect(runToolCommand(registry, "ffmpeg", "reel-picture-segment", params, workspace))
+        .rejects.toThrow("External ISO-BMFF data references");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 });

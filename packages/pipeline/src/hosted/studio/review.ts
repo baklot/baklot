@@ -266,7 +266,7 @@ function refuse(code: StudioDecisionRefusalCode, message: string): never {
 
 const hex = (value: unknown): string => studioDigest(value).slice("sha256:".length);
 
-function challengeIdOf(address: StudioAddress, version: number, actor: Principal, payload: unknown, createdAt: string,
+export function challengeIdOf(address: StudioAddress, version: number, actor: Principal, payload: unknown, createdAt: string,
  preparedWorkEpoch: NonNullable<StudioReviewChallengeRecord["preparedWorkEpoch"]>): string {
  return `challenge-${hex({ accountId: address.accountId, productionId: address.productionId, version, actor, payload, createdAt, preparedWorkEpoch })}`;
 }

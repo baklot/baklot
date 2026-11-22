@@ -81,7 +81,7 @@ export interface StudioRenderJob {
   readonly jobId: string;
   readonly command: string;
   readonly params: Readonly<Record<string, Json>>;
-  readonly inputs: readonly { readonly name: string; readonly digest: string; readonly bytes: number; readonly mediaType: "model/gltf-binary" | "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml" | "video/mp4" | "audio/mp4" }[];
+  readonly inputs: readonly { readonly name: string; readonly digest: string; readonly bytes: number; readonly mediaType: "model/gltf-binary" | "image/png" | "image/jpeg" | "image/webp" | "image/svg+xml" | "video/mp4" | "audio/mp4" | "audio/wav" | "audio/x-wav" | "audio/mpeg" | "audio/flac" | "audio/x-flac" }[];
   readonly deadlineMs: number;
 }
 
@@ -102,5 +102,6 @@ export interface StudioToolOutputOwner {
   readonly operation: string;
 }
 export interface StudioToolPort {
-  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner): Promise<StudioRenderOutcome>;
+  /** Output grants are written only while the production stays active under expectedEpoch, the epoch the caller fenced with. */
+  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null): Promise<StudioRenderOutcome>;
 }
