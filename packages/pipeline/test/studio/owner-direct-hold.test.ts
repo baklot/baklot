@@ -1,0 +1,254 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaultClassRoutingRecords } from "../../../core/src/default-class-routing.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { MODEL_CAPABILITIES, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { operationInputDigest } from "../../src/hosted/operation-state.ts";
+import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { advanceStudioMediaJob, enqueueStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
+import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
+import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
+import { readStudioWorkFence } from "../../src/hosted/studio/resume-hold.ts";
+import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
+import { runtimeOver } from "./fixtures/change-harness.ts";
+import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
+
+// Owner-direct hold controls. The world helper is copied from owner-accept-hold.test.ts, which stays unedited.
+
+const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
+const person = { kind: "person", accountId: address.accountId } as const;
+const UNKNOWN = { unknown: true } as const;
+const measured = { kind: "measurement" as const, observedAt: "2026-11-16T00:00:00Z" };
+const entry: CatalogEntry = {
+  schemaVersion: 1, provider: "fal", model: "fal-ai/flux/dev", name: "Test image", identity: UNKNOWN, quoteRate: UNKNOWN,
+  operationClasses: ["poc-study", "board-study"], capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((key) => [key, { value: true, source: measured }])) as CatalogEntry["capabilities"],
+  limits: { durationSeconds: UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
+  outputHosts: UNKNOWN, rate: { requestsPerMinute: UNKNOWN, concurrentJobs: UNKNOWN }, region: UNKNOWN,
+  licence: { commercialUse: { value: "allowed" as const, source: measured } }, deprecation: UNKNOWN, listPrice: UNKNOWN, revision: `sha256:${"2".repeat(64)}`,
+};
+const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
+const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+const STALE_EPOCH = "33333333-3333-4333-8333-333333333333";
+let dir: string | undefined;
+afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = undefined; });
+
+interface World {
+  readonly db: MemoryStateDatabase;
+  readonly rt: StudioRuntime;
+  readonly media: StudioMediaRuntime;
+  readonly sent: StudioMediaRequest[];
+  readonly clock: () => number;
+}
+
+/** The F3 production with its shot contracts, board-study caps, a fake image route, and a counting transport. */
+async function world(): Promise<World> {
+  const db = new MemoryStateDatabase();
+  const now = Date.now();
+  const clock = () => now;
+  const classRouting = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries }).records;
+  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 100_000, policy: f3Policy(), classRouting }, { clock });
+  await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
+  await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
+  for (const doc of f3Documents()) {
+    await writeStudioArtifact(db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+  }
+  await db.transaction(async (tx) => {
+    tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "owner-direct-hold-fixture" } });
+  });
+  await db.transaction(async (tx) => {
+    tx.create(studioTitlePath(address.accountId, address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Owner direct hold proof" });
+    tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
+    tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, "fal")}`, { schema: 1, revision: 1, state: "active" });
+  });
+  dir = await mkdtemp(join(tmpdir(), "owner-direct-hold-"));
+  const store = createStudioMediaStore({ db, bucket: "owner-direct-hold", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
+  const sent: StudioMediaRequest[] = [];
+  const transport: StudioMediaTransport = {
+    async prepare(request) {
+      if (!("kind" in request)) throw new Error("expected media request");
+      const route = studioRouteFor(request.provider, request.operationClass);
+      if (!route) throw new Error("missing fake route");
+      return { operationClass: request.operationClass, transport: { endpointId: route.endpointId, url: "https://vendor.test.invalid/submit", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request };
+    },
+    async send(prepared) {
+      sent.push(prepared.handle as StudioMediaRequest);
+      return { providerJobId: `fal-req-${sent.length}`, result: { bytes: syntheticPng(320, 180), mediaType: "image/png" } };
+    },
+  };
+  const media: StudioMediaRuntime = {
+    release: f3Release(), transport, quotes: { async quote({ candidate }) { return { ...candidate, accountId: address.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: 100, source: "provider_facts", current: true }; } },
+    artifacts: store.artifactStore({ ...address, unitId: "test", operation: "fixture" }), resultStore: (owner, guard) => store.artifactStore(owner, guard),
+    credentials: { forOperation: async () => "fake-key", forRead: async () => "fake-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
+    maxClockSkewMs: 0, workerId: "test", leaseMs: 60_000, clock, measuredDuration: async () => null, downloadMedia: async () => { throw new Error("unexpected download"); },
+  };
+  const base = runtimeOver(db, null, clock);
+  const rt = withSimulatedHoldWriterCutover({ ...base, release: f3Release(), media: { store, tool: null, jobs: { start: async () => true }, notify: async () => { } } } as StudioRuntime);
+  return { db, rt, media, sent, clock };
+}
+
+/** A sweep runtime over the same store, wired as the server wires the media and after-work ports. */
+function sweepOf(w: World, db: StateDatabase = w.db): StudioWorkRuntime {
+  const rt = { ...w.rt, db } as StudioRuntime;
+  return {
+    db, clock: w.clock, maxClockSkewMs: 0, workerId: "sweep", leaseMs: 60_000, releaseKey: "release-key",
+    async stepMedia(target, actionId, untilMs, expectedEpoch) {
+      return (await advanceStudioMediaJob(db, target, actionId, { ...w.media, claimDeadlineMs: untilMs, expectedWorkEpoch: expectedEpoch ?? null })).kind;
+    },
+    async stepGeneration() { return "nothing"; },
+    async afterWork(target, actionId, epoch, scope) { return afterStudioAct(rt, target, { kind: "action_finished", actionId }, epoch, scope); },
+    deliverJournalAct: (target, token, epoch) => deliverStudioJournalAct(rt, target, token, epoch),
+    async resumeGates() { },
+    async reconcileUnknown() { return "held"; },
+    async settle() { return 0; },
+    async productions() { return [address.productionId]; },
+    resumeStudyRequest: (target, request, epoch, untilMs) => resumeStudioStudyRequest(rt, target, request, epoch, untilMs),
+    log() { },
+  };
+}
+
+/** Archive, restore and Resume with nothing named: the production is ever-held, its hold released, and no study is named. */
+async function heldAndResumed(w: World): Promise<string> {
+  await archiveStudioProduction(w.rt, address, person);
+  await restoreStudioProduction(w.rt, address, person);
+  const view = await readStudioResumeView(w.rt, address, person, async () => true);
+  await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
+  const fence = await readStudioWorkFence(w.db, address);
+  expect(fence).toEqual({ state: "active", epoch: view.holdId });
+  return view.holdId;
+}
+
+/** The owner's shot-plan accept with the study path off, so the request is written and nothing is enqueued yet. */
+async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
+  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+  return callId;
+}
+
+/**
+ * The next storyboard study job, planned as if nothing were outstanding. The plan reads only, and every enqueue below
+ * runs against the real store.
+ */
+async function plannedStudyJob(w: World) {
+  const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] });
+  const plan = await planStudioStudies({ ...w.rt, db: planDb } as StudioRuntime, address, "storyboard");
+  if (!("jobs" in plan) || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}`);
+  return plan.jobs[0]!;
+}
+
+/** A gate action enqueued through the production repository. The payload is not a gate format, so no agent can claim it. */
+async function enqueueGate(w: World, id: string, releaseHoldId?: string, expectedWorkEpoch?: string): Promise<Action> {
+  const repo = new ProductionRepository(w.db, address.accountId, { clock: w.clock, maxClockSkewMs: 0 });
+  const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production) throw new Error("production missing");
+  const { action } = await repo.enqueue({
+    productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state,
+    ...(expectedWorkEpoch === undefined ? {} : { expectedWorkEpoch }),
+    action: { id, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: { format: "owner-direct-hold-test-gate" }, ...(releaseHoldId === undefined ? {} : { releaseHoldId }) },
+  });
+  return action;
+}
+
+describe("owner direct study enqueue under a hold", () => {
+  test("C1 never-held: an ordinary pending gate still blocks the study enqueue", async () => {
+    const w = await world();
+    await acceptShotPlanWithoutStudy(w);
+    const gate = await enqueueGate(w, "gate-ordinary");
+    expect(gate.authorizedEpoch).toBeUndefined();
+    expect(gate.releaseHoldId).toBeUndefined();
+    const job = await plannedStudyJob(w);
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null })).rejects.toThrow("an action is outstanding for this production");
+    expect((await outstandingStudioActions(w.db, address)).map((action) => action.id)).toEqual([gate.id]);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("C2 held: an outstanding held follow-on gate does not block the owner's direct study enqueue", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const gate = await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
+    expect(gate).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch, status: "pending", paid: false });
+    const job = await plannedStudyJob(w);
+    const { actionId } = await enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: epoch });
+    const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(outstanding.map((action) => action.id).sort()).toEqual([gate.id, actionId].sort());
+    const study = outstanding.find((action) => action.id === actionId)!;
+    expect(study).toMatchObject({ authorizedEpoch: epoch, paid: false });
+    expect(study.releaseHoldId).toBeUndefined();
+    expect(study.studioStudySource).toBeUndefined();
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("C3 held: the held follow-on gate cannot be claimed by the study path", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const gate = await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
+    const repo = new ProductionRepository(w.db, address.accountId, { clock: w.clock, maxClockSkewMs: 0 });
+    const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    const lease = await repo.claim(address.productionId, gate.id, production!.revision, "study-path", "claim-study-path", 60_000, epoch);
+    expect(lease).toBeNull();
+    expect(await w.db.get<Action>(hostedActionPath(address.accountId, gate.id))).toMatchObject({ status: "pending", owner: null, claimId: null });
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("C4 refusals unchanged: a stale expected epoch refuses, and it does not exempt a held gate", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const job = await plannedStudyJob(w);
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH })).rejects.toThrow("work_epoch_changed");
+    await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH })).rejects.toThrow("an action is outstanding for this production");
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("C4 refusals unchanged: an enqueue while paused refuses until Resume", async () => {
+    const w = await world();
+    await acceptShotPlanWithoutStudy(w);
+    const job = await plannedStudyJob(w);
+    await archiveStudioProduction(w.rt, address, person);
+    await restoreStudioProduction(w.rt, address, person);
+    expect((await readStudioWorkFence(w.db, address)).state).toBe("paused");
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null })).rejects.toThrow("production_paused");
+    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+  });
+
+  test("C5 control: owner accept in an ever-held, released production starts the first study with no further Resume", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+    const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(outstanding).toHaveLength(1);
+    expect(outstanding[0]).toMatchObject({ authorizedEpoch: epoch });
+    expect(outstanding[0]!.releaseHoldId).toBeUndefined();
+    expect(w.sent).toHaveLength(0);
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    expect(w.sent).toHaveLength(1);
+  });
+});
