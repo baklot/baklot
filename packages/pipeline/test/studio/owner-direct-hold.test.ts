@@ -15,12 +15,10 @@ import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
-import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { advanceStudioMediaJob, enqueueStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
-import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
-import { advanceStudio } from "../../src/hosted/studio/loop.ts";
+import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/studio/intent-generation.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
@@ -41,6 +39,11 @@ import { runtimeOver } from "./fixtures/change-harness.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
 
 // Owner-direct hold controls. The world helper is copied from owner-accept-hold.test.ts, which stays unedited.
+//
+// Fixture rule: a planned study job is only available in a fixture whose shot-plan is accepted, and an accept leaves an
+// outstanding intent gate. Where a control needs a fixture with no outstanding action, the job is planned in an accepted
+// fixture and enqueued into the control's own fixture. The enqueue checks that the control names (outstanding, work
+// fence) run before the study authorization guard, so the refusal observed is the one the control names.
 
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
 const person = { kind: "person", accountId: address.accountId } as const;
@@ -55,15 +58,9 @@ const entry: CatalogEntry = {
 };
 const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
 const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
-/** The logical step a stored media action names, read through a shape check rather than a cast. */
-function logicalStepOf(action: Action): unknown {
-  const payload = action.payload;
-  return payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.logicalStepId : undefined;
-}
-
 const STALE_EPOCH = "33333333-3333-4333-8333-333333333333";
-let dir: string | undefined;
-afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = undefined; });
+const dirs: string[] = [];
+afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -93,7 +90,8 @@ async function world(): Promise<World> {
     tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
     tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, "fal")}`, { schema: 1, revision: 1, state: "active" });
   });
-  dir = await mkdtemp(join(tmpdir(), "owner-direct-hold-"));
+  const dir = await mkdtemp(join(tmpdir(), "owner-direct-hold-"));
+  dirs.push(dir);
   const store = createStudioMediaStore({ db, bucket: "owner-direct-hold", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
   const sent: StudioMediaRequest[] = [];
   const transport: StudioMediaTransport = {
@@ -158,14 +156,22 @@ async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
 }
 
 /**
- * The next storyboard study job, planned as if nothing were outstanding. The plan reads only, and every enqueue below
- * runs against the real store.
+ * Every storyboard study job the accepted shot-plan needs, planned as if nothing were outstanding. The plan reads only.
+ * Every enqueue runs against the real store.
  */
-async function plannedStudyJob(w: World) {
+async function plannedStudyJobs(w: World): Promise<readonly StudioStudyJobPlan[]> {
   const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] });
   const plan = await planStudioStudies({ ...w.rt, db: planDb } as StudioRuntime, address, "storyboard");
   if (plan.kind !== "jobs" || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}${plan.kind === "waiting" ? `: ${plan.reason}` : ""}`);
-  return plan.jobs[0]!;
+  return plan.jobs;
+}
+
+/** The study jobs of an accepted, released fixture, for enqueue into a control fixture with no outstanding action. */
+async function jobsFromAcceptedFixture(): Promise<readonly StudioStudyJobPlan[]> {
+  const accepted = await world();
+  await heldAndResumed(accepted);
+  await acceptShotPlanWithoutStudy(accepted);
+  return plannedStudyJobs(accepted);
 }
 
 /** A gate action enqueued through the production repository. The payload is not a gate format, so no agent can claim it. */
@@ -191,6 +197,12 @@ async function revisionOf(w: World): Promise<number> {
   return production.revision;
 }
 
+/** The logical step a stored media action names, read through a shape check rather than a cast. */
+function logicalStepOf(action: Action): unknown {
+  const payload = action.payload;
+  return payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.logicalStepId : undefined;
+}
+
 /** The refusal message an enqueue gives, or "accepted" when it succeeds. */
 function refusalOf(promise: Promise<unknown>): Promise<string> {
   return promise.then(() => "accepted", (error: Error) => error.message);
@@ -198,17 +210,16 @@ function refusalOf(promise: Promise<unknown>): Promise<string> {
 
 describe("owner direct study enqueue under a hold", () => {
   test("C1 never-held: an ordinary pending gate still blocks the study enqueue", async () => {
+    const jobs = await jobsFromAcceptedFixture();
     const w = await world();
-    await recompileStudioPlan(w.db, address, { clock: w.clock });
-    await advanceStudio(w.db, address, runtimeOver(w.db, null, w.clock));
+    // Never-held: the shot-plan accept is written with no recompile and no advance, as the owner ruled.
     await acceptShotPlanWithoutStudy(w);
     const gate = await enqueueGate(w, "gate-ordinary");
     expect(gate.authorizedEpoch).toBeNull();
     expect(gate.releaseHoldId).toBeUndefined();
-    const job = await plannedStudyJob(w);
     const before = await outstandingIds(w);
     expect(before).toContain(gate.id);
-    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null }));
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, jobs[0]!.input, { expectedWorkEpoch: null }));
     expect(refusal).toBe("an action is outstanding for this production");
     expect(await outstandingIds(w)).toEqual(before);
     expect(w.sent).toHaveLength(0);
@@ -224,8 +235,8 @@ describe("owner direct study enqueue under a hold", () => {
     expect(held[0]).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch });
     const gate = await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
     expect(gate).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch, status: "pending", paid: false });
-    const job = await plannedStudyJob(w);
-    const { actionId } = await enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: epoch });
+    const [job] = await plannedStudyJobs(w);
+    const { actionId } = await enqueueStudioMediaJob(w.db, address, job!.input, { expectedWorkEpoch: epoch });
     // Three outstanding: the held intent gate, the held follow-on gate, and the owner's study.
     const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
     expect(outstanding.map((action) => action.id).sort()).toEqual([held[0]!.id, gate.id, actionId].sort());
@@ -249,63 +260,71 @@ describe("owner direct study enqueue under a hold", () => {
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C4 refusals unchanged: a stale expected epoch is refused and writes nothing, with or without the held gate", async () => {
+  test("C4 stale: a stale expected epoch is refused with no outstanding action, and with a held gate it is not exempt", async () => {
+    const jobs = await jobsFromAcceptedFixture();
     const w = await world();
     const epoch = await heldAndResumed(w);
-    await acceptShotPlanWithoutStudy(w);
-    const job = await plannedStudyJob(w);
+    // No accept, so no outstanding action: the stale caller meets the work-fence refusal.
+    expect(await outstandingIds(w)).toEqual([]);
     const revision = await revisionOf(w);
-    const before = await outstandingIds(w);
-    // Observed: the held intent gate is outstanding, and a stale caller is not exempt from it.
-    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH }));
-    expect(refusal).toBe("an action is outstanding for this production");
-    expect(await outstandingIds(w)).toEqual(before);
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, jobs[0]!.input, { expectedWorkEpoch: STALE_EPOCH }));
+    expect(refusal).toBe("work_epoch_changed");
+    expect(await outstandingIds(w)).toEqual([]);
     expect(await revisionOf(w)).toBe(revision);
 
+    // With the held follow-on gate outstanding, the stale caller is refused by the outstanding check, not exempted.
     await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
     const withGate = await outstandingIds(w);
-    const refusalWithGate = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH }));
+    const refusalWithGate = await refusalOf(enqueueStudioMediaJob(w.db, address, jobs[0]!.input, { expectedWorkEpoch: STALE_EPOCH }));
     expect(refusalWithGate).toBe("an action is outstanding for this production");
     expect(await outstandingIds(w)).toEqual(withGate);
     expect(await revisionOf(w)).toBe(revision + 1);
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C4 refusals unchanged: an enqueue while paused is refused and writes nothing", async () => {
+  test("C4 paused: an enqueue while paused is refused with production_paused and writes nothing", async () => {
+    const jobs = await jobsFromAcceptedFixture();
     const w = await world();
     await heldAndResumed(w);
-    await acceptShotPlanWithoutStudy(w);
-    const job = await plannedStudyJob(w);
     await archiveStudioProduction(w.rt, address, person);
     await restoreStudioProduction(w.rt, address, person);
     expect(await readStudioWorkFence(w.db, address)).toMatchObject({ state: "paused" });
-    const before = await outstandingIds(w);
+    // No accept, so no outstanding action: the paused caller meets the work-fence refusal.
+    expect(await outstandingIds(w)).toEqual([]);
     const revision = await revisionOf(w);
-    // Observed: the held intent gate is still outstanding, so the outstanding refusal is what the paused caller meets.
-    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, {}));
-    expect(refusal).toBe("an action is outstanding for this production");
-    expect(await outstandingIds(w)).toEqual(before);
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, jobs[0]!.input, {}));
+    expect(refusal).toBe("production_paused");
+    expect(await outstandingIds(w)).toEqual([]);
     expect(await revisionOf(w)).toBe(revision);
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C5 control: owner accept in an ever-held, released production starts the first study with no further Resume", async () => {
+  test("C5 control: owner accept in an ever-held, released production starts every storyboard study with no further Resume", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
     await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
-    // Select the storyboard study by its logicalStepId and inputDigest, the identity the planner names for it.
-    const job = await plannedStudyJob(w);
-    const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
-    const study = outstanding.find((action) => logicalStepOf(action) === job.logicalStepId);
-    expect(study).toBeDefined();
-    expect(study!.payload).toMatchObject({ inputDigest: job.inputDigest });
-    expect(study).toMatchObject({ authorizedEpoch: epoch });
-    expect(study!.releaseHoldId).toBeUndefined();
-    expect(study!.studioStudySource).toBeUndefined();
+    // Every storyboard shot that needs a board study, planned from the accepted shot-plan.
+    const jobs = await plannedStudyJobs(w);
+    expect(jobs).toHaveLength(4);
+    const logicalSteps = jobs.map((job) => job.logicalStepId);
+    expect(new Set(logicalSteps).size).toBe(4);
     expect(w.sent).toHaveLength(0);
+
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
-    expect(w.sent).toHaveLength(1);
+    expect(w.sent).toHaveLength(4);
+    for (const job of jobs) {
+      const { actionId } = await studioMediaJobIdentity(w.db, address, job.input);
+      const action = await w.db.get<Action>(hostedActionPath(address.accountId, actionId));
+      expect(action).toMatchObject({ status: "succeeded", authorizedEpoch: epoch });
+      expect(action!.releaseHoldId).toBeUndefined();
+      expect(action!.studioStudySource).toBeUndefined();
+      expect(logicalStepOf(action!)).toBe(job.logicalStepId);
+    }
+
+    // A replay adds none.
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    expect(w.sent).toHaveLength(4);
   });
 
   test("planner control: an ordinary unstamped pending gate still makes planStudioStudies wait", async () => {
