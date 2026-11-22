@@ -32,6 +32,7 @@ import { outstandingStudioActions, type StudioAddress } from "./controller-core.
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
 import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
+import { studioContinuationCounts } from "./follow-on.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
@@ -54,6 +55,7 @@ import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
 import { readStudioArchived, readStudioListedProductions } from "./production-listing.ts";
+import { readStudioWorkFence, type StudioWorkFence } from "./resume-hold.ts";
 
 export type StageId = CreativeStation;
 export type StageStamp = "passed" | "held" | "failed" | "stale" | "waiting_human" | "pending";
@@ -88,6 +90,7 @@ export interface StudioHomeView {
   readonly items: readonly {
     readonly productionId: string; readonly title: string; readonly form: string | null; readonly formWord: string; readonly scope: string;
     readonly waiting: StageLink & { readonly stamp: StageStamp; readonly word: string };
+    readonly followOn: number;
     readonly spend: StudioSpendView;
   }[];
 }
@@ -96,6 +99,12 @@ export interface StudioProductionFrameView {
   readonly productionId: string; readonly title: string; readonly scope: string;
   readonly waiting: StageId;
   readonly spend: StudioSpendView;
+  /**
+   * True while the production's work is held: restored from the archive and not yet resumed (resume-hold.ts). A page
+   * says so; it authorizes nothing, since every write reads the fence again in its own transaction.
+   */
+  readonly paused: boolean;
+  readonly followOn: number;
   readonly phases: readonly {
     readonly id: string; readonly name: string; readonly number: string;
     readonly stages: readonly (StageLink & { readonly purpose: string; readonly stamp: StageStamp; readonly word: string })[];
@@ -694,6 +703,14 @@ export function studioMoney(micros: number): string {
   return `$${Math.floor(units / 10_000)}.${String(units % 10_000).padStart(4, "0")}`;
 }
 
+/** Formats a micro-dollar amount exactly, retaining at least two decimal places. */
+export function studioExactMoney(micros: number): string {
+  if (!Number.isSafeInteger(micros) || micros < 0) throw new StateValueIntegrityError("invalid money amount");
+  const dollars = Math.floor(micros / 1_000_000);
+  const fraction = String(micros % 1_000_000).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+  return `$${dollars}.${fraction}`;
+}
+
 async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: StageId): Promise<StudioSpendView> {
   const budgets = new BudgetRepository(db, address.accountId);
   const budget = stageId === undefined ? await budgets.getProductionBudget(address.productionId)
@@ -741,7 +758,7 @@ export function readStudioProductionSpend(db: StateDatabase, address: StudioAddr
   return spendOf(db, address);
 }
 
-function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): StudioProductionFrameView {
+function frameOf(projection: StudioProjection, address: StudioAddress, spend: StudioSpendView): Omit<StudioProductionFrameView, "paused" | "followOn"> {
   const ordered = projection.registry.inPhaseOrder.map((stage) => projection.stages.get(stage.id)!);
   const waiting = ordered.find((stage) => stage.status.stamp === "waiting_human")
     ?? ordered.find((stage) => stage.status.stamp !== "passed" && stage.status.word !== "Not needed");
@@ -757,9 +774,29 @@ function frameOf(projection: StudioProjection, address: StudioAddress, spend: St
 
 export async function readStudioProductionFrame(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
   options: StudioStageViewOptions): Promise<StudioProductionFrameView> {
-  return withProjection(rt, address, person, options, null, true, async (projection) => {
+  const frame = await withProjection(rt, address, person, options, null, true, async (projection) => {
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
     return frameOf(projection, address, projection.spend);
+  });
+  return { ...frame, ...await studioWorkSummary(rt.db, address) };
+}
+
+/**
+ * Read the hold and its follow-on count in one snapshot, so a paused frame never reports running follow-on work.
+ * Invalid hold metadata still reads as paused; an invalid count is not silently reported as zero.
+ */
+async function studioWorkSummary(db: StateDatabase, address: StudioAddress): Promise<{ readonly paused: boolean; readonly followOn: number }> {
+  return db.transaction(async (tx) => {
+    let fence: StudioWorkFence;
+    try {
+      fence = await readStudioWorkFence(tx, address);
+    } catch (error) {
+      if (error instanceof StateConflict) return { paused: true, followOn: 0 };
+      throw error;
+    }
+    if (fence.state !== "active") return { paused: true, followOn: 0 };
+    if (fence.epoch === null) return { paused: false, followOn: 0 };
+    return { paused: false, followOn: (await studioContinuationCounts(tx, address)).held };
   });
 }
 
@@ -776,10 +813,11 @@ export async function readStudioHomeView(rt: StudioRuntime, accountId: string, p
       if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
       const spend = projection.spend;
       const frame = frameOf(projection, address, spend);
+      const { followOn } = await studioWorkSummary(rt.db, address);
       return {
         productionId, title: frame.title, form: projection.brief?.form ?? null,
         formWord: projection.brief === null ? "" : projection.registry.frame.formWords[projection.brief.form], scope: frame.scope,
-        waiting: statusLink(projection, frame.waiting), spend
+        waiting: statusLink(projection, frame.waiting), spend, followOn
       };
     });
   }));

@@ -41,6 +41,16 @@ body:has(.shell) { --room-x: 236px; --room-y: 112px; }
 
 main { width: 100%; max-width: 1400px; margin: 0 auto; padding: 28px var(--gutter) 88px; }
 main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
+/* Productions and every page of a production keep the maker's seal out of the page's way at every width: it sits at the
+   right edge after the content, above the stage tabs along a narrow window's foot (identity.js sets --seal-lift to their
+   height), and never over a row, a line or a control as the page scrolls. */
+main[data-screen="studio"] ~ .maker-seal, main:has(> .shell) ~ .maker-seal {
+  position: relative;
+  inset: auto;
+  display: block;
+  margin: 0 calc(var(--seal-inset) + env(safe-area-inset-right, 0px)) calc(var(--seal-inset) + var(--seal-lift, 0px) + env(safe-area-inset-bottom, 0px)) auto;
+  transform: none;
+}
 
 /* ---- Spend against the limit: the words lead; the meter draws spent solid, then reserved in outline ------------------ */
 .spend { display: grid; justify-items: start; gap: 6px; }
@@ -144,6 +154,8 @@ main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
 .work > *, .frame-content > * { min-width: 0; }
 .frame-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-content: start; }
 .frame-notice { padding: 14px 22px; font-weight: 650; overflow-wrap: anywhere; }
+/* A wide table scrolls inside its own wrapper, on every page that has one. */
+.scrolltable { overflow-x: auto; }
 
 /* A page in the frame that is not a stage: its head, then its list. */
 .page-head { padding: 22px 28px 24px 30px; }

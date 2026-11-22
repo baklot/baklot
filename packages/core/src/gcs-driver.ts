@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
-import { pipeline } from "node:stream/promises";
+import { Readable } from "node:stream";
+import { finished, pipeline } from "node:stream/promises";
 import { Storage } from "@google-cloud/storage";
 
 export interface GcsObjectMetadata {
@@ -35,6 +36,15 @@ export interface GcsListedObject {
  readonly name: string;
  readonly generation: number;
 }
+/** Authority is checked after credentials and request preparation, immediately before the wire. */
+export interface GcsSendBoundary {
+ authorize(): Promise<void>;
+ signal(): AbortSignal;
+ complete?(): Promise<void>;
+ /** Cancellation of the owning work may outlive this one transport request. */
+ readonly workSignal?: AbortSignal;
+}
+
 
 export interface GcsStorageDriver {
  download(bucket: string, objectPath: string): Promise<{ bytes: Uint8Array; metadata: GcsObjectMetadata } | null>;
@@ -43,6 +53,9 @@ export interface GcsStorageDriver {
  downloadToFile(bucket: string, objectPath: string, localPath: string): Promise<GcsObjectMetadata | null>;
  upload(bucket: string, objectPath: string, data: Uint8Array | string, options?: GcsUploadOptions): Promise<{ generation: number }>;
  uploadFile(bucket: string, objectPath: string, localFilePath: string, options?: GcsUploadOptions): Promise<{ generation: number }>;
+ guardedUpload?(bucket: string, objectPath: string, data: Uint8Array | string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }>;
+ guardedUploadFile?(bucket: string, objectPath: string, localFilePath: string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }>;
+ guardedDelete?(bucket: string, objectPath: string, options: GcsDeleteOptions, boundary: GcsSendBoundary): Promise<boolean>;
  list?(bucket: string, options: GcsListOptions): Promise<readonly GcsListedObject[]>;
  stat(bucket: string, objectPath: string): Promise<GcsObjectMetadata | null>;
  delete(bucket: string, objectPath: string, options?: GcsDeleteOptions): Promise<boolean>;
@@ -161,6 +174,27 @@ export class MemoryGcsStorageDriver implements GcsStorageDriver {
   const bytes = await fs.promises.readFile(localFilePath);
   return this.upload(bucket, objectPath, bytes, options);
  }
+ async guardedUpload(bucket: string, objectPath: string, data: Uint8Array | string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }> {
+  await boundary.authorize();
+  boundary.signal().throwIfAborted();
+  const result = await MemoryGcsStorageDriver.prototype.upload.call(this, bucket, objectPath, data, options);
+  await boundary.complete?.();
+  return result;
+ }
+
+ async guardedUploadFile(bucket: string, objectPath: string, localFilePath: string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }> {
+  const bytes = await fs.promises.readFile(localFilePath);
+  return this.guardedUpload(bucket, objectPath, bytes, options, boundary);
+ }
+
+ async guardedDelete(bucket: string, objectPath: string, options: GcsDeleteOptions, boundary: GcsSendBoundary): Promise<boolean> {
+  await boundary.authorize();
+  boundary.signal().throwIfAborted();
+  const result = await MemoryGcsStorageDriver.prototype.delete.call(this, bucket, objectPath, options);
+  await boundary.complete?.();
+  return result;
+ }
+
 
  async list(bucket: string, options: GcsListOptions): Promise<readonly GcsListedObject[]> {
   assertListOptions(options);
@@ -331,8 +365,101 @@ export class FileSystemGcsStorageDriver implements GcsStorageDriver {
 export class CloudGcsStorageDriver implements GcsStorageDriver {
  private readonly storage: Storage;
 
- constructor(storage?: Storage) {
+ constructor(storage?: Storage, private readonly bounded: { readonly getAccessToken?: () => Promise<string | null>; readonly fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>; readonly origin?: string } = {}) {
   this.storage = storage ?? new Storage();
+ }
+
+ private async boundedRequest(method: "POST" | "DELETE", bucket: string, objectPath: string, options: GcsUploadOptions | GcsDeleteOptions,
+  boundary: GcsSendBoundary, source?: { readonly bytes: Uint8Array | string } | { readonly path: string }): Promise<{ generation: number } | boolean> {
+  const match = options.precondition?.ifGenerationMatch;
+  if (!Number.isSafeInteger(match) || (match as number) < 0) throw new GcsPreconditionError("A generation precondition is required");
+  const origin = this.bounded.origin ?? "https://storage.googleapis.com";
+  const name = objectPath.replace(/^\/+/, "");
+  const url = new URL(method === "POST" ? `/upload/storage/v1/b/${encodeURIComponent(bucket)}/o` : `/storage/v1/b/${encodeURIComponent(bucket)}/o/${encodeURIComponent(name)}`, origin);
+  url.searchParams.set("ifGenerationMatch", String(match));
+  const headers: Record<string, string> = {};
+  let body: Readable | undefined;
+  if (method === "POST") {
+   if (!source) throw new Error("Missing upload source");
+   const upload = options as GcsUploadOptions;
+   const marker = `backlot-${createHash("sha256").update(name).digest("hex")}`;
+   const head = Buffer.from(`--${marker}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, contentType: upload.contentType ?? "application/octet-stream", metadata: upload.metadata ?? {} })}\r\n--${marker}\r\nContent-Type: ${upload.contentType ?? "application/octet-stream"}\r\n\r\n`);
+   const tail = Buffer.from(`\r\n--${marker}--\r\n`);
+   const bytes = "bytes" in source ? (typeof source.bytes === "string" ? Buffer.from(source.bytes) : source.bytes) : null;
+   const sourcePath = "path" in source ? source.path : null;
+   const length = sourcePath === null ? bytes!.byteLength : (await fs.promises.stat(sourcePath)).size;
+   headers["content-type"] = `multipart/related; boundary=${marker}`;
+   headers["content-length"] = String(head.byteLength + length + tail.byteLength);
+   url.searchParams.set("uploadType", "multipart");
+   body = Readable.from((async function*() {
+    yield head;
+    if (bytes !== null) yield bytes;
+    else if (sourcePath !== null) for await (const chunk of fs.createReadStream(sourcePath)) yield chunk;
+    yield tail;
+   })());
+  }
+  try {
+   const token = await (this.bounded.getAccessToken?.() ?? this.storage.authClient.getAccessToken());
+   if (!token || /[\r\n]/.test(token)) throw new Error("GCS credentials unavailable");
+   headers.authorization = `Bearer ${token}`;
+   await boundary.authorize();
+   const signal = boundary.signal();
+   signal.throwIfAborted();
+   const response = await (this.bounded.fetch ?? fetch)(url, {
+    method, headers, signal, redirect: "error",
+    ...(body ? { body: Readable.toWeb(body) as unknown as BodyInit, duplex: "half" } : {}),
+   } as RequestInit);
+   if (response.status === 412) {
+    const stopped = body !== undefined && !body.destroyed;
+    const bodyDone = body ? finished(body, { signal, cleanup: true }).then(() => null, (error: unknown) => error) : undefined;
+    body?.destroy();
+    const bodyError = await bodyDone;
+    if (bodyError !== null && bodyError !== undefined &&
+     !(stopped && isErrorWithCode(bodyError) && bodyError.code === "ERR_STREAM_PREMATURE_CLOSE")) throw bodyError;
+    if (response.body) {
+     const reader = response.body.getReader();
+     try {
+      for (; ;) {
+       const { done } = await reader.read();
+       if (done) break;
+       signal.throwIfAborted();
+      }
+     } finally { reader.releaseLock(); }
+    }
+    signal.throwIfAborted();
+    // Fetch does not expose transport closure. The permit must survive even a complete 412 response.
+    throw new GcsPreconditionError("GCS generation precondition failed");
+   }
+   if (method === "DELETE" && (response.ok || response.status === 404)) {
+    await response.arrayBuffer();
+    signal.throwIfAborted();
+    await boundary.complete?.();
+    return response.ok;
+   }
+   if (!response.ok) throw new Error(`GCS ${method} failed (${response.status})`);
+   const result: unknown = await response.json();
+   if (typeof result !== "object" || result === null || !("generation" in result)) throw new Error("GCS returned no generation");
+   const generation = Number(result.generation);
+   if (!Number.isSafeInteger(generation) || generation < 1) throw new Error("GCS returned an invalid generation");
+   if (body) await finished(body, { signal, cleanup: true });
+   signal.throwIfAborted();
+   await boundary.complete?.();
+   return { generation };
+  } finally {
+   body?.destroy();
+  }
+ }
+
+ async guardedUpload(bucket: string, objectPath: string, data: Uint8Array | string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }> {
+  return this.boundedRequest("POST", bucket, objectPath, options, boundary, { bytes: data }) as Promise<{ generation: number }>;
+ }
+
+ async guardedUploadFile(bucket: string, objectPath: string, localFilePath: string, options: GcsUploadOptions, boundary: GcsSendBoundary): Promise<{ generation: number }> {
+  return this.boundedRequest("POST", bucket, objectPath, options, boundary, { path: localFilePath }) as Promise<{ generation: number }>;
+ }
+
+ async guardedDelete(bucket: string, objectPath: string, options: GcsDeleteOptions, boundary: GcsSendBoundary): Promise<boolean> {
+  return this.boundedRequest("DELETE", bucket, objectPath, options, boundary) as Promise<boolean>;
  }
 
  async download(bucket: string, objectPath: string): Promise<{ bytes: Uint8Array; metadata: GcsObjectMetadata } | null> {

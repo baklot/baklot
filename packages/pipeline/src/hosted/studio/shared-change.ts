@@ -18,6 +18,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { effectiveStudioArtifacts, loadStudioLayers } from "./effective.ts";
 import { matchStudioArtifactId } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { listStudioRights, studioRightsCover } from "./rights-ledger.ts";
 import { prepareStudioLayerRefusals, readStudioLayerArtifact, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayer, type StudioLayerWrite, type StudioWriteLayer } from "./scope-store.ts";
 import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
@@ -235,7 +236,7 @@ export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: st
  return proposeSharedChange(rt, accountId, input, fence);
 }
 
-/** Why Accept is unavailable: a rule the layer writer would refuse, or a write target that is archived. */
+/** Why Accept is unavailable: a rule the layer writer would refuse, or a write target that is archived or paused. */
 export interface StudioSharedBlocker { readonly kind: "layer" | "lifecycle"; readonly reason: string }
 export interface StudioSharedPreview {
  readonly productions: readonly { readonly productionId: string; readonly title: string; readonly href: string; readonly version: number; readonly binding: string; readonly stale: readonly StudioStaleItem[]; readonly stages: readonly StageLink[]; readonly greenlightVoided: boolean; readonly keepsWork: boolean; readonly asksAgain: readonly StageLink[] }[];
@@ -332,6 +333,10 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
   // An archived production keeps its documents, placement and collisions, but takes no part in a change until it is restored.
   if (archived.has(productionId)) {
    if (ownWrite) blockers.push({ kind: "lifecycle", reason: `${title} is archived. Restore it before you accept this change.` });
+   continue;
+  }
+  if (ownWrite && (await readStudioWorkFence(rt.db, address)).state === "paused") {
+   blockers.push({ kind: "lifecycle", reason: `${title} is paused. Resume it before you accept this change.` });
    continue;
   }
   if (production.status === "cancelled") {
@@ -525,8 +530,8 @@ async function finishSharedPlans(rt: StudioRuntime, accountId: string, asset: St
    // This recompiles the derived plan only. Work, acts and decisions stay with the production's own controller.
    await recompileStudioPlan(rt.db, address, rt.clock === undefined ? {} : { clock: rt.clock });
   } catch (error) {
-   // Archive can win after the read above; the writer then refuses that production alone, and later ones still recompile.
-   if (error instanceof StateConflict && error.message === "production archived") continue;
+   // Archive or pause can win after the read above; only that production is skipped.
+   if (error instanceof StudioWorkStopped) continue;
    failed ??= { error };
   }
  }

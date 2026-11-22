@@ -8,7 +8,8 @@
 .player { display: grid; gap: 12px; min-width: 0; color: var(--ink); }
 .player > * { min-width: 0; }
 .player .visually-hidden,
-.player .pin.is-compact :is(.pin-word, .pin-body),
+.player .pin.is-compact .pin-word,
+.player .pin.is-compact .pin-body,
 .player .pin.is-brief .pin-body,
 .player[data-layout="list"] .player-word { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
@@ -123,7 +124,7 @@
   overflow: hidden;
 }
 .player :is(.clip, .marker, .pin, .join):is(:hover, .is-hover) { border-color: var(--ink); }
-.player :is(.clip, .track-head, .join)[aria-pressed="true"] {
+.player .clip[aria-pressed="true"], .player .track-head[aria-pressed="true"], .player .join[aria-pressed="true"] {
   background-color: rgb(8 9 12 / 0.5);
   border-width: 2px;
   border-color: var(--xenon);

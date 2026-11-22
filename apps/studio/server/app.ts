@@ -4,8 +4,10 @@ import { RenderWorkerClient } from "../../../packages/bridge/src/render-client.t
 import { studioRenderJobSchema } from "../../../packages/core/src/studio/render-job.ts";
 import { asJson } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioToolPort } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
+import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
@@ -31,7 +33,6 @@ import { createStudioAgentWorkAdapter } from "./agent-work-adapter.ts";
 import { studioAgentReviewSource } from "./agent-review-source.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
-import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -44,7 +45,6 @@ const healthRoutes: StudioRouteModule = [
 
 /** The lease and skew the studio controller reads (front-door.ts). M1 carries them and does not use them. */
 const LEASE_MS = 30_000;
-const MAX_CLOCK_SKEW_MS = 1_000;
 
 /**
  * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
@@ -63,16 +63,18 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   };
   return {
     db: deps.db,
+    ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
+      ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
-    maxClockSkewMs: MAX_CLOCK_SKEW_MS,
+    maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
     ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
     ...(deps.measure === undefined ? {} : { measure: deps.measure }),
     isProven: (gate, kind, medium) => {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);
     },
-    interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: MAX_CLOCK_SKEW_MS }),
+    interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
@@ -102,7 +104,6 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     rt: runtime,
     taskFor: (stageId) => loadStudioAgentTasks()[stageId],
     reviewSource: studioAgentReviewSource,
-    onFinished: (address, workId) => afterStudioAct(runtime, address, { kind: "work_finished", workId }),
   });
   const production: readonly StudioRouteModule[] = [
     healthRoutes,

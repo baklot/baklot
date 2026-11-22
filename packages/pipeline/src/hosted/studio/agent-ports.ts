@@ -7,12 +7,18 @@ import type { StudioReviewPermanentCode } from "../../../../core/src/studio/revi
 import type { Json } from "../production-state.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-/** Reads the stored review copy for this exact subject and, when given, version. */
-export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAddress, input: {
+export interface StudioAgentReviewSourceInput {
   readonly stageId: StudioAgentWorkRecord["stageId"];
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly version: number | null;
-}) => Promise<{ readonly kind: "no_source" } | { readonly kind: "waiting" } | { readonly kind: "failed"; readonly version: number; readonly reviewMediaId: string; readonly code: StudioReviewPermanentCode } | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string }>;
+}
+export type StudioAgentReviewSourceResult =
+  | { readonly kind: "no_source" }
+  | { readonly kind: "waiting" }
+  | { readonly kind: "failed"; readonly version: number; readonly reviewMediaId: string; readonly code: StudioReviewPermanentCode }
+  | { readonly kind: "ready"; readonly version: number; readonly reviewMediaId: string; readonly sourceDigest: string };
+/** Reads the stored review copy for this exact subject and, when given, version. */
+export type StudioAgentReviewSourcePort = (rt: StudioRuntime, address: StudioAddress, input: StudioAgentReviewSourceInput) => Promise<StudioAgentReviewSourceResult>;
 
 /** The read-only readiness of one agent step: ready, or held with the reason and cause the providers lane reports. */
 export type StudioAgentReadiness = { readonly state: "ready" } | {
@@ -57,8 +63,17 @@ export interface StudioHostedExecutor {
 }
 
 
+/** A launch permit is checked at the network send edge, after credentials are obtained. */
+export interface StudioAgentLaunchPermit {
+  readonly attemptId: string;
+  readonly epoch: string | null;
+  readonly deadlineMs: number;
+  readonly authorize: () => Promise<void>;
+  readonly now: () => number;
+}
+
 export interface StudioWorkDispatcher {
-  dispatch(address: StudioAddress): Promise<void>;
+  dispatch(address: StudioAddress, permit: StudioAgentLaunchPermit): Promise<void>;
 }
 
 export interface StudioRenderJob {

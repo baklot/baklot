@@ -23,19 +23,20 @@ import { selectProvider, type SelectionQuote, type UnitRequirements } from "../.
 import type { ModelRef, SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateChangeProposal, type ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
-import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
+import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from "../../../../core/src/spend-authority.ts";
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioCatalogChanged, type StudioAdmissionFacts, type StudioSelectionDraft } from "./admission.ts";
 import { CHANGE_OPERATION_ANSWER_SCHEMA } from "./change-operation-schema.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { asJson, assertStudioLease, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { asJson, assertStudioLease, studioProduction, StudioQuotedTargetMoved, type StudioAddress } from "./controller-core.ts";
 import { recordStudioChangeAnswer, studioChangeAnswerProposal, studioUnsupportedProposal, type StudioAnswerInterpreter, type StudioChangeAnswer, type StudioParsedAnswer } from "./change-answer.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, type StudioChangeContext, type StudioChangeInterpreter, type StudioChangeSendMarker, type StudioInterpretation, type StudioInterpretationQuote } from "./contract.ts";
 import { INTERPRETATION_CLASS } from "./interpretation-availability.ts";
 import { quoteInterpretationCandidates, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "./resume-hold.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
 import { studioMoney } from "./stage-view.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 
 /** The context limit the interpreter accepts (L77, D-L58): a context over it is refused before any count. */
 export const INTERPRETATION_CONTEXT_LIMIT_BYTES = 65_536;
@@ -119,13 +120,13 @@ export type InterpretationSendOutcome =
 
 /**
  * The process's text port. `factsOf` answers from the sourced facts, or null when none are held. `prepare` builds the exact
- * request without a credential. `count` is the vendor's free count and must run inside a hosted execution scope with no
- * permit. `send` makes one metered request and must run only under the hosted permit the interpreter opens.
+ * request without a credential. `count` uses an Archive-visible bounded permit and no paid reservation.
+ * `send` makes one metered request and must run only under the hosted permit the interpreter opens.
  */
 export interface StudioTextPort {
  factsOf(provider: string, model: string): InterpretationFacts | null;
  prepare(model: ModelRef, request: InterpretationWireRequest): PreparedInterpretationCall;
- count(call: PreparedInterpretationCall, options: { resolveCredential(): Promise<string | null>; authorize(): Promise<void> }): Promise<InterpretationCountOutcome>;
+ count(call: PreparedInterpretationCall, options: { resolveCredential(): Promise<string | null>; authorize(): Promise<void>; arm: ArmFreeSend }): Promise<InterpretationCountOutcome>;
  send(call: PreparedInterpretationCall, options: { readonly apiKey: string }): Promise<InterpretationSendOutcome>;
 }
 
@@ -177,7 +178,10 @@ interface InterpretInput {
  readonly context: StudioChangeContext;
  readonly ceilingMicros?: number;
  readonly sendClaimId?: string;
+ readonly workEpoch?: string | null;
 }
+
+type BoundInterpretInput = InterpretInput & { readonly workEpoch: string | null };
 
 /** The target's current pointer, or null while the artifact has no revision. */
 interface TargetPointer {
@@ -187,7 +191,7 @@ interface TargetPointer {
 
 /** Everything one request reads once: the facts, the selection draft and the eligible models. */
 interface Frame {
- readonly input: InterpretInput;
+ readonly input: BoundInterpretInput;
  readonly facts: StudioAdmissionFacts;
  readonly draft: StudioSelectionDraft;
  readonly eligible: readonly ModelRef[];
@@ -243,7 +247,7 @@ interface Ctx {
 }
 
 /** Refresh only admission facts and selection; the request, context and original target stay bound. */
-async function prepareFrame(resolved: Resolved, input: InterpretInput, target0: TargetPointer | null): Promise<
+async function prepareFrame(resolved: Resolved, input: BoundInterpretInput, target0: TargetPointer | null): Promise<
  | { readonly kind: "held"; readonly reason: SpendHoldReason; readonly detail: string }
  | { readonly kind: "ready"; readonly frame: Frame }
 > {
@@ -317,24 +321,46 @@ function steeringOf(detail: string): string {
  return `The previous answer did not validate (${detail}). Reply with one JSON object that matches the schema.`;
 }
 
-/** A count of one prepared request under the process's key, with no hosted permit. The count runs in a hosted execution scope. */
+/** Count one prepared request under a bounded, epoch-bound send permit. */
 async function countOf(
  resolved: Resolved,
- accountId: string,
- facts: StudioAdmissionFacts,
+ frame: Frame,
  model: ModelRef,
  wire: InterpretationWireRequest,
  authorize: () => Promise<void>,
+ expectedRevision: number,
+ lease: Lease | null,
 ): Promise<CountOutcome> {
+ const { input, facts, target0 } = frame;
+ const { address } = input;
  const credential = facts.credentials.get(model.provider);
  if (credential === undefined) return { ok: false, status: null };
+ await authorize();
  const call = resolved.text.prepare(model, wire);
+ const guard = async (tx: StateTransaction) => {
+  await verifySendClaim(tx, input);
+  await verifyQuotedTarget(tx, input);
+  const [production, pointer, currentCredential] = await Promise.all([
+   tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
+   tx.get<TargetPointer>(studioArtifactPointerPath(address.accountId, address.productionId, input.request.target.artifactId)),
+   tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, model.provider)}`),
+  ]);
+  if (!production || production.status !== "active" || production.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
+  if (!sameTarget(target0, pointer)) throw new StateConflict("the change target moved during the count");
+  if (!currentCredential || currentCredential.schema !== 1 || currentCredential.state !== "active" || currentCredential.revision !== credential.revision) throw new StateConflict("provider credential unavailable or changed");
+  if (lease) assertStudioLease(await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId)), lease, address.productionId, resolved.clock(), resolved.maxClockSkewMs);
+ };
  const outcome = await withHostedExecution(() =>
   resolved.text.count(call, {
-   resolveCredential: () => resolved.keys(accountId, model.provider, credential.revision),
-   authorize,
+   resolveCredential: () => resolved.keys(address.accountId, model.provider, credential.revision),
+   authorize: async () => { await authorize(); await resolved.db.transaction(guard); },
+   arm: (wireSubject) => armStudioSendPermit(resolved, address, {
+    kind: "count", expectedEpoch: input.workEpoch, ttlMs: 30_000 + 2 * resolved.maxClockSkewMs, guard,
+    subject: { wire: wireSubject, requestDigest: studioDigest(wire), transportDigest: operationTransportDigest(call.transport), model, credentialRevision: credential.revision, expectedRevision, target: target0, sendClaimId: input.sendClaimId ?? null, lease: lease === null ? null : { actionId: lease.actionId, owner: lease.owner, claimId: lease.claimId, epoch: lease.epoch, expiresAtMs: lease.expiresAtMs, workEpoch: lease.workEpoch ?? null } },
+   }),
   }),
  );
+ await authorize();
  return outcome.ok ? { ok: true, call, inputTokens: outcome.inputTokens, evidenceDigest: outcome.evidenceDigest } : { ok: false, status: outcome.status };
 }
 
@@ -342,7 +368,7 @@ async function countOf(
  * One pricing of the request: the eligible models are counted (each once, with the output-bound skip of L77), quoted, and
  * selected with the quotes. The selection is the routing rule's: the cheapest eligible model, or the pin when one is set.
  */
-async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly string[], authorize: () => Promise<void>): Promise<Pricing> {
+async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly string[], authorize: () => Promise<void>, expectedRevision: number, lease: Lease | null): Promise<Pricing> {
  const { input, facts, draft } = frame;
  const { address } = input;
  const wire = wireRequestOf(input.request, input.context, steering);
@@ -360,12 +386,12 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  const counted = new Map<string, CountOutcome>();
  const quoted = await quoteInterpretationCandidates(candidates, {
   today: frame.today,
-  // Every eligible model is counted once. The output-bound skip of L77 is optional and is not taken: counts consume no permit.
+  // Each eligible model's count uses a free bounded permit, not a paid reservation.
   skipCounts: false,
   countInput: async (candidate) => {
    const model = models.get(candidate.id);
    if (model === undefined) return null;
-   const outcome = await countOf(resolved, address.accountId, facts, model, wire, authorize);
+   const outcome = await countOf(resolved, frame, model, wire, authorize, expectedRevision, lease);
    counted.set(candidate.id, outcome);
    return outcome.ok ? outcome.inputTokens : null;
   },
@@ -470,7 +496,8 @@ async function priceAttempt(resolved: Resolved, frame: Frame, steering: readonly
  };
 }
 /** The per-request claim fences stale workers before they start or admit a paid operation. */
-async function verifySendClaim(tx: Pick<StateTransaction, "get">, input: InterpretInput): Promise<void> {
+async function verifySendClaim(tx: Pick<StateTransaction, "get">, input: BoundInterpretInput): Promise<void> {
+ await assertStudioWorkActive(tx, input.address, input.workEpoch);
  if (input.sendClaimId === undefined) return;
  const { accountId, productionId } = input.address;
  const marker = await tx.get<StudioChangeSendMarker>(studioChangeSendPath(accountId, productionId, input.request.requestId));
@@ -484,13 +511,13 @@ async function verifyQuotedTarget(tx: Pick<StateTransaction, "get">, input: Inte
  const { accountId, productionId } = input.address;
  const target = input.request.target;
  const pointer = await tx.get<{ readonly revision: number; readonly digest: string }>(studioArtifactPointerPath(accountId, productionId, target.artifactId));
- if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StateConflict("the quoted change target moved");
+ if (pointer === null || pointer.revision !== target.baseRevision || pointer.digest !== target.baseDigest) throw new StudioQuotedTargetMoved();
 }
 
 
 /** The operation authority of one priced request. It re-checks the credential, the cap and the catalog in each transaction. */
 function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAuthority {
- const { accountId, productionId } = ctx.address;
+ const { accountId } = ctx.address;
  async function verify(tx: StateTransaction): Promise<void> {
   await verifySendClaim(tx, ctx.frame.input);
   await verifyQuotedTarget(tx, ctx.frame.input);
@@ -627,11 +654,10 @@ async function saveAnswer(resolved: Resolved, ctx: Ctx, priced: Priced, permit: 
  const identity = identityOf(ctx, priced);
  await resolved.db.transaction(async (tx) => {
   await verifySendClaim(tx, input);
-  if (await isStudioProductionArchived(tx, ctx.address)) throw new StateConflict("production archived");
   const current = await tx.get<ProviderOperation>(hostedOperationPath(ctx.address.accountId, permit.operationId));
   if (current === null || current.id !== permit.operationId || current.productionId !== ctx.address.productionId
    || current.parentActionId !== ctx.actionId || current.dispatchNonce !== permit.nonce || current.dispatchConsumed !== true
-   || current.state === "reserved" || current.state === "not_submitted"
+   || (current.workEpoch ?? null) !== input.workEpoch || current.state === "reserved" || current.state === "not_submitted"
    || (current.resultDigest !== null && current.resultDigest !== resultDigest)) throw new StateConflict("interpretation answer nonce moved");
   await recordStudioChangeAnswer(tx, ctx.address, {
    format: "studio-change-answer-v1", requestId: identity.requestId, operationId: permit.operationId, nonce: permit.nonce,
@@ -641,9 +667,30 @@ async function saveAnswer(resolved: Resolved, ctx: Ctx, priced: Priced, permit: 
  });
 }
 
-/** Authorizes one permit's send to the claim that holds the action (the lease is re-read on the request's own check). */
+/** Count and send work retain the original production epoch and action lease. */
 async function authorizeLease(resolved: Resolved, ctx: Ctx): Promise<void> {
+ await verifySendClaim(resolved.db, ctx.frame.input);
+ await verifyQuotedTarget(resolved.db, ctx.frame.input);
  assertStudioLease(await resolved.db.get<Action>(hostedActionPath(ctx.address.accountId, ctx.lease.actionId)), ctx.lease, ctx.address.productionId, resolved.clock(), resolved.maxClockSkewMs);
+}
+
+/** Recheck the consumed permit at the HTTP send edge, after all asynchronous preparation. */
+async function authorizeSend(resolved: Resolved, ctx: Ctx, priced: Priced, permit: DispatchPermit): Promise<void> {
+ const { accountId, productionId } = ctx.address;
+ await resolved.db.transaction(async (tx) => {
+  await verifySendClaim(tx, ctx.frame.input);
+  await verifyQuotedTarget(tx, ctx.frame.input);
+  const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
+  const action = await tx.get<Action>(hostedActionPath(accountId, ctx.actionId));
+  const operation = await tx.get<ProviderOperation>(hostedOperationPath(accountId, permit.operationId));
+  assertStudioLease(action, ctx.lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
+  if (production === null || production.status !== "active" || production.revision !== ctx.expectedRevision
+   || operation === null || operation.id !== permit.operationId || operation.productionId !== productionId
+   || operation.parentActionId !== ctx.actionId || (operation.workEpoch ?? null) !== ctx.frame.input.workEpoch
+   || operation.dispatchNonce !== permit.nonce || operation.state !== "dispatching" || operation.dispatchConsumed !== true
+   || operation.requestDigest !== priced.requestDigest || operation.transportDigest !== priced.transportDigest
+   || operation.quoteDigest !== priced.quote.quoteDigest) throw new StateConflict("interpretation dispatch moved");
+ });
 }
 
 /** Begins, re-reads the target, dispatches once, records the answer and settles one operation. */
@@ -659,21 +706,35 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   if (begun.disposition !== "send") return { kind: "held", reason: "spend_refused", detail: `the step already holds an operation in state ${begun.operation.state}` };
   operation = begun.operation;
  } catch (error) {
+  if (error instanceof StudioWorkStopped) throw error;
   if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   if (error instanceof StateConflict) return { kind: "held", reason: "spend_refused", detail: `the reservation was refused: ${error.message}` };
   throw error;
  }
 
+ const cancelReservation = (extra: { readonly unconsumedDispatch?: boolean; readonly reason?: "catalog_changed" } = {}): Promise<void> =>
+  operations.cancelReservedOperation(operation.id, {
+   ...extra,
+   guard: async (tx, current) => {
+    await assertStudioWorkActive(tx, address, ctx.frame.input.workEpoch);
+    if (current.id !== operation.id || current.productionId !== productionId || current.parentActionId !== ctx.actionId
+     || (current.workEpoch ?? null) !== ctx.frame.input.workEpoch || current.requestDigest !== priced.requestDigest
+     || current.transportDigest !== priced.transportDigest || current.quoteDigest !== priced.quote.quoteDigest) {
+     throw new StateConflict("interpretation reservation moved");
+    }
+   },
+  });
+
  const target0 = ctx.frame.target0;
  const targetNow = await targetPointerOf(db, address, ctx.frame.input.request.target.artifactId);
  if (!sameTarget(target0, targetNow)) {
-  await operations.cancelReservedOperation(operation.id);
+  await cancelReservation();
   return { kind: "held", reason: "spend_refused", detail: "the target moved between reservation and dispatch; nothing was sent" };
  }
 
  const apiKey = await resolved.keys(accountId, priced.model.provider, priced.credentialRevision);
  if (apiKey === null) {
-  await operations.cancelReservedOperation(operation.id);
+  await cancelReservation();
   return { kind: "held", reason: "credential_unavailable", detail: `no saved key for ${priced.model.provider}` };
  }
 
@@ -681,16 +742,18 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
  try {
   permit = await operations.authorizeDispatch({ operationId: operation.id, productionId, expectedRevision, lease });
  } catch (error) {
+  if (error instanceof StudioWorkStopped) throw error;
   const current = await operations.getOperation(operation.id);
   if (current === null || current.state !== "reserved") throw error;
-  await operations.cancelReservedOperation(operation.id, error instanceof StudioCatalogChanged ? { reason: "catalog_changed" } : {});
+  await cancelReservation(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" } : {});
   if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch was not issued: ${messageOf(error)}` };
  }
  try {
   await operations.consumeDispatch({ permit, productionId, expectedRevision, lease, transport: priced.call.transport });
  } catch (error) {
-  await operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
+  if (error instanceof StudioWorkStopped) throw error;
+  await cancelReservation({ unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : {}) });
   if (error instanceof StudioCatalogChanged) return { kind: "held", reason: "catalog_changed", detail: "The price list changed before this was sent. Nothing was sent or spent. Ask again to see the new price." };
   return { kind: "held", reason: "spend_refused", detail: `the dispatch permit was not consumed: ${messageOf(error)}` };
  }
@@ -702,13 +765,14 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
    withHostedSpendAuthority(
     async (observed) => {
      if (operationTransportDigest(observed) !== priced.transportDigest) throw new StateConflict("the submitted request differs from the transport its permit consumed");
-     await authorizeLease(resolved, ctx);
+     await authorizeSend(resolved, ctx, priced, permit);
     },
     () => resolved.text.send(priced.call, { apiKey }),
    ),
   );
   if (outcome.ok) ensureModelVersion(outcome, priced, outcome.receipt);
  } catch (error) {
+  if (error instanceof StudioWorkStopped) throw error;
   await operations.markUnknown(permit);
   throw new StudioInterpretationRefused("submission_unknown", `operation ${operation.id} was sent and its result is not recorded; it is not sent again (${messageOf(error)})`, operation.id);
  }
@@ -727,17 +791,17 @@ async function runAttempt(resolved: Resolved, ctx: Ctx, priced: Priced): Promise
   await verifySendClaim(tx, ctx.frame.input);
   const production = await tx.get<Production>(hostedProductionPath(accountId, productionId));
   const action = await tx.get<Action>(hostedActionPath(accountId, lease.actionId));
-  if (production === null || production.revision !== expectedRevision || current.parentActionId !== lease.actionId) throw new StateConflict("interpretation claim moved");
+  if (production === null || production.revision !== expectedRevision || current.parentActionId !== lease.actionId
+   || (current.workEpoch ?? null) !== ctx.frame.input.workEpoch) throw new StateConflict("interpretation claim moved");
   assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
  };
  await operations.recordAcknowledgement(permit, jobId, operationInputDigest({ providerJobId: jobId, transportDigest: priced.transportDigest }), { guard });
  await operations.recordResultPendingCost(permit, resultDigest, { guard });
- 
+
  const evidence = usageOf(outcome.receipt, priced.facts, priced.model.model, outcome.providerResponseId);
  if (evidence === null) return { kind: "answered", operationId: operation.id, settled: false, answer };
  await writeUsage(db, accountId, evidence, async (tx) => {
   await verifySendClaim(tx, ctx.frame.input);
-  if (ctx.frame.input.sendClaimId !== undefined && await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
  });
  await operations.recordResultAndAccount(permit, resultDigest, evidence.evidenceDigest, { guard });
  return { kind: "answered", operationId: operation.id, settled: true, answer };
@@ -758,12 +822,16 @@ async function finishAction(resolved: Resolved, ctx: Ctx, outcome: "succeeded" |
 
 async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote"): Promise<StudioInterpretationQuote>;
 async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "interpret"): Promise<StudioInterpretation>;
-async function interpretChange(resolved: Resolved, input: InterpretInput, mode: "quote" | "interpret"): Promise<StudioInterpretation | StudioInterpretationQuote> {
- if (input.ceilingMicros !== undefined && (!Number.isSafeInteger(input.ceilingMicros) || input.ceilingMicros < 0)) throw new StateConflict("invalid interpretation ceiling");
+async function interpretChange(resolved: Resolved, incoming: InterpretInput, mode: "quote" | "interpret"): Promise<StudioInterpretation | StudioInterpretationQuote> {
+ if (incoming.ceilingMicros !== undefined && (!Number.isSafeInteger(incoming.ceilingMicros) || incoming.ceilingMicros < 0)) throw new StateConflict("invalid interpretation ceiling");
  const { db } = resolved;
+ const fence = await assertStudioWorkActive(db, incoming.address, incoming.workEpoch);
+ const input: BoundInterpretInput = { ...incoming, workEpoch: fence.epoch };
  const { address, stationId, request, context } = input;
  const { accountId, productionId } = address;
  const logicalStepId = `interpret/${request.requestId}`;
+ await verifySendClaim(db, input);
+ await verifyQuotedTarget(db, input);
 
  const unknown = await unknownOperationOf(db, accountId, productionId, logicalStepId);
  if (unknown !== null) {
@@ -772,17 +840,21 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
 
  const production = await studioProduction(db, address);
  const preparedFrame = await prepareFrame(resolved, input, await targetPointerOf(db, address, request.target.artifactId));
+ await verifySendClaim(db, input);
  if (preparedFrame.kind === "held") return preparedFrame;
  let frame = preparedFrame.frame;
  const facts = frame.facts;
 
  const expectedRevision = production.revision;
  const authorizeUnchanged = async (): Promise<void> => {
+  await verifySendClaim(db, input);
+  await verifyQuotedTarget(db, input);
   const now = await studioProduction(db, address);
   if (now.revision !== expectedRevision) throw new StateConflict("the production moved during the count");
  };
 
- const first = await priceAttempt(resolved, frame, [], authorizeUnchanged);
+ const first = await priceAttempt(resolved, frame, [], authorizeUnchanged, expectedRevision, null);
+ await authorizeUnchanged();
  if (first.status === "held") return { kind: "held", reason: first.reason, detail: first.detail };
  const firstMaximum = first.priced.quote.maximumMicros;
  if (mode === "quote") {
@@ -806,6 +878,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
  const enqueued = await repository.enqueue({
   productionId,
   expectedRevision,
+  expectedWorkEpoch: input.workEpoch,
   guard: async (tx) => {
    await verifySendClaim(tx, input);
    await markStudioOpenWork(tx, address, resolved.clock());
@@ -830,12 +903,14 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
   },
  });
  const claimId = `interpret-${operationInputDigest({ actionId, revision: enqueued.production.revision }).slice(7, 39)}`;
- const lease = await repository.claim(productionId, actionId, enqueued.production.revision, LEASE_OWNER, claimId, resolved.leaseMs);
- if (lease === null) throw new StateConflict(`change request ${request.requestId} is already interpreted or in flight`);
+ const lease = await repository.claim(productionId, actionId, enqueued.production.revision, LEASE_OWNER, claimId, resolved.leaseMs, input.workEpoch);
+ if (lease === null) {
+  await assertStudioWorkActive(db, address, input.workEpoch);
+  throw new StateConflict(`change request ${request.requestId} is already interpreted or in flight`);
+ }
  // The action's operation index exists before its first admission, as the generation path creates it (operation-state.ts).
  await db.transaction(async (tx) => {
   await verifySendClaim(tx, input);
-  if (input.sendClaimId !== undefined && await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
   const action = await tx.get<Action>(hostedActionPath(accountId, actionId));
   assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);
   const index = hostedActionOperationIndexPath(accountId, actionId);
@@ -859,7 +934,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
     else {
      frame = refreshed.frame;
      ctx = { ...ctx, frame };
-     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+     const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease, ctx.expectedRevision, ctx.lease);
      if (next.status === "held") run = { kind: "held", reason: next.reason, detail: next.detail };
      else {
       const remaining = await studioReadmissionRemaining(db, address, actionId, { ceilingMicros: input.ceilingMicros, operationIds });
@@ -911,7 +986,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
    }
    lastAnswer = { interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer };
    steering = [steeringOf(run.answer.detail)];
-   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease);
+   const next = await priceAttempt(resolved, frame, steering, authorizeUnderLease, ctx.expectedRevision, ctx.lease);
    if (next.status === "held") {
     await finishAction(resolved, ctx, "succeeded", asJson({ outcome: "unsupported", operationIds }));
     return { kind: "proposal", proposal: studioChangeAnswerProposal({ interpreter: answerInterpreter(identityOf(ctx, priced)), answer: run.answer }), operationIds: [...operationIds] };
@@ -923,6 +998,7 @@ async function interpretChange(resolved: Resolved, input: InterpretInput, mode: 
    priced = next.priced;
   }
  } catch (error) {
+  if (error instanceof StudioWorkStopped) throw error;
   if (error instanceof StudioInterpretationRefused) {
    await finishAction(resolved, ctx, "failed", asJson({ outcome: "submission_unknown", operationId: error.operationId })).catch(() => undefined);
   } else {

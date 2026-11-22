@@ -47,8 +47,8 @@ export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
   upload(bytes, mediaType, options) {
    return uploadGeminiFile(bytes, mediaType, { ...options, fetchImpl: vendorFetch });
   },
-  delete(name, apiKey) {
-   return deleteGeminiFile(name, { apiKey, fetchImpl: vendorFetch });
+  delete(name, options) {
+   return deleteGeminiFile(name, { ...options, fetchImpl: vendorFetch });
   },
  };
 }

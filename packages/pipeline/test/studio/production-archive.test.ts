@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { TEST_READINESS as SHARED_TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import type { ReviewMediaOutcome } from "../../../bridge/src/inspection/review-media.ts";
 import { REVIEW_PROFILE_ID } from "../../../bridge/src/review-profile.ts";
@@ -27,16 +28,19 @@ import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkS
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_ADMISSION, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { createStudioMediaStore, studioReviewSourceStagingObjectName } from "../../src/hosted/studio/media-store.ts";
-import type { StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
+import type { StudioMediaLaunch, StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { studioSendPermitsPath } from "../../src/hosted/studio/send-permit.ts";
 import { studioAccountSpend, studioSpendPage } from "../../src/hosted/studio/spend.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { studioChangeSendPath } from "../../src/hosted/studio/contract.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { OWNER as CHANGE_OWNER, STARTER_SCRIPT, runtimeOver } from "./fixtures/change-harness.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { literalReplace, scriptedInterpreter } from "./fixtures/scripted-interpreter.ts";
 import { seedStarterFixture } from "./fixtures/starter-production.ts";
@@ -51,20 +55,17 @@ const productionPath = hostedProductionPath(ACCOUNT, ADDRESS.productionId);
 const filePath = `${productionPath}/files/kept`;
 const spentAction = "settled-action";
 const operationId = "settled-operation";
-const TEST_READINESS = {
-  format: "studio-change-send-readiness-v2",
-  sourceRevision: "a".repeat(40),
-  verifiedAt: "2026-11-18T00:00:00.000Z",
-  coverage: { changeSends: true, reviewMedia: true },
-  evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
-};
+const TEST_READINESS = SHARED_TEST_READINESS;
 
 async function seedReadiness(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }): Promise<void> {
   await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });
 }
 
-function runtime(db: StateDatabase): StudioRuntime {
+function runtimeWithoutCutover(db: StateDatabase): StudioRuntime {
   return runtimeWithFixedReadiness({ db, clock: () => NOW, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, interpreter: null });
+}
+function runtime(db: StateDatabase): StudioRuntime {
+  return withSimulatedHoldWriterCutover(runtimeWithoutCutover(db));
 }
 function action(id: string, overrides: Partial<Action> = {}): Action {
   return {
@@ -77,7 +78,7 @@ function observed(db: StateDatabase): { db: StateDatabase; writes: { path: strin
   const reads: string[] = [];
   const directReads: string[] = [];
   return {
-    writes, reads, directReads, db: {
+    writes, reads, directReads, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => { reads.push(path); directReads.push(path); return db.get<T>(path); },
       listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
@@ -86,7 +87,7 @@ function observed(db: StateDatabase): { db: StateDatabase; writes: { path: strin
         set: (path, value) => { writes.push({ path, kind: "set", value }); tx.set(path, value); },
         delete: (path) => { writes.push({ path, kind: "delete" }); tx.delete(path); },
       })),
-    }
+    })
   };
 }
 async function fixture(): Promise<MemoryStateDatabase> {
@@ -130,13 +131,66 @@ function storeSnapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
   if (!(documents instanceof Map)) throw new Error("no document map");
   return structuredClone(documents);
 }
+
+type CutoverCase = "archive" | "legacy-restore" | "modern-restore";
+
+async function cutoverFixture(kind: CutoverCase): Promise<MemoryStateDatabase> {
+  const db = await fixture();
+  if (kind === "modern-restore") await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
+  await db.transaction(async (tx) => {
+    if (kind === "legacy-restore") {
+      tx.set(studioArchivedPath(ACCOUNT), {
+        format: "studio-archived-v1", productions: [
+          { productionId: ADDRESS.productionId, archivedAt: new Date(NOW - 10_000).toISOString(), archivedBy: OWNER },
+        ]
+      });
+    }
+    // This expired marker would be cleaned during Archive if the cutover check ran too late.
+    tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: ["req_cutover"] });
+    tx.set(studioChangeSendPath(ACCOUNT, ADDRESS.productionId, "req_cutover"), {
+      format: "studio-change-request-sent-v1", state: "sending", claimId: "old", expiresAtMs: NOW - 60_000,
+    });
+  });
+  return db;
+}
+
+function cutoverCall(kind: CutoverCase, rt: StudioRuntime): Promise<{ readonly changed: boolean }> {
+  return kind === "archive" ? archiveStudioProduction(rt, ADDRESS, OWNER) : restoreStudioProduction(rt, ADDRESS, OWNER);
+}
+
+// Local simulation only. These labels are not deployed store, service, job, or protocol identifiers.
+const simulatedCutover = {
+  store: { project: "simulated-project", database: "simulated-database" },
+  protocol: "simulated-hold-protocol",
+  writers: ["simulated-service", "simulated-work-job", "simulated-media-job"],
+  oldWritersDrained: true,
+  rollbackBlocked: true,
+};
+
+function simulatedCutoverReader(value: unknown): NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]> {
+  return async (reader) => {
+    if ((await reader.get<Production>(productionPath))?.id !== ADDRESS.productionId) return false;
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+    const candidate = value as Record<string, unknown>;
+    if (typeof candidate.store !== "object" || candidate.store === null || Array.isArray(candidate.store)) return false;
+    const store = candidate.store as Record<string, unknown>;
+    const writers = candidate.writers;
+    if (store.project !== simulatedCutover.store.project || store.database !== simulatedCutover.store.database
+      || candidate.protocol !== simulatedCutover.protocol || !Array.isArray(writers)
+      || writers.length !== simulatedCutover.writers.length
+      || new Set(writers).size !== writers.length
+      || !simulatedCutover.writers.every((writer) => writers.includes(writer))
+      || candidate.oldWritersDrained !== true || candidate.rollbackBlocked !== true) return false;
+    return true;
+  };
+}
 async function seedAction(db: StateDatabase, value: Action): Promise<void> {
   await db.transaction(async (tx) => { tx.create(hostedActionPath(ACCOUNT, value.id), value); });
 }
 function raceAfterListing(db: StateDatabase, race: (call: number) => Promise<void>): { db: StateDatabase; calls: () => number } {
   let calls = 0;
   return {
-    calls: () => calls, db: {
+    calls: () => calls, db: wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
       listActions: async (accountKey, productionId) => {
@@ -144,7 +198,7 @@ function raceAfterListing(db: StateDatabase, race: (call: number) => Promise<voi
         await race(++calls);
         return result;
       },
-    }
+    })
   };
 }
 async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
@@ -156,10 +210,40 @@ async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
   expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
 }
 
-async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void>) {
+function expectOnlyReviewLaunchBookkeeping(writes: readonly { path: string; kind: string }[], id: string): void {
+  const launch = `${productionPath}/reviewMedia/${id}/launch/current`;
+  const permits = `${productionPath}/reviewMediaLaunchPermits/current`;
+  expect(writes.some((write) => write.path === launch)).toBe(true);
+  expect(writes.every((write) => write.kind === "set" && (write.path === launch || write.path === permits))).toBe(true);
+}
+
+async function afterReviewPermits(db: StateDatabase, now: number): Promise<number> {
+  const [launches, sends] = await Promise.all([
+    db.get<{ entries: readonly { deadlineMs: number }[] }>(`${productionPath}/reviewMediaLaunchPermits/current`),
+    db.get<{ entries: Record<string, { expiresAtMs: number }> }>(studioSendPermitsPath(ADDRESS)),
+  ]);
+  return Math.max(now, ...((launches?.entries ?? []).map((entry) => entry.deadlineMs + 1_001)),
+    ...(Object.values(sends?.entries ?? {}).map((entry) => entry.expiresAtMs + 1_001)));
+}
+
+async function afterReviewLease(db: StateDatabase, id: string, now: number): Promise<number> {
+  const state = await db.get<StudioReviewMediaState>(studioReviewWorkStatePath(ADDRESS, id));
+  if (state?.leaseUntil === null || state?.leaseUntil === undefined) throw new Error("expected persisted review lease");
+  const expiry = Date.parse(state.leaseUntil);
+  if (!Number.isSafeInteger(expiry)) throw new Error("invalid persisted review lease");
+  return Math.max(now, expiry + 1_001);
+}
+
+async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void>, clock: () => number = () => NOW) {
   const dir = await mkdtemp(join(tmpdir(), "archive-review-"));
   const driver = new MemoryGcsStorageDriver();
-  const store = createStudioMediaStore({ db, driver, bucket: "archive-review", cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
+  const store = createStudioMediaStore({
+    db, driver, bucket: "archive-review", cacheDir: dir, clock, maxClockSkewMs: 1_000,
+    probe: async (_source, _type, boundary) => {
+      if (boundary) { await boundary.authorize(); boundary.signal().throwIfAborted(); await boundary.complete?.(); }
+      return { durationSeconds: 6 };
+    },
+  });
   const program = await store.put({ ...ADDRESS, unitId: "fixture", operation: "fixture" }, Buffer.from("archive test program"), "video/mp4");
   const sourceValue: unknown = JSON.parse(readFileSync(new URL("../../../../contracts/studio/review-media/valid-source-cut.json", import.meta.url), "utf8"));
   if (typeof sourceValue !== "object" || sourceValue === null) throw new Error("invalid review source fixture");
@@ -168,11 +252,19 @@ async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void
   const starts: string[] = [];
   const tool: StudioReviewMediaTool = {
     async derive(input): Promise<ReviewMediaOutcome> {
-      await onDerive();
-      const copy = await store.put(input.owner, Buffer.from("archive review copy"), "video/mp4", input.guard);
+      await input.send.authorize();
+      input.send.signal().throwIfAborted();
+      try {
+        await onDerive();
+      } catch (error) {
+        await input.send.complete?.();
+        throw error;
+      }
+      await input.send.complete?.();
+      const copy = await store.put(input.owner, Buffer.from("archive review copy"), "video/mp4", input.guard, input.send);
       const windows = [];
       for (const [index, window] of input.windows.entries()) {
-        const made = await store.put(input.owner, Buffer.from(`archive review window ${index}`), "video/mp4", input.guard);
+        const made = await store.put(input.owner, Buffer.from(`archive review window ${index}`), "video/mp4", input.guard, input.send);
         windows.push({ digest: made.digest, bytes: made.bytes, start: window.start, duration: Math.min(window.duration, 180 - window.start) });
       }
       return {
@@ -182,7 +274,10 @@ async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void
         windows, sound: { durationUs: 6_000_000, loudness: null }, preview: null, strip: null, tool: { name: "ffmpeg", version: "fixture" },
       };
     },
-    async transcribe({ source }) {
+    async transcribe({ source, send }) {
+      await send.authorize();
+      send.signal().throwIfAborted();
+      await send.complete?.();
       return {
         outcome: { kind: "transcription", sourceDigest: source.digest, durationMs: 6000, transcript: { digest: `sha256:${"e".repeat(64)}`, bytes: 24, mediaType: "application/json" }, tool: { name: "whisper.cpp", version: "fixture" } },
         transcription: { text: "hello", words: [{ text: "hello", startMs: 10, endMs: 500, probability: 0.9, voiced: true }] },
@@ -190,12 +285,150 @@ async function reviewWorld(db: MemoryStateDatabase, onDerive: () => Promise<void
     },
   };
   const rt: StudioReviewRuntime = {
-    ...runtime(db), media: { store, tool, jobs: { async start(target) { starts.push(target.id); return true; } }, async notify() { } },
+    ...runtime(db), clock, media: { store, tool, jobs: { async start(target) { await target.authorize(); starts.push(target.id); return true; } }, async notify() { } },
   };
   return { dir, driver, store, rt, starts, source: parsed.value };
 }
 
 describe("production archive", () => {
+  test("a valid v2 coverage receipt alone cannot archive or restore either kind of hold", async () => {
+    for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+      const db = await cutoverFixture(kind);
+      expect(await db.get(studioChangeSendReadinessPath(ADDRESS))).toEqual(TEST_READINESS);
+      const before = storeSnapshot(db);
+      const watched = observed(db);
+      await expect(cutoverCall(kind, runtimeWithoutCutover(watched.db))).rejects.toMatchObject({ code: "not_ready" });
+      expect(watched.writes).toEqual([]);
+      expect(storeSnapshot(db)).toEqual(before);
+    }
+  });
+
+  test("the simulated cutover refuses missing scope, wrong scope, incomplete writers and rollback before any write", async () => {
+    const scenarios: readonly { readonly name: string; readonly value: unknown }[] = [
+      { name: "missing", value: null },
+      { name: "missing store scope", value: { ...simulatedCutover, store: undefined } },
+      { name: "malformed store scope", value: { ...simulatedCutover, store: "simulated-project" } },
+      { name: "other project", value: { ...simulatedCutover, store: { ...simulatedCutover.store, project: "other-project" } } },
+      { name: "other database", value: { ...simulatedCutover, store: { ...simulatedCutover.store, database: "other-database" } } },
+      { name: "wrong protocol", value: { ...simulatedCutover, protocol: "simulated-old-protocol" } },
+      { name: "missing job", value: { ...simulatedCutover, writers: simulatedCutover.writers.slice(0, 2) } },
+      { name: "unknown writer", value: { ...simulatedCutover, writers: [...simulatedCutover.writers, "simulated-unknown"] } },
+      { name: "duplicate writer", value: { ...simulatedCutover, writers: [simulatedCutover.writers[0], simulatedCutover.writers[0], simulatedCutover.writers[2]] } },
+      { name: "old writer not drained", value: { ...simulatedCutover, oldWritersDrained: false } },
+      { name: "pre-hold rollback remains possible", value: { ...simulatedCutover, rollbackBlocked: false } },
+    ];
+    for (const { name, value } of scenarios) {
+      for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+        const db = await cutoverFixture(kind);
+        const before = storeSnapshot(db);
+        const watched = observed(db);
+        let reads = 0;
+        const simulate = simulatedCutoverReader(value);
+        const rt = {
+          ...runtimeWithoutCutover(watched.db),
+          testOnlySimulatedHoldWriterCutover: async (reader: Pick<StateTransaction, "get">) => {
+            reads++;
+            return simulate(reader);
+          },
+        };
+        await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+        expect({ name, kind, reads }).toEqual({ name, kind, reads: 1 });
+        expect(watched.writes).toEqual([]);
+        expect(storeSnapshot(db)).toEqual(before);
+      }
+    }
+  });
+
+  test("an unavailable or malformed simulated reader cannot authorize writes", async () => {
+    for (const reader of [
+      async () => { throw new Error("unavailable"); },
+      async () => ({ ready: true }) as unknown as boolean,
+      async () => "true" as unknown as boolean,
+    ]) {
+      for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+        const db = await cutoverFixture(kind);
+        const before = storeSnapshot(db);
+        const watched = observed(db);
+        const rt = { ...runtimeWithoutCutover(watched.db), testOnlySimulatedHoldWriterCutover: reader };
+        await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+        expect(watched.writes).toEqual([]);
+        expect(storeSnapshot(db)).toEqual(before);
+      }
+    }
+  });
+
+  test("the simulation hook is never consulted for a non-memory database adapter", async () => {
+    for (const kind of ["archive", "legacy-restore", "modern-restore"] as const) {
+      const db = await cutoverFixture(kind);
+      const before = storeSnapshot(db);
+      const watched = observed(db);
+      const other: StateDatabase = {
+        get: <T>(path: string) => watched.db.get<T>(path),
+        listActions: (account, productionId) => watched.db.listActions(account, productionId),
+        transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => watched.db.transaction(body),
+      };
+      let calls = 0;
+      const rt = { ...runtimeWithoutCutover(other), testOnlySimulatedHoldWriterCutover: async () => { calls++; return true; } };
+      await expect(cutoverCall(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+      expect(calls).toBe(0);
+      expect(watched.writes).toEqual([]);
+      expect(storeSnapshot(db)).toEqual(before);
+    }
+  });
+
+  test("a simulated cutover is rechecked inside Restore and cannot survive a simulated rollback", async () => {
+    const db = await cutoverFixture("archive");
+    let scenario: unknown = simulatedCutover;
+    let reads = 0;
+    let keys: string[] = [];
+    const rt = {
+      ...runtimeWithoutCutover(db),
+      testOnlySimulatedHoldWriterCutover: async (reader: Pick<StateTransaction, "get">) => {
+        reads++;
+        keys = Object.keys(reader);
+        return simulatedCutoverReader(scenario)(reader);
+      },
+    };
+    expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(keys).toEqual(["get"]);
+    scenario = { ...simulatedCutover, rollbackBlocked: false };
+    const before = storeSnapshot(db);
+    const watched = observed(db);
+    await expect(restoreStudioProduction({ ...rt, db: watched.db }, ADDRESS, OWNER)).rejects.toMatchObject({ code: "not_ready" });
+    expect(reads).toBe(2);
+    expect(watched.writes).toEqual([]);
+    expect(storeSnapshot(db)).toEqual(before);
+  });
+
+  test("a legacy compatibility hold and visibility change commit or roll back together", async () => {
+    const db = await cutoverFixture("legacy-restore");
+    const before = storeSnapshot(db);
+    const denied = observed(db);
+    await expect(restoreStudioProduction(runtime(denied.db), ADDRESS, OWNER, async () => false)).rejects.toMatchObject({ code: "not_found" });
+    expect(denied.writes).toEqual([]);
+    expect(storeSnapshot(db)).toEqual(before);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
+    const failing = wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, productionId) => db.listActions(account, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        set: (path, value) => tx.set(path, value),
+        delete: (path) => tx.delete(path),
+        create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
+      })),
+    });
+    await expect(restoreStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
+    expect(storeSnapshot(db)).toEqual(before);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
+    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER, async () => true)).toEqual({ changed: true });
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "legacy_archive_entry" } });
+    expect(await readStudioWorkFence(db, ADDRESS)).toMatchObject({ state: "paused" });
+  });
+
   test("keeps records, files, ledger and budget, and records immutable acts at the same millisecond", async () => {
     const db = await fixture();
     const before = await records(db);
@@ -263,13 +496,13 @@ describe("production archive", () => {
     const db = await fixture();
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     const before = await records(db);
-    const failing: StateDatabase = {
+    const failing: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path), listActions: (key, id) => db.listActions(key, id),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
         get: <V>(path: string) => tx.get<V>(path), set: (path, value) => tx.set(path, value), delete: (path) => tx.delete(path),
         create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
       })),
-    };
+    });
     await expect(restoreStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
     expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
     expect(await records(db)).toEqual(before);
@@ -277,13 +510,13 @@ describe("production archive", () => {
 
   test("archive marker and immutable act roll back together on an event-write failure", async () => {
     const db = await fixture(); const before = await records(db);
-    const failing: StateDatabase = {
+    const failing: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path), listActions: (key, id) => db.listActions(key, id),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
         get: <V>(path: string) => tx.get<V>(path), set: (path, value) => tx.set(path, value), delete: (path) => tx.delete(path),
         create: (path, value) => { if (path.includes("/archiveActs/")) throw new Error("act failed"); tx.create(path, value); },
       })),
-    };
+    });
     await expect(archiveStudioProduction(runtime(failing), ADDRESS, OWNER)).rejects.toThrow("act failed");
     expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
     expect(await records(db)).toEqual(before);
@@ -461,10 +694,10 @@ describe("production archive", () => {
     const lease = lapsed.lease!;
     const watched = observed(db);
     const rt = runtime(watched.db);
-    await expect(finishAgentWork(rt, ADDRESS, { workId: lapsed.workId, lease, resultId: "late-result" })).rejects.toThrow("stale or expired work lease");
+    await expect(finishAgentWork(rt, ADDRESS, { workId: lapsed.workId, lease, resultId: "late-result" })).rejects.toMatchObject({ name: "StudioWorkStopped", fence: { state: "archived" } });
     expect(await claimAgentWork(rt, ADDRESS, { workId: lapsed.workId, owner: lease.owner, taskFor: () => null })).toBeNull();
     expect(await claimAgentRunner(rt, ADDRESS)).toBeNull();
-    await expect(renewAgentRunner(rt, ADDRESS, { executionNonce: "n".repeat(32), expiresAtMs: NOW + 60_000 })).rejects.toThrow("production archived");
+    await expect(renewAgentRunner(rt, ADDRESS, { executionNonce: "n".repeat(32), expiresAtMs: NOW + 60_000 })).rejects.toMatchObject({ name: "StudioWorkStopped", fence: { state: "archived" } });
     expect(watched.writes).toEqual([]);
     expect(await db.get(agentWorkPath(ADDRESS, lapsed.workId))).toEqual(lapsed);
   });
@@ -561,7 +794,7 @@ describe("production archive", () => {
     }
   });
 
-  test("lost readiness never blocks restoration of an already archived production", async () => {
+  test("lost v2 coverage does not block a modern restore when the writer cutover is simulated", async () => {
     const db = await fixture();
     await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
     await db.transaction(async (tx) => { tx.delete(studioChangeSendReadinessPath(ADDRESS)); });
@@ -671,8 +904,8 @@ describe("production archive", () => {
   for (const damage of ["missing record", "wrong production", "wrong digest", "malformed claim", "invalid timestamp"] as const) {
     test(`archive refuses stale indexed review work with ${damage}`, async () => {
       const db = await fixture();
-      const world = await reviewWorld(db, async () => { });
       let now = NOW;
+      const world = await reviewWorld(db, async () => { }, () => now);
       const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
       try {
         const request = await requestStudioReviewMedia(rt, ADDRESS, world.source, null);
@@ -721,7 +954,8 @@ describe("production archive", () => {
   test("a real queued and running derivation blocks archive until its worker finishes", async () => {
     const db = await fixture();
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; }, () => now);
     let worker: Promise<StudioReviewMediaState> | null = null;
     try {
       const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
@@ -735,7 +969,9 @@ describe("production archive", () => {
       release.resolve();
       expect((await worker).state).toBe("finished");
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
-      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      await expectBusyWithoutWrites(db);
+      now = await afterReviewPermits(db, now);
+      expect(await archiveStudioProduction(world.rt, ADDRESS, OWNER)).toEqual({ changed: true });
     } finally {
       release.resolve();
       if (worker !== null) await worker.catch(() => undefined);
@@ -745,8 +981,8 @@ describe("production archive", () => {
 
   test("capacity cleanup never fails review jobs whose launches were accepted", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
     let now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now);
     const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
     try {
       const ids: string[] = [];
@@ -772,13 +1008,16 @@ describe("production archive", () => {
 
   test("a real failed derivation releases its archive obligation", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { throw new Error("derive failed"); });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { throw new Error("derive failed"); }, () => now);
     try {
       const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
       await expectBusyWithoutWrites(db);
       expect((await runStudioReviewMedia(world.rt, ADDRESS, requested.id, { runner: "failing" })).state).toBe("failed");
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
-      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      await expectBusyWithoutWrites(db);
+      now = await afterReviewPermits(db, now);
+      expect(await archiveStudioProduction(world.rt, ADDRESS, OWNER)).toEqual({ changed: true });
     } finally {
       await rm(world.dir, { recursive: true, force: true });
     }
@@ -795,10 +1034,14 @@ describe("production archive", () => {
       const updatedAt = new Date(NOW - 120_000).toISOString();
       try {
         await db.transaction(async (tx) => {
-          tx.create(path, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: input.stageId, version: input.version,
-            sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: updatedAt, requestedBy: null });
-          tx.create(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
-            leaseUntil: null, updatedAt, outputs: null, failure: null });
+          tx.create(path, {
+            schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: input.stageId, version: input.version,
+            sourceDigest: digest, profile: REVIEW_PROFILE_ID, requestedAt: updatedAt, requestedBy: null
+          });
+          tx.create(studioReviewWorkStatePath(ADDRESS, id), {
+            schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+            leaseUntil: null, updatedAt, outputs: null, failure: null
+          });
           tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
           if (source === "accepted") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW - 120_000, attempts: 1 });
         });
@@ -812,22 +1055,28 @@ describe("production archive", () => {
         }
         const staging = world.store.staging!;
         let raced = false;
-        const raceStore: StudioMediaStore = { ...world.store, staging: { ...staging, async sourceMetadata(name) {
-          const metadata = await staging.sourceMetadata!(name);
-          if (!raced && source.startsWith("racing-")) {
-            raced = true;
-            await db.transaction(async (tx) => {
-              if (source === "racing-launch") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW, attempts: 1 });
-              if (source === "racing-grant") tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
-              if (source === "racing-attempt") {
-                tx.create(`${path}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "new-attempt", phase: "uploading" });
-                tx.set(studioReviewWorkStatePath(ADDRESS, id), { schemaVersion: 1, state: "queued", attempt: 0, runner: null,
-                  leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null });
+        const raceStore: StudioMediaStore = {
+          ...world.store, staging: {
+            ...staging, async sourceMetadata(name) {
+              const metadata = await staging.sourceMetadata!(name);
+              if (!raced && source.startsWith("racing-")) {
+                raced = true;
+                await db.transaction(async (tx) => {
+                  if (source === "racing-launch") tx.create(`${path}/launch/current`, { format: "studio-review-launch-v1", atMs: NOW, attempts: 1 });
+                  if (source === "racing-grant") tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
+                  if (source === "racing-attempt") {
+                    tx.create(`${path}/sourceAttempt/current`, { format: "studio-review-source-attempt-v1", token: "new-attempt", phase: "uploading" });
+                    tx.set(studioReviewWorkStatePath(ADDRESS, id), {
+                      schemaVersion: 1, state: "queued", attempt: 0, runner: null,
+                      leaseUntil: null, updatedAt: new Date(NOW).toISOString(), outputs: null, failure: null
+                    });
+                  }
+                });
               }
-            });
+              return metadata;
+            }
           }
-          return metadata;
-        } } };
+        };
         const rt = { ...world.rt, media: { ...world.rt.media, store: raceStore } };
         expect(await db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId))).toBeNull();
         await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
@@ -853,20 +1102,20 @@ describe("production archive", () => {
       const db = await fixture();
       let derives = 0, now = NOW;
       const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-      const world = await reviewWorld(db, async () => { derives++; });
+      const world = await reviewWorld(db, async () => { derives++; }, () => now);
       const firstSource = { ...world.source, version: 1, label: "Version 1" };
       const digest = `sha256:${createHash("sha256").update(canonicalStateJson(firstSource)).digest("hex")}`;
       const id = `rm_${createHash("sha256").update(`${REVIEW_PROFILE_ID}\n${digest}`).digest("hex").slice(0, 40)}`;
       const staging = world.store.staging!;
       const store: StudioMediaStore = {
         ...world.store, staging: {
-          ...staging, async stageSource(owner, bytes, mediaType) {
+          ...staging, async stageSource(owner, bytes, mediaType, guard, attemptToken) {
             if (owner.operation === id) {
               entered.resolve();
               if (failure === "halt") await release.promise;
               else throw new Error("source upload failed");
             }
-            return staging.stageSource!(owner, bytes, mediaType);
+            return staging.stageSource!(owner, bytes, mediaType, guard, attemptToken);
           },
         },
       };
@@ -916,9 +1165,9 @@ describe("production archive", () => {
 
   test("an upload paused before atomic source ownership cannot grant access after archive", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
-    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     let transactions = 0, now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now);
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const held: StateDatabase = {
       get: db.get.bind(db), listActions: db.listActions.bind(db),
       async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
@@ -929,7 +1178,13 @@ describe("production archive", () => {
         return db.transaction(body);
       },
     };
-    const store = createStudioMediaStore({ db: held, driver: world.driver, bucket: "archive-review", cacheDir: world.dir, probe: async () => ({ durationSeconds: 6 }) });
+    const store = createStudioMediaStore({
+      db: held, driver: world.driver, bucket: "archive-review", cacheDir: world.dir, clock: () => now, maxClockSkewMs: 1_000,
+      probe: async (_source, _type, boundary) => {
+        if (boundary) { await boundary.authorize(); boundary.signal().throwIfAborted(); await boundary.complete?.(); }
+        return { durationSeconds: 6 };
+      },
+    });
     const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
     const producer = requestStudioReviewMedia({ ...rt, media: { ...rt.media, store } }, ADDRESS, world.source, null);
     try {
@@ -958,62 +1213,61 @@ describe("production archive", () => {
 
   test("a delayed launch stays busy until its worker finishes before archive", async () => {
     const db = await fixture();
-    let derives = 0, now = NOW, transactions = 0;
-    const world = await reviewWorld(db, async () => { derives++; });
-    const checkpoint = Promise.withResolvers<"checked" | "launched">(), release = Promise.withResolvers<void>();
-    const held: StateDatabase = {
-      get: db.get.bind(db), listActions: db.listActions.bind(db),
-      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
-        const number = ++transactions;
-        const result = await db.transaction(body);
-        if (number === 2) {
-          checkpoint.resolve("checked");
-          await release.promise;
-        }
-        return result;
-      },
-    };
+    let derives = 0, now = NOW;
+    const world = await reviewWorld(db, async () => { derives++; }, () => now);
+    const checkpoint = Promise.withResolvers<StudioMediaLaunch>(), release = Promise.withResolvers<void>();
     const workerStates: StudioReviewMediaState[] = [], starts: string[] = [], dispositions: string[] = [];
-    const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
+    const rt: StudioReviewRuntime = world.rt;
     const producerRuntime: StudioReviewRuntime = {
-      ...rt, db: held, media: {
+      ...rt, media: {
         ...rt.media, jobs: {
           async start(target) {
-            checkpoint.resolve("launched");
+            await target.authorize();
             starts.push(target.id);
+            checkpoint.resolve(target);
             await release.promise;
-            workerStates.push(await runStudioReviewMedia(rt, ADDRESS, target.id, { runner: "late-launch", onDisposition: (status) => dispositions.push(status) }));
+            workerStates.push(await runStudioReviewMedia(rt, ADDRESS, target.id, {
+              runner: "late-launch", launchAttempt: target.attemptId, epoch: target.epoch,
+              onDisposition: (status) => dispositions.push(status),
+            }));
             return true;
-          }
+          },
         },
       },
     };
     const producer = requestStudioReviewMedia(producerRuntime, ADDRESS, world.source, null);
     try {
-      expect(await checkpoint.promise).toBe("checked");
-      const [id] = await readStudioReviewWorkIndex(db, ADDRESS);
-      expect(id).toBeDefined();
+      const target = await Promise.race([checkpoint.promise, producer.then(() => { throw new Error("launch never reached its permit"); })]);
+      const id = target.id;
       const sourceDigest = `sha256:${createHash("sha256").update(canonicalStateJson(world.source)).digest("hex")}`;
       const sourceGrant = hostedArtifactProductionGrantPath(ACCOUNT, sourceDigest, ADDRESS.productionId);
       const beforeGrant = await db.get(sourceGrant);
       expect(beforeGrant).not.toBeNull();
-      now += 62_001;
-      await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
-      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([id!]);
+      const watched = observed(db);
+      await expect(archiveStudioProduction({ ...rt, db: watched.db }, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
+      expect(watched.writes).toEqual([]);
+      expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([id]);
       release.resolve();
       expect((await producer).started).toBe(true);
-      expect(starts).toEqual([id!]);
+      expect(starts).toEqual([id]);
       expect(workerStates).toHaveLength(1);
       expect(workerStates[0]!.state).toBe("finished");
       expect(dispositions).toEqual(["claimed"]);
       expect(derives).toBe(1);
       expect(await db.get(sourceGrant)).toEqual(beforeGrant);
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
+      await expectBusyWithoutWrites(db);
+      now = await afterReviewPermits(db, now);
       expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
       expect(await restoreStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
-      const restored = await runStudioReviewMedia(rt, ADDRESS, id!, { runner: "after-restore", onDisposition: (status) => dispositions.push(status) });
+      const stopped = observed(db);
+      const restored = await runStudioReviewMedia({ ...rt, db: stopped.db }, ADDRESS, id, {
+        runner: "after-restore", launchAttempt: target.attemptId, epoch: target.epoch,
+        onDisposition: (status) => dispositions.push(status),
+      });
       expect(restored.state).toBe("finished");
-      expect(dispositions).toEqual(["claimed", "settled"]);
+      expect(dispositions).toEqual(["claimed", "busy"]);
+      expect(stopped.writes).toEqual([]);
       expect(derives).toBe(1);
     } finally {
       release.resolve();
@@ -1026,8 +1280,8 @@ describe("production archive", () => {
     test(`archive does not abandon review work that gains a concurrent ${replacement}`, async () => {
       const db = await fixture();
       const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-      const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; });
       let now = NOW;
+      const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; }, () => now);
       const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
       let worker: Promise<StudioReviewMediaState> | null = null;
       try {
@@ -1055,15 +1309,16 @@ describe("production archive", () => {
 
   test("an accepted review stays busy despite a slow writer and fast archive clock", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now - 1_000);
     try {
-      const writer: StudioReviewRuntime = { ...world.rt, clock: () => NOW - 1_000 };
+      const writer: StudioReviewRuntime = world.rt;
       const request = await requestStudioReviewMedia(writer, ADDRESS, world.source, null);
-      let archiveNow = NOW + 61_000;
-      const archiver: StudioRuntime = { ...runtime(db), clock: () => archiveNow };
+      now += 60_000;
+      const archiver: StudioRuntime = { ...runtime(db), clock: () => now + 1_000 };
       await expect(archiveStudioProduction(archiver, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([request.id]);
-      archiveNow++;
+      now++;
       await expect(archiveStudioProduction(archiver, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([request.id]);
       expect((await runStudioReviewMedia(writer, ADDRESS, request.id, { runner: "late" })).state).toBe("finished");
@@ -1075,23 +1330,56 @@ describe("production archive", () => {
 
   test("a fresh review keeps older stale work intact until the fresh worker finishes", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
-    let now = NOW;
+    let now = NOW, derives = 0;
+    const world = await reviewWorld(db, async () => { derives++; }, () => now);
     const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
     try {
       const old = await requestStudioReviewMedia(rt, ADDRESS, { ...world.source, version: 1 }, null);
       now += 62_001;
       const fresh = await requestStudioReviewMedia(rt, ADDRESS, { ...world.source, version: 2 }, null);
+      const oldLaunchPath = `${productionPath}/reviewMedia/${old.id}/launch/current`;
+      const originalLaunch = await db.get<{ attemptId: string; wireNonce: string }>(oldLaunchPath);
+      if (originalLaunch === null) throw new Error("missing original review launch");
+      const oldState = await db.get(studioReviewWorkStatePath(ADDRESS, old.id));
+      const freshState = await db.get(studioReviewWorkStatePath(ADDRESS, fresh.id));
       const watched = observed(db);
       await expect(archiveStudioProduction({ ...rt, db: watched.db }, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
-      expect(watched.writes.map(({ path }) => path)).toEqual([`${productionPath}/reviewMedia/${old.id}/launch/current`]);
+      expectOnlyReviewLaunchBookkeeping(watched.writes, old.id);
+      const retry = await db.get<{ attemptId: string; wireNonce: string }>(oldLaunchPath);
+      expect(retry?.attemptId).toBe(originalLaunch.attemptId);
+      expect(retry?.wireNonce).not.toBe(originalLaunch.wireNonce);
+      expect(await db.get(studioReviewWorkStatePath(ADDRESS, old.id))).toEqual(oldState);
+      expect(await db.get(studioReviewWorkStatePath(ADDRESS, fresh.id))).toEqual(freshState);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+      expect(await db.get(`${productionPath}/studioWork/resumeHold`)).toBeNull();
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([old.id, fresh.id].sort());
       expect(await db.get(studioReviewWorkStatePath(ADDRESS, old.id))).toMatchObject({ state: "queued" });
       expect((await runStudioReviewMedia(rt, ADDRESS, fresh.id, { runner: "fresh" })).state).toBe("finished");
       await expect(archiveStudioProduction(rt, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([old.id]);
-      expect((await runStudioReviewMedia(rt, ADDRESS, old.id, { runner: "old" })).state).toBe("finished");
+      const dispositions: string[] = [];
+      expect((await runStudioReviewMedia(rt, ADDRESS, old.id, {
+        runner: "old", launchAttempt: originalLaunch.attemptId, epoch: null, onDisposition: (status) => dispositions.push(status),
+      })).state).toBe("finished");
+      expect(dispositions).toEqual(["claimed"]);
+      expect(derives).toBe(2);
+      const duplicate = observed(db);
+      await runStudioReviewMedia({ ...rt, db: duplicate.db }, ADDRESS, old.id, {
+        runner: "duplicate", launchAttempt: originalLaunch.attemptId, epoch: null, onDisposition: (status) => dispositions.push(status),
+      });
+      expect(dispositions).toEqual(["claimed", "busy"]);
+      expect(duplicate.writes).toEqual([]);
+      expect(derives).toBe(2);
+      now = await afterReviewPermits(db, now);
       expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
+      expect(await restoreStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
+      const oldEpoch = observed(db);
+      await runStudioReviewMedia({ ...rt, db: oldEpoch.db }, ADDRESS, old.id, {
+        runner: "old-epoch", launchAttempt: originalLaunch.attemptId, epoch: null, onDisposition: (status) => dispositions.push(status),
+      });
+      expect(dispositions).toEqual(["claimed", "busy", "busy"]);
+      expect(oldEpoch.writes).toEqual([]);
+      expect(derives).toBe(2);
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
     } finally {
       await rm(world.dir, { recursive: true, force: true });
@@ -1100,10 +1388,10 @@ describe("production archive", () => {
 
   test("archive never abandons a queued state with a committed review claim", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now);
     const staging = world.store.staging!;
     const store: StudioMediaStore = { ...world.store, staging: { ...staging, async promote() { return null; } } };
-    let now = NOW;
     const rt: StudioReviewRuntime = { ...world.rt, clock: () => now, media: { ...world.rt.media, store } };
     try {
       const request = await requestStudioReviewMedia(rt, ADDRESS, world.source, null);
@@ -1115,10 +1403,14 @@ describe("production archive", () => {
       await db.transaction(async (tx) => {
         tx.set(studioReviewWorkStatePath(ADDRESS, request.id), { ...pending, state: "queued", attempt: 0, runner: null, leaseUntil: null });
       });
+      const queued = await db.get(studioReviewWorkStatePath(ADDRESS, request.id));
       now += 62_001;
       const watched = observed(db);
       await expect(archiveStudioProduction({ ...rt, db: watched.db }, ADDRESS, OWNER)).rejects.toMatchObject({ code: "busy" });
-      expect(watched.writes.map(({ path }) => path)).toEqual([`${productionPath}/reviewMedia/${request.id}/launch/current`]);
+      expectOnlyReviewLaunchBookkeeping(watched.writes, request.id);
+      expect(await db.get(studioReviewWorkStatePath(ADDRESS, request.id))).toEqual(queued);
+      expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+      expect(await db.get(`${productionPath}/studioWork/resumeHold`)).toBeNull();
       expect(await db.get(claimPath)).toEqual(committed);
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([request.id]);
     } finally {
@@ -1128,8 +1420,8 @@ describe("production archive", () => {
 
   test("archive pages abandoned review jobs without exceeding the write budget", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
     let now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now);
     const rt: StudioReviewRuntime = { ...world.rt, clock: () => now };
     const staging = world.store.staging!;
     const allEntered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -1139,17 +1431,17 @@ describe("production archive", () => {
       ...rt, media: {
         ...rt.media, store: {
           ...world.store, staging: {
-            ...staging, async stageSource(owner, bytes, mediaType) {
+            ...staging, async stageSource(owner, bytes, mediaType, guard, attemptToken) {
               if (++entered === STATE_MUTATION_MAX_DOCUMENTS + 1) allEntered.resolve();
               await release.promise;
-              return staging.stageSource!(owner, bytes, mediaType);
+              return staging.stageSource!(owner, bytes, mediaType, guard, attemptToken);
             },
           },
         },
       },
     };
     const batches: number[] = [];
-    const counted: StateDatabase = {
+    const counted: StateDatabase = wrapSimulatedMemoryDatabase(db, {
       get: db.get.bind(db), listActions: db.listActions.bind(db),
       transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
         let writes = 0;
@@ -1162,7 +1454,7 @@ describe("production archive", () => {
         if (writes) batches.push(writes);
         return result;
       }),
-    };
+    });
     try {
       for (let version = 1; version <= STATE_MUTATION_MAX_DOCUMENTS + 1; version++) {
         pending.push(requestStudioReviewMedia(stalled, ADDRESS, { ...world.source, version, label: `Version ${version}` }, null).catch((error) => error));
@@ -1194,7 +1486,9 @@ describe("production archive", () => {
     const world = await reviewWorld(db, async () => { });
     try {
       await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
-      await expect(requestStudioReviewMedia(world.rt, ADDRESS, world.source, null)).rejects.toMatchObject({ code: "not_found" });
+      const watched = observed(db);
+      await expect(requestStudioReviewMedia({ ...world.rt, db: watched.db }, ADDRESS, world.source, null)).rejects.toMatchObject({ name: "StudioWorkStopped", fence: { state: "archived" } });
+      expect(watched.writes).toEqual([]);
       expect(world.starts).toEqual([]);
       expect(await readStudioReviewWorkIndex(db, ADDRESS)).toEqual([]);
     } finally {
@@ -1205,7 +1499,8 @@ describe("production archive", () => {
   test("a legacy unindexed worker cannot write output after archive", async () => {
     const db = await fixture();
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
-    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { entered.resolve(); await release.promise; }, () => now);
     let worker: Promise<StudioReviewMediaState> | null = null;
     try {
       const requested = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
@@ -1213,7 +1508,10 @@ describe("production archive", () => {
       await entered.promise;
       // An older writer could have left this running job out of the active index.
       await db.transaction(async (tx) => { tx.delete(studioReviewWorkIndexPath(ADDRESS)); });
-      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      await expectBusyWithoutWrites(db);
+      now = await afterReviewPermits(db, now);
+      now = await afterReviewLease(db, requested.id, now);
+      expect(await archiveStudioProduction(world.rt, ADDRESS, OWNER)).toEqual({ changed: true });
       release.resolve();
       const stopped = await worker;
       expect(stopped.state).toBe("running");
@@ -1230,7 +1528,8 @@ describe("production archive", () => {
 
   test("a legacy committed worker cannot finish after archive while promotion is pending", async () => {
     const db = await fixture();
-    const world = await reviewWorld(db, async () => { });
+    let now = NOW;
+    const world = await reviewWorld(db, async () => { }, () => now);
     const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const staging = world.store.staging!;
     let paused = false;
@@ -1251,7 +1550,10 @@ describe("production archive", () => {
       const root = `${productionPath}/reviewMedia/${requested.id}`;
       expect(await db.get(`${root}/claim/current`)).toHaveProperty("committed");
       await db.transaction(async (tx) => { tx.delete(studioReviewWorkIndexPath(ADDRESS)); });
-      expect(await archiveStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+      await expectBusyWithoutWrites(db);
+      now = await afterReviewPermits(db, now);
+      now = await afterReviewLease(db, requested.id, now);
+      expect(await archiveStudioProduction(rt, ADDRESS, OWNER)).toEqual({ changed: true });
       release.resolve();
       const stopped = await worker;
       expect(stopped.state).toBe("running");
@@ -1339,7 +1641,7 @@ describe("production archive", () => {
       }),
       quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
     };
-    const rt = runtimeOver(db, interpreter);
+    const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter));
     const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-sending-first");
     const address = { accountId: CHANGE_OWNER.accountId, productionId };
     await seedReadiness(db, address);
@@ -1355,7 +1657,7 @@ describe("production archive", () => {
       await Promise.race([entered.promise, sending.promise.then(() => { throw new Error("send finished before its claim could be inspected"); })]);
     });
     const watched = observed(race.db);
-    const archive = archiveStudioProduction(runtimeOver(watched.db, interpreter), address, CHANGE_OWNER);
+    const archive = archiveStudioProduction(withSimulatedHoldWriterCutover(runtimeOver(watched.db, interpreter)), address, CHANGE_OWNER);
     await Promise.race([entered.promise, archive.then(() => { throw new Error("archive finished before the send claim"); })]);
     try {
       const markerPath = studioChangeSendPath(address.accountId, productionId, quoted.requestId);
@@ -1415,7 +1717,7 @@ describe("production archive", () => {
       ...scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT)),
       quote: async () => ({ kind: "quoted" as const, provider: "openai", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-digest" }),
     };
-    const rt = runtimeOver(db, interpreter);
+    const rt = withSimulatedHoldWriterCutover(runtimeOver(db, interpreter));
     const productionId = await seedStarterFixture(rt, CHANGE_OWNER.accountId, "Archive and Change", "archive-archive-first");
     const address = { accountId: CHANGE_OWNER.accountId, productionId };
     await seedReadiness(db, address);
@@ -1430,7 +1732,7 @@ describe("production archive", () => {
     const before = await Promise.all(paths.map((path) => db.get(path)));
     const watched = observed(db);
     await expect(sendStudioChange(runtimeOver(watched.db, interpreter), address, { person: CHANGE_OWNER, requestId: quoted.requestId }))
-      .rejects.toMatchObject({ code: "not_permitted" });
+      .rejects.toMatchObject({ name: "StudioWorkStopped", fence: { state: "archived" } });
     expect(watched.writes).toEqual([]);
     expect(await readOperationLedger(db, address.accountId, productionId)).toEqual(ledgerBefore);
     expect(await Promise.all(paths.map((path) => db.get(path)))).toEqual(before);
@@ -1458,7 +1760,7 @@ describe("production archive", () => {
       tx.set(agentWorkOpenPath(ACCOUNT), { ...open, items: [...open.items, { productionId: address.productionId, workId: queued.workId }] });
       tx.set(agentWorkPath(address, queued.workId), queued);
     });
-    expect((await setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 })).queuedProductionIds).toContain(address.productionId);
+    expect((await setAgentExecutor(rt, address, { person: OWNER, executor: "studio", expectedRevision: 0 })).candidates).toContainEqual({ productionId: address.productionId, epoch: null });
     expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((work) => work.workId)).toContain(queued.workId);
 
     const expectNoOp = async () => {

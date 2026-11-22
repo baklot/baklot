@@ -18,7 +18,7 @@ import { prepareStudioSharedWriteAuthorization } from "./shared-proposal-write.t
 import { STUDIO_STARTER } from "./starter.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 
 export type { StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
@@ -396,6 +396,17 @@ async function prepareSharedRevision(tx: StateTransaction, accountId: string, pr
 /** Publishes first, then checks every fence and writes the whole batch in one transaction. */
 export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: string, writes: readonly StudioLayerWrite[], options: { readonly clock?: () => number; readonly within?: (tx: StateTransaction) => Promise<void>; readonly sharedAsset?: StudioAssetRef } = {}): Promise<StudioRevision[]> {
   const authorization = await prepareStudioSharedWriteAuthorization(db, accountId, writes, options.sharedAsset, STUDIO_REMOVED_DIGEST);
+  const productionIds = new Set(writes.flatMap((write) => write.layer.kind === "production" ? [write.layer.productionId] : []));
+  if (authorization?.copiedFrom !== null && authorization?.copiedFrom !== undefined) productionIds.add(authorization.copiedFrom.productionId);
+  const epochs = new Map<string, string | null>();
+  for (const productionId of productionIds) epochs.set(productionId, (await assertStudioWorkActive(db, { accountId, productionId })).epoch);
+  const guarded: StateDatabase = {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    transaction: (body) => db.transaction(async (tx) => {
+      for (const [productionId, epoch] of epochs) await assertStudioWorkActive(tx, { accountId, productionId }, epoch);
+      return body(tx);
+    }),
+  };
   const removals = writes.filter((write): write is Extract<StudioLayerWrite, { readonly remove: true }> => write.remove === true);
   if (removals.length > 0) {
     const raw = await db.get<unknown>(studioProjectsPath(accountId));
@@ -420,7 +431,7 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
   for (const write of writes) {
     if (write.remove === true) {
       const scope = { kind: "production" as const, accountId, productionId: write.layer.productionId };
-      const published = await publishJsonValue(db, scope, "studio-document", null);
+      const published = await publishJsonValue(guarded, scope, "studio-document", null);
       if (published.digest !== STUDIO_REMOVED_DIGEST) throw new StateValueIntegrityError("removed document digest differs");
       prepared.push({
         kind: "production", value: {
@@ -432,10 +443,10 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
       });
     } else if (write.layer.kind === "production") {
       const { layer, ...rest } = write;
-      prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId: layer.productionId }) });
+      prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(guarded, { ...rest, accountId, productionId: layer.productionId }) });
     } else {
       const shared = write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer };
-      const published = await publishJsonValue(db, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
+      const published = await publishJsonValue(guarded, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
       if (published.digest !== studioDigest(shared.content)) throw new StateValueIntegrityError("published digest differs from the content digest");
       const copiedFrom = authorization?.copiedFrom ?? undefined;
       if (copiedFrom !== undefined) {
@@ -450,9 +461,9 @@ export async function writeStudioLayerArtifacts(db: StateDatabase, accountId: st
   }
   const fences = await prepareLayerRefusals(db, accountId, writes, undefined, true);
   const createdAt = new Date((options.clock ?? Date.now)()).toISOString();
-  return db.transaction(async (tx) => {
+  return guarded.transaction(async (tx) => {
     const revisions: StudioPreparedArtifactRevision[] = [];
-    for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, createdAt) : await prepareSharedRevision(tx, accountId, item.value, createdAt));
+    for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, createdAt, epochs.get(item.value.write.productionId)) : await prepareSharedRevision(tx, accountId, item.value, createdAt));
     await assertStudioLayerRefusalsCurrent(tx, fences);
     const sharedDecision = authorization === null ? null : await authorization.authorize(tx, revisions.map((item) => item.record));
     const extra: { path: string; value: unknown; create: boolean; remove?: true }[] = [];
@@ -504,6 +515,14 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
   if (production === null) throw new StateConflict("production not found");
   if (object(production.state) && production.state.hostedAdmission === "imported-v1" && production.state.stateFormat === "imported-state-v1") return { kind: "skipped_import" };
   if (!isStudioState(production.state) || production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is not an active studio production");
+  const workFence = await assertStudioWorkActive(db, address);
+  const guarded: StateDatabase = {
+    get: db.get.bind(db), listActions: db.listActions.bind(db),
+    transaction: (body) => db.transaction(async (tx) => {
+      await assertStudioWorkActive(tx, address, workFence.epoch);
+      return body(tx);
+    }),
+  };
   const scopePath = studioProjectsPath(accountId);
   const raw = await reader.get<unknown>(scopePath);
   const checked = raw === null ? null : checkedStudioProjects(raw);
@@ -576,20 +595,19 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
     if (write.remove === true) throw new StateValueIntegrityError("canon migration cannot remove a document");
     if (write.layer.kind === "production") {
       const { layer: _layer, ...rest } = write;
-      prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(db, { ...rest, accountId, productionId }) });
+      prepared.push({ kind: "production", value: await prepareStudioArtifactWrite(guarded, { ...rest, accountId, productionId }) });
     } else {
       if (ownCanon === null) throw new StateValueIntegrityError("missing migration copy source");
       const shared = write as Extract<StudioLayerWrite, { readonly content: Json }> & { readonly layer: StudioLayer };
-      const published = await publishJsonValue(db, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
+      const published = await publishJsonValue(guarded, studioLayerStateScope(accountId, shared.layer), "studio-document", shared.content);
       prepared.push({ kind: "shared", value: { write: shared, digest: published.digest, copiedFrom: { productionId, artifactId: "canon", revision: ownCanon.pointer.revision, digest: ownCanon.pointer.digest } } });
     }
   }
-  await db.transaction(async (tx) => {
-    if (await isStudioProductionArchived(tx, address)) throw new StateConflict("production archived");
+  await guarded.transaction(async (tx) => {
     for (const [path, expected] of observed) if (canonicalStateJson(await tx.get(path)) !== expected) throw new StateConflict("migration inputs moved");
     await assertStudioLayerRefusalsCurrent(tx, fences);
     const revisions: StudioPreparedArtifactRevision[] = [];
-    for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, new Date(now).toISOString()) : await prepareSharedRevision(tx, accountId, item.value, new Date(now).toISOString()));
+    for (const item of prepared) revisions.push(item.kind === "production" ? await prepareStudioArtifactRevision(tx, item.value, new Date(now).toISOString(), workFence.epoch) : await prepareSharedRevision(tx, accountId, item.value, new Date(now).toISOString()));
     writePreparedStudioArtifactRevisions(tx, revisions, [{ path: scopePath, value: calculated.projects, create: raw === null }]);
   });
   return { kind: "migrated", ...result };

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { recompileStudioPlan, replanStudioProduction } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { outstandingStudioActions, StudioQuotedTargetMoved } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { requestStudioChange } from "../../../packages/pipeline/src/hosted/studio/change.ts";
 import { sendStudioChange } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
@@ -15,7 +15,8 @@ import { studioChangeSendPath, type StudioChangeInterpreter, type StudioChangeSe
 import { STUDIO_INTERPRET_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { hostedOperationId } from "../../../packages/pipeline/src/hosted/operation-state.ts";
-import { hostedProductionPath, ProductionRepository, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, ProductionRepository, StateConflict, type Json, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { literalReplace, scriptedInterpreter } from "../../../packages/pipeline/test/studio/fixtures/scripted-interpreter.ts";
 import type { FetchHandler } from "../../../packages/providers/test/wire-fakes/kit.ts";
 import { fakesWith, requestCounts } from "../../../packages/pipeline/test/studio/fixtures/interpretation-harness.ts";
@@ -88,7 +89,7 @@ function tracking(memory: MemoryStateDatabase) {
 }
 
 
-async function world(ready = true) {
+async function world(ready = true, options: { readonly testOnlySimulatedHoldWriterCutover?: boolean } = {}) {
  const memory = new MemoryStateDatabase();
  const counted = tracking(memory);
  const fakes = fakesWith();
@@ -100,6 +101,7 @@ async function world(ready = true) {
  };
  const stack = await startStudioLocalStack({
   db: counted.db, accounts: [LISTED, OTHER_LISTED], bundleDir: await testBundleDirectory(),
+  ...(options.testOnlySimulatedHoldWriterCutover === true ? { testOnlySimulatedHoldWriterCutover: async () => true } : {}),
   wireFakes: [{ host: OPENAI_HOST, fetch: wrap(fakes.openai.fetch) }, { host: GEMINI_HOST, fetch: wrap(fakes.gemini.fetch) }]
  });
  started.push(stack);
@@ -136,6 +138,13 @@ async function writeScript(memory: MemoryStateDatabase, session: Session, produc
   accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
   content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
  });
+}
+
+function proposalPaths(memory: MemoryStateDatabase, address: { readonly accountId: string; readonly productionId: string }): string[] {
+ const documents: unknown = Reflect.get(memory, "documents");
+ if (!(documents instanceof Map)) throw new Error("no document map");
+ const prefix = `${hostedProductionPath(address.accountId, address.productionId)}/proposals/`;
+ return [...documents.keys()].filter((path): path is string => typeof path === "string" && path.startsWith(prefix)).sort();
 }
 
 /** What the Stop waiting helpers read from a world. */
@@ -191,7 +200,7 @@ async function lostRequest(w: LossWorld): Promise<string> {
  return requestId;
 }
 
-/** The rollout receipt archive reads before it archives anything (change-send-index.ts). */
+/** Local v2 coverage fixture only, not a writer-cutover or rollback authority. */
 async function archiveReady(w: LossWorld): Promise<void> {
  await w.memory.transaction(async (tx) => {
   tx.set(studioChangeSendReadinessPath({ accountId: w.session.accountId, productionId: w.productionId }), {
@@ -471,6 +480,70 @@ describe("change quote routes", () => {
   expect(requestCounts(w.fakes).paid).toBe(0);
  });
 
+ test("an unrelated conflict or a moved-target error with an unchanged target never records an expired proposal", async () => {
+  for (const failure of [new StateConflict("unrelated conflict"), new StudioQuotedTargetMoved()]) {
+   const w = await world();
+   const quoted = await quote(w.stack, w.session, w.productionId);
+   const person = { kind: "person" as const, accountId: w.session.accountId };
+   const address = { accountId: w.session.accountId, productionId: w.productionId };
+   const runtime = studioRuntimeOf(w.stack.deps);
+   if (runtime.interpreter === null) throw new Error("expected the hosted interpreter");
+   const before = proposalPaths(w.memory, address);
+   const reservations = w.counted.reservations();
+   const interpreter: StudioChangeInterpreter = { ...runtime.interpreter, async interpret() { throw failure; } };
+   await expect(sendStudioChange({ ...runtime, interpreter }, address, { person, requestId: quoted.requestId })).rejects.toBe(failure);
+   expect(proposalPaths(w.memory, address)).toEqual(before);
+   expect(w.counted.reservations()).toBe(reservations);
+   expect(requestCounts(w.fakes).paid).toBe(0);
+  }
+ });
+
+ test("a replaced claim or a paused epoch after a moved-target error cannot commit an expired proposal", async () => {
+  for (const boundary of ["claim", "pause"] as const) {
+   const w = await world();
+   const quoted = await quote(w.stack, w.session, w.productionId);
+   const person = { kind: "person" as const, accountId: w.session.accountId };
+   const address = { accountId: w.session.accountId, productionId: w.productionId };
+   const runtime = studioRuntimeOf(w.stack.deps);
+   const upstream = runtime.interpreter;
+   if (upstream === null) throw new Error("expected the hosted interpreter");
+   const markerPath = studioChangeSendPath(address.accountId, address.productionId, quoted.requestId);
+   const before = proposalPaths(w.memory, address);
+   const reservations = w.counted.reservations();
+   let injected = false;
+   const interpreter: StudioChangeInterpreter = {
+    ...upstream,
+    async interpret(input) {
+     await writeScript(w.memory, w.session, w.productionId, "script", 1);
+     let error: unknown;
+     try { await upstream.interpret(input); } catch (caught) { error = caught; }
+     if (!(error instanceof StudioQuotedTargetMoved)) throw new Error("expected the actual moved-target error");
+     await w.memory.transaction(async (tx) => {
+      const marker = await tx.get<StudioChangeSendMarker>(markerPath);
+      if (marker === null || "result" in marker || marker.state !== "sending") throw new Error("missing send claim");
+      if (boundary === "claim") tx.set(markerPath, { ...marker, claimId: "replacement-claim" });
+      else tx.set(studioResumeHoldPath(address), {
+       format: STUDIO_RESUME_HOLD_FORMAT, holdId: "12345678-1234-4123-8123-123456789abc",
+       archivedAt: new Date().toISOString(), archivedBy: person, source: { kind: "legacy_archive_entry" }, state: "held",
+      });
+     });
+     injected = true;
+     throw error;
+    },
+   };
+   const pending = sendStudioChange({ ...runtime, interpreter }, address, { person, requestId: quoted.requestId });
+   if (boundary === "claim") expect(await pending).toMatchObject({ kind: "in_progress" });
+   else await expect(pending).rejects.toThrow("production_paused");
+   expect(injected).toBe(true);
+   const marker = await w.memory.get<StudioChangeSendMarker>(markerPath);
+   expect(marker).toMatchObject(boundary === "claim" ? { state: "sending", claimId: "replacement-claim" } : { state: "sending" });
+   expect(marker).not.toHaveProperty("result");
+   expect(proposalPaths(w.memory, address)).toEqual(before);
+   expect(w.counted.reservations()).toBe(reservations);
+   expect(requestCounts(w.fakes).paid).toBe(0);
+  }
+ });
+
  test("a held quote writes nothing and never sends", async () => {
   const w = await world(false);
   const writes = w.counted.writes();
@@ -647,7 +720,7 @@ describe("Stop waiting on a request whose paid answer was not saved", () => {
  const acknowledged = { acknowledgeLostAnswer: true };
 
  test("the request reads lost, refuses Send and holds archive with a link to it until its owner stops waiting with a passkey", async () => {
-  const w = await world();
+  const w = await world(true, { testOnlySimulatedHoldWriterCutover: true });
   const other = await signIn(w.stack, OTHER_LISTED);
   const requestId = await lostRequest(w);
   await archiveReady(w);
@@ -719,6 +792,23 @@ describe("Stop waiting on a request whose paid answer was not saved", () => {
   expect({ status: archived.status, body: jsonOf(archived) }).toEqual({ status: 200, body: { productionId: w.productionId, archived: true } });
   const restored = await send(w.stack, "POST", `${root}/restore`, { ...w.session, json: {} });
   expect({ status: restored.status, body: jsonOf(restored) }).toEqual({ status: 200, body: { productionId: w.productionId, archived: false } });
+  const paused = await sendQuote(w.stack, w.session, w.productionId, requestId);
+  expect({ status: paused.status, body: jsonOf(paused) }).toEqual({
+   status: 409, body: {
+    error: "production_paused", message: "This production is paused. Nothing new starts until it is resumed.",
+    links: [{ text: "Review waiting work", path: `/studio/${w.productionId}/resume` }],
+   },
+  });
+  const preview = await send(w.stack, "GET", `${root}/resume`, { cookie: w.session.cookie });
+  expect(preview.status).toBe(200);
+  const review = jsonOf(preview) as { holdId: string; previewDigest: string; refusal: unknown };
+  expect(review.refusal).toBeNull();
+  const resumed = await send(w.stack, "POST", `${root}/resume`, {
+   ...w.session, json: { holdId: review.holdId, previewDigest: review.previewDigest },
+  });
+  expect({ status: resumed.status, body: jsonOf(resumed) }).toEqual({
+   status: 200, body: { productionId: w.productionId, holdId: review.holdId, changed: true },
+  });
   const resent = await sendQuote(w.stack, w.session, w.productionId, requestId);
   expect({ status: resent.status, body: jsonOf(resent) }).toEqual({ status: 409, body: { error: "submission_unknown" } });
   expect(requestCounts(w.fakes).paid).toBe(1);

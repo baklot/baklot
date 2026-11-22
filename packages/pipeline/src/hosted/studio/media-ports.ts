@@ -1,4 +1,4 @@
-import type { GcsObjectMetadata } from "../../../../core/src/gcs-driver.ts";
+import type { GcsObjectMetadata, GcsSendBoundary } from "../../../../core/src/gcs-driver.ts";
 import type { ArtifactCapacity } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
@@ -17,6 +17,8 @@ export interface StudioMediaOwner {
   readonly unitId: string;
   readonly operation: string;
   readonly staging?: { readonly recordId: string; readonly generation: number };
+  /** Review staging carries the epoch of the worker or source request. */
+  readonly workEpoch?: string | null;
 }
 
 export interface StudioLayerMediaOwner {
@@ -40,11 +42,11 @@ export interface StudioStagedReviewSource { readonly generation: number; readonl
 export interface StudioReviewPromotionProof { readonly storeGeneration: number; readonly bytes: number; readonly mediaType: string; readonly verifiedAtMs: number }
 export interface StudioReviewStagingStore {
   list?(after: string | null, limit: number): Promise<readonly { readonly name: string; readonly generation: number }[]>;
-  remove(name: string, generation: number): Promise<"deleted" | "gone">;
+  remove(name: string, generation: number, expectedEpoch?: string | null): Promise<"deleted" | "gone">;
   stored(file: StudioStagedReviewFile): Promise<boolean>;
   storedMetadata(digest: string): Promise<GcsObjectMetadata | null>;
   source(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
-  stageSource?(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioReviewSourceSlot>;
+  stageSource?(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard: StudioMediaWriteGuard, attemptToken: string): Promise<StudioReviewSourceSlot>;
   commitSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot, guard: StudioMediaWriteGuard): Promise<void>;
   readSource?(owner: StudioMediaOwner, slot: StudioReviewSourceSlot): Promise<Uint8Array | null>;
   sourceSlot?(owner: StudioMediaOwner, file: StudioStagedReviewFile): Promise<StudioStagedReviewSource | null>;
@@ -52,24 +54,45 @@ export interface StudioReviewStagingStore {
   promote(owner: StudioMediaOwner, digest: string, source: StudioStagedReviewSource, recovery: boolean, prepared?: PreparedJsonValues | null): Promise<StudioReviewPromotionProof | null>;
 }
 export interface StudioMediaStore {
-  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard): Promise<StudioStoredMedia>;
+  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): Promise<StudioStoredMedia>;
   putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia>;
   statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null>;
   readRangeLayer(accountId: string, layer: StudioLayer, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
   stat(address: StudioAddress, digest: string): Promise<StudioStoredMedia | null>;
   readRange(address: StudioAddress, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;
-  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore;
+  artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish"; readonly reviewSend?: StudioReviewSend }): ArtifactStore;
   readonly staging?: StudioReviewStagingStore;
   reserveCapacity?(bytes: number, untilMs: number): Promise<ArtifactCapacity>;
   dispose?(): Promise<void>;
 }
 
+export interface StudioReviewSend extends GcsSendBoundary {
+  readonly recordId: string;
+  readonly runner: string;
+  readonly attempt: number;
+  readonly generation: number;
+  readonly epoch: string | null;
+  readonly workSignal: AbortSignal;
+}
 export interface StudioReviewMediaTool {
-  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void> }): Promise<ReviewMediaOutcome>;
-  transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
+  derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: StudioReviewSend }): Promise<ReviewMediaOutcome>;
+  transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number; readonly send: StudioReviewSend }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
+}
+export interface StudioMediaLaunch {
+  readonly accountId: string;
+  readonly productionId: string;
+  readonly id: string;
+  readonly epoch: string | null;
+  readonly attemptId: string;
+  readonly deadlineMs: number;
+  /** Rechecked after credentials are fetched, immediately before the launch request. */
+  readonly authorize: () => Promise<void>;
+  readonly now: () => number;
+  /** Only the matching wire attempt may record the response; an unconfirmed send stays retryable. */
+  readonly complete?: (accepted: boolean) => Promise<void>;
 }
 export interface StudioMediaJobs {
-  start(target: { readonly accountId: string; readonly productionId: string; readonly id: string }): Promise<boolean>;
+  start(target: StudioMediaLaunch): Promise<boolean>;
 }
 export interface StudioReviewOpened {
   readonly address: StudioAddress;

@@ -37,7 +37,8 @@ const { studioModelPortOf } = await import(root + "/apps/studio/server/model-por
 const { runProductionWork } = await import(root + "/apps/studio/server/work-main.ts");
 const { createGeminiWireFake, GEMINI_FAKE_API_KEY } = await import(root + "/packages/providers/test/wire-fakes/gemini.ts");
 const workFixture = (await import(root + "/contracts/studio/agent-work/valid-queued.json")).default;
-const taskFor = (stage) => tasks[stage];
+// Exercise this read's admission and retry without consuming unrelated gate work queued by its continuation.
+const taskFor = (stage) => stage === "storyboard" ? tasks[stage] : null;
 const model = { provider: "gemini", model: "gemini-3.5-flash-lite" };
 const budget = { limitMicros: 1000000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 };
 
@@ -169,6 +170,10 @@ describe("hosted review media races", () => {
     const work = await readAgentWork(h.db, ADDRESS, h.work.workId);
     expect(work).toMatchObject({ workId: h.work.workId, attempt: h.work.attempt, state: "done" });
     expect(work.context.items.some((item) => item.kind === "media" && item.digest === h.copies[1].preview.digest)).toBe(true);
+    const ledger = await readOperationLedger(h.db, ADDRESS.accountId, ADDRESS.productionId);
+    expect(ledger).toHaveLength(1);
+    expect(work.operationIds).toEqual([ledger[0].operationId]);
+    expect(ledger[0].actionId).toBe(nextId);
     expect(h.fake.generations).toHaveLength(1);
   });
   test("missing or ungranted replacement copies stay held without a paid request", async () => {

@@ -40,7 +40,7 @@ import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } fro
 import type { StudioWriteLayer } from "./scope-store.ts";
 import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
 
 export const OWNER_ACT_CHALLENGE_FORMAT = "owner-act-challenge-v1" as const;
 export const OWNER_ACT_FORMAT = "owner-act-v1" as const;

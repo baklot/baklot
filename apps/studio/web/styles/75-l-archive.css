@@ -3,7 +3,7 @@
    the home's rows and the dialog around the confirmation from 10-frame.css. */
 
 /* ---- The productions home: what has been archived, counted in the head, and Archive production under a row ------------ */
-.studio-head .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.studio-head .toolbar, .dialog-body .toolbar, .resume-page .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 /* The head's own spacing (10-frame.css, `.studio-head > div > * + *`) is for its words; the tools beside them share a line. */
 .studio-head .toolbar > * + * { margin-top: 0; }
 /* Archive production is housekeeping: it sits at the row's right end, under where the production stands. */
@@ -11,9 +11,8 @@
 .row-limits > button { margin-left: auto; white-space: nowrap; }
 
 /* ---- The confirmation: its two buttons, and a refusal said under them ------------------------------------------------- */
-.dialog-body .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .dialog-body .dialog-actions { margin-top: 22px; }
-.dialog-body .call-alert, .archived-rows .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
+.dialog-body .call-alert, .archived-rows .call-alert, .resume-page .call-alert { margin-top: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); }
 
 /* ---- Archived productions and an archived production's own page --------------------------------------------------------- */
 /* Where the page sits, as links back up. */

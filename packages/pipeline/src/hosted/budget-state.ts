@@ -2,7 +2,7 @@ import { hostedAccountKey, hostedProductionPath, StateConflict } from "./product
 import type { Action, PaidReservation, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import type { ProviderOperation } from "./operation-state.ts";
 import { isStudioState } from "./studio/kind.ts";
-import { isStudioProductionArchived } from "./studio/production-listing.ts";
+import { assertStudioWorkActive, readStudioResumeAct, readStudioResumeBalance, readStudioReviewedRelease, studioResumeBalancePath, StudioWorkStopped, type StudioResumeBalance } from "./studio/resume-hold.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import {
  applyAccountingBudgetChange,
@@ -37,6 +37,8 @@ export interface Reservation {
  productionOnly?: true;
  /** Freeform asset work is bounded by this action's owner approval and holds no budget. */
  feeApproval?: { readonly actionId: string; readonly revision: number };
+ /** Immutable identity of the reviewed release whose ceiling funded this operation. */
+ releaseHoldId?: string;
  stationId?: string;
 }
 /** The resolver must use trusted pricing/configuration and must not trust a
@@ -76,6 +78,10 @@ export function validateReservationBudgetKind(reservation: Reservation): void {
    throw new StateConflict("invalid reservation budget classification");
   }
  }
+ if (reservation.releaseHoldId !== undefined &&
+  (typeof reservation.releaseHoldId !== "string" || reservation.productionOnly !== true || reservation.feeApproval !== undefined)) {
+  throw new StateConflict("invalid reservation release identity");
+ }
 }
 function validBudget(budget: Budget | null): asserts budget is Budget {
  if (!budget || !money(budget.limitMicros) || !money(budget.reservedMicros) || !money(budget.spentMicros) || (budget.revision !== undefined && !money(budget.revision)) || typeof budget.breached !== "boolean" || !Number.isSafeInteger(budget.reservedMicros + budget.spentMicros)) throw new StateConflict("missing or invalid budget");
@@ -88,6 +94,26 @@ function add(a: number, b: number): number {
  const result = a + b;
  if (!money(result)) throw new StateConflict("budget amount overflow");
  return result;
+}
+
+/** Accounting may arrive after a later Archive, so validate the historical immutable act,
+ * rather than requiring its hold still to be current. */
+async function releaseBalance(tx: StateTransaction, accountId: string, productionId: string, holdId: string): Promise<StudioResumeBalance> {
+ const address = { accountId, productionId };
+ const act = await readStudioResumeAct(tx, address, holdId);
+ const balance = await readStudioResumeBalance(tx, address, holdId);
+ if (act?.format !== "studio-resume-act-v2" || balance === null || balance.approvedHeadroomMicros !== act.approvedHeadroomMicros) {
+  throw new StateConflict("resume release balance unavailable");
+ }
+ return balance;
+}
+
+function applyReleaseAccounting(balance: StudioResumeBalance, deltaUsed: number, deltaReserved: number, requiredCoverMicros: number | null): StudioResumeBalance {
+ if (requiredCoverMicros !== null && balance.spentMicros < requiredCoverMicros) throw new StateConflict("release spent does not cover provisional debit");
+ const spentMicros = balance.spentMicros + deltaUsed;
+ const reservedMicros = balance.reservedMicros + deltaReserved;
+ if (!money(spentMicros) || !money(reservedMicros) || !Number.isSafeInteger(spentMicros + reservedMicros)) throw new StateConflict("invalid resume release accounting");
+ return { ...balance, spentMicros, reservedMicros };
 }
 
 /** Scoped to authenticated server account identity. */
@@ -126,18 +152,31 @@ export class BudgetRepository {
 
  /** Reserve against the production and optional station caps in the caller's transaction. Call only after all
   * other transaction reads, including trusted price and authority reads. */
- async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }): Promise<Reservation> {
+ async reserveInTransaction(tx: StateTransaction, productionId: string, reservationId: string, maximumMicros: number, scope?: { stationId: string; optional?: true }, expectedWorkEpoch?: string | null, releaseHoldId?: string): Promise<Reservation> {
   if (productionId === STUDIO_LIBRARY_PRODUCTION_ID) throw new StateConflict("shared-library work requires fee approval");
   const stationPath = scope === undefined ? null : stationBudgetPath(this.accountId, productionId, scope.stationId);
   const productionPath = productionBudgetPath(this.accountId, productionId);
   const path = reservationPath(this.accountId, reservationId);
   const production = await tx.get<Production>(hostedProductionPath(this.accountId, productionId));
-  if (production !== null && isStudioState(production.state) && await isStudioProductionArchived(tx, { accountId: this.accountId, productionId })) {
-   throw new StateConflict("production archived");
+  if (production !== null && isStudioState(production.state)) {
+   try {
+    await assertStudioWorkActive(tx, { accountId: this.accountId, productionId }, expectedWorkEpoch);
+   } catch (error) {
+    if (error instanceof StudioWorkStopped && error.fence.state === "archived") throw new StateConflict("production archived");
+    throw error;
+   }
   }
   const film = checkedBudget(await tx.get<Budget>(productionPath));
   const existing = await tx.get<Reservation>(path);
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);
+  const address = { accountId: this.accountId, productionId };
+  let release: StudioResumeBalance | null = null;
+  if (releaseHoldId !== undefined) {
+   if (expectedWorkEpoch !== releaseHoldId || !production || !isStudioState(production.state)) throw new StateConflict("invalid reservation release identity");
+   const act = await readStudioReviewedRelease(tx, address, expectedWorkEpoch);
+   release = await readStudioResumeBalance(tx, address, releaseHoldId);
+   if (act === null || release === null || act.holdId !== releaseHoldId || act.approvedHeadroomMicros !== release.approvedHeadroomMicros) throw new StateConflict("resume release balance unavailable");
+  }
   const station = stationPath === null || (stationRead === null && scope?.optional === true) ? null : { path: stationPath, budget: checkedBudget(stationRead) };
   if (!money(maximumMicros) || maximumMicros === 0) throw new StateConflict("invalid maximum cost");
   if (existing) throw new StateConflict("reservation already exists");
@@ -147,10 +186,13 @@ export class BudgetRepository {
   const stationReserved = station === null ? 0 : add(station.budget.reservedMicros, maximumMicros);
   if (add(film.spentMicros, productionReserved) > film.limitMicros) throw new StateConflict("budget cap exceeded");
   if (station !== null && add(station.budget.spentMicros, stationReserved) > station.budget.limitMicros) throw new StateConflict("station budget cap exceeded");
-  const reservation: Reservation = { actionId: reservationId, productionId, maximumMicros, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" }, productionOnly: true };
+  const releaseReserved = release === null ? 0 : add(release.reservedMicros, maximumMicros);
+  if (release !== null && add(release.spentMicros, releaseReserved) > release.approvedHeadroomMicros) throw new StateConflict("resume release cap exceeded");
+  const reservation: Reservation = { actionId: reservationId, productionId, maximumMicros, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" }, productionOnly: true, ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
   if (station !== null && scope !== undefined) reservation.stationId = scope.stationId;
   tx.set(productionPath, { ...film, reservedMicros: productionReserved, revision: add(film.revision ?? 0, 1) });
   if (station !== null) tx.set(station.path, { ...station.budget, reservedMicros: stationReserved, revision: add(station.budget.revision ?? 0, 1) });
+  if (release !== null && releaseHoldId !== undefined) tx.set(studioResumeBalancePath(address, releaseHoldId), { ...release, reservedMicros: releaseReserved });
   tx.create(path, reservation);
   return reservation;
  }
@@ -179,6 +221,7 @@ export class BudgetRepository {
    state: string;
    actualMicros: number | null;
    costEvidenceDigest: string | null;
+   releaseHoldId?: string;
    accounting?: OperationAccounting;
   },
  ): Promise<Reservation> {
@@ -196,6 +239,7 @@ export class BudgetRepository {
   const account = accountPath === null ? null : checkedBudget(await tx.get<Budget>(accountPath));
   const film = filmPath === null ? null : checkedBudget(await tx.get<Budget>(filmPath));
   const stationRead = stationPath === null ? null : await tx.get<Budget>(stationPath);
+  const release = reservation.releaseHoldId === undefined ? null : await releaseBalance(tx, this.accountId, reservation.productionId, reservation.releaseHoldId);
   const station = stationPath === null ? null : { path: stationPath, budget: checkedBudget(stationRead) };
   if (!money(reservation.maximumMicros) || reservation.maximumMicros === 0) throw new StateConflict("invalid reservation");
   if (expectedOperation) {
@@ -203,6 +247,7 @@ export class BudgetRepository {
     reservation.actionId !== expectedOperation.id ||
     reservation.productionId !== expectedOperation.productionId ||
     reservation.maximumMicros !== expectedOperation.maximumMicros ||
+    reservation.releaseHoldId !== expectedOperation.releaseHoldId ||
     (reservation.feeApproval !== undefined && reservation.feeApproval.actionId !== expectedOperation.parentActionId)
    ) {
     throw new StateConflict("reservation does not match operation identity");
@@ -258,6 +303,7 @@ export class BudgetRepository {
    path: station.path,
    budget: applyAccountingBudgetChange(station.budget, transition.deltaUsed, deltaReserved, observation.micros, reservation.maximumMicros, transition.provisionalDebitToCover),
   };
+  const nextRelease = release === null ? null : applyReleaseAccounting(release, transition.deltaUsed, deltaReserved, transition.provisionalDebitToCover);
   const updated: Reservation = {
    ...reservation,
    status: "settled",
@@ -268,6 +314,7 @@ export class BudgetRepository {
 
   if (accountPath !== null && nextAccount !== null) tx.set(accountPath, nextAccount);
   if (filmPath !== null && nextFilm !== null) tx.set(filmPath, nextFilm);
+  if (nextRelease !== null && reservation.releaseHoldId !== undefined) tx.set(studioResumeBalancePath({ accountId: this.accountId, productionId: reservation.productionId }, reservation.releaseHoldId), nextRelease);
   if (stationNext !== null) tx.set(stationNext.path, stationNext.budget);
   tx.set(path, updated);
   return updated;
@@ -276,6 +323,7 @@ export class BudgetRepository {
  async prepareOwnerWriteOffManyInTransaction(tx: StateTransaction, items: readonly { readonly operation: ProviderOperation; readonly evidenceDigest: string; readonly basis?: "owner_write_off" | "owner_unverified" | undefined }[]): Promise<{ readonly reservations: readonly Reservation[]; commit(): void }> {
   if (items.length === 0 || new Set(items.map((item) => item.operation.id)).size !== items.length) throw new StateConflict("invalid write-off operations");
   const budgets = new Map<string, Budget>();
+  const releases = new Map<string, StudioResumeBalance>();
   const updates: { path: string; reservation: Reservation }[] = [];
   const readBudget = async (path: string): Promise<Budget> => {
    const existing = budgets.get(path);
@@ -291,6 +339,7 @@ export class BudgetRepository {
    validateReservationBudgetKind(reservation);
    if (reservation.accounting === undefined || operation.accounting === undefined) throw new StateConflict("accounting_legacy_unclassified");
    if (reservation.actionId !== operation.id || reservation.productionId !== operation.productionId || reservation.maximumMicros !== operation.maximumMicros ||
+    reservation.releaseHoldId !== operation.releaseHoldId ||
     (reservation.feeApproval !== undefined && reservation.feeApproval.actionId !== operation.parentActionId)) throw new StateConflict("reservation does not match operation identity");
    validateAccountedOperation(operation, reservation);
    const observation: VerifiedAccountingObservation = { basis, micros: operation.maximumMicros, evidenceDigest };
@@ -307,12 +356,18 @@ export class BudgetRepository {
     if (budget.reservedMicros < reservation.maximumMicros) throw new StateConflict("invalid reservation");
     budgets.set(budgetPath, applyAccountingBudgetChange(budget, transition.deltaUsed, -reservation.maximumMicros, observation.micros, reservation.maximumMicros, transition.provisionalDebitToCover));
    }
+   if (reservation.releaseHoldId !== undefined) {
+    const releasePath = studioResumeBalancePath({ accountId: this.accountId, productionId: reservation.productionId }, reservation.releaseHoldId);
+    const balance = releases.get(releasePath) ?? await releaseBalance(tx, this.accountId, reservation.productionId, reservation.releaseHoldId);
+    releases.set(releasePath, applyReleaseAccounting(balance, transition.deltaUsed, -reservation.maximumMicros, transition.provisionalDebitToCover));
+   }
    updates.push({ path, reservation: { ...reservation, status: "settled", actualMicros: transition.nextActualMicros, settlementEvidence: transition.nextEvidenceDigest, accounting: transition.nextAccounting } });
   }
   return {
    reservations: updates.map((item) => item.reservation),
    commit() {
     for (const [path, budget] of budgets) tx.set(path, budget);
+    for (const [path, release] of releases) tx.set(path, release);
     for (const item of updates) tx.set(item.path, item.reservation);
    },
   };

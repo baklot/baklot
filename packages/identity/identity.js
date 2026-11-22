@@ -136,14 +136,15 @@
   if (plate === undefined) {
    plate = { image: new Image(), ready: false, map: null };
    plates.set(url, plate);
-   plate.image.src = url;
+   plate.image.src = url; // build-single: data image
    plate.image.decode().then(() => { plate.ready = true; settle(); }, () => { });
   }
   return plate;
  }
 
- // The last image in a computed background-image: the plate, under the room's two fades.
- function plateUrl(images) {
+ // The last image in a computed background-image: the plate, under the room's two fades. Its name avoids the word for an
+ // address before a parenthesis, which the one-file build reads as a stylesheet address.
+ function plateSource(images) {
   let url = null;
   for (const match of images.matchAll(/url\((['"]?)(.*?)\1\)/g)) url = match[2];
   return url;
@@ -185,7 +186,7 @@
 
  function measureRoom() {
   const body = document.body;
-  const url = plateUrl(getComputedStyle(body, "::before").backgroundImage);
+  const url = plateSource(getComputedStyle(body, "::before").backgroundImage);
   let next = null;
   if (url !== null) {
    const plate = plateOf(url);

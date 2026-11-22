@@ -8,6 +8,8 @@ import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionVi
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
+import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -90,22 +92,73 @@ function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; reado
  return { db: recorded, writes };
 }
 describe("ordinary stage calls and immutable notes", () => {
+ test("a crash after a stage call commits retains its exact continuation", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const crashed: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    let committedCall = false;
+    const result = await db.transaction((tx) => body({
+     get: tx.get.bind(tx),
+     create: (path, value) => {
+      if (path.startsWith(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/stageCalls/`)) committedCall = true;
+      tx.create(path, value);
+     },
+     set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+    }));
+    if (committedCall) throw new Error("crash after acceptance");
+    return result;
+   },
+  };
+  await expect(recordStageCall(runtimeOver(crashed, null), ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }))
+   .rejects.toThrow("crash after acceptance");
+  const calls = await readStageCalls(db, ADDRESS, "brief");
+  expect(calls).toHaveLength(1);
+  const journal = await readStudioActJournal(db, ADDRESS);
+  expect(Object.values(journal?.entries ?? {}).map((entry) => entry.act)).toContainEqual({ kind: "stage_call", stageId: "brief", callId: calls[0]!.id });
+ });
+
+ test("a pause between the active preflight and stage-call commit writes neither call nor continuation", async () => {
+  const db = await startedProduction(); const view = await briefView(db);
+  const before = await readStudioActJournal(db, ADDRESS);
+  let inserted = false;
+  const raced: StateDatabase = {
+   get: db.get.bind(db), listActions: db.listActions.bind(db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    if (!inserted) {
+     inserted = true;
+     await db.transaction(async (tx) => tx.create(studioResumeHoldPath(ADDRESS), {
+      format: "studio-resume-hold-v1", holdId: "01234567-89ab-4cde-8fab-0123456789ab",
+      archivedAt: new Date(clock()).toISOString(), archivedBy: OWNER, source: { kind: "legacy_archive_entry" }, state: "held",
+     }));
+    }
+    return db.transaction(body);
+   },
+  };
+  await expect(recordStageCall(runtimeOver(raced, null), ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }))
+   .rejects.toMatchObject({ name: "StudioWorkStopped" });
+  expect(inserted).toBe(true);
+  expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+  expect(await readStudioActJournal(db, ADDRESS)).toEqual(before);
+ });
  test("an archive committed after the page was read fences calls, notes, withdrawal and answers", async () => {
   const db = await startedProduction();
   const first = await briefView(db);
-  const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
+  const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
   const view = await briefView(db);
   await db.transaction(async (tx) => {
-   tx.set(studioArchivedPath(ADDRESS.accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
-    productionId: ADDRESS.productionId, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: OWNER,
-   }] });
+   tx.set(studioArchivedPath(ADDRESS.accountId), {
+    format: STUDIO_ARCHIVED_FORMAT, productions: [{
+     productionId: ADDRESS.productionId, archivedAt: "2026-11-18T00:00:00.000Z", archivedBy: OWNER,
+    }]
+   });
   });
   const observed = recordingWrites(db);
   const rt = runtimeOver(observed.db, null);
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "not_found" });
-  await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Another note." })).rejects.toMatchObject({ code: "not_found" });
-  await expect(withdrawStageNote(rt, ADDRESS, { person: OWNER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_found" });
-  await expect(answerStageNote(rt, ADDRESS, { stageId: "brief", noteId, author: OWNER, body: "An answer.", version: null })).rejects.toMatchObject({ code: "not_found" });
+  await expect(pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "Another note." })).rejects.toMatchObject({ code: "not_found" });
+  await expect(withdrawStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_found" });
+  await expect(answerStageNote(rt, ADDRESS, { expectedEpoch: null, stageId: "brief", noteId, author: OWNER, body: "An answer.", version: null })).rejects.toMatchObject({ code: "not_found" });
   expect(observed.writes).toEqual([]);
  });
  test("another account cannot accept or send back or create a call record", async () => {
@@ -113,7 +166,7 @@ describe("ordinary stage calls and immutable notes", () => {
    const db = await startedProduction();
    let view = await briefView(db);
    if (call === "send_back") {
-    await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+    await pinStageNote(runtimeOver(db, null), ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
     view = await briefView(db);
    }
    const observed = recordingWrites(db);
@@ -127,7 +180,7 @@ describe("ordinary stage calls and immutable notes", () => {
  test("another account cannot pin a note or create any note record", async () => {
   const db = await startedProduction(); const view = await briefView(db);
   const observed = recordingWrites(db);
-  await expect(pinStageNote(runtimeOver(observed.db, null), ADDRESS, { person: STRANGER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." })).rejects.toMatchObject({ code: "not_found" });
+  await expect(pinStageNote(runtimeOver(observed.db, null), ADDRESS, { expectedEpoch: null, person: STRANGER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." })).rejects.toMatchObject({ code: "not_found" });
   expect(await db.get(studioStageNotesHeadPath(ADDRESS, "brief"))).toBeNull();
   expect(await readStageNotes(db, ADDRESS, "brief")).toEqual([]);
   expect(observed.writes).toEqual([]);
@@ -136,13 +189,13 @@ describe("ordinary stage calls and immutable notes", () => {
  test("an agent answer cannot create an acceptance or send-back record", async () => {
   for (const call of ["accept", "send_back"] as const) {
    const db = await startedProduction(); const view = await briefView(db);
-   const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
+   const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the audience." });
    const notePath = studioStageNotePath(ADDRESS, "brief", noteId);
    const originalNote = await db.get(notePath);
    const reviews = await loadStudioReviewState(db, ADDRESS);
    const observed = recordingWrites(db);
    const author = { kind: "agent" as const, clientId: "story-editor", onBehalfOf: ADDRESS.accountId };
-   const input = { stageId: "brief" as const, noteId, author, body: "The audience is clearer.", version: null, call };
+   const input = { expectedEpoch: null, stageId: "brief" as const, noteId, author, body: "The audience is clearer.", version: null, call };
    await answerStageNote(runtimeOver(observed.db, null), ADDRESS, input);
    const answerPath = studioStageNoteAnswerPath(ADDRESS, "brief", noteId);
    expect(observed.writes).toEqual([
@@ -156,6 +209,23 @@ describe("ordinary stage calls and immutable notes", () => {
    expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviews);
   }
  });
+ test("note mutations refuse an omitted epoch even before the first hold", async () => {
+  const db = await startedProduction();
+  const first = await briefView(db);
+  const { noteId } = await pinStageNote(runtimeOver(db, null), ADDRESS, { person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify.", expectedEpoch: null });
+  const view = await briefView(db);
+  const observed = recordingWrites(db);
+  const rt = runtimeOver(observed.db, null);
+  const missing = undefined as never;
+  await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Another note.", expectedEpoch: missing }))
+   .rejects.toMatchObject({ name: "StateValueIntegrityError" });
+  await expect(withdrawStageNote(rt, ADDRESS, { person: OWNER, stageId: "brief", noteId, expectedEpoch: missing }))
+   .rejects.toMatchObject({ name: "StateValueIntegrityError" });
+  await expect(answerStageNote(rt, ADDRESS, { stageId: "brief", noteId, author: OWNER, body: "Clarified.", version: null, expectedEpoch: missing }))
+   .rejects.toMatchObject({ name: "StateValueIntegrityError" });
+  expect(observed.writes).toEqual([]);
+ });
+
  test("artifact fence reads overlap and preserve the digest", async () => {
   const db = await startedProduction();
   const expected = await studioArtifactFence(db, ADDRESS);
@@ -202,12 +272,12 @@ describe("ordinary stage calls and immutable notes", () => {
   const reviewBefore = await loadStudioReviewState(db, ADDRESS);
   const engineBefore = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE);
   const first = await briefView(db);
-  const { noteId } = await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
+  const { noteId } = await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
   const stored = await db.get(studioStageNotePath(ADDRESS, "brief", noteId));
   const noted = await briefView(db);
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: noted.viewDigest, view: noted })).rejects.toMatchObject({ code: "notes_open" });
-  await expect(withdrawStageNote(rt, ADDRESS, { person: STRANGER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_author" });
-  await withdrawStageNote(rt, ADDRESS, { person: OWNER, stageId: "brief", noteId });
+  await expect(withdrawStageNote(rt, ADDRESS, { expectedEpoch: null, person: STRANGER, stageId: "brief", noteId })).rejects.toMatchObject({ code: "not_author" });
+  await withdrawStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, stageId: "brief", noteId });
   expect(await db.get(studioStageNotePath(ADDRESS, "brief", noteId))).toEqual(stored);
   const withdrawn = await briefView(db);
   const { callId } = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: withdrawn.viewDigest, view: withdrawn });
@@ -220,7 +290,7 @@ describe("ordinary stage calls and immutable notes", () => {
 
  test("unanswered notes on an earlier version still hold acceptance", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null); const initial = await briefView(db);
-  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Do not lose this change." });
+  await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Do not lose this change." });
   const brief = await readStudioArtifact(db, { ...ADDRESS, artifactId: "brief" });
   if (brief === null) throw new Error("starter brief missing");
   await writeStudioArtifact(db, { ...ADDRESS, artifactId: "brief", type: "brief", baseRevision: brief.pointer.revision, content: { ...validDocument(brief.content), title: "A new version" }, author: OWNER, origin: "human_edit", summary: "Revise the brief" }, { clock });
@@ -247,7 +317,7 @@ describe("ordinary stage calls and immutable notes", () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null);
   const initial = await briefView(db);
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: initial.viewDigest, view: initial })).rejects.toMatchObject({ code: "note_required" });
-  const { noteId } = await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Narrow the subject." });
+  const { noteId } = await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: initial.viewDigest, view: initial, body: "Narrow the subject." });
   const path = studioStageNotePath(ADDRESS, "brief", noteId);
   const before = await db.get(path); const view = await briefView(db);
   const result = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: view.viewDigest, view });
@@ -256,7 +326,7 @@ describe("ordinary stage calls and immutable notes", () => {
   const states = noteStates(await readStageNotes(db, ADDRESS, "brief"), await readStageNoteSends(db, ADDRESS, "brief"));
   expect(states[0]?.state).toBe("sent");
   expect(() => assertStageNotesCanAccept(states)).toThrow();
-  await answerStageNote(rt, ADDRESS, { stageId: "brief", noteId, author: OWNER, body: "The subject is narrower in version two.", version: 2 });
+  await answerStageNote(rt, ADDRESS, { expectedEpoch: null, stageId: "brief", noteId, author: OWNER, body: "The subject is narrower in version two.", version: 2 });
   const answered = noteStates(await readStageNotes(db, ADDRESS, "brief"), await readStageNoteSends(db, ADDRESS, "brief"));
   expect(answered[0]?.state).toBe("answered");
   expect(() => assertStageNotesCanAccept(answered)).not.toThrow();
@@ -277,14 +347,14 @@ describe("ordinary stage calls and immutable notes", () => {
 
  test("a newly pinned note invalidates a concurrent acceptance view", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
-  await pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the scope." });
+  await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "Clarify the scope." });
   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view })).rejects.toMatchObject({ code: "view_changed" });
   expect(await readStageCalls(db, ADDRESS, "brief")).toHaveLength(0);
  });
 
  test("a blank note is refused without creating an index or a record", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null); const view = await briefView(db);
-  await expect(pinStageNote(rt, ADDRESS, { person: OWNER, clientViewDigest: view.viewDigest, view, body: "" })).rejects.toMatchObject({ code: "invalid_body" });
+  await expect(pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "" })).rejects.toMatchObject({ code: "invalid_body" });
   expect(await readStageNotesHead(db, ADDRESS, "brief")).toBeNull();
  });
 

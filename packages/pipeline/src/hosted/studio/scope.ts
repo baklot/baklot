@@ -56,6 +56,9 @@ export interface StudioMemberFrameView {
   readonly title: string;
   readonly scope: string;
   readonly waiting: StageId;
+  /** Status and count only; held work details remain with the owner. */
+  readonly paused: boolean;
+  readonly followOn: number;
   readonly phases: StudioProductionFrameView["phases"];
 }
 
@@ -72,7 +75,7 @@ export function scopeStudioFrame(frame: StudioProductionFrameView, viewer: Extra
   const stages = phases.flatMap((phase) => phase.stages);
   const waiting = stages.find((stage) => eligible(viewer, stage.id) && stage.stamp === "waiting_human") ?? stages[0];
   if (waiting === undefined) throw new StudioAccessRefused();
-  return { viewer: { kind: "member", role: viewer.role }, productionId: frame.productionId, title: frame.title, scope: frame.scope, waiting: waiting.id, phases };
+  return { viewer: { kind: "member", role: viewer.role }, productionId: frame.productionId, title: frame.title, scope: frame.scope, waiting: waiting.id, paused: frame.paused, followOn: frame.followOn, phases };
 }
 
 export interface StudioMemberHomeItem {
@@ -82,6 +85,7 @@ export interface StudioMemberHomeItem {
   readonly formWord: string;
   readonly scope: string;
   readonly waiting: StudioHomeView["items"][number]["waiting"];
+  readonly followOn: number;
 }
 
 /** The caller supplies separately authorized shared entries and the signed-in person's own entries. */
@@ -89,7 +93,7 @@ export function scopeStudioHome(canCreate: boolean, own: readonly StudioHomeView
   shared: readonly StudioMemberHomeItem[]): { readonly canCreate: boolean; readonly items: readonly (StudioHomeView["items"][number] | StudioMemberHomeItem)[] } {
   const sharedItems = shared.map((item) => ({
     productionId: item.productionId, title: item.title, form: item.form, formWord: item.formWord, scope: item.scope,
-    waiting: { id: item.waiting.id, label: item.waiting.label, stamp: item.waiting.stamp, word: item.waiting.word },
+    waiting: { id: item.waiting.id, label: item.waiting.label, stamp: item.waiting.stamp, word: item.waiting.word }, followOn: item.followOn,
   }));
   return { canCreate, items: [...(canCreate ? own : []), ...sharedItems] };
 }
@@ -146,16 +150,18 @@ export function studioReviewMediaEligible(review: StudioReviewState, role: "appr
 export function scopedStudioTimelineOptions(rt: StudioRuntime, access: StudioAccess, options: StudioStageViewOptions): StudioStageViewOptions {
   if (access.viewer.kind !== "member") return options;
   const viewer = access.viewer;
-  return { ...options, allowTimelineSource: async (stageId, version) => {
-    const allowed = await rt.db.transaction(async (tx) => {
-      await assertStudioAccessCurrent(tx, access);
-      const [state, media] = await Promise.all([
-        loadStudioReviewState(tx, access.address), studioReviewMediaFrom(tx, access.address, stageId, version),
-      ]);
-      return media !== null && studioReviewMediaEligible(state, viewer.role, access.person.accountId, studioViewingDigests(media));
-    });
-    return allowed && (options.allowTimelineSource === undefined || await options.allowTimelineSource(stageId, version));
-  } };
+  return {
+    ...options, allowTimelineSource: async (stageId, version) => {
+      const allowed = await rt.db.transaction(async (tx) => {
+        await assertStudioAccessCurrent(tx, access);
+        const [state, media] = await Promise.all([
+          loadStudioReviewState(tx, access.address), studioReviewMediaFrom(tx, access.address, stageId, version),
+        ]);
+        return media !== null && studioReviewMediaEligible(state, viewer.role, access.person.accountId, studioViewingDigests(media));
+      });
+      return allowed && (options.allowTimelineSource === undefined || await options.allowTimelineSource(stageId, version));
+    }
+  };
 }
 
 export type StudioMemberPatternMade = Extract<StudioStageMade, { readonly kind: "document" | "table" | "checks" }>;
@@ -602,8 +608,10 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     (made.kind === "player" && made.player.timelines.some((timeline) => timeline.version === note.madeOn)));
   const call = memberCall(input, visible, notes, hideCurrent, restricted);
   const status = restricted
-    ? { stamp: call.kind === "decide" ? "waiting_human" as const : "held" as const,
-      word: call.kind === "decide" ? "Waiting for you" as const : "Held" as const, line: "", links: [], engine: null }
+    ? {
+      stamp: call.kind === "decide" ? "waiting_human" as const : "held" as const,
+      word: call.kind === "decide" ? "Waiting for you" as const : "Held" as const, line: "", links: [], engine: null
+    }
     : memberStatus(input, visible);
   const result: Omit<StudioMemberStageView, "viewDigest"> = {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
@@ -690,7 +698,11 @@ async function scopedFrame(rt: StudioRuntime, access: StudioAccess, options: Stu
   const owner = { kind: "person" as const, accountId: access.address.accountId };
   const [frame, review] = await Promise.all([
     readStudioProductionFrame(rt, access.address, owner, options), loadStudioReviewState(rt.db, access.address),
-  ]);
+  ]).catch(async (error: unknown) => {
+    // A failed owner-only count must not reveal details after the member's access was withdrawn.
+    await checkAccess(rt, access);
+    throw error;
+  });
   const result = scopeStudioFrame(frame, access.viewer, studioVisibleStages(registry, access.viewer, shownFor(registry, access, review)),
     restrictedReviewStages(registry, access as StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> }, review));
   await finishScopedRead(rt, access, (reader) => assertScopedReadCurrent(reader, access.address, source.source));
@@ -739,7 +751,7 @@ export async function readScopedStudioHome(rt: StudioRuntime,
         access, item: {
           productionId: frame.productionId, title: frame.title, form: brief?.value.form ?? null,
           formWord: brief === null ? "" : loadStudioStageRegistry().frame.formWords[brief.value.form],
-          scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word }
+          scope: frame.scope, waiting: { id: waiting.id, label: waiting.label, stamp: waiting.stamp, word: waiting.word }, followOn: frame.followOn,
         }
       });
     } catch (error) {

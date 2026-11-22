@@ -58,7 +58,7 @@
 .memo-meta { margin-top: 6px; font-size: var(--size-meta); color: var(--ink-2); overflow-wrap: anywhere; }
 .request { margin-top: 20px; padding: 4px 0 4px 18px; border-left: 3px solid var(--xenon); overflow-wrap: anywhere; }
 .interp { margin-top: 12px; color: var(--ink-2); overflow-wrap: anywhere; }
-.proposal :is(.diff, .readings, .refusal) { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--hair); }
+.proposal .diff, .proposal .readings, .proposal .refusal { margin-top: 26px; padding-top: 20px; border-top: 1px solid var(--hair); }
 .proposal .refusal > * + * { margin-top: 6px; }
 .proposal .refusal .button { margin-top: 16px; }
 .operation + .operation { margin-top: 18px; }

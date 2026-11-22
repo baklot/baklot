@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { openAIResponsesInputCount, paidFetch, type FetchImpl } from "../../core/src/spend-authority.ts";
+import { finishBoundedFreeResponse, freeSendSubject, openAIResponsesInputCount, paidFetch, type ArmFreeSend, type FetchImpl } from "../../core/src/spend-authority.ts";
 import type { TextModelFacts } from "./text-model-facts.ts";
 
 /**
- * Text transports for the hosted change interpreter (studio-application phase D, slice IN2, decision L77). Prepare makes
- * no network call. The counts are the vendors' free input counts, made outside any hosted permit. Send makes exactly one
- * paid request through paidFetch, under the hosted operation permit. Money is decided in the pricing module, not here.
+ * Text transports for the hosted change interpreter. Preparation makes no network
+ * call. Free counts use bounded send permits; paid requests use paidFetch.
  */
 
 /** The output cap every interpretation request sends (L77). The pricing module carries the same value; a test pins them equal. */
@@ -80,8 +79,10 @@ export type TextCountResult =
 export interface TextCountOptions {
   /** The account's saved key, resolved by the caller. The transport never stores it. */
   resolveCredential(): Promise<string | null>;
-  /** The account, action and settings recheck. It runs before and after the count, never as a hosted permit. */
+  /** Rechecks the caller's state around the count. */
   authorize(): Promise<void>;
+  /** Arms an Archive-visible permit for the exact prepared count request. */
+  arm: ArmFreeSend;
   fetchImpl?: FetchImpl;
 }
 
@@ -144,11 +145,13 @@ export function prepareTextRequest(facts: TextModelFacts, request: TextInterpret
   let endpointId: TextEndpointId, url: string, countUrl: string, body: string, countBody: string;
   if (facts.provider === "openai") {
     // The count projection is exactly the fields the vendor counts: model, instructions, input and text (L77).
-    const input = [{ role: "user", content: parts.map((part) => {
-      if (part.kind === "text") return { type: "input_text", text: part.text };
-      if (part.kind === "image") return { type: "input_image", image_url: `data:${part.mediaType};base64,${part.base64}` };
-      throw new Error("OpenAI does not accept video or audio");
-    }) }];
+    const input = [{
+      role: "user", content: parts.map((part) => {
+        if (part.kind === "text") return { type: "input_text", text: part.text };
+        if (part.kind === "image") return { type: "input_image", image_url: `data:${part.mediaType};base64,${part.base64}` };
+        throw new Error("OpenAI does not accept video or audio");
+      })
+    }];
     const text = { format: { type: "json_schema", name: request.schemaName, strict: true, schema: request.schema } };
     countBody = JSON.stringify({ model: facts.model, instructions: request.instructions, input, text });
     body = JSON.stringify({
@@ -161,11 +164,13 @@ export function prepareTextRequest(facts: TextModelFacts, request: TextInterpret
     countUrl = "https://api.openai.com/v1/responses/input_tokens";
   } else {
     const systemInstruction = { parts: [{ text: request.instructions }] };
-    const contents = [{ role: "user", parts: parts.map((part) => {
-      if (part.kind === "text") return { text: part.text };
-      if (part.kind === "image") return { inline_data: { mime_type: part.mediaType, data: part.base64 } };
-      return { file_data: { mime_type: part.mediaType, file_uri: part.fileUri } };
-    }) }];
+    const contents = [{
+      role: "user", parts: parts.map((part) => {
+        if (part.kind === "text") return { text: part.text };
+        if (part.kind === "image") return { inline_data: { mime_type: part.mediaType, data: part.base64 } };
+        return { file_data: { mime_type: part.mediaType, file_uri: part.fileUri } };
+      })
+    }];
     body = JSON.stringify({
       systemInstruction, contents,
       generationConfig: {
@@ -184,10 +189,11 @@ export function prepareTextRequest(facts: TextModelFacts, request: TextInterpret
   const transportDigest = prefixed(sha256Hex(canonical({
     endpointId, url, method: "POST", bodyDigest, model: facts.model, instructionsDigest, schemaDigest, parameters, factsRevision: facts.revision,
   })));
-  return {
+  Object.freeze(parameters);
+  return Object.freeze({
     provider: facts.provider, model: facts.model, factsRevision: facts.revision, endpointId, url, countUrl, method: "POST",
     body, countBody, bodyDigest, instructionsDigest, schemaDigest, parameters, transportDigest,
-  };
+  });
 }
 
 async function readBounded(response: Response, limit: number): Promise<Uint8Array> {
@@ -208,33 +214,28 @@ async function readBounded(response: Response, limit: number): Promise<Uint8Arra
   return Buffer.concat(chunks);
 }
 
-async function geminiCount(prepared: PreparedTextRequest, key: string, authorize: () => Promise<void>, fetchImpl: FetchImpl | undefined): Promise<Response> {
-  await authorize();
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), COUNT_TIMEOUT_MS);
-  try {
-    const response = await (fetchImpl ?? fetch)(prepared.countUrl, {
-      method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: prepared.countBody, signal: controller.signal, redirect: "error",
-    });
-    await authorize();
-    return response;
-  } finally {
-    clearTimeout(timer);
-  }
+async function geminiCount(prepared: PreparedTextRequest, key: string, arm: ArmFreeSend, authorize: () => Promise<void>, fetchImpl: FetchImpl | undefined): Promise<Response> {
+  const url = prepared.countUrl;
+  if (url !== `${GEMINI_MODELS}${encodeURIComponent(prepared.model)}:countTokens`) throw new Error("invalid Gemini count URL");
+  const init: RequestInit = { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: prepared.countBody, redirect: "error" };
+  const permit = await arm(freeSendSubject("gemini.count", url, init));
+  await permit.authorize();
+  const signal = AbortSignal.any([permit.signal(), AbortSignal.timeout(COUNT_TIMEOUT_MS)]);
+  const response = await (fetchImpl ?? fetch)(url, { ...init, signal });
+  return finishBoundedFreeResponse(response, signal, permit, authorize, COUNT_LIMIT_BYTES);
 }
 
 /**
- * The vendor's free exact input count of the prepared request. Only the count endpoint is called: OpenAI
- * input_tokens, Gemini countTokens. It consumes no hosted permit and is not a paid call. It refuses a count that is not
- * a whole number, and reports the status of a refused count so admission can exclude that provider.
+ * The vendor's free exact input count of the prepared request, without a paid
+ * reservation. A bounded send permit covers its physical request.
  */
 export async function countTextInput(prepared: PreparedTextRequest, options: TextCountOptions): Promise<TextCountResult> {
   await options.authorize();
   const key = await options.resolveCredential();
   if (!key) return { ok: false, status: null, reason: "no credential" };
   const response = prepared.provider === "openai"
-    ? await openAIResponsesInputCount(prepared.countBody, key, options.authorize, options.fetchImpl)
-    : await geminiCount(prepared, key, options.authorize, options.fetchImpl);
+    ? await openAIResponsesInputCount(prepared.countBody, key, { kind: "studio", arm: options.arm, authorize: options.authorize }, options.fetchImpl)
+    : await geminiCount(prepared, key, options.arm, options.authorize, options.fetchImpl);
   if (!response.ok) return { ok: false, status: response.status, reason: "count refused" };
   const raw = await readBounded(response, COUNT_LIMIT_BYTES);
   const text = new TextDecoder("utf-8", { fatal: true }).decode(raw);

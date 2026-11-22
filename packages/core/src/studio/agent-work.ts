@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "a16136f4b472c41fc32bcfec47b67c26784a6fa161b199e8063ccdc2d6a90f28";
+export const AGENT_WORK_SCHEMA_SHA256 = "98ec8320765fbec0bbc85c390a61ea0780d0fb101fae595d8556b44fb3ba7186";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -28,6 +28,9 @@ export const studioAgentCandidateIdSchema = z.string().regex(/^cand_[a-f0-9]{32}
 export const studioAgentReadIdSchema = z.string().regex(/^read_[a-f0-9]{32}$/);
 export const studioAgentWorkKindSchema = z.enum(["make", "revise", "read"]);
 export const studioAgentWorkStateSchema = z.enum(["queued", "running", "done", "held", "unusable", "superseded"]);
+
+/** Null is the never-held epoch. Missing is accepted only for pre-hold legacy records. */
+const workEpochSchema = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/).nullable();
 
 const manifestItemSchema = z.object({ kind: nonEmptyStringSchema, id: nonEmptyStringSchema, digest: digestSchema }).strict();
 export const studioAgentContextSchema = z.object({ items: z.array(manifestItemSchema), digest: digestSchema }).strict();
@@ -46,7 +49,7 @@ export const studioAgentWorkRecordSchema = z.object({
   kind: studioAgentWorkKindSchema,
   executor: studioAgentExecutorChoiceSchema.nullable(),
   startedBy: z.object({
-    kind: z.enum(["commission", "stage_call", "decision", "version", "make_again"]),
+    kind: z.enum(["commission", "stage_call", "decision", "version", "make_again", "approval"]),
     stageId: creativeStationSchema,
     id: nonEmptyStringSchema,
     at: timestampSchema,
@@ -60,6 +63,10 @@ export const studioAgentWorkRecordSchema = z.object({
   noteIds: z.array(nonEmptyStringSchema),
   notesStageId: creativeStationSchema.nullable(),
   inputBindingDigest: digestSchema,
+  /** Epoch in which this work was created; absent on legacy records. */
+  authorizedEpoch: workEpochSchema.optional(),
+  /** Release whose replay created this work; creation-only. */
+  releaseHoldId: workEpochSchema.unwrap().optional(),
   instructionsDigest: digestSchema.nullable(),
   contextDigest: digestSchema.nullable(),
   context: studioAgentContextSchema.nullable(),
@@ -70,12 +77,18 @@ export const studioAgentWorkRecordSchema = z.object({
       failure: z.object({ scope: z.enum(["copy", "speech"]), code: z.enum(REVIEW_MEDIA_PERMANENT_CODES) }).strict().nullable(),
     }).strict().optional()
   }).strict().nullable(),
-  lease: z.object({ owner: nonEmptyStringSchema, claimId: nonEmptyStringSchema, epoch: nonNegativeIntegerSchema, expiresAtMs: nonNegativeIntegerSchema }).strict().nullable(),
+  lease: z.object({ owner: nonEmptyStringSchema, claimId: nonEmptyStringSchema, epoch: nonNegativeIntegerSchema, expiresAtMs: nonNegativeIntegerSchema, workEpoch: workEpochSchema.optional() }).strict().nullable(),
   operationIds: z.array(nonEmptyStringSchema),
   resultId: nonEmptyStringSchema.nullable(),
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 }).strict().superRefine((work, ctx) => {
+  if (work.startedBy.kind === "approval") {
+    if (!workEpochSchema.unwrap().safeParse(work.startedBy.id).success) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "id"], message: "approval must name a hold" });
+    if (work.startedBy.person.kind !== "person") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "person"], message: "approval requires a person" });
+    if (work.authorizedEpoch !== work.startedBy.id || work.releaseHoldId !== work.startedBy.id) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["startedBy", "id"], message: "approval must match its release origin" });
+  }
+  if (work.releaseHoldId !== undefined && work.releaseHoldId !== work.authorizedEpoch) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["releaseHoldId"], message: "must match the creation authorization epoch" });
   if (work.connectedFailures === 2 && work.state !== "unusable" && work.state !== "superseded") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["state"], message: "two connected failures require unusable or superseded work" });
   if (work.state === "queued" && (work.executor !== null || work.lease !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
   if (work.state === "running" && (work.executor === null || work.lease === null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["lease"], message: "running work names its claimant" });
@@ -92,13 +105,22 @@ export const studioAgentWorkIndexSchema = z.object({
     if (entry.state === "queued" && entry.executor !== null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "queued work is unclaimed" });
     if (entry.state === "running" && entry.executor === null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["executor"], message: "running work names its executor" });
   })),
-  runner: z.object({ executionNonce: nonEmptyStringSchema, expiresAtMs: nonNegativeIntegerSchema }).strict().nullable(),
+  runner: z.object({ executionNonce: nonEmptyStringSchema, expiresAtMs: nonNegativeIntegerSchema, workEpoch: workEpochSchema.optional() }).strict().nullable(),
   launch: z.object({
     attemptId: z.string().regex(/^[a-f0-9]{32}$/),
+    epoch: workEpochSchema.optional(),
+    sendPermit: z.object({ expiresAtMs: nonNegativeIntegerSchema, nonce: z.string().regex(/^[a-f0-9]{32}$/).optional() }).strict().optional(),
+    executorRevision: nonNegativeIntegerSchema.optional(),
+    nextAttemptAtMs: nonNegativeIntegerSchema.optional(),
+    consumed: z.boolean().optional(),
     state: z.enum(["starting", "requested", "failed"]),
     at: z.string().regex(/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$/)
       .refine((value) => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value, "must be a canonical UTC timestamp"),
-  }).strict().optional(),
+  }).strict().superRefine((launch, ctx) => {
+    if ((launch.epoch === undefined) !== (launch.sendPermit === undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: "launch epoch and send permit must appear together" });
+    }
+  }).optional(),
 }).strict();
 export const studioAgentWorkOpenSchema = z.object({
   schemaVersion: z.literal(1),

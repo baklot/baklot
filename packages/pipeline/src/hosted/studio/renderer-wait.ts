@@ -2,6 +2,7 @@ import { z } from "zod";
 import { hostedProductionPath, StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 
 /** A queued transform waits for a renderer-capable worker to resume it. */
 export class StudioRendererWaiting extends StudioControllerRefused {
@@ -24,7 +25,7 @@ export interface StudioRendererWaitEntry {
  readonly heldAtMs: number;
  readonly nextAtMs: number;
 }
-export type StudioRendererResume = "resumed" | "busy" | "deferred" | "stale";
+export type StudioRendererResume = "resumed" | "busy" | "deferred" | "stale" | "stopped";
 export interface StudioRendererWaitDocument {
  readonly format: typeof STUDIO_RENDERER_WAIT_FORMAT;
  readonly steps: Readonly<Record<string, StudioRendererWaitEntry>>;
@@ -82,20 +83,20 @@ export function writeStudioRendererWait(tx: StateTransaction, address: StudioAdd
  if (before === null) tx.create(path, next); else tx.set(path, next);
 }
 
-export async function dropStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry): Promise<boolean> {
+export async function dropStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch: string | null): Promise<boolean> {
  return db.transaction(async (tx) => {
-  const before = await readStudioRendererWaitDocument(tx, address);
-  if (!sameStudioRendererWaitEntry(before?.steps[entry.logicalStepId], entry)) return false;
+  const [before, fence] = await Promise.all([readStudioRendererWaitDocument(tx, address), readStudioWorkFence(tx, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch || !sameStudioRendererWaitEntry(before?.steps[entry.logicalStepId], entry)) return false;
   writeStudioRendererWait(tx, address, before, withoutStudioRendererWait(before, entry.logicalStepId));
   return true;
  });
 }
 
-export async function deferStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, nextAtMs: number): Promise<boolean> {
+export async function deferStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, nextAtMs: number, expectedEpoch: string | null): Promise<boolean> {
  if (!Number.isSafeInteger(nextAtMs) || nextAtMs < 0) throw new StateConflict("invalid renderer wait time");
  return db.transaction(async (tx) => {
-  const before = await readStudioRendererWaitDocument(tx, address);
-  if (!sameStudioRendererWaitEntry(before?.steps[entry.logicalStepId], entry)) return false;
+  const [before, fence] = await Promise.all([readStudioRendererWaitDocument(tx, address), readStudioWorkFence(tx, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch || !sameStudioRendererWaitEntry(before?.steps[entry.logicalStepId], entry)) return false;
   writeStudioRendererWait(tx, address, before, withStudioRendererWait(before, { ...entry, nextAtMs }));
   return true;
  });

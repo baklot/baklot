@@ -7,6 +7,7 @@
  * When BACKLOT_TEST_LIVE=1 is explicitly set (by `bun run test:live`),
  * the network guard is bypassed so live tests can contact vendor APIs.
  */
+import "./loopback-fetch.ts";
 import { beforeEach } from "bun:test";
 import { enterSpendGrant, grantTestSpend } from "../src/spend-authority.ts";
 

@@ -4,7 +4,7 @@ import { copyFile, link, mkdir, open, rm, stat as statFile, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
-import { GcsPreconditionError, type GcsObjectMetadata, type GcsStorageDriver } from "../../../../core/src/gcs-driver.ts";
+import { GcsPreconditionError, type GcsObjectMetadata, type GcsSendBoundary, type GcsStorageDriver } from "../../../../core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../../core/src/ports.ts";
 import { hasArtifactLayerGrant, hasArtifactProductionGrant, hostedArtifactLayerGrantPath, hostedArtifactLayerSourceGrantPath, hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath, type ArtifactLayerGrant, type ArtifactLayerSourceGrant, type ArtifactProductionGrant, type ArtifactSourceGrant } from "../artifact-grants.ts";
@@ -13,12 +13,14 @@ import { hostedProductionPath, StateConflict, type StateDatabase, type StateTran
 import { verifyPreparedJsonValues } from "../state-prepared-values.ts";
 import { reviewMediaFilesRefSchema, reviewMediaOutputsRefSchema, reviewMediaOutputsSchema, reviewMediaStagedFilesSchema } from "../../../../core/src/studio/review-media.ts";
 import { studioLayerSchema, type StudioLayer } from "../../../../core/src/studio/shared-freeze.ts";
+import { MEDIA_PROBE_TIMEOUT_MS } from "../../../../bridge/src/review-profile.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { isStudioProductionArchived } from "./production-listing.ts";
+import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
+import { armStudioSendPermit } from "./send-permit.ts";
 import { readStudioPlacement, readStudioProjects } from "./projects.ts";
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
-import type { StudioLayerMediaOwner, StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
+import type { StudioLayerMediaOwner, StudioMediaOwner, StudioMediaStore, StudioMediaWriteGuard, StudioReviewSend, StudioReviewStagingStore, StudioStagedReviewFile, StudioStoredMedia } from "./media-ports.ts";
 
 export const STUDIO_MEDIA_PREFIX = "store-v2";
 export const STUDIO_MEDIA_TYPES = ["video/mp4", "audio/mp4", "audio/mpeg", "audio/wav", "image/png", "image/jpeg", "image/webp", "application/json"] as const;
@@ -115,9 +117,9 @@ export type StudioReviewSourceRecord = StudioStagedReviewFile & {
   readonly format: "studio-review-source-v1";
   readonly staged: number;
 } & (
-  | { readonly state: "staged" }
-  | { readonly state: "reclaimed"; readonly reclaimed: { readonly generation: number; readonly atMs: number } }
-);
+    | { readonly state: "staged" }
+    | { readonly state: "reclaimed"; readonly reclaimed: { readonly generation: number; readonly atMs: number } }
+  );
 
 export async function readStudioReviewSourceRecord(reader: Pick<StateTransaction, "get">, address: StudioAddress, id: string): Promise<StudioReviewSourceRecord | null> {
   const raw = await reader.get<unknown>(studioReviewSourcePath(address, id));
@@ -138,7 +140,7 @@ export async function readStudioReviewSourceRecord(reader: Pick<StateTransaction
 }
 
 /** The isolated decoder measures the exact bytes before they are stored. */
-export type StudioMediaProbe = (source: { path: string }, mediaType: string) => Promise<{ durationSeconds: number }>;
+export type StudioMediaProbe = (source: { path: string }, mediaType: string, boundary?: GcsSendBoundary) => Promise<{ durationSeconds: number }>;
 
 export class StudioMediaRefused extends Error {
   readonly code: "duration_unavailable" | "storage_unavailable";
@@ -260,7 +262,7 @@ function validOwnedMedia(record: OwnedMedia | null, digest: string): record is O
 }
 
 /** Resolve metadata and its grant from the caller's state snapshot. */
-export async function studioGrantedMediaFrom(tx: StateTransaction, address: StudioAddress, digest: string, allowLayer: boolean): Promise<StudioStoredMedia | null> {
+export async function studioGrantedMediaFrom(tx: Pick<StateTransaction, "get">, address: StudioAddress, digest: string, allowLayer: boolean): Promise<StudioStoredMedia | null> {
   if (!DIGEST.test(digest)) return null;
   const record = await tx.get<OwnedMedia>(hostedArtifactPath(address.accountId, digest));
   if (!validOwnedMedia(record, digest) || (record.productionId !== undefined && record.productionId !== address.productionId)) return null;
@@ -353,8 +355,13 @@ export function createStudioMediaStore(input: {
   readonly probe: StudioMediaProbe;
   readonly cache?: { readonly maxBytes: number; readonly requireScope: boolean };
   readonly privateCacheRoot?: true;
+  readonly clock?: () => number;
+  readonly maxClockSkewMs?: number;
 }): StudioMediaStore {
   const { db, bucket, driver } = input;
+  const permitRuntime = { db, ...(input.clock === undefined ? {} : { clock: input.clock }), maxClockSkewMs: input.maxClockSkewMs ?? 1_000 };
+  const permit = (owner: StudioAddress & { readonly workEpoch?: string | null }, subject: unknown, guard: StudioMediaWriteGuard) =>
+    armStudioSendPermit(permitRuntime, owner, { kind: "gcs", subject, expectedEpoch: owner.workEpoch ?? null, ttlMs: 900_000 + 2 * permitRuntime.maxClockSkewMs, guard });
   const base = new GcsArtifactStore({
     bucket, storageDriver: driver, localCacheDir: input.cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true,
     ...(input.cache === undefined ? {} : { cache: input.cache }), ...(input.privateCacheRoot === undefined ? {} : { privateCacheRoot: input.privateCacheRoot })
@@ -377,7 +384,9 @@ export function createStudioMediaStore(input: {
         prefix: "review-staging/", limit, ...(after === null ? {} : { startAfter: after }),
       }),
     }),
-    async stageSource(owner, bytes, mediaType) {
+    async stageSource(owner, bytes, mediaType, guard, attemptToken) {
+      if (typeof guard !== "function" || !attemptToken) throw new StateConflict("review source attempt required");
+      await assertStudioWorkActive(db, owner, owner.workEpoch ?? null);
       if (driver.list === undefined) throw new StudioMediaRefused("storage_unavailable");
       if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > STUDIO_REVIEW_SOURCE_MAX_BYTES ||
         mediaType !== "application/json") throw new StudioMediaInputError("Invalid review source");
@@ -387,11 +396,13 @@ export function createStudioMediaStore(input: {
       };
       if (!validReviewSourceFile(file)) throw new StudioMediaInputError("Invalid review source");
       const name = studioReviewSourceStagingObjectName(owner, file.digest);
+      if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable");
+      const send = await permit(owner, { operation: "source", recordId: owner.operation, attemptToken, digest: file.digest }, guard);
       try {
-        await driver.upload(bucket, name, bytes, {
+        await driver.guardedUpload(bucket, name, bytes, {
           contentType: mediaType, metadata: { digest: file.digest, mediaType, bytes: String(file.bytes) },
           precondition: { ifGenerationMatch: 0 },
-        });
+        }, send);
       } catch (error) {
         if (!(error instanceof GcsPreconditionError) && await driver.stat(bucket, name) === null) throw error;
       }
@@ -500,29 +511,35 @@ export function createStudioMediaStore(input: {
       if (!parseStudioReviewSourceStagingName(name)) throw new StateConflict("invalid review source name");
       return driver.stat(bucket, name);
     },
-    async remove(name, generation) {
+    async remove(name, generation, expectedEpoch = null) {
       const sourceName = parseStudioReviewSourceStagingName(name);
       if (sourceName !== null) {
         if (!Number.isSafeInteger(generation) || generation < 1) throw new StateConflict("invalid review staging removal");
-        const allowed = await db.transaction(async (tx) => {
-          const [record, rawFence] = await Promise.all([
+        const allowed = async (tx: StateTransaction) => {
+          const [record, rawFence, work] = await Promise.all([
             readStudioReviewSourceRecord(tx, sourceName, sourceName.recordId),
             tx.get<unknown>(studioReviewSourceFencePath(sourceName, sourceName.recordId, generation)),
+            readStudioWorkFence(tx, sourceName),
           ]);
+          if (work.state !== "active" || work.epoch !== expectedEpoch) return false;
           if (!record || record.digest !== sourceName.digest || (record.state === "staged" && record.staged === generation) ||
             typeof rawFence !== "object" || rawFence === null || Array.isArray(rawFence)) return false;
           const fence = rawFence as Record<string, unknown>;
           return fence.generation === generation && Number.isSafeInteger(fence.atMs) && (fence.atMs as number) >= 0;
+        };
+        if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable");
+        const send = await permit({ ...sourceName, workEpoch: expectedEpoch }, { operation: "remove-source", name, generation }, async (tx) => {
+          if (!(await allowed(tx))) throw new StateConflict("review source removal is not fenced");
         });
-        if (!allowed) throw new StateConflict("review source removal is not fenced");
-        const deleted = await driver.delete(bucket, name, { precondition: { ifGenerationMatch: generation } });
+        const deleted = await driver.guardedDelete(bucket, name, { precondition: { ifGenerationMatch: generation } }, send);
         return deleted ? "deleted" : "gone";
       }
       const parsed = parseStudioReviewStagingName(name);
       if (!parsed || !Number.isSafeInteger(generation) || generation < 1) throw new StateConflict("invalid review staging removal");
-      const allowed = await db.transaction(async (tx) => {
+      const allowed = async (tx: StateTransaction) => {
         const path = `${hostedProductionPath(parsed.accountId, parsed.productionId)}/reviewMedia/${parsed.recordId}/claim/current`;
-        const raw = await tx.get<unknown>(path);
+        const [raw, work] = await Promise.all([tx.get<unknown>(path), readStudioWorkFence(tx, parsed)]);
+        if (work.state !== "active" || work.epoch !== expectedEpoch) return false;
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
         const claim = raw as Record<string, unknown>;
         if (claim.schemaVersion !== 1 || !Number.isSafeInteger(claim.generation) || (claim.generation as number) < 1) return false;
@@ -531,9 +548,12 @@ export function createStudioMediaStore(input: {
           typeof claim.reclaimed !== "object" || claim.reclaimed === null || Array.isArray(claim.reclaimed)) return false;
         const fence = claim.reclaimed as Record<string, unknown>;
         return fence.generation === parsed.generation && Number.isSafeInteger(fence.atMs) && (fence.atMs as number) >= 0;
+      };
+      if (!driver.guardedDelete) throw new StudioMediaRefused("storage_unavailable");
+      const send = await permit({ ...parsed, workEpoch: expectedEpoch }, { operation: "remove-output", name, generation }, async (tx) => {
+        if (!(await allowed(tx))) throw new StateConflict("review staging removal is not fenced");
       });
-      if (!allowed) throw new StateConflict("review staging removal is not fenced");
-      const deleted = await driver.delete(bucket, name, { precondition: { ifGenerationMatch: generation } });
+      const deleted = await driver.guardedDelete(bucket, name, { precondition: { ifGenerationMatch: generation } }, send);
       heldFiles.delete(name);
       return deleted ? "deleted" : "gone";
     },
@@ -561,9 +581,11 @@ export function createStudioMediaStore(input: {
         !validStagedFile(file) || !Number.isSafeInteger(source.generation) || source.generation < 1) return null;
       const name = source.slot === "source"
         ? studioReviewSourceStagingObjectName(owner, digest) : studioReviewStagingObjectName(owner, digest);
-      const authorized = await db.transaction(async (tx) => {
+      const authorized = async (tx: StateTransaction) => {
         const path = `${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.staging!.recordId}/claim/current`;
-        const raw = await tx.get<unknown>(path);
+        const [raw, fence] = await Promise.all([tx.get<unknown>(path), readStudioWorkFence(tx, owner)]);
+        const epoch = owner.workEpoch ?? null;
+        if (fence.state !== "active" || fence.epoch !== epoch) return false;
         if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return false;
         const claim = raw as Record<string, unknown>;
         if (claim.schemaVersion !== 1 || claim.generation !== owner.staging!.generation ||
@@ -591,20 +613,19 @@ export function createStudioMediaStore(input: {
             entry.mediaType !== source.mediaType || entry.slot !== source.slot) return false;
         }
         if (source.slot !== "source") return true;
-        const [record, fence, rawState, archived] = await Promise.all([
+        const [record, sourceFence, rawState] = await Promise.all([
           readStudioReviewSourceRecord(tx, owner, owner.operation),
           tx.get<unknown>(studioReviewSourceFencePath(owner, owner.operation, source.generation)),
           tx.get<unknown>(`${hostedProductionPath(owner.accountId, owner.productionId)}/reviewMedia/${owner.operation}/state/current`),
-          isStudioProductionArchived(tx, owner),
         ]);
-        if (archived || claim.reclaimed !== undefined || typeof rawState !== "object" || rawState === null || Array.isArray(rawState)) return false;
+        if (claim.reclaimed !== undefined || typeof rawState !== "object" || rawState === null || Array.isArray(rawState)) return false;
         const state = rawState as Record<string, unknown>;
         return state.schemaVersion === 1 && state.state === "running" && typeof state.runner === "string" && state.runner.length > 0 &&
-          Number.isSafeInteger(state.attempt) && (state.attempt as number) > 0 && fence === null &&
+          Number.isSafeInteger(state.attempt) && (state.attempt as number) > 0 && sourceFence === null &&
           record?.state === "staged" && record.staged === source.generation && record.digest === digest &&
           record.bytes === source.bytes && record.mediaType === source.mediaType;
-      });
-      if (!authorized) return null;
+      };
+      if (!(await db.transaction(authorized))) return null;
       let temporary: string | null = null;
       try {
         let available = await staging.stored(file);
@@ -648,9 +669,18 @@ export function createStudioMediaStore(input: {
             } else local = temporary;
           }
           if (!available) {
-            const artifact = source.slot === "source"
-              ? await base.publishFile(local!, source.mediaType) : await base.put(local!, source.mediaType);
-            if (artifact.digest !== digest || artifact.bytes !== source.bytes || artifact.mediaType !== source.mediaType) return null;
+            if (!driver.guardedUploadFile) return null;
+            const send = await permit(owner, { operation: "promote", recordId: owner.operation, claimGeneration: owner.staging.generation, digest, sourceGeneration: source.generation, slot: source.slot ?? null }, async (tx) => {
+              if (!(await authorized(tx))) throw new StateConflict("review promotion authority lost");
+            });
+            try {
+              await driver.guardedUploadFile(bucket, objectPath(digest), local!, {
+                contentType: source.mediaType, metadata: { digest, mediaType: source.mediaType, bytes: String(source.bytes) },
+                precondition: { ifGenerationMatch: 0 },
+              }, send);
+            } catch (error) {
+              if (!(error instanceof GcsPreconditionError)) throw error;
+            }
             available = await staging.stored(file);
           }
         }
@@ -668,11 +698,11 @@ export function createStudioMediaStore(input: {
   };
   const exposedStaging: StudioReviewStagingStore = {
     ...(staging.list === undefined ? {} : { list: (after: string | null, limit: number) => tracked(() => staging.list!(after, limit)) }),
-    remove: (name, generation) => tracked(() => staging.remove(name, generation)),
+    remove: (name, generation, expectedEpoch) => tracked(() => staging.remove(name, generation, expectedEpoch)),
     stored: (file) => tracked(() => staging.stored(file)),
     storedMetadata: (digest) => tracked(() => staging.storedMetadata(digest)),
     source: (owner, file) => tracked(() => staging.source(owner, file)),
-    stageSource: (owner, bytes, mediaType) => tracked(() => ownedCall(() => staging.stageSource!(owner, bytes, mediaType))),
+    stageSource: (owner, bytes, mediaType, guard, attemptToken) => tracked(() => ownedCall(() => staging.stageSource!(owner, bytes, mediaType, guard, attemptToken))),
     commitSource: (owner, slot, guard) => tracked(() => ownedCall(() => staging.commitSource!(owner, slot, guard))),
     readSource: (owner, slot) => tracked(() => ownedCall(() => staging.readSource!(owner, slot))),
     sourceSlot: (owner, file) => tracked(() => ownedCall(() => staging.sourceSlot!(owner, file))),
@@ -680,7 +710,7 @@ export function createStudioMediaStore(input: {
     promote: (owner, digest, source, recovery, prepared) => tracked(() => staging.promote(owner, digest, source, recovery, prepared)),
   };
 
-  function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard): ArtifactStore {
+  function stagedArtifactStore(owner: StudioMediaOwner, guard: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): ArtifactStore {
     const checked: ArtifactStore = {
       async put(source, mediaType) {
         if (driver.list === undefined || input.cache !== undefined) throw new StudioMediaRefused("storage_unavailable");
@@ -702,8 +732,28 @@ export function createStudioMediaStore(input: {
           if (hashed.bytes !== expected) throw new StudioMediaInputError("Media size changed during staging");
           let durationSeconds: number | null = null;
           if (/^(audio|video)\//i.test(mediaType)) {
-            try { durationSeconds = (await input.probe({ path: local }, mediaType)).durationSeconds; }
-            catch { throw new StudioMediaRefused(); }
+            if (!reviewSend?.workSignal) throw new StudioMediaRefused("storage_unavailable");
+            const workSignal = reviewSend.workSignal;
+            const skew = permitRuntime.maxClockSkewMs;
+            const probePermit = await armStudioSendPermit(permitRuntime, owner, {
+              kind: "decoder", expectedEpoch: reviewSend.epoch, ttlMs: MEDIA_PROBE_TIMEOUT_MS + 60_000 + 2 * skew, guard,
+              subject: { operation: "probe", recordId: reviewSend.recordId, runner: reviewSend.runner, attempt: reviewSend.attempt, generation: reviewSend.generation, epoch: reviewSend.epoch, digest: hashed.digest },
+            });
+            const boundary: GcsSendBoundary = {
+              async authorize() { workSignal.throwIfAborted(); await probePermit.authorize(); workSignal.throwIfAborted(); },
+              signal() { return AbortSignal.any([workSignal, probePermit.signal()]); },
+              complete() { return probePermit.complete(); },
+              workSignal,
+            };
+            try {
+              workSignal.throwIfAborted();
+              durationSeconds = (await input.probe({ path: local }, mediaType, boundary)).durationSeconds;
+              workSignal.throwIfAborted();
+            }
+            catch (error) {
+              if (error instanceof StateConflict && error.message === "send permits full") throw error;
+              throw new StudioMediaRefused();
+            }
             if (typeof durationSeconds !== "number" || !Number.isFinite(durationSeconds) || durationSeconds <= 0) throw new StudioMediaRefused();
           }
           const file: StudioStagedReviewFile = { digest: hashed.digest, bytes: hashed.bytes, mediaType };
@@ -731,11 +781,13 @@ export function createStudioMediaStore(input: {
           heldFiles.set(name, held);
           await db.transaction(async (tx) => { await guard(tx); });
           if (!(await staging.stored(file))) {
+            if (!driver.guardedUploadFile) throw new StudioMediaRefused("storage_unavailable");
+            const send = await permit(owner, { operation: "stage-output", recordId: owner.operation, claimGeneration: owner.staging?.generation, digest: file.digest }, guard);
             try {
-              await driver.uploadFile(bucket, name, held, {
+              await driver.guardedUploadFile(bucket, name, held, {
                 contentType: mediaType, metadata: { digest: file.digest, mediaType, bytes: String(file.bytes) },
                 precondition: { ifGenerationMatch: 0 },
-              });
+              }, reviewSend?.workSignal ? { authorize: send.authorize, signal: () => AbortSignal.any([send.signal(), reviewSend.workSignal!]), complete: send.complete } : send);
             } catch (error) {
               if (!(error instanceof GcsPreconditionError) && await driver.stat(bucket, name) === null) throw error;
             }
@@ -839,10 +891,10 @@ export function createStudioMediaStore(input: {
     };
   }
 
-  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish" }): ArtifactStore {
+  function artifactStore(owner: StudioMediaOwner, guard?: StudioMediaWriteGuard, options?: { readonly files?: "cache" | "publish"; readonly reviewSend?: StudioReviewSend }): ArtifactStore {
     if (owner.staging !== undefined) {
       if (guard === undefined) throw new StateConflict("review staging requires a claim guard");
-      return stagedArtifactStore(owner, guard);
+      return stagedArtifactStore(owner, guard, options?.reviewSend);
     }
     const checked = checkedMediaStore(owner.accountId, guard, options);
     const owned = createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: checked, ...(guard ? { guard } : {}) });
@@ -951,8 +1003,8 @@ export function createStudioMediaStore(input: {
       })();
       return disposing;
     },
-    put: (owner, bytes, mediaType, guard) => tracked(async () => {
-      const stored = await artifactStore(owner, guard).put(bytes, mediaType);
+    put: (owner, bytes, mediaType, guard, reviewSend) => tracked(async () => {
+      const stored = await artifactStore(owner, guard, reviewSend === undefined ? undefined : { reviewSend }).put(bytes, mediaType);
       const media = await stat(owner, stored.digest);
       if (!media) throw new StudioMediaRefused("storage_unavailable");
       return media;

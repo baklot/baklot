@@ -10,7 +10,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, type StudioLayerSnapshot } from "./effective.ts";
 import { sharedLayerTypes, studioLayerArtifactIndexPath as sharedLayerIndexPath, studioLayerArtifactPointerPath as sharedLayerPointerPath, type StudioLayer } from "./scope-store.ts";
 import { STUDIO_REVIEW_HEAD_FORMAT } from "./kind.ts";
-import { readStudioReviewVersion, type StudioReviewHead } from "./review.ts";
+import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 import { studioProjectsPath } from "./projects.ts";
 
 export interface StudioSharedFreezePrepared {

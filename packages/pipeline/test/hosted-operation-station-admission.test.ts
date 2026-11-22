@@ -128,9 +128,9 @@ describe("a quote with no station writes a production-only reservation", () => {
     const h = harness();
     const run = await open(h, STUDIO);
     const { operation } = await beginStep(h, run);
-    expect(operation).toStrictEqual({ ...OPERATION_DOC, admissionOrdinal: 0 });
+    expect(operation).toStrictEqual({ ...OPERATION_DOC, admissionOrdinal: 0, workEpoch: null });
     expect(await written(h, OPERATION)).toStrictEqual({
-      operation: { ...OPERATION_DOC, admissionOrdinal: 0 },
+      operation: { ...OPERATION_DOC, admissionOrdinal: 0, workEpoch: null },
       reservation: RESERVATION_DOC,
       accountBudget: null,
       productionBudget: BUDGET_DOC,

@@ -1,4 +1,4 @@
-import { geminiFilesRequest, type FetchImpl } from "../../core/src/spend-authority.ts";
+import { geminiFilesRequest, type ArmFreeSend, type FetchImpl } from "../../core/src/spend-authority.ts";
 
 /** Gemini Files API: https://ai.google.dev/gemini-api/docs/files and /docs/video-understanding. */
 const MAX_POLLS = 60;
@@ -15,6 +15,8 @@ export interface GeminiFileOptions {
   readonly fetchImpl?: FetchImpl;
   /** Rechecks the owning action and credential around each free upload or read. */
   readonly authorize: () => Promise<void>;
+  /** Arms a distinct bounded permit for each Files API request. */
+  readonly arm: ArmFreeSend;
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -27,19 +29,20 @@ function fileName(value: unknown): value is string {
 
 
 /** Deletes only a Files API resource name, never a provider-returned arbitrary URL. */
-export async function deleteGeminiFile(name: string, options: Pick<GeminiFileOptions, "apiKey" | "fetchImpl">): Promise<void> {
+export async function deleteGeminiFile(name: string, options: GeminiFileOptions): Promise<void> {
   if (!fileName(name)) throw new Error("invalid Gemini file name");
-  const response = await geminiFilesRequest({ kind: "delete", name }, options.apiKey, async () => {}, options.fetchImpl);
+  await options.authorize();
+  const response = await geminiFilesRequest({ kind: "delete", name }, options.apiKey, options.arm, options.authorize, options.fetchImpl);
   if (!response.ok && response.status !== 404) throw new Error(`Gemini file deletion failed (${response.status})`);
 }
 
 /** Uploads bytes with Google's resumable protocol and waits for the resource to become active. */
 export async function uploadGeminiFile(bytes: Uint8Array, mediaType: string, options: GeminiFileOptions): Promise<GeminiFile> {
   if (bytes.byteLength === 0 || !/^(audio|video)\/[a-z0-9.+-]+$/i.test(mediaType)) throw new Error("invalid Gemini file input");
-  const start = await geminiFilesRequest({ kind: "start", mediaType, bytes: bytes.byteLength }, options.apiKey, options.authorize, options.fetchImpl);
+  const start = await geminiFilesRequest({ kind: "start", mediaType, bytes: bytes.byteLength }, options.apiKey, options.arm, options.authorize, options.fetchImpl);
   if (!start.ok) throw new Error(`Gemini file upload start failed (${start.status})`);
   const location = start.headers.get("x-goog-upload-url");
-  const finish = await geminiFilesRequest({ kind: "upload", uploadUrl: location ?? "", bytes }, options.apiKey, options.authorize, options.fetchImpl);
+  const finish = await geminiFilesRequest({ kind: "upload", uploadUrl: location ?? "", bytes }, options.apiKey, options.arm, options.authorize, options.fetchImpl);
   if (!finish.ok) throw new Error(`Gemini file upload failed (${finish.status})`);
   const result: unknown = await finish.json();
   const file = record(result) && record(result["file"]) ? result["file"] : null;
@@ -56,7 +59,7 @@ export async function uploadGeminiFile(bytes: Uint8Array, mediaType: string, opt
         setTimeout(delay.resolve, POLL_MS);
         await delay.promise;
       }
-      const response = await geminiFilesRequest({ kind: "get", name }, options.apiKey, options.authorize, options.fetchImpl);
+      const response = await geminiFilesRequest({ kind: "get", name }, options.apiKey, options.arm, options.authorize, options.fetchImpl);
       if (!response.ok) throw new Error(`Gemini file status failed (${response.status})`);
       const current: unknown = await response.json();
       if (!record(current) || current["name"] !== name) throw new Error("Gemini returned invalid file status");

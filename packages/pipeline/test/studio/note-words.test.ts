@@ -107,7 +107,7 @@ describe("note words in stage projections", () => {
       const third = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
       expect(third.notes.find((note) => note.id === "note_line")).toMatchObject({ anchorWords: "Line 1", pointsAt: "changed", pointsAtLine: "What this points at changed in version 3.", unansweredLine: "Not answered in version 3" });
       expect(third.notes.find((note) => note.id === "note_shot")?.pointsAtLine).toBe("What this points at changed in version 3.");
-      await answerStageNote(rt, ADDRESS, { stageId: "pages", noteId: "note_line", author: OWNER, body: "Revised.", version: 3 });
+      await answerStageNote(rt, ADDRESS, { expectedEpoch: null, stageId: "pages", noteId: "note_line", author: OWNER, body: "Revised.", version: 3 });
       const answered = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
       expect(answered.notes.find((note) => note.id === "note_line")).toMatchObject({ state: "answered", unansweredIn: null, unansweredLine: null });
     } finally { modules["pages"] = original; }
@@ -144,8 +144,10 @@ test("cross-stage players refresh source and page pins and scope their authors",
     }
   });
   const recordId = `rm_${"a".repeat(40)}`, timelineDigest = studioDigest("visible animatic timeline");
-  const timeline = studioMediaRef({ productionId: ADDRESS.productionId, stageId: "animatic", artifactId: recordId,
-    revision: 1, digest: timelineDigest, kind: "timeline" });
+  const timeline = studioMediaRef({
+    productionId: ADDRESS.productionId, stageId: "animatic", artifactId: recordId,
+    revision: 1, digest: timelineDigest, kind: "timeline"
+  });
   const made = {
     kind: "player" as const, madeBy: { maker: { kind: "system" as const, label: "Studio" }, at: new Date(clock()).toISOString() },
     player: {
@@ -177,8 +179,10 @@ test("cross-stage players refresh source and page pins and scope their authors",
     };
     const input = {
       access, registry, stage: page, frame, binding: binding.screening, notes: pageNotes, shown: [],
-      playerSource: { address: ADDRESS, stageId: "animatic" as const,
-        versions: [{ version: 1, recordId, digests: [timelineDigest], eligible: true }], notes: sourceView.notes, noteRecords: sourceNotes },
+      playerSource: {
+        address: ADDRESS, stageId: "animatic" as const,
+        versions: [{ version: 1, recordId, digests: [timelineDigest], eligible: true }], notes: sourceView.notes, noteRecords: sourceNotes
+      },
       versionAuthors: new Map(), callActor: null, memberDecision: null, hasPasskey: true, madeAuthor: null, timeZone: "UTC"
     };
     const delegate = scopeStudioStageView(input);
@@ -186,8 +190,12 @@ test("cross-stage players refresh source and page pins and scope their authors",
     expect(delegate.made.player.pins.map((note) => [note.id, note.author])).toEqual([
       ["note_source", "owner@example.test"], ["note_page", "You"],
     ]);
-    const hidden = scopeStudioStageView({ ...input, playerSource: { ...input.playerSource,
-      versions: input.playerSource.versions.map((version) => ({ ...version, eligible: false })) } });
+    const hidden = scopeStudioStageView({
+      ...input, playerSource: {
+        ...input.playerSource,
+        versions: input.playerSource.versions.map((version) => ({ ...version, eligible: false }))
+      }
+    });
     expect(hidden.made.kind).toBe("nothing");
     expect(JSON.stringify(hidden)).not.toContain("note_source");
     expect(JSON.stringify(hidden)).not.toContain("note_page");

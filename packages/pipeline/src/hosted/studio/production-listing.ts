@@ -9,6 +9,8 @@ export interface StudioArchivedEntry {
   readonly productionId: string;
   readonly archivedAt: string;
   readonly archivedBy: StudioPerson;
+  /** Missing only on an archive created before the resume hold was introduced. */
+  readonly holdId?: string;
 }
 
 export function studioArchivedPath(accountId: string): string {
@@ -30,8 +32,12 @@ export async function readStudioArchived(reader: Pick<StateTransaction, "get">, 
       || typeof entry.archivedAt !== "string" || !Number.isFinite(Date.parse(entry.archivedAt))
       || new Date(entry.archivedAt).toISOString() !== entry.archivedAt
       || typeof by !== "object" || by === null || Array.isArray(by) || !("kind" in by) || by.kind !== "person"
-      || !("accountId" in by) || by.accountId !== accountId || entries.has(entry.productionId)) throw new StateConflict("invalid studio archive");
-    entries.set(entry.productionId, { productionId: entry.productionId, archivedAt: entry.archivedAt, archivedBy: { kind: "person", accountId } });
+      || !("accountId" in by) || by.accountId !== accountId || entries.has(entry.productionId)
+      || (entry.holdId !== undefined && (typeof entry.holdId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(entry.holdId)))) {
+      throw new StateConflict("invalid studio archive");
+    }
+    entries.set(entry.productionId, { productionId: entry.productionId, archivedAt: entry.archivedAt, archivedBy: { kind: "person", accountId },
+      ...(entry.holdId === undefined ? {} : { holdId: entry.holdId as string }) });
   }
   return entries;
 }

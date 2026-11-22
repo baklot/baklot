@@ -8,15 +8,17 @@ import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import type { ReviewMediaRecord, ReviewMediaState } from "../../../core/src/studio/review-media.ts";
 import type { ModelRef } from "../../../core/src/provider-vocabulary.ts";
+import type { FetchImpl } from "../../../core/src/spend-authority.ts";
+import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationId, hostedOperationPath, operationInputDigest, operationTransportDigest, OperationRepository, type ActionOperationIndex, type OperationAuthority, type OperationTransport, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
@@ -30,7 +32,9 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { readStudioSettlementHold } from "../../src/hosted/studio/settlement.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
-import { ADDRESS, NOW_MS } from "./fixtures/interpretation-harness.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
+import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
 const OPENAI = { provider: "openai", model: "gpt-5.6-terra" } as const;
@@ -280,6 +284,46 @@ async function firstOperation(h: { db: StateDatabase; address: { accountId: stri
 }
 
 describe("hosted studio model calls", () => {
+ test("a hold after nonce consumption stops the actual send and leaves the admitted operation untouched", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: h.address.accountId }, source: { kind: "legacy_archive_entry" }, state: "held" };
+  let operationId: string | null = null;
+  type HeldSnapshot = { operation: ProviderOperation | null; budget: Budget | null; index: ActionOperationIndex | null };
+  const capture = async (id: string): Promise<HeldSnapshot> => ({
+   operation: await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, id)),
+   budget: await h.db.get<Budget>(productionBudgetPath(h.address.accountId, h.address.productionId)),
+   index: await h.db.get<ActionOperationIndex>(hostedActionOperationIndexPath(h.address.accountId, h.claim.lease.actionId)),
+  });
+  let snapshot: HeldSnapshot | undefined;
+  const db: StateDatabase = {
+   get: (path) => h.db.get(path),
+   listActions: (account, productionId) => h.db.listActions(account, productionId),
+   transaction: async (body) => {
+    let consumedId: string | null = null;
+    const result = await h.db.transaction((tx) => body({
+     get: (path) => tx.get(path),
+     create: (path, value) => tx.create(path, value),
+     set: (path, value) => {
+      if (typeof value === "object" && value !== null && "state" in value && value.state === "dispatching" && "dispatchConsumed" in value && value.dispatchConsumed === true && "id" in value && typeof value.id === "string") consumedId = value.id;
+      tx.set(path, value);
+     },
+     delete: (path) => tx.delete(path),
+    }));
+    if (consumedId !== null && operationId === null) {
+     operationId = consumedId;
+     await h.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(h.address), hold); });
+     snapshot = await capture(consumedId);
+    }
+    return result;
+   },
+  };
+  await expect(callStudioModel(db, h.address, h.claim, h.request, h.port, h.options)).rejects.toThrow("production_paused");
+  if (operationId === null) throw new Error("dispatch nonce was not consumed");
+  if (snapshot === undefined) throw new Error("the held snapshot was not captured");
+  expect(await capture(operationId)).toEqual(snapshot);
+  expect(h.gemini.generations).toHaveLength(0);
+ });
+
  test("current, granted review proxies, windows, previews and strips reach the model", async () => {
   for (const role of ["video", "audio", "graded", "ascut", "window", "preview", "strip"] as const) {
    const h = await harness({ keys: ["gemini"], models: [GEMINI] });
@@ -1615,5 +1659,274 @@ describe("hosted studio model calls", () => {
    await expect(callStudioModel(h.db, h.address, h.claim, h.request, port, h.options)).rejects.toMatchObject({ code: "submission_unknown" });
    expect(h.openai.generations).toHaveLength(1);
   }
+ });
+});
+
+/** Routes the real adapter over a socket, then hands only loopback bytes to the existing vendor fake. */
+function modelLoopback(fake: FetchImpl, provider: "openai" | "gemini", processing = false, afterFinalize?: () => Promise<void>) {
+ const host = provider === "openai" ? "api.openai.com" : "generativelanguage.googleapis.com";
+ const requests: { method: string; path: string }[] = [];
+ const server = Bun.serve({
+  hostname: "127.0.0.1", port: 0, async fetch(request) {
+   const url = new URL(request.url);
+   requests.push({ method: request.method, path: url.pathname });
+   const body = request.method === "GET" || request.method === "DELETE" ? undefined : new Uint8Array(await request.arrayBuffer());
+   const response = await fake(`https://${host}${url.pathname}${url.search}`, { method: request.method, headers: request.headers, ...(body === undefined ? {} : { body }) });
+   if (processing && request.method === "POST" && url.pathname.startsWith("/upload/v1beta/files/fake-") && response.ok) {
+    const data = await response.json() as { file: { state: string } };
+    data.file.state = "PROCESSING";
+    return Response.json(data);
+   }
+   return response;
+  }
+ });
+ const localFetch = bindLoopbackFetch(`https://${host}`, server.url);
+ const fetchImpl: FetchImpl = async (input, init) => {
+  const target = new URL(input instanceof Request ? input.url : String(input));
+  const response = await localFetch(input, init);
+  const method = init?.method ?? (input instanceof Request ? input.method : "GET");
+  if (afterFinalize && method === "POST" && target.pathname.startsWith("/upload/v1beta/files/fake-")) await afterFinalize();
+  return response;
+ };
+ return { fetchImpl, requests, close: () => server.stop(true) };
+}
+
+function trackModelWrites(memory: StateDatabase) {
+ let writes = 0;
+ const db: StateDatabase = {
+  get: (path) => memory.get(path),
+  listActions: (accountId, productionId) => memory.listActions(accountId, productionId),
+  transaction: (body) => memory.transaction((tx) => body({
+   get: <T>(path: string) => tx.get<T>(path),
+   create: <T>(path: string, value: T) => { writes++; tx.create(path, value); },
+   set: <T>(path: string, value: T) => { writes++; tx.set(path, value); },
+   delete: (path: string) => { writes++; tx.delete(path); },
+  })),
+ };
+ return { db, writes: () => writes };
+}
+
+async function holdThenReleaseModel(h: { db: StateDatabase; address: { accountId: string; productionId: string } }): Promise<void> {
+ const hold = {
+  format: STUDIO_RESUME_HOLD_FORMAT, holdId: "77777777-7777-4777-8777-777777777777",
+  archivedAt: new Date(NOW_MS).toISOString(), archivedBy: { kind: "person" as const, accountId: h.address.accountId },
+  source: { kind: "legacy_archive_entry" as const },
+ };
+ await h.db.transaction(async (tx) => { tx.create(studioResumeHoldPath(h.address), { ...hold, state: "held" }); });
+ await h.db.transaction(async (tx) => { tx.set(studioResumeHoldPath(h.address), { ...hold, state: "released", release: { previewDigest: `sha256:${"a".repeat(64)}`, at: hold.archivedAt, by: hold.archivedBy }, wake: "done" }); });
+}
+
+describe("hosted model count and Files permit wire", () => {
+ for (const [provider, model] of [["openai", OPENAI], ["gemini", GEMINI]] as const) {
+  test(`${provider}: the active free count and ordinary paid admission reach loopback`, async () => {
+   const h = await harness({ keys: [provider], models: [model] });
+   const wire = modelLoopback(provider === "openai" ? h.openai.fetch : h.gemini.fetch, provider);
+   try {
+    const result = await callStudioModel(h.db, h.address, h.claim, h.request, studioModelPortOf(wire.fetchImpl), h.options);
+    expect(result.answer).toEqual(ANSWER);
+    expect(wire.requests.filter(({ path }) => path.endsWith("/input_tokens") || path.endsWith(":countTokens"))).toHaveLength(1);
+    expect(wire.requests.filter(({ path }) => path.endsWith("/responses") || path.endsWith(":generateContent"))).toHaveLength(1);
+    expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+   } finally { wire.close(); }
+  });
+
+  test(`${provider}: a held, expired model count cannot reach the socket or reserve`, async () => {
+   const h = await harness({ keys: [provider], models: [model] });
+   const tracked = trackModelWrites(h.db);
+   const wire = modelLoopback(provider === "openai" ? h.openai.fetch : h.gemini.fetch, provider);
+   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+   let now = NOW_MS;
+   try {
+    const base = studioModelPortOf(wire.fetchImpl);
+    const port: StudioModelPort = {
+     ...base, count(call, options) {
+      return base.count(call, {
+       ...options, arm: async (subject) => {
+        const permit = await options.arm(subject);
+        return { ...permit, authorize: async () => { await permit.authorize(); entered.resolve(); await resume.promise; } };
+       }
+      });
+     }
+    };
+    const pending = callStudioModel(tracked.db, h.address, h.claim, h.request, port, { ...h.options, clock: () => now });
+    await Promise.race([entered.promise, pending.then(() => { throw new Error("model count did not reach the send edge"); })]);
+    expect(await h.db.transaction((tx) => studioSendPermitsBlockArchive(tx, h.address, now, 0))).toBe(true);
+    now += 30_001;
+    await holdThenReleaseModel(h);
+    const before = await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId));
+    const permit = await h.db.get(`${hostedProductionPath(h.address.accountId, h.address.productionId)}/studioWork/sendPermits`);
+    const snapshot = storedText(h.db), writes = tracked.writes();
+    resume.resolve();
+    await expect(pending).rejects.toThrow("send permit expired");
+    expect(wire.requests).toEqual([]);
+    expect(await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId))).toEqual(before);
+    expect(await h.db.get(`${hostedProductionPath(h.address.accountId, h.address.productionId)}/studioWork/sendPermits`)).toEqual(permit);
+    expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+    expect(storedText(h.db)).toBe(snapshot);
+    expect(tracked.writes()).toBe(writes);
+   } finally { resume.resolve(); wire.close(); }
+  });
+ }
+
+ test("a replaced model claim cannot send its previously armed count", async () => {
+  const h = await harness({ keys: ["openai"], models: [OPENAI] });
+  const tracked = trackModelWrites(h.db), wire = modelLoopback(h.openai.fetch, "openai");
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  try {
+   const base = studioModelPortOf(wire.fetchImpl);
+   const port: StudioModelPort = {
+    ...base, count(call, options) {
+     return base.count(call, {
+      ...options, arm: async (subject) => {
+       const permit = await options.arm(subject);
+       entered.resolve();
+       await resume.promise;
+       return permit;
+      }
+     });
+    }
+   };
+   const pending = callStudioModel(tracked.db, h.address, h.claim, h.request, port, h.options);
+   await Promise.race([entered.promise, pending.then(() => { throw new Error("model count did not arm"); })]);
+   await h.db.transaction(async (tx) => {
+    const path = hostedActionPath(h.address.accountId, h.claim.lease.actionId);
+    const action = await tx.get<Action>(path);
+    if (!action) throw new Error("model action missing");
+    tx.set(path, { ...action, claimId: "replacement", epoch: action.epoch + 1 });
+   });
+   const writes = tracked.writes(), snapshot = storedText(h.db);
+   resume.resolve();
+   await expect(pending).rejects.toThrow("stale or expired lease");
+   expect(wire.requests).toEqual([]);
+   expect(tracked.writes()).toBe(writes);
+   expect(storedText(h.db)).toBe(snapshot);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  } finally { resume.resolve(); wire.close(); }
+ });
+
+ test("active Gemini upload, polling and cleanup each cross the loopback wire", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const wire = modelLoopback(h.gemini.fetch, "gemini", true);
+  try {
+   const result = await callStudioModel(h.db, h.address, h.claim, video(h.request), studioModelPortOf(wire.fetchImpl), h.options);
+   expect(result.answer).toEqual(ANSWER);
+   expect(wire.requests.map(({ method, path }) => [method, path])).toEqual([
+    ["POST", "/upload/v1beta/files"], ["POST", "/upload/v1beta/files/fake-1"],
+    ["GET", "/v1beta/files/fake-1"], ["POST", `/v1beta/models/${GEMINI.model}:countTokens`],
+    ["POST", `/v1beta/models/${GEMINI.model}:generateContent`], ["DELETE", "/v1beta/files/fake-1"],
+   ]);
+   expect(h.gemini.files).toEqual([]);
+   expect((await h.db.get<ProviderOperation>(hostedOperationPath(h.address.accountId, result.operationId)))?.state).toBe("settled");
+  } finally { wire.close(); }
+ });
+
+ test("changed input bytes cannot cross the finalize wire or create a permit", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const tracked = trackModelWrites(h.db), wire = modelLoopback(h.gemini.fetch, "gemini");
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const inputBytes = Uint8Array.from(MEDIA);
+  try {
+   const base = studioModelPortOf(wire.fetchImpl);
+   const port: StudioModelPort = {
+    ...base, upload(bytes, mediaType, options) {
+     return base.upload(bytes, mediaType, {
+      ...options, arm: async (subject) => {
+       if (subject.operation === "gemini.files.upload") { entered.resolve(); await resume.promise; }
+       return options.arm(subject);
+      }
+     });
+    }
+   };
+   const pending = callStudioModel(tracked.db, h.address, h.claim, video(h.request), port, {
+    ...h.options, readInput: async () => inputBytes,
+    keys: async (account, provider) => { inputBytes[0] = inputBytes[0]! ^ 1; return h.options.keys(account, provider); },
+   });
+   await Promise.race([entered.promise, pending.then(() => { throw new Error("upload did not reach finalize"); })]);
+   const writes = tracked.writes(), snapshot = storedText(h.db);
+   resume.resolve();
+   await expect(pending).rejects.toThrow("the model input changed before upload");
+   expect(wire.requests).toEqual([{ method: "POST", path: "/upload/v1beta/files" }]);
+   expect(h.gemini.files).toEqual([]);
+   expect(tracked.writes()).toBe(writes);
+   expect(storedText(h.db)).toBe(snapshot);
+   expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+  } finally { resume.resolve(); wire.close(); }
+ });
+
+ for (const phase of ["finalize", "poll"] as const) {
+  test(`${phase}: authorization lost after upload leaves the file without an unfenced DELETE`, async () => {
+   const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+   const tracked = trackModelWrites(h.db);
+   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+   let now = NOW_MS;
+   const wire = modelLoopback(h.gemini.fetch, "gemini", true, phase === "finalize" ? async () => { entered.resolve(); await resume.promise; } : undefined);
+   const warning = spyOn(console, "warn").mockImplementation(() => { });
+   try {
+    const base = studioModelPortOf(wire.fetchImpl);
+    const port: StudioModelPort = phase === "poll" ? {
+     ...base, upload(bytes, mediaType, options) {
+      return base.upload(bytes, mediaType, {
+       ...options, arm: async (subject) => {
+        const permit = await options.arm(subject);
+        if (subject.operation === "gemini.files.get") { entered.resolve(); await resume.promise; }
+        return permit;
+       }
+      });
+     }
+    } : base;
+    const pending = callStudioModel(tracked.db, h.address, h.claim, video(h.request), port, { ...h.options, clock: () => now });
+    await Promise.race([entered.promise, pending.then(() => { throw new Error("upload did not reach the delayed edge"); })]);
+    expect(await h.db.transaction((tx) => studioSendPermitsBlockArchive(tx, h.address, now, 0))).toBe(true);
+    now += 30_001;
+    await holdThenReleaseModel(h);
+    const before = await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId));
+    const permit = await h.db.get(`${hostedProductionPath(h.address.accountId, h.address.productionId)}/studioWork/sendPermits`);
+    const snapshot = storedText(h.db), writes = tracked.writes();
+    resume.resolve();
+    await expect(pending).rejects.toThrow();
+    expect(wire.requests.map(({ method }) => method)).toEqual(["POST", "POST"]);
+    expect(h.gemini.files).toEqual(["files/fake-1"]);
+    expect(h.gemini.generations).toHaveLength(0);
+    expect(await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId))).toEqual(before);
+    expect(await h.db.get(`${hostedProductionPath(h.address.accountId, h.address.productionId)}/studioWork/sendPermits`)).toEqual(permit);
+    expect(await readOperationLedger(h.db, h.address.accountId, h.address.productionId)).toEqual([]);
+    expect(storedText(h.db)).toBe(snapshot);
+    expect(tracked.writes()).toBe(writes);
+   } finally { resume.resolve(); warning.mockRestore(); wire.close(); }
+  });
+ }
+
+ test("a held outer cleanup refuses DELETE after the paid response", async () => {
+  const h = await harness({ keys: ["gemini"], models: [GEMINI] });
+  const tracked = trackModelWrites(h.db);
+  const wire = modelLoopback(h.gemini.fetch, "gemini", true);
+  const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const warning = spyOn(console, "warn").mockImplementation(() => { });
+  let now = NOW_MS;
+  try {
+   const base = studioModelPortOf(wire.fetchImpl);
+   const port: StudioModelPort = {
+    ...base, async send(call, options) {
+     const result = await base.send(call, options);
+     entered.resolve();
+     await resume.promise;
+     return result;
+    }
+   };
+   const pending = callStudioModel(tracked.db, h.address, h.claim, video(h.request), port, { ...h.options, clock: () => now });
+   await Promise.race([entered.promise, pending.then(() => { throw new Error("paid response did not arrive"); })]);
+   now += 30_001;
+   await holdThenReleaseModel(h);
+   const before = await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId));
+   const snapshot = storedText(h.db), writes = tracked.writes();
+   resume.resolve();
+   await expect(pending).rejects.toThrow();
+   expect(wire.requests.filter(({ method }) => method === "DELETE")).toHaveLength(0);
+   expect(h.gemini.files).toEqual(["files/fake-1"]);
+   expect(h.gemini.generations).toHaveLength(1);
+   expect(await h.db.get(productionBudgetPath(h.address.accountId, h.address.productionId))).toEqual(before);
+   expect(storedText(h.db)).toBe(snapshot);
+   expect(tracked.writes()).toBe(writes);
+  } finally { resume.resolve(); warning.mockRestore(); wire.close(); }
  });
 });

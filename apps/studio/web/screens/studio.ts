@@ -1,6 +1,7 @@
 import { api, ApiError, type SessionView, type StudioHomeView, type StudioSpendView } from "../api.ts";
 import { h, type Child } from "../dom.ts";
 import { showDialog } from "../frame/dialogs.ts";
+import { followOnSteps } from "../frame/pause.ts";
 import { archiveRefusal, archiveRefusalLinks } from "../refusals.ts";
 import { linkedLine } from "../stage/head.ts";
 
@@ -108,7 +109,7 @@ export function pageNotice(notice: StudioNotice): HTMLElement {
     { class: "glass-pane page-notice", role: "status" },
     notice.kind === "archived"
       ? [`${notice.title} is archived. `, h("a", { href: "/studio/archived" }, "Archived productions")]
-      : [`${notice.title} is back in your productions. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
+      : [`${notice.title} is back in your productions. Nothing on it starts until you resume it. `, h("a", { href: `/studio/${encodeURIComponent(notice.productionId)}` }, "Open it")],
   );
 }
 
@@ -247,11 +248,14 @@ function rowsPart(name: string, title: string, items: readonly HomeItem[], drawR
 /** A production's row: one link to the stage that waits. A production shared with the person carries no spend. */
 function productionRow(item: HomeItem, heading: "h2" | "h3" | "h4", titleId: string, archive: HTMLElement | null): Child {
   const spend = "spend" in item ? item.spend : null;
+  const followOn = spend !== null && item.followOn > 0
+    ? h("p", { class: "row-follow-on" }, h("span", { class: "stamp", "data-status": "waiting_human" }, "Needs approval"), h("span", null, followOnSteps(item.followOn)))
+    : null;
   const row = h(
     "a",
     { class: "project-row", href: `/studio/${encodeURIComponent(item.productionId)}/${encodeURIComponent(item.waiting.id)}` },
     h("div", { class: "project-thumb viewer form-tile" }, h("span", null, item.formWord)),
-    h("div", null, h(heading, { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend)),
+    h("div", null, h(heading, { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend), followOn),
     h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
   );
   const limits = spend !== null && (spend.budgetMicros === null || spend.budgetMicros === 0) ? h("a", { href: "/account/limits" }, "Spending limits") : null;

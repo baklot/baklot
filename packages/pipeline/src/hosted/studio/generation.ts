@@ -69,7 +69,8 @@ import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./ki
 import { loadStudioReviewState, studioHumanAuthority, type StudioReviewState } from "./review.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
 import { readStudioRendererWaitDocument, sameStudioRendererWaitEntry, StudioRendererWaiting, withStudioRendererWait, withoutStudioRendererWait, writeStudioRendererWait, type StudioRendererResume, type StudioRendererWaitEntry } from "./renderer-wait.ts";
-import { markStudioOpenWork } from "./work-index.ts";
+import { markStudioOpenWork } from "./open-work-index.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "./resume-hold.ts";
 
 export interface StudioGenerationTarget {
  readonly shotId: string;
@@ -235,10 +236,11 @@ function payloadOf(action: Action | null, productionId: string): StudioGenerateA
  * new attempt is due. A generated shot gets a generation action; a composite, excerpt or capture shot gets a transform.
  */
 export async function enqueueStudioGeneration(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions): Promise<StudioGenerationEnqueued> {
- return enqueueStudioGenerationWithWait(db, address, target, options, null);
+ const workFence = await assertStudioWorkActive(db, address);
+ return enqueueStudioGenerationWithWait(db, address, target, options, null, workFence.epoch);
 }
 
-async function enqueueStudioGenerationWithWait(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions, resume: StudioRendererWaitEntry | null): Promise<StudioGenerationEnqueued> {
+async function enqueueStudioGenerationWithWait(db: StateDatabase, address: StudioAddress, target: StudioGenerationTarget, options: StudioGenerationEnqueueOptions, resume: StudioRendererWaitEntry | null, workEpoch: string | null, reviewedRenderer?: { readonly holdId: string; readonly original: Action }): Promise<StudioGenerationEnqueued> {
  const clock = options.clock ?? Date.now;
  const { accountId, productionId } = address;
  const fence = await studioCommitFence(db, address);
@@ -298,15 +300,26 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const enqueued = await new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock }).enqueue({
   productionId,
   expectedRevision: production.revision,
+  expectedWorkEpoch: workEpoch,
   nextStatus: "active",
   nextState: production.state,
-  action: { id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload) },
+  action: {
+   id: actionId, kind: STUDIO_GENERATE_ACTION_KIND, paid: false, payload: asJson(payload),
+   ...(reviewedRenderer === undefined || resume === null ? {} : { releaseHoldId: reviewedRenderer.holdId, studioRendererSource: { logicalStepId: resume.logicalStepId, actionId: resume.actionId, inputDigest: resume.inputDigest } })
+  },
   guard: async (tx) => {
+   await assertStudioWorkActive(tx, address, workEpoch);
    const before = payload.mode === "transform" ? await readStudioRendererWaitDocument(tx, address) : null;
    const waiting = before?.steps[logicalStepId];
    if (payload.mode === "transform" && !sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("renderer input moved");
    if (resume !== null) {
     if (payload.mode !== "transform" || payload.inputDigest !== resume.inputDigest || payload.attempt !== resume.attempt || payload.logicalStepId !== resume.logicalStepId || !sameStudioRendererWaitEntry(waiting, resume)) throw new StateConflict("renderer wait moved");
+    if (reviewedRenderer !== undefined) {
+     const release = await readStudioReviewedRelease(tx, address, workEpoch);
+     const original = await tx.get<Action>(hostedActionPath(address.accountId, resume.actionId));
+     if (release?.holdId !== reviewedRenderer.holdId || !release.rendererWaits.some((item) => item.logicalStepId === resume.logicalStepId && item.actionId === resume.actionId && item.inputDigest === resume.inputDigest)
+      || original === null || studioDigest(original) !== studioDigest(reviewedRenderer.original)) throw new StateConflict("reviewed renderer origin moved");
+    }
    } else if (waiting !== undefined && waiting.inputDigest === inputDigest) {
     throw new StudioRendererWaiting(logicalStepId);
    }
@@ -317,21 +330,29 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  return { actionId, payload, production: enqueued.production };
 }
 
-/** Resume only the exact held transform after rechecking its live production and input. */
-export async function resumeStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, options: { readonly release: StudioGateRelease; readonly clock?: () => number }): Promise<StudioRendererResume> {
+type RendererWaitDisposition = "ready" | "busy" | "deferred" | "stale" | "unresolved";
+
+/** The same pre-enqueue selection serves the owner preview and the actual consumer. */
+async function inspectStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, release: StudioGateRelease): Promise<RendererWaitDisposition> {
  const waits = await readStudioRendererWaitDocument(db, address);
  if (!sameStudioRendererWaitEntry(waits?.steps[entry.logicalStepId], entry)) return "busy";
  const production = await db.get<Production>(productionPathOf(address));
- if (production === null || production.status === "completed" || production.status === "cancelled") return "stale";
+ if (production === null || production.id !== address.productionId || !Number.isSafeInteger(production.revision) || production.revision < 0
+  || !["active", "awaiting_review", "completed", "cancelled"].includes(production.status)) return "unresolved";
+ if (production.status === "completed" || production.status === "cancelled") return "stale";
  if (production.status !== "active") return "deferred";
  const action = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
- if (action === null || action.productionId !== address.productionId || action.kind !== STUDIO_GENERATE_ACTION_KIND) return "stale";
+ if (action === null || action.id !== entry.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GENERATE_ACTION_KIND) return "unresolved";
  if (action.status === "pending" || action.status === "running") return "busy";
+ if (action.status !== "succeeded") return "unresolved";
  const result = action.result as unknown as StudioGenerationOutcome | null;
- const original = payloadOf(action, address.productionId);
- if (action.status !== "succeeded" || result?.outcome !== "held" || result.reason !== "renderer_unavailable" || original.mode !== "transform" || original.logicalStepId !== entry.logicalStepId || original.unitId !== entry.unitId || original.shotId !== entry.shotId || original.artifact !== entry.artifact || original.attempt !== entry.attempt || original.inputDigest !== entry.inputDigest) return "stale";
+ const raw = action.payload as unknown as StudioGenerateActionPayload | null;
+ if (raw === null || typeof raw !== "object" || raw.format !== STUDIO_GENERATE_ACTION_FORMAT || result === null || typeof result !== "object"
+  || result.outcome !== "held" || result.reason !== "renderer_unavailable"
+  || raw.mode !== "transform" || raw.logicalStepId !== entry.logicalStepId || raw.unitId !== entry.unitId
+  || raw.shotId !== entry.shotId || raw.artifact !== entry.artifact || raw.attempt !== entry.attempt || raw.inputDigest !== entry.inputDigest) return "unresolved";
  if (await readStudioHead(db, address) === null) return "deferred";
- const context = await loadStudioGenerationContext(db, address, options.release);
+ const context = await loadStudioGenerationContext(db, address, release);
  const { state, run, review, evaluation, head } = context;
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) return "busy";
@@ -347,14 +368,105 @@ export async function resumeStudioRendererWait(db: StateDatabase, address: Studi
  const input = kind === "still" ? attempts.still.inputDigest : attempts.take.inputDigest;
  if (input === null) return "deferred";
  if (input !== entry.inputDigest) return "stale";
- if (!intentPassed(evaluation) || await unknownOperationOf(db, address.accountId, run, entry.unitId) !== null) return "deferred";
- try {
-  await enqueueStudioGenerationWithWait(db, address, { shotId: entry.shotId, artifact: entry.artifact }, options, entry);
-  return "resumed";
- } catch (error) {
-  if (error instanceof StateConflict || error instanceof StudioControllerRefused) return "busy";
-  throw error;
+ if (!intentPassed(evaluation)) return "deferred";
+ // A missing operation referenced by this shot is contradictory, not evidence
+ // that the operation was safely absent.
+ for (const attempt of run.attempts ?? []) {
+  if (attempt.unitId !== entry.unitId || attempt.operationId === null) continue;
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, attempt.operationId));
+  if (operation === null || operation.id !== attempt.operationId || operation.productionId !== address.productionId) return "unresolved";
+  if (operation.state === "unknown") return "deferred";
  }
+ return "ready";
+}
+
+export interface StudioRendererWaitProjection {
+ readonly availability: "ready" | "waiting" | "blocked" | "unresolved";
+ readonly evidence: readonly { readonly path: string; readonly digest: string }[];
+ revalidate(reader: Pick<StateTransaction, "get">): Promise<boolean>;
+}
+
+/** Hydrate the consumer's selector without writing, running a renderer, or reading media bytes. */
+export async function prepareStudioRendererWait(
+ source: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry,
+ options: { readonly release: StudioGateRelease; readonly clock?: () => number },
+): Promise<StudioRendererWaitProjection> {
+ const observed = new Map<string, string>();
+ const remember = <T>(path: string, value: T | null): T | null => {
+  const digest = studioDigest(value);
+  const previous = observed.get(path);
+  if (previous !== undefined && previous !== digest) throw new StateConflict("renderer preview moved");
+  observed.set(path, digest);
+  return value;
+ };
+ const db: StateDatabase = {
+  async get<T>(path: string) { return remember(path, await source.get<T>(path)); },
+  async listActions(accountKey, productionId) {
+   if (accountKey !== hostedAccountKey(address.accountId) || productionId !== address.productionId) throw new StateConflict("renderer preview scope changed");
+   await db.get<Production>(productionPathOf(address));
+   const actions = await source.listActions(accountKey, productionId);
+   for (const action of actions) {
+    if (action.productionId !== address.productionId || studioDigest(await db.get<Action>(hostedActionPath(address.accountId, action.id))) !== studioDigest(action)) throw new StateConflict("renderer preview moved");
+   }
+   await db.get<Production>(productionPathOf(address));
+   return actions;
+  },
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => source.transaction((tx) => body({
+   get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   create() { throw new StateConflict("renderer preview cannot write"); },
+   set() { throw new StateConflict("renderer preview cannot write"); },
+   delete() { throw new StateConflict("renderer preview cannot write"); },
+  })),
+ };
+ const now = (options.clock ?? Date.now)();
+ if (!Number.isSafeInteger(now) || now < 0) throw new StateConflict("invalid renderer preview clock");
+ let disposition: RendererWaitDisposition;
+ try { disposition = await inspectStudioRendererWait(db, address, entry, options.release); }
+ catch (error) {
+  if (error instanceof StateConflict && error.message === "renderer preview moved") throw error;
+  disposition = "unresolved";
+ }
+ const due = now >= entry.nextAtMs;
+ const availability = disposition === "ready" ? due ? "ready" : "waiting"
+  : disposition === "busy" || disposition === "deferred" ? "waiting"
+   : disposition === "stale" ? "blocked" : "unresolved";
+ const evidence = [...observed].map(([path, digest]) => ({ path, digest })).sort((a, b) => a.path.localeCompare(b.path));
+ return {
+  availability, evidence,
+  async revalidate(reader) {
+   const current = (options.clock ?? Date.now)();
+   if (!Number.isSafeInteger(current) || current < 0 || (current >= entry.nextAtMs) !== due) return false;
+   for (const item of evidence) if (studioDigest(await reader.get(item.path)) !== item.digest) return false;
+   return true;
+  },
+ };
+}
+
+/** Resume only the exact held transform after rechecking its live production and input. */
+export async function resumeStudioRendererWait(db: StateDatabase, address: StudioAddress, entry: StudioRendererWaitEntry, options: { readonly release: StudioGateRelease; readonly clock?: () => number; readonly expectedEpoch?: string | null }): Promise<StudioRendererResume> {
+ const workFence = await readStudioWorkFence(db, address);
+ if (workFence.state !== "active" || (options.expectedEpoch !== undefined && options.expectedEpoch !== workFence.epoch)) return "stopped";
+ const release = await readStudioReviewedRelease(db, address, workFence.epoch);
+ const original = await db.get<Action>(hostedActionPath(address.accountId, entry.actionId));
+ if (original === null || original.id !== entry.actionId || original.productionId !== address.productionId) return "busy";
+ const retained = studioReleaseScope(original, workFence.epoch) !== null;
+ if (retained && !release?.rendererWaits.some((item) => item.logicalStepId === entry.logicalStepId && item.actionId === entry.actionId && item.inputDigest === entry.inputDigest)) return "busy";
+ const resumeResult = await (async (): Promise<StudioRendererResume> => {
+  const disposition = await inspectStudioRendererWait(db, address, entry, options.release);
+  if (disposition !== "ready") return disposition === "unresolved" ? "busy" : disposition;
+  try {
+   await enqueueStudioGenerationWithWait(db, address, { shotId: entry.shotId, artifact: entry.artifact }, options, entry, workFence.epoch,
+    retained && workFence.epoch !== null ? { holdId: workFence.epoch, original } : undefined);
+   return "resumed";
+  } catch (error) {
+   if (error instanceof StudioWorkStopped) return "stopped";
+   if (error instanceof StateConflict || error instanceof StudioControllerRefused) return "busy";
+   throw error;
+  }
+ })();
+ if (resumeResult === "stopped") return "stopped";
+ const current = await readStudioWorkFence(db, address);
+ return current.state === "active" && current.epoch === workFence.epoch ? resumeResult : "stopped";
 }
 
 function studioAuthority(db: StateDatabase, accountId: string, runtime: StudioGenerationRuntime): OperationAuthority {
@@ -397,6 +509,7 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
  const payload = payloadOf(await db.get<Action>(hostedActionPath(accountId, claim.lease.actionId)), productionId);
  if (payload.mode !== "generation" || payload.operationClass === null) refuse("a transform makes no operation", [payload.logicalStepId]);
  await db.transaction(async (tx) => {
+  await assertStudioWorkActive(tx, address, claim.lease.workEpoch ?? null);
   const index = hostedActionOperationIndexPath(accountId, claim.lease.actionId);
   if ((await tx.get(index)) === null) tx.create(index, emptyActionOperationIndex(productionId, claim.lease.actionId));
  });
@@ -411,6 +524,7 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
 
 function generationPublicationGuard(address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, operationId: string | null) {
  return async (tx: Pick<StateTransaction, "get">): Promise<void> => {
+  await assertStudioWorkActive(tx, address, claim.lease.workEpoch ?? null);
   const production = await tx.get<Production>(productionPathOf(address));
   const action = await tx.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId));
   const operation = operationId === null ? null : await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operationId));
@@ -510,6 +624,7 @@ function messageOf(error: unknown): string {
 
 /** A claim still holds its action at the production revision it read. A stale claim publishes and releases nothing (L29). */
 async function assertClaimHeld(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<void> {
+ await assertStudioWorkActive(db, address, claim.lease.workEpoch ?? null);
  const production = await studioProduction(db, address);
  if (production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
  assertStudioLease(await db.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId)), claim.lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
@@ -518,6 +633,7 @@ async function assertClaimHeld(db: StateDatabase, address: StudioAddress, claim:
 /** The guard of a cancellation: inside the cancelling transaction, the claim holds the operation's action at its revision. */
 function leaseGuard(address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime) {
  return async (tx: StateTransaction, operation: ProviderOperation): Promise<void> => {
+  await assertStudioWorkActive(tx, address, claim.lease.workEpoch ?? null);
   if (operation.parentActionId !== claim.lease.actionId) throw new StateConflict("operation belongs to another action");
   const production = await tx.get<Production>(productionPathOf(address));
   if (production === null || production.revision !== claim.expectedRevision) throw new StateConflict("production revision moved since the claim");
@@ -592,7 +708,7 @@ async function readmitAfterCatalogChange(db: StateDatabase, address: StudioAddre
   next = await beginStudioGeneration(db, address, claim, runtime);
  } catch (error) {
   if (error instanceof StudioCatalogChanged) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "catalog_changed", error.message, true);
-  if (error instanceof StateConflict && error.message === "the original request ceiling is exceeded") return cancelUnsent(db, address, claim, runtime, context, payload, operation, "spend_refused", error.message, true);
+  if (error instanceof StateConflict && (error.message === "the original request ceiling is exceeded" || error.message === "resume release cap exceeded")) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "spend_refused", error.message, true);
   if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail, true);
   if (error instanceof StudioControllerRefused) return cancelUnsent(db, address, claim, runtime, context, payload, operation, "admission_refused", error.message, true);
   throw error;
@@ -942,6 +1058,7 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
    const at = clock();
    const entry: StudioRendererWaitEntry = { logicalStepId: payload.logicalStepId, unitId: payload.unitId, shotId: payload.shotId, artifact: payload.artifact, attempt: payload.attempt, inputDigest: payload.inputDigest, actionId: claim.lease.actionId, heldAtMs: at, nextAtMs: 0 };
    await db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, claim.lease.workEpoch ?? null);
     const production = await tx.get<Production>(productionPathOf(address));
     const action = await tx.get<Action>(hostedActionPath(address.accountId, claim.lease.actionId));
     const before = await readStudioRendererWaitDocument(tx, address);
@@ -1006,8 +1123,10 @@ export async function executeStudioGeneration(db: StateDatabase, address: Studio
  try {
   begun = await beginStudioGeneration(db, address, claim, runtime);
  } catch (error) {
-  if (error instanceof StudioAdmissionHeld) {
-   const outcome: StudioGenerationOutcome = { outcome: "held", reason: error.reason, detail: error.detail };
+  if (error instanceof StudioAdmissionHeld || (error instanceof StateConflict && error.message === "resume release cap exceeded")) {
+   const reason = error instanceof StudioAdmissionHeld ? error.reason : "spend_refused";
+   const detail = error instanceof StudioAdmissionHeld ? error.detail : error.message;
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason, detail };
    const held = attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "held" }, clock());
    try {
     return await finish(db, address, claim, runtime, context, payload, held, outcome, "succeeded", unadmittedGuard(address, claim, payload));

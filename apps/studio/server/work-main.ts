@@ -5,7 +5,6 @@ import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts"
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { afterStudioAct } from "../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
@@ -13,6 +12,7 @@ import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hoste
 import { readAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import type { StudioAgentOutput, StudioAgentRunContext, StudioAgentRunnerLease, StudioAgentWorkLease, StudioAgentWorkRecord } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { readStudioWorkFence } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner, workTaskEnabled } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -42,6 +42,7 @@ export interface RunProductionWorkOptions {
   readonly taskFor?: StudioAgentTaskLookup;
   readonly complete?: StudioWorkCompletion;
   readonly budgetMs?: number;
+  readonly launch?: { readonly attemptId: string; readonly epoch: string | null };
   /** Schedule the renewal callback. Returning a function stops further callbacks. */
   readonly scheduleRenewal?: (renew: () => Promise<void>, intervalMs: number) => () => void;
 }
@@ -53,8 +54,9 @@ function nowOf(rt: StudioRuntime): number {
 }
 
 /** Read the stored records, not index order, to preserve oldest-first execution. */
-async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup): Promise<StudioAgentWorkRecord[]> {
-  const [index, choice] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId)]);
+async function claimable(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup, expectedEpoch: string | null): Promise<StudioAgentWorkRecord[]> {
+  const [index, choice, fence] = await Promise.all([readAgentWorkIndex(rt.db, address), readAgentExecutor(rt.db, address.accountId), readStudioWorkFence(rt.db, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return [];
   const records = await Promise.all(index.open.map((entry) => readAgentWork(rt.db, address, entry.workId)));
   const now = nowOf(rt);
   const result: StudioAgentWorkRecord[] = [];
@@ -155,7 +157,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   const { taskFor, complete } = options;
   const budget = options.budgetMs ?? WORK_BUDGET_MS;
   if (!Number.isSafeInteger(budget) || budget < 1 || budget > WORK_BUDGET_MS) throw new Error("invalid agent work budget");
-  const runner = await claimAgentRunner(rt, address);
+  const runner = await claimAgentRunner(rt, address, options.launch, taskFor);
   if (runner === null) return;
   const started = nowOf(rt);
   let failure: { readonly error: unknown } | undefined;
@@ -164,7 +166,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
-      const candidates = (await claimable(rt, address, taskFor)).filter((work) => !released.has(work.workId));
+      const candidates = (await claimable(rt, address, taskFor, runner.workEpoch ?? null)).filter((work) => !released.has(work.workId));
       let claimed: StudioAgentWorkRecord | null = null;
       for (const candidate of candidates) {
         claimed = await claimAgentWork(rt, address, { workId: candidate.workId, owner: "studio-work", runner, taskFor });
@@ -194,7 +196,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       : null;
     const terminalFailure = failed !== null && (failed.state === "superseded" || failed.state === "done" || failed.state === "held" || failed.state === "unusable");
     if (failure === undefined || terminalFailure) {
-      const [remaining, outstanding] = await Promise.all([claimable(rt, address, taskFor), outstandingStudioActions(rt.db, address)]);
+      const [remaining, outstanding] = await Promise.all([claimable(rt, address, taskFor, runner.workEpoch ?? null), outstandingStudioActions(rt.db, address)]);
       const needsSuccessor = remaining.some((work) => {
         if (refused.has(work.workId) || (failure !== undefined && (work.state !== "queued" || work.workId === failedWorkId))) return false;
         if (released.has(work.workId)) return outstanding.length === 0;
@@ -202,8 +204,8 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        const launch = await requestAgentWorkDispatch(rt, address);
-        if (!launch.ok) throw launch.error;
+        const launch = await requestAgentWorkDispatch(rt, address, runner.workEpoch ?? null);
+        if (!launch.ok && !launch.deferred) throw launch.error;
       }
     }
   } catch (error) {
@@ -214,10 +216,11 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
 }
 
 export function parseWorkAddress(args: readonly string[]): StudioAddress {
-  if (args.length !== 4 || args[0] !== "--account" || args[2] !== "--production" || !args[1]?.trim() || !args[3]?.trim()) {
-    throw new Error("expected --account <accountId> --production <productionId>");
-  }
-  return { accountId: args[1], productionId: args[3] };
+  const validAddress = (args.length === 4 || args.length === 8) && args[0] === "--account" && args[2] === "--production" && !!args[1]?.trim() && !!args[3]?.trim();
+  const validLaunch = args.length === 4 || (args[4] === "--attempt" && /^[a-f0-9]{32}$/.test(args[5] ?? "") && args[6] === "--epoch"
+    && (args[7] === "none" || /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(args[7] ?? "")));
+  if (!validAddress || !validLaunch) throw new Error("expected --account <accountId> --production <productionId> [--attempt <id> --epoch <id|none>]");
+  return { accountId: args[1]!, productionId: args[3]! };
 }
 
 export interface DeployedWorkInjection {
@@ -260,7 +263,6 @@ function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): 
       taskFor: (stageId) => loadStudioAgentTasks()[stageId],
       complete: async (rt, address, work, output, leases) => {
         await completeStudioAgentOutput(rt, address, work, output, leases, { reviewSource: studioAgentReviewSource });
-        await afterStudioAct(rt, address, { kind: "work_finished", workId: output.workId });
       },
     },
   };
@@ -269,8 +271,19 @@ function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServerDeps): 
 /** Validates the job configuration before opening the store or reading the vault key. */
 export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
+  const launch = args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
   const environment = readDeployedJobConfig(env);
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
+  const db = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);
+  const mayStart = await db.transaction(async (tx) => {
+    const [fence, index] = await Promise.all([readStudioWorkFence(tx, address), readAgentWorkIndex(tx, address)]);
+    if (fence.state !== "active") return false;
+    if (launch === undefined) return fence.epoch === null;
+    if (fence.epoch !== launch.epoch || index.launch?.attemptId !== launch.attemptId || index.launch.epoch !== launch.epoch || index.launch.consumed === true) return false;
+    const choice = await readAgentExecutor(tx, address.accountId);
+    return choice.choice === "studio" && (index.launch.executorRevision === undefined || index.launch.executorRevision === choice.revision);
+  });
+  if (!mayStart) return;
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
   const dispatcher = createCloudRunJobDispatcher({
@@ -280,7 +293,7 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
   });
   const baseDeps: StudioServerDeps = {
     config: environment.config,
-    db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    db,
     clock: injected.clock ?? { now: () => Date.now() },
     vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
     vaultMaster,
@@ -298,7 +311,7 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
   };
   const runtime: StudioRuntime = studioRuntimeOf(deps);
   const bound = injected.bind?.(runtime, deps, environment) ?? bindDeployedAgentWork(runtime, deps);
-  await runProductionWork(bound.runtime, address, bound.options);
+  await runProductionWork(bound.runtime, address, { ...bound.options, ...(launch === undefined ? {} : { launch }) });
 }
 
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {

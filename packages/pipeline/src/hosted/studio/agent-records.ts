@@ -13,6 +13,7 @@ import { hostedAccountKey, hostedProductionPath, type Production } from "../prod
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 
 function encoded(id: string): string { return Buffer.from(id, "utf8").toString("base64url"); }
 function stage(id: CreativeStation): string { return creativeStationSchema.parse(id); }
@@ -100,16 +101,19 @@ export function agentWorkOpenHasRoom(open: StudioAgentWorkOpen, item: StudioAgen
 }
 
 /** Close a terminal or deleted production's work in bounded, resumable transactions. */
-export async function closeProductionAgentWork(rt: StudioRuntime, address: StudioAddress, options: { readonly maxBatches?: number } = {}): Promise<{ readonly closed: number; readonly remaining: number; readonly active: boolean }> {
+export async function closeProductionAgentWork(rt: StudioRuntime, address: StudioAddress, options: { readonly maxBatches?: number; readonly expectedEpoch?: string | null } = {}): Promise<{ readonly closed: number; readonly remaining: number; readonly active: boolean }> {
   if (options.maxBatches !== undefined && (!Number.isSafeInteger(options.maxBatches) || options.maxBatches < 1)) throw new StateValueIntegrityError("invalid cleanup batch limit");
+  const initialFence = await readStudioWorkFence(rt.db, address);
+  const epoch = options.expectedEpoch === undefined ? initialFence.epoch : options.expectedEpoch;
+  if (initialFence.state !== "active" || initialFence.epoch !== epoch) return { closed: 0, remaining: (await readAgentWorkIndex(rt.db, address)).open.length, active: true };
   let closed = 0;
   for (let batch = 0; options.maxBatches === undefined || batch < options.maxBatches; batch++) {
     const result = await rt.db.transaction(async (tx) => {
-      const [production, index, open] = await Promise.all([
+      const [production, index, open, fence] = await Promise.all([
         tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
-        readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId),
+        readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readStudioWorkFence(tx, address),
       ]);
-      if (production !== null && production.status !== "cancelled" && production.status !== "completed") return { closed: 0, remaining: index.open.length, active: true };
+      if (fence.state !== "active" || fence.epoch !== epoch || (production !== null && production.status !== "cancelled" && production.status !== "completed")) return { closed: 0, remaining: index.open.length, active: true };
       const entries = index.open.slice(0, 62);
       const records = await Promise.all(entries.map((entry) => readAgentWork(tx, address, entry.workId)));
       if (entries.length === 0) {
@@ -155,12 +159,15 @@ export async function closeProductionAgentWork(rt: StudioRuntime, address: Studi
 export async function pruneTerminalAgentWork(rt: StudioRuntime, accountId: string): Promise<number> {
   const open = await readAgentWorkOpen(rt.db, accountId);
   const ids = [...new Set(open.items.map((item) => item.productionId))];
-  const productions = await Promise.all(ids.map((id) => rt.db.get<Production>(hostedProductionPath(accountId, id))));
+  const [productions, fences] = await Promise.all([
+    Promise.all(ids.map((id) => rt.db.get<Production>(hostedProductionPath(accountId, id)))),
+    Promise.all(ids.map((productionId) => readStudioWorkFence(rt.db, { accountId, productionId }))),
+  ]);
   let closed = 0;
   for (let i = 0; i < ids.length; i++) {
     const production = productions[i];
-    if (production === null || production?.status === "cancelled" || production?.status === "completed") {
-      const result = await closeProductionAgentWork(rt, { accountId, productionId: ids[i]! });
+    if ((production === null || production?.status === "cancelled" || production?.status === "completed") && fences[i]!.state === "active") {
+      const result = await closeProductionAgentWork(rt, { accountId, productionId: ids[i]! }, { expectedEpoch: fences[i]!.epoch });
       closed += result.closed;
     }
   }

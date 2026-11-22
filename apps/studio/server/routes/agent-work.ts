@@ -1,7 +1,6 @@
 import { studioAgentExecutorChoiceSchema, type StudioAgentExecutorChoice } from "../../../../packages/core/src/studio/agent-executor.ts";
 import { creativeStationSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
 import { StateConflict } from "../../../../packages/pipeline/src/hosted/production-state.ts";
-import { afterStudioAct } from "../../../../packages/pipeline/src/hosted/studio/after-act.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
@@ -11,7 +10,7 @@ import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/stu
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioProductionOf, StudioViewRefused, type StudioViewRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -63,7 +62,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const body = executorBodyOf(ctx);
         const person: StudioPerson = { kind: "person", accountId: session.accountId };
         const saved = await executorChanged(() => setAgentExecutor(rt, { accountId: session.accountId }, { person, ...body }));
-        await Promise.all(saved.queuedProductionIds.map((productionId) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId })));
+        await Promise.all(saved.candidates.map(({ productionId, epoch }) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId }, epoch, saved.revision)));
         ctx.json(200, { revision: saved.revision });
       },
     },
@@ -76,7 +75,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const stageId = stageOf(ctx);
         const session = await requireSignedInWrite(ctx);
         const result = await makeAgainRefusals(async () => {
-          const address = await addressOf(rt, ctx, session.accountId);
+          const { address, epoch } = await addressOf(rt, ctx, session.accountId);
           const body = objectBody(ctx, ["viewDigest", "tz"]);
           const viewDigest = viewDigestOf(body);
           const zone = body["tz"];
@@ -90,13 +89,26 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           const now = (rt.clock ?? Date.now)();
           const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
           const queued = state.work.find((work) => work.state === "queued");
-          if (queued !== undefined && choice.choice === "studio" && rt.workDispatcher !== undefined && !runnerActive && index.launch?.state === "failed") {
-            return { address, queued: { workId: queued.workId, dispatch: true } };
+          // The first press already queued this retry; a live send may still start its runner.
+          const queuedRetry = state.work.find((work) => work.state === "queued" && work.startedBy.kind === "make_again");
+          if (epoch === null && queuedRetry !== undefined && !state.work.some((work) => work.state === "held" || work.state === "unusable")
+            && index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > now) {
+            return { workId: queuedRetry.workId, dispatch: choice.choice === "studio" };
           }
-          return { address, queued: await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }) };
+          if (queued !== undefined && choice.choice === "studio" && rt.workDispatcher !== undefined && !runnerActive && index.launch?.state === "failed") {
+            const dispatch = await requestAgentWorkDispatch(rt, address, epoch);
+            if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
+            return { workId: queued.workId, dispatch: true };
+          }
+          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
+          // Before any hold, Make again has no journal continuation to request the runner.
+          if (epoch === null && result.workId !== null && result.dispatch && rt.workDispatcher !== undefined) {
+            const dispatch = await requestAgentWorkDispatch(rt, address, null, undefined, { makeAgainWorkId: result.workId });
+            if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
+          }
+          return result;
         });
-        if (result.queued.workId !== null) await afterStudioAct(rt, result.address, { kind: "make_again", stageId, workId: result.queued.workId });
-        ctx.json(200, makeAgainAnswerOf(result.queued));
+        ctx.json(200, makeAgainAnswerOf(result));
       },
     },
   ];
@@ -126,6 +138,7 @@ async function makeAgainRefusals<T>(action: () => Promise<T>): Promise<T> {
   try {
     return await action();
   } catch (error) {
+    if (error instanceof StudioWorkStopped) throw error;
     if (error instanceof StudioViewRefused) throw new HttpError(VIEW_REFUSAL_STATUS[error.code], error.code === "not_studio" ? "not_found" : error.code);
     const refusal = error instanceof StateConflict ? MAKE_AGAIN_REFUSALS[error.message] : undefined;
     if (refusal !== undefined) throw new HttpError(refusal[0], refusal[1]);
@@ -154,13 +167,15 @@ function stageOf(ctx: StudioContext): CreativeStation {
 }
 
 /** The production the path names, for the session's account. Another account's production answers 404, as a miss does. */
-async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: string): Promise<StudioAddress> {
+async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: string): Promise<{ readonly address: StudioAddress; readonly epoch: string | null }> {
   const productionId = ctx.params["id"] ?? "";
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
   await studioProductionOf(rt.db, address);
-  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
-  return address;
+  const fence = await readStudioWorkFence(rt.db, address);
+  if (fence.state === "archived") throw new HttpError(404, "not_found");
+  if (fence.state === "paused") throw new StudioWorkStopped(fence);
+  return { address, epoch: fence.epoch };
 }
 
 function objectBody(ctx: StudioContext, allowed: readonly string[]): Record<string, unknown> {

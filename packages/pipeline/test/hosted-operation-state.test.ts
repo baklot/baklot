@@ -3,10 +3,11 @@ import { Firestore } from "@google-cloud/firestore";
 import { BudgetRepository, reservationPath } from "../src/hosted/budget-state.ts";
 import { FirestoreStateDatabase } from "../src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationInputDigest, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository, operationInputDigest, operationTransportDigest, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "../src/hosted/operation-state.ts";
 import type { OperationAuthority, VerifiedAccountingObservation } from "../src/hosted/operation-state.ts";
 import { ProductionRepository } from "../src/hosted/production-state.ts";
 import type { StateDatabase } from "../src/hosted/production-state.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../src/hosted/studio/resume-hold.ts";
 
 function cases(name: string, database: () => StateDatabase): void {
  describe(name, () => {
@@ -44,6 +45,79 @@ function cases(name: string, database: () => StateDatabase): void {
    }
    return { db, budget, productions, operations, create, setNow: (n: number) => { now = n; }, revoke: () => { dispatchAllowed = false; }, setReviewBinding: (value: string) => { reviewBinding = value; }, setActual: (n: number) => { actual = n; }, setCost: (fn: (evidence: string, kind: "result" | "not_submitted") => VerifiedAccountingObservation) => { customCost = fn; }, quotes: () => quotes };
   }
+  test("an archive between operation preflight and admission refuses the reservation", async () => {
+   const db = database(), budget = new BudgetRepository(db, "account");
+   const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0, clock: () => 1_000 });
+   const address = { accountId: "account", productionId: "film" };
+   const state = { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" };
+   await productions.create("film", state);
+   await budget.createProductionBudget("film", 100);
+   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null } });
+   await db.transaction(async (tx) => { tx.create(hostedActionOperationIndexPath("account", "action"), emptyActionOperationIndex("film", "action")); });
+   const lease = await productions.claim("film", "action", 1, "worker", "claim", 1_000, null);
+   if (!lease) throw new Error("missing claim");
+   const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "33333333-3333-4333-8333-333333333333", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: { kind: "person", accountId: "account" }, source: { kind: "legacy_archive_entry" }, state: "held" };
+   let injected = false, quotes = 0;
+   const authority: OperationAuthority = {
+    prepare: async () => {
+     injected = true;
+     await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold); });
+     return null;
+    },
+    quote: async () => { quotes++; return { provider: "provider", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "tariff", maximumMicros: 60 }; },
+    dispatch: async () => {},
+    cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "verified" }),
+   };
+   const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, clock: () => 1_000, authority });
+   const request = { productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "input" };
+   const before = await budget.getProductionBudget("film");
+   await expect(operations.beginOperation(request)).rejects.toThrow("production_paused");
+   expect(injected).toBe(true);
+   expect(quotes).toBe(0);
+   expect(await budget.getProductionBudget("film")).toEqual(before);
+   expect((await productions.getAction("action"))?.status).toBe("running");
+  });
+
+  test("paused or stale operation permits neither consume nor alter automatic recovery, while explicit reconciliation remains possible", async () => {
+   const db = database(), budget = new BudgetRepository(db, "account");
+   const productions = new ProductionRepository(db, "account", { maxClockSkewMs: 0, clock: () => 1_000 });
+   const address = { accountId: "account", productionId: "film" };
+   const state = { hostedAdmission: "studio-v1", stateFormat: "studio-state-v1" };
+   await productions.create("film", state);
+   await budget.createProductionBudget("film", 100);
+   await productions.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: state, action: { id: "action", kind: "generate", paid: false, payload: null } });
+   await db.transaction(async (tx) => { tx.create(hostedActionOperationIndexPath("account", "action"), emptyActionOperationIndex("film", "action")); });
+   const lease = await productions.claim("film", "action", 1, "worker", "claim", 1_000, null);
+   if (!lease) throw new Error("missing claim");
+   const transport = { endpointId: "provider.model", url: "https://provider.invalid/request", method: "POST", bodyDigest: "body" };
+   const authority: OperationAuthority = {
+    quote: async () => ({ provider: "provider", model: "model", credentialRevision: 1, requestDigest: "request", quoteDigest: "tariff", maximumMicros: 60, transportDigest: operationTransportDigest(transport) }),
+    dispatch: async () => {},
+    cost: async (_tx, _operation, evidence) => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: evidence }),
+   };
+   const operations = new OperationRepository(db, "account", { maxClockSkewMs: 0, clock: () => 1_000, authority });
+   const request = { productionId: "film", expectedRevision: 1, lease, logicalStepId: "shot", inputBindingDigest: "input" };
+   const { operation } = await operations.beginOperation(request);
+   const permit = await operations.authorizeDispatch({ ...request, operationId: operation.id });
+   const person = { kind: "person" as const, accountId: "account" };
+   const hold = { format: STUDIO_RESUME_HOLD_FORMAT, holdId: "44444444-4444-4444-8444-444444444444", archivedAt: "2026-11-20T00:00:00.000Z", archivedBy: person, source: { kind: "legacy_archive_entry" as const }, state: "held" as const };
+   await db.transaction(async (tx) => { tx.set(studioResumeHoldPath(address), hold); });
+   const before = { operation: await operations.getOperation(operation.id), budget: await budget.getProductionBudget("film") };
+   await expect(operations.consumeDispatch({ ...request, permit, transport })).rejects.toThrow("production_paused");
+   await expect(operations.markUnknown(permit)).rejects.toThrow("production_paused");
+   await expect(operations.recordAcknowledgement(permit, "job", "ack")).rejects.toThrow("production_paused");
+   await expect(operations.cancelReservedOperation(operation.id, { unconsumedDispatch: true })).rejects.toThrow("production_paused");
+   expect({ operation: await operations.getOperation(operation.id), budget: await budget.getProductionBudget("film") }).toEqual(before);
+   await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(address), { ...hold, state: "released", release: { previewDigest: `sha256:${"c".repeat(64)}`, at: "2026-11-20T00:00:01.000Z", by: person }, wake: "pending" });
+   });
+   await expect(operations.consumeDispatch({ ...request, permit, transport })).rejects.toThrow("work_epoch_changed");
+   await expect(operations.markUnknown(permit)).rejects.toThrow("work_epoch_changed");
+   expect({ operation: await operations.getOperation(operation.id), budget: await budget.getProductionBudget("film") }).toEqual(before);
+   await operations.reconcileOperation(permit, "verified");
+   expect((await operations.getOperation(operation.id))?.state).toBe("not_submitted");
+   expect((await budget.getProductionBudget("film"))?.reservedMicros).toBe(0);
+  });
   test("awaiting review permits only bound model-review operations", async () => {
    const s = await setup(1000);
    const generation = await s.create("generation", "generate", "awaiting_review");

@@ -8,6 +8,7 @@ import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packag
 import { requestStudioReviewMedia, studioReviewMediaFor, studioReviewMediaFrom, studioViewingDigests, StudioReviewMediaRefused, type StudioReviewRuntime } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { StudioReviewWorkFullError } from "../../../../packages/pipeline/src/hosted/studio/review-media-index.ts";
 import { assertStudioMemberMediaNoteAccess, assertStudioNoteStageAccess, assertStudioReviewFence, readStudioHistory, readStudioNotesCalls, StudioReviewRefused, writeStudioNoteAnswer } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioStageView, scopedStudioTimelineOptions, studioReviewMediaEligible } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -133,18 +134,24 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
           const body = bodyOf(ctx, ["viewDigest", "body"]);
           const digest = viewDigestOf(body), text = body["body"];
           if (typeof text !== "string" || text.length === 0 || [...text].length > 2000) throw new HttpError(400, "invalid_body");
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
           if (view.viewDigest !== digest) throw new StudioReviewRefused("view_changed");
           const note = view.notes.find((item) => item.id === noteId);
           if (access.viewer.kind === "member" && note === undefined) throw new HttpError(404, "not_found");
           const result = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            await assertStudioWorkActive(tx, access.address, expectedEpoch);
             if (access.viewer.kind === "member" && note !== undefined) {
               await assertStudioMemberMediaNoteAccess(tx, access, note.anchor, note.madeOn,
                 view.made.kind === "player" ? view.made.player.stageId : null);
             }
             return writeStudioNoteAnswer(tx, access, {
-              stageId, noteId, body: text, at: new Date((rt.clock ?? Date.now)()).toISOString(), view: call,
+              stageId, noteId, body: text, at: new Date((rt.clock ?? Date.now)()).toISOString(), view: call, expectedEpoch,
             });
           });
           ctx.json(200, result);
@@ -157,6 +164,10 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), access = await accessOf(rt, ctx, session.accountId);
+          const epoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const body = bodyOf(ctx, ["viewDigest"]), digest = viewDigestOf(body);
           const options = await optionsOf(rt, access, ctx);
           const { view, call } = await fencedView(rt, access, stageId, options);
@@ -188,7 +199,7 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
                   throw new StudioReviewRefused("not_found");
                 }
               }
-            }));
+            }, epoch));
           }
           ctx.json(200, { ids: results.map((result) => result.id), started: results.some((result) => result.started) });
         });

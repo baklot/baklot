@@ -37,6 +37,8 @@ export const STUDIO_REVIEW_HEAD_FORMAT = "studio-review-v1";
 export const STUDIO_REVIEW_VERSION_STATE_FORMAT = "studio-review-version-state-v1";
 /** `format` of a review challenge at `<production>/reviewChallenges/<challengeId>`. */
 export const STUDIO_REVIEW_CHALLENGE_FORMAT = "studio-review-challenge-v1";
+/** Version of the work epoch bound into a review challenge. */
+export const STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT = "studio-review-challenge-epoch-v1";
 /** `format` of a challenge's consumption record at `<production>/reviewChallenges/<challengeId>/consumed/current`. */
 export const STUDIO_REVIEW_CONSUMED_FORMAT = "studio-review-consumed-v1";
 /** `format` of a change proposal record at `<production>/proposals/<base64url(proposalId)>`. */

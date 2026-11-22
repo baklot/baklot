@@ -30,11 +30,11 @@ export function hostedArtifactLayerSourceGrantPath(accountId: string, digest: st
  if (!studioLayerSchema.safeParse(layer).success || !text(requestId)) throw new Error("Invalid artifact layer source");
  return `${hostedArtifactPath(accountId, digest)}/layerSourceGrants/${tupleKey([layer.kind, layer.projectId, requestId])}`;
 }
-export async function hasArtifactLayerGrant(tx: StateTransaction, accountId: string, digest: string, layer: StudioLayer): Promise<boolean> {
+export async function hasArtifactLayerGrant(tx: Pick<StateTransaction, "get">, accountId: string, digest: string, layer: StudioLayer): Promise<boolean> {
  const grant = await tx.get<ArtifactLayerGrant>(hostedArtifactLayerGrantPath(accountId, digest, layer));
  return !!grant && grant.digest === digest && grant.layer?.kind === layer.kind && grant.layer.projectId === layer.projectId;
 }
-export async function hasArtifactProductionGrant(tx: StateTransaction, accountId: string, digest: string, productionId: string): Promise<boolean> {
+export async function hasArtifactProductionGrant(tx: Pick<StateTransaction, "get">, accountId: string, digest: string, productionId: string): Promise<boolean> {
  const grant = await tx.get<ArtifactProductionGrant>(hostedArtifactProductionGrantPath(accountId, digest, productionId));
  return !!grant && grant.digest === digest && grant.productionId === productionId;
 }

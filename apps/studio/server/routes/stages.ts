@@ -8,7 +8,8 @@ import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView 
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioArchivedView } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
-import { StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
+import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { assertStudioNoteStageAccess, StudioReviewRefused } from "../../../../packages/pipeline/src/hosted/studio/review-pages.ts";
 import { StudioRoundRefused } from "../../../../packages/pipeline/src/hosted/studio/rounds.ts";
 import {
   studioPinStageNote,
@@ -144,8 +145,8 @@ function candidateOf(body: Record<string, unknown>): { readonly candidateId: str
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new HttpError(400, "invalid_body");
   const fields = value as Record<string, unknown>;
   if (Object.keys(fields).some((key) => key !== "candidateId" && key !== "viewDigest") ||
-      typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
-      typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
+    typeof fields["candidateId"] !== "string" || !/^cand_[a-f0-9]{32}$/.test(fields["candidateId"]) ||
+    typeof fields["viewDigest"] !== "string" || !/^sha256:[a-f0-9]{64}$/.test(fields["viewDigest"])) throw new HttpError(400, "invalid_body");
   return { candidateId: fields["candidateId"], viewDigest: fields["viewDigest"] };
 }
 
@@ -222,9 +223,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const body = objectBody(ctx, ["viewDigest", "body", "anchor", "candidate", "tz"]);
           const input = noteBodyOf(body);
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(body["tz"]), session.accountId);
           ctx.json(200, await studioPinStageNote(rt, access.address, {
-            person: access.person, access, stageId, ...input,
+            person: access.person, access, stageId, expectedEpoch, ...input,
             ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
           }, options));
         });
@@ -240,9 +245,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           objectBody(ctx, []);
+          const expectedEpoch = await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            return (await assertStudioWorkActive(tx, access.address)).epoch;
+          });
           const options = await optionsOf(rt, access.address.accountId, "UTC", session.accountId);
           ctx.json(200, await studioWithdrawStageNote(rt, access.address, {
-            person: access.person, stageId, noteId, access, options,
+            person: access.person, stageId, noteId, access, options, expectedEpoch,
             ownerAgentGrants: (accountId) => listAgentGrants({ db: rt.db }, accountId)
           }));
         });
@@ -255,9 +264,10 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "candidate"]);
           const candidate = candidateOf(body);
-          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), ...(candidate === undefined ? {} : { candidate }) };
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), expectedEpoch, ...(candidate === undefined ? {} : { candidate }) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);

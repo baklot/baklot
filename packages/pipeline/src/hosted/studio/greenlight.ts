@@ -40,7 +40,6 @@ import {
  loadStudioReviewState,
  prepareStudioDecision,
  readStudioReviewChallenge,
- readStudioReviewVersion,
  recordStudioDecision,
  StudioDecisionRefused,
  studioCurrentVersion,
@@ -48,6 +47,7 @@ import {
  type StudioDecisionWritePreparation,
  type StudioCandidateDecisionBinding,
 } from "./review.ts";
+import { readStudioReviewVersion } from "./review-records.ts";
 
 /** The gates the greenlight reads: each must have evidence on its live binding before prepare (L55). */
 export type StudioGreenlightGate = "plan" | "board";

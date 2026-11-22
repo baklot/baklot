@@ -10,9 +10,11 @@ import { studioAgentCandidateHeadSchema, studioAgentCandidateSchema, studioAgent
 import { isStudioReviewPermanentCode, REVIEW_WHOLE_AUDIO_MAX_BYTES, studioReviewRenditionFile, type StudioReviewItems } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, StateConflict, type Action, type Json } from "../production-state.ts";
 import { canonicalStateJson, loadJsonValue, StateValueIntegrityError } from "../state-values.ts";
-import { readAgentWork, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
+import { readAgentWork, readAgentWorkIndex, agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
+import type { StudioAgentRunnerLease } from "./agent-ports.ts";
 import type { StudioAgentWorkPorts } from "./agent-work.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
@@ -230,7 +232,42 @@ export function studioAgentStageScope(source: StudioStageBindingSource, state: S
 }
 
 /** Material is assembled separately from the immutable rules, charter and task. */
-export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}): Promise<StudioAgentContextResult> {
+export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}, fence?: {
+  readonly expectedEpoch: string | null;
+  readonly runner?: StudioAgentRunnerLease;
+}): Promise<StudioAgentContextResult> {
+  const lease = work.lease;
+  if (ports.readMediaMetadata !== undefined && (lease !== null || fence !== undefined)) throw new StateConflict("metadata-only context cannot serve a claimed work item");
+  const guardMedia = async (): Promise<void> => {
+    // Candidate/view-only reads have no execution fence and remain available while paused.
+    if (lease === null && fence === undefined) return;
+    const expectedEpoch = fence === undefined ? lease?.workEpoch ?? null : fence.expectedEpoch;
+    await rt.db.transaction(async (tx) => {
+      await assertStudioWorkActive(tx, address, expectedEpoch);
+      if (lease === null) return;
+      const [current, index] = await Promise.all([
+        readAgentWork(tx, address, work.workId),
+        work.executor === "studio" ? readAgentWorkIndex(tx, address) : null,
+      ]);
+      const now = (rt.clock ?? Date.now)();
+      if (!Number.isSafeInteger(now) || now < 0 || !Number.isSafeInteger(rt.maxClockSkewMs) || rt.maxClockSkewMs < 0
+        || current?.state !== "running" || current.lease === null || current.lease.owner !== lease.owner
+        || current.lease.claimId !== lease.claimId || current.lease.epoch !== lease.epoch
+        || (lease.workEpoch ?? null) !== expectedEpoch
+        || (current.lease.workEpoch ?? null) !== expectedEpoch
+        || current.lease.expiresAtMs <= now + rt.maxClockSkewMs) {
+        throw new StateConflict("stale or expired work lease");
+      }
+      if (work.executor === "studio") {
+        const runner = fence?.runner;
+        if (!runner || !index?.runner || runner.executionNonce !== index.runner.executionNonce
+          || runner.expiresAtMs !== index.runner.expiresAtMs || (runner.workEpoch ?? null) !== expectedEpoch
+          || (index.runner.workEpoch ?? null) !== expectedEpoch || runner.expiresAtMs <= now + rt.maxClockSkewMs) {
+          throw new StateConflict("stale or expired runner lease");
+        }
+      }
+    });
+  };
   await assertWork(rt, address, work);
   const [source, commission] = await Promise.all([
     loadStageBindingSource(rt.db, address, rt.release), readStudioCommission(rt.db, address),
@@ -529,8 +566,17 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   for (const entry of [...inputMedia, ...gateMedia]) needs.push({ stageId: entry.stageId, subject: { kind: "revision", ...entry.ref }, kind: null });
   if (gateNeedsMedia && gateMedia.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   if (needs.length > 0) {
-    const store = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
-    if (!ports.reviewSource || !store) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+    const rawStore = (rt as StudioRuntime & { readonly media?: { readonly store: StudioMediaStore } }).media?.store;
+    const store = rawStore === undefined || (lease === null && fence === undefined) ? rawStore : new Proxy(rawStore, {
+      get(target, property, receiver) {
+        if (property === "stat") return async (...args: Parameters<StudioMediaStore["stat"]>) => { await guardMedia(); return target.stat(...args); };
+        if (property === "readRange") return async (...args: Parameters<StudioMediaStore["readRange"]>) => { await guardMedia(); return target.readRange(...args); };
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const stat = ports.readMediaMetadata ?? (store === undefined ? undefined : store.stat.bind(store));
+    if (!ports.reviewSource || !stat) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
     const seen = new Set<string>();
     const records: { readonly stageId: CreativeStation; readonly version: number; readonly digest: string }[] = [];
     let images = 0, videoBytes = 0, audioBytes = 0;
@@ -538,7 +584,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       let kind = need.kind;
       if (kind === null) {
         if (need.subject.kind !== "revision") return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-        const original = await store.stat(address, need.subject.digest);
+        const original = await stat(address, need.subject.digest);
         if (!original) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         kind = original.mediaType.startsWith("image/") ? "image" : original.mediaType.startsWith("video/") ? "video" : original.mediaType.startsWith("audio/") ? "audio" : null;
         if (kind === null) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
@@ -547,7 +593,9 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const key = `${need.stageId}:${identity}:${kind}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const review = await ports.reviewSource(rt, address, { stageId: need.stageId, subject: need.subject, version: null });
+      await guardMedia();
+      const reviewRuntime = rt.media && store !== undefined && store !== rawStore ? { ...rt, media: { ...rt.media, store } } : rt;
+      const review = await ports.reviewSource(reviewRuntime, address, { stageId: need.stageId, subject: need.subject, version: null });
       const held = (detail: string, version: number | null, failure: StudioAgentHoldMedia["failure"] = null): StudioAgentContextResult => ({ kind: "held", reason: "binding_unavailable", detail, media: { stageId: need.stageId, version, failure } });
       if (review.kind === "waiting") return held(STUDIO_AGENT_REVIEW_NOT_READY, null);
       if (review.kind === "failed") return held(STUDIO_AGENT_REVIEW_UNUSABLE, review.version, { scope: "copy", code: review.code });
@@ -556,7 +604,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const ref = need.subject;
         const binding = await stageBindingFrom(rt.db, address, source, definition(need.stageId), scope);
         if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-        const stored = await store.stat(address, ref.digest);
+        const stored = await stat(address, ref.digest);
         if (!stored || stored.digest !== ref.digest || !Object.hasOwn(IMAGE_TYPES, stored.mediaType) || stored.durationSeconds !== null || !Number.isSafeInteger(stored.bytes) || stored.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
         if (stored.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
         add("media", identity, { kind: "image", mediaType: stored.mediaType, durationSeconds: null }, ref.digest);
@@ -579,12 +627,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         const copy = studioReviewRenditionFile(outputs, copySelection, loadedItems);
         if (!copy || copy.mediaType !== `${kind}/mp4`) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
         if (kind === "audio" && copy.bytes <= REVIEW_WHOLE_AUDIO_MAX_BYTES) {
-          const stored = await store.stat(address, copy.digest);
+          const stored = await stat(address, copy.digest);
           if (!stored || stored.digest !== copy.digest || stored.bytes !== copy.bytes || stored.mediaType !== copy.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
           const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: copySelection, ...copy };
           add("media-audio", identity, { kind: "audio", mediaType: copy.mediaType, reviewMediaId: record.record.id, version: review.version, rendition: copySelection as unknown as Json }, copy.digest);
           mediaParts.push({ kind: "audio", rendition });
         } else {
+          if (!store) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
           const sound = await readStudioReviewSound(store, address, record, loadedItems);
           const soundEntry = item ? sound?.entries.find((entry) => entry.target.kind === "item" && entry.target.track === item.track && entry.target.id === item.id) : sound?.entries[0];
           if (!sound || !soundEntry || !outputs.sound) return held(STUDIO_AGENT_SPEECH_UNAVAILABLE, review.version);
@@ -607,7 +656,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
             const strip = item ? item.strip : outputs.strip;
             const stripSelection = item ? { role: "item-strip" as const, track: item.track, id: item.id, index: loadedItems!.ref.digest } : { role: "strip" as const };
             if (!strip) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
-            const stored = await store.stat(address, strip.digest);
+            const stored = await stat(address, strip.digest);
             if (!stored || stored.digest !== strip.digest || stored.bytes !== strip.bytes || stored.mediaType !== strip.mediaType) return held(STUDIO_AGENT_REVIEW_NOT_READY, review.version);
             if (strip.bytes > MAX_IMAGE || ++images > 8) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
             const rendition: StudioReviewRenditionRef = { reviewMediaId: record.record.id, stageId: need.stageId, version: review.version, rendition: stripSelection, digest: strip.digest, bytes: strip.bytes, mediaType: strip.mediaType };
@@ -633,7 +682,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
         file = found.length === 1 ? found[0]! : null;
       }
       if (!file || (kind === "image" && file.mediaType !== "image/jpeg")) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
-      const stored = await store.stat(address, file.digest);
+      const stored = await stat(address, file.digest);
       if (!stored || stored.digest !== file.digest || stored.mediaType !== file.mediaType || stored.bytes !== file.bytes || !Number.isSafeInteger(file.bytes) || file.bytes <= 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
       if (kind === "image" && (file.bytes > MAX_IMAGE || ++images > 8)) return { kind: "held", reason: "context_too_large", detail: "The required images exceed the review limit." };
       if (kind === "video") videoBytes += file.bytes;
@@ -651,6 +700,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     if (mediaParts.length === 0 && evidence.length === 0) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   }
 
+  await guardMedia();
   const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
