@@ -31,7 +31,7 @@ async function commissioned() {
 
 describe("installed after-act agent step", () => {
   test("installs the agent once after intent and queues one commission make", async () => {
-    expect(STUDIO_AFTER_ACT_STEPS.map((step) => step.name)).toEqual(["intent", "agent"]);
+    expect(STUDIO_AFTER_ACT_STEPS.map((step) => step.name)).toEqual(["intent", "study", "agent"]);
     const db = await commissioned();
     const rt = runtimeOver(db, null);
     await afterStudioAct(rt, ADDRESS, { kind: "commission" });

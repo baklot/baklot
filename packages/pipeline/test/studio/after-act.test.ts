@@ -49,7 +49,7 @@ function observeDb(base: StateDatabase, observed: { writes: number; discoveries:
 
 describe("afterStudioAct", () => {
   test("installed advancers follow the fixed production turn order", () => {
-    expect(STUDIO_AFTER_ACT_ORDER).toEqual(["intent", "agent", "production", "editorial", "delivery"]);
+    expect(STUDIO_AFTER_ACT_ORDER).toEqual(["intent", "study", "agent", "production", "editorial", "delivery"]);
     const names = STUDIO_AFTER_ACT_STEPS.map((step) => step.name);
     expect(names).toContain("intent");
     const positions = names.map((name) => STUDIO_AFTER_ACT_ORDER.indexOf(name));

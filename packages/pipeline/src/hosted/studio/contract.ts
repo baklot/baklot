@@ -419,6 +419,14 @@ export interface StudioStudyAuthorization {
   };
 }
 
+/** The reviewed release's named study: the request, and the job identity it authorizes. */
+export interface StudioStudySource {
+  readonly stageId: "storyboard" | "proof-of-concept";
+  readonly trigger: string;
+  readonly logicalStepId: string;
+  readonly inputDigest: string;
+}
+
 export interface StudioMediaActionPayload {
   readonly format: "studio-media-action-v1";
   readonly operationClass: OperationClass;

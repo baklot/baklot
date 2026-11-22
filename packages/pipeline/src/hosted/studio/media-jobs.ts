@@ -30,6 +30,7 @@ import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type Stud
 import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInTransaction } from "./asset-fees.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult, type StudioStudyAuthorization } from "./contract.ts";
+import type { StudioStudySource } from "./contract.ts";
 import { assertStudioLease, asJson, outstandingStudioActions, studioCommitFence, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
 import { loadStudioBindingState } from "./controller.ts";
@@ -42,7 +43,7 @@ import { publishStudioProviderInput, type StudioArtifactSigner } from "./provide
 import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
 import { markStudioOpenWork } from "./open-work-index.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "./stage-calls.ts";
-import { armStudioActionAfterWork } from "./work-index.ts";
+import { armStudioActionAfterWork, studioActionAdmitted } from "./work-index.ts";
 
 export interface StudioMediaJobInput {
  readonly operationClass: OperationClass;
@@ -59,7 +60,16 @@ export interface StudioMediaJobInput {
  readonly studyAuthorization?: StudioStudyAuthorization;
 }
 
-export interface StudioMediaEnqueueOptions { readonly clock?: () => number }
+export interface StudioMediaEnqueueOptions {
+ readonly clock?: () => number;
+ /** The epoch the caller began in; the enqueue writes nothing if the production has moved to another epoch. */
+ readonly expectedWorkEpoch?: string | null;
+ /** A study released by a Resume carries its release identity and its named source, and neither appears otherwise. */
+ readonly releaseHoldId?: string;
+ readonly studioStudySource?: StudioStudySource;
+ /** Runs inside the enqueue transaction after the media fence and before the action is written; a throw writes nothing. */
+ readonly guard?: (tx: StateTransaction, actionId: string) => Promise<void>;
+}
 export interface StudioMediaRoute {
  readonly endpointId: string;
  readonly operationClass: OperationClass;
@@ -242,6 +252,33 @@ async function assertPriorResult(db: StateDatabase, address: StudioAddress, logi
  if (!allowed) throw new StateConflict("prior media artifact is not granted to this address");
 }
 
+/** Everything an enqueue of this job binds. Reads only, so a Resume preview can name jobs before anything is written. */
+async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput): Promise<{
+ readonly logicalStepId: string;
+ readonly boardBinding: { readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null;
+ readonly normalized: StudioMediaJobInput & { readonly requiredCapabilities: readonly ModelCapability[] };
+ readonly result: StudioMediaResultTarget;
+ readonly inputDigest: string;
+ readonly actionId: string;
+}> {
+ const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
+ if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
+ const boardBinding = value.operationClass === "board-study" ? await boardStudyBinding(db, address, value.result) : null;
+ const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
+ const { priorOutcome: _priorOutcome, studyAuthorization, ...bindingInput } = normalized;
+ const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
+ const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });
+ const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
+ return { logicalStepId, boardBinding, normalized, result, inputDigest, actionId: hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId)) };
+}
+
+/** The action identity an enqueue of this job would carry. Reads only. */
+export async function studioMediaJobIdentity(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput): Promise<{ readonly actionId: string; readonly logicalStepId: string; readonly inputDigest: string }> {
+ const checked = jobSchema.safeParse(input);
+ if (!checked.success) throw new StateConflict("invalid media job request");
+ const planned = await planStudioMediaJob(db, address, checked.data as StudioMediaJobInput);
+ return { actionId: planned.actionId, logicalStepId: planned.logicalStepId, inputDigest: planned.inputDigest };
+}
 /** Enqueue one idempotent logical step, with its discovery entry in the same transaction. */
 export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput, options: StudioMediaEnqueueOptions = {}): Promise<{ readonly actionId: string; readonly payload: StudioMediaActionPayload }> {
  const checked = jobSchema.safeParse(input);
@@ -260,20 +297,17 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  if (library) throw new StateConflict("library media job is not permitted without a verified asset generation request");
  if (value.stationId === null || value.scope !== null) throw new StateConflict("media job is not permitted at this address");
  if (definition.owningStation.kind === "fixed" && value.stationId !== definition.owningStation.station) throw new StateConflict("media job station does not own its class");
- const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
- if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
+ const planned = await planStudioMediaJob(db, address, value);
+ const { logicalStepId, boardBinding, normalized, result, inputDigest, actionId } = planned;
  const fence = await studioCommitFence(db, address);
- const boardBinding = value.operationClass === "board-study" ? await boardStudyBinding(db, address, value.result) : null;
- const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
- const { priorOutcome: _priorOutcome, studyAuthorization, ...bindingInput } = normalized;
- const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
- const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });
- const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
- const actionId = hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId));
+ if ((options.releaseHoldId === undefined) !== (options.studioStudySource === undefined)) throw new StateConflict("media release provenance is incomplete");
+ if (options.studioStudySource !== undefined && (options.studioStudySource.logicalStepId !== logicalStepId || options.studioStudySource.inputDigest !== inputDigest
+  || (options.studioStudySource.stageId === "storyboard") !== (value.operationClass === "board-study"))) throw new StateConflict("study source does not name this job");
  const existing = await db.get<Action>(hostedActionPath(address.accountId, actionId));
  if (existing !== null) {
   const payload = payloadOf(existing, address);
   if (payload.logicalStepId !== logicalStepId || payload.inputDigest !== inputDigest) throw new StateConflict("media logical step was already queued with different input");
+  if (options.studioStudySource !== undefined && JSON.stringify(existing.studioStudySource) !== JSON.stringify(options.studioStudySource)) throw new StateConflict("media study source changed");
   return { actionId, payload };
  }
  const existingResult = await readStudioArtifact(db, { ...address, artifactId: result.artifactId });
@@ -298,10 +332,18 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
  try {
   await repository.enqueue({
-   productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state, action: { id: actionId, kind: STUDIO_MEDIA_ACTION_KIND, paid: false, payload: asJson(payload) }, guard: async (tx) => {
+   productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state,
+   ...(options.expectedWorkEpoch === undefined ? {} : { expectedWorkEpoch: options.expectedWorkEpoch }),
+   action: {
+    id: actionId, kind: STUDIO_MEDIA_ACTION_KIND, paid: false, payload: asJson(payload),
+    ...(options.releaseHoldId === undefined ? {} : { releaseHoldId: options.releaseHoldId }),
+    ...(options.studioStudySource === undefined ? {} : { studioStudySource: options.studioStudySource }),
+   },
+   guard: async (tx) => {
     const current = await studioCommitFence(tx, address);
     if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
     if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
+    if (options.guard !== undefined) await options.guard(tx, actionId);
     await markStudioOpenWork(tx, address, clock());
    }
   });
@@ -984,6 +1026,9 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID && payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, actionId))?.declined != null) {
   await cancelStudioMediaJob(db, address, actionId, runtime);
   return { kind: "finished", nextAtMs: null };
+ }
+ if ((action!.releaseHoldId !== undefined || action!.studioStudySource !== undefined) && !await studioActionAdmitted(db, address, action!, runtime.expectedWorkEpoch ?? null)) {
+  throw new StateConflict("released study is not admitted");
  }
  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  if (production === null) throw new StateConflict("media production not found");

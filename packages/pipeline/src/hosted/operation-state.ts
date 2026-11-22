@@ -329,6 +329,17 @@ async function reviewedOperationRelease(tx: StateTransaction, accountId: string,
   && typeof payload === "object" && payload !== null && !Array.isArray(payload) && payload["authority"] === "agent"))) {
   throw new StateConflict("agent work action binding unavailable");
  }
+ const study = action.studioStudySource;
+ if (study !== undefined) {
+  const act = await readStudioReviewedRelease(tx, address, epoch);
+  if (actionScope === null || action.authorizedEpoch !== epoch || action.releaseHoldId !== actionScope || action.kind !== "studio.media"
+   || typeof payload !== "object" || payload === null || Array.isArray(payload) || payload["logicalStepId"] !== study.logicalStepId || payload["inputDigest"] !== study.inputDigest
+   || !act?.studies?.some((entry) => entry.stageId === study.stageId && entry.trigger === study.trigger
+    && entry.jobs.some((job) => job.logicalStepId === study.logicalStepId && job.inputDigest === study.inputDigest))) {
+   throw new StateConflict("study release provenance unavailable");
+  }
+  return actionScope;
+ }
  if (actionScope === null) return undefined;
  if (action.authorizedEpoch !== epoch || action.releaseHoldId !== actionScope) throw new StateConflict("renderer release provenance unavailable");
  const act = await readStudioReviewedRelease(tx, address, epoch);

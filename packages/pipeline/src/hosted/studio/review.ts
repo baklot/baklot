@@ -51,6 +51,7 @@ import {
  type StudioSubject,
 } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
+import { prepareStudioStudyRequest, studioStudyForRejection } from "./study-request.ts";
 import { assertActive, asJson, iso, nowOf, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
 import { STUDIO_REVIEW_CHALLENGE_EPOCH_FORMAT, STUDIO_REVIEW_CHALLENGE_FORMAT, STUDIO_REVIEW_CONSUMED_FORMAT, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "./agent-records.ts";
@@ -661,6 +662,9 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    return checked.value;
   });
   const decisionIds = decisions.map((decision) => decision.id);
+  // A person's rejection of the storyboard, while every binding is the live one just verified, starts its study request.
+  const rejected = options.live !== undefined && record.version.stage === "board" ? decisions.find((decision) => decision.decision === "reject" && decision.actor.kind === "person") : undefined;
+  const studyWrite = rejected === undefined ? null : await prepareStudioStudyRequest(tx, address, { ...studioStudyForRejection(rejected.id), authorizedEpoch: workFence.epoch });
   const consumed: StudioReviewConsumed = { format: STUDIO_REVIEW_CONSUMED_FORMAT, consumedAt: iso(at), credentialId, decisionIds };
   const writes: StudioDecisionExtraWrite[] = [
    { path: consumedPath, value: asJson(consumed), create: true },
@@ -693,12 +697,13 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
    if (paths.has(write.path)) throw new StateValueIntegrityError("decision writes repeat a document path");
    paths.add(write.path);
   }
-  assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value)]);
+  assertStateMutationBudget([...writes.map((write) => write.value), ...journalWrites.map((write) => "remove" in write ? null : write.value), ...(studyWrite?.documents ?? [])]);
   for (const write of [...writes, ...journalWrites]) {
    if ("remove" in write) tx.delete(write.path);
    else if (write.create) tx.create(write.path, write.value);
    else tx.set(write.path, write.value);
   }
+  studyWrite?.write(tx);
   return decisions;
  });
 }
