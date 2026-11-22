@@ -7,12 +7,13 @@ import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
+import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -22,6 +23,7 @@ import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/stu
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
+import { readStudioStudyRequest, STUDIO_STUDY_REQUEST_FORMAT, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
@@ -32,13 +34,14 @@ import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { readStudioWorkFence } from "../../src/hosted/studio/resume-hold.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
 import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeOver } from "./fixtures/change-harness.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
 
-// Owner-direct hold controls. The world helper is copied from owner-accept-hold.test.ts, which stays unedited.
+// Owner-direct hold controls. The world helper is copied from owner-accept-hold.test.ts, which this file retires.
 //
 // Fixture rule: a planned study job is only available in a fixture whose shot-plan is accepted, and an accept leaves an
 // outstanding intent gate. Where a control needs a fixture with no outstanding action, the job is planned in an accepted
@@ -59,6 +62,8 @@ const entry: CatalogEntry = {
 const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
 const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
 const STALE_EPOCH = "33333333-3333-4333-8333-333333333333";
+/** The fake quote's maximumMicroUsd, which each study reserves against the production budget when it starts. */
+const RESERVED_PER_STUDY_MICROS = 100;
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
@@ -107,7 +112,7 @@ async function world(): Promise<World> {
     },
   };
   const media: StudioMediaRuntime = {
-    release: f3Release(), transport, quotes: { async quote({ candidate }) { return { ...candidate, accountId: address.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: 100, source: "provider_facts", current: true }; } },
+    release: f3Release(), transport, quotes: { async quote({ candidate }) { return { ...candidate, accountId: address.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: RESERVED_PER_STUDY_MICROS, source: "provider_facts", current: true }; } },
     artifacts: store.artifactStore({ ...address, unitId: "test", operation: "fixture" }), resultStore: (owner, guard) => store.artifactStore(owner, guard),
     credentials: { forOperation: async () => "fake-key", forRead: async () => "fake-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
     maxClockSkewMs: 0, workerId: "test", leaseMs: 60_000, clock, measuredDuration: async () => null, downloadMedia: async () => { throw new Error("unexpected download"); },
@@ -134,6 +139,30 @@ function sweepOf(w: World, db: StateDatabase = w.db): StudioWorkRuntime {
     async productions() { return [address.productionId]; },
     resumeStudyRequest: (target, request, epoch, untilMs) => resumeStudioStudyRequest(rt, target, request, epoch, untilMs),
     log() { },
+  };
+}
+
+/** A database view that records every document path each commit writes, grouped by transaction. */
+function recording(db: MemoryStateDatabase): { readonly db: StateDatabase; readonly writes: string[]; readonly transactions: string[][] } {
+  const writes: string[] = [];
+  const transactions: string[][] = [];
+  return {
+    writes,
+    transactions,
+    db: wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction<T>((tx) => {
+        const own: string[] = [];
+        transactions.push(own);
+        return body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, value) => { writes.push(path); own.push(path); tx.create(path, value); },
+          set: (path, value) => { writes.push(path); own.push(path); tx.set(path, value); },
+          delete: (path) => { writes.push(path); own.push(path); tx.delete(path); },
+        });
+      }),
+    }),
   };
 }
 
@@ -195,6 +224,11 @@ async function revisionOf(w: World): Promise<number> {
   const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (!production) throw new Error("production missing");
   return production.revision;
+}
+
+/** The production budget's reserved micros, read from the budget state the way study-hold's settle check reads it. */
+async function reservedMicrosOf(w: World): Promise<number | undefined> {
+  return (await w.db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId)))?.reservedMicros;
 }
 
 /** The logical step a stored media action names, read through a shape check rather than a cast. */
@@ -299,20 +333,37 @@ describe("owner direct study enqueue under a hold", () => {
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C5 control: owner accept in an ever-held, released production starts every storyboard study with no further Resume", async () => {
+  test("C5 control: an owner accept in an ever-held, released production starts every storyboard study at once, with no further Resume", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-    await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
-    // Every storyboard shot that needs a board study, planned from the accepted shot-plan.
+    const recorded = recording(w.db);
+    const { callId } = await studioStageCall({ ...w.rt, db: recorded.db } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+
+    // (a) The storyboard request is written by the accept's own commit, stamped with the hold id, and not released.
+    const requestPath = studioStudyRequestPath(address, "storyboard");
+    const request = await readStudioStudyRequest(w.db, address, "storyboard");
+    expect(request).toMatchObject({ trigger: `call:${callId}`, callStageId: "shot-plan", state: "active", authorizedEpoch: epoch });
+    expect(request?.releaseHoldId).toBeUndefined();
+    expect(recorded.transactions.find((writes) => writes.includes(requestPath))).toContain(studioStageCallsHeadPath(address, "shot-plan"));
+
+    // (b) The request's lastActionId is one enqueued action, written in the same transaction as the request.
+    expect(request?.lastActionId).toBeDefined();
+    const lastActionId = request!.lastActionId!;
+    expect((await outstandingStudioActions(w.db, address)).map((action) => action.id)).toContain(lastActionId);
+    expect(recorded.transactions.some((writes) => writes.includes(hostedActionPath(address.accountId, lastActionId)) && writes.includes(requestPath))).toBe(true);
+
+    // (c) Every storyboard shot that needs a board study, planned from the accepted shot-plan: four for F3.
     const jobs = await plannedStudyJobs(w);
     expect(jobs).toHaveLength(4);
-    const logicalSteps = jobs.map((job) => job.logicalStepId);
-    expect(new Set(logicalSteps).size).toBe(4);
+    expect(new Set(jobs.map((job) => job.logicalStepId)).size).toBe(4);
     expect(w.sent).toHaveLength(0);
+    expect(await reservedMicrosOf(w)).toBe(0);
 
+    // (d) One sweep starts each study exactly once: each send is reserved against the cap at start.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(4);
+    expect(await reservedMicrosOf(w)).toBe(4 * RESERVED_PER_STUDY_MICROS);
     for (const job of jobs) {
       const { actionId } = await studioMediaJobIdentity(w.db, address, job.input);
       const action = await w.db.get<Action>(hostedActionPath(address.accountId, actionId));
@@ -322,9 +373,45 @@ describe("owner direct study enqueue under a hold", () => {
       expect(logicalStepOf(action!)).toBe(job.logicalStepId);
     }
 
-    // A replay adds none.
+    // No extras: nothing is outstanding and the planner has no further storyboard study to start.
+    expect(await outstandingIds(w)).toEqual([]);
+    expect((await planStudioStudies(w.rt, address, "storyboard")).kind).toBe("complete");
+
+    // A replay adds none, and reserves nothing more.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(4);
+    expect(await reservedMicrosOf(w)).toBe(4 * RESERVED_PER_STUDY_MICROS);
+    expect(await outstandingIds(w)).toEqual([]);
+  });
+
+  test("continuation control: a storyboard request produced without an owner act is held, is unclaimable, and enqueues nothing under a sweep", async () => {
+    const jobs = await jobsFromAcceptedFixture();
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    // A continuation-produced follow-on carries the same storyboard trigger with the continuation's stamp, not an owner act.
+    // No production path writes it from a study completion, so the record is seeded with that shape, as owner-accept-hold did.
+    await w.db.transaction(async (tx) => {
+      tx.create(studioStudyRequestPath(address, "storyboard"), { format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: "call:call_shot_plan", state: "active", callStageId: "shot-plan", authorizedEpoch: epoch, releaseHoldId: epoch });
+    });
+    const request = await readStudioStudyRequest(w.db, address, "storyboard");
+    expect(request).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch, state: "active" });
+    expect(await outstandingIds(w)).toEqual([]);
+
+    // Held: a sweep enqueues nothing for it and sends no image, and the request record is unchanged.
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    expect(await outstandingIds(w)).toEqual([]);
+    expect(w.sent).toHaveLength(0);
+    expect(await readStudioStudyRequest(w.db, address, "storyboard")).toEqual(request);
+
+    // Unclaimable: the continuation's study has no stored action, and its follow-on gate carries the same {B,B} stamp,
+    // which the claim path refuses (C3's shape).
+    const { actionId } = await studioMediaJobIdentity(w.db, address, jobs[0]!.input);
+    expect(await w.db.get<Action>(hostedActionPath(address.accountId, actionId))).toBeNull();
+    const gate = await enqueueGate(w, "gate-continuation-follow-on", epoch, epoch);
+    const repo = new ProductionRepository(w.db, address.accountId, { clock: w.clock, maxClockSkewMs: 0 });
+    const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    expect(await repo.claim(address.productionId, gate.id, production!.revision, "study-path", "claim-continuation", 60_000, epoch)).toBeNull();
+    expect(w.sent).toHaveLength(0);
   });
 
   test("planner control: an ordinary unstamped pending gate still makes planStudioStudies wait", async () => {
