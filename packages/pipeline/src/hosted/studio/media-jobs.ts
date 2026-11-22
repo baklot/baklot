@@ -44,6 +44,7 @@ import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, t
 import { markStudioOpenWork, prepareStudioOpenWork } from "./open-work-index.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "./stage-calls.ts";
 import { armStudioActionAfterWork, studioActionAdmitted } from "./work-index.ts";
+import { readStudioReviewedRelease, readStudioWorkFence, type StudioReviewedResumeAct } from "./resume-hold.ts";
 
 export interface StudioMediaJobInput {
  readonly operationClass: OperationClass;
@@ -272,6 +273,28 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  return { logicalStepId, boardBinding, normalized, result, inputDigest, actionId: hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId)) };
 }
 
+/**
+ * The outstanding actions that block an enqueue. The one exception is a held follow-on: a pending action stamped with the
+ * production's current hold id as both its authorization and its release, with no lease, no payment, no released study or
+ * renderer source, and no reviewed agent work. Only a caller that names the current hold id (or names none) can use it. A
+ * stale caller, a paused production and an archived production exempt nothing.
+ */
+async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined): Promise<readonly Action[]> {
+ if (!outstanding.some((action) => action.releaseHoldId !== undefined)) return outstanding;
+ const fence = await readStudioWorkFence(db, address);
+ if (fence.state !== "active" || fence.epoch === null || (expectedWorkEpoch !== undefined && expectedWorkEpoch !== fence.epoch)) return outstanding;
+ const holdId = fence.epoch;
+ const release = await readStudioReviewedRelease(db, address, holdId);
+ return outstanding.filter((action) => !isHeldFollowOn(action, holdId, release));
+}
+
+function isHeldFollowOn(action: Action, holdId: string, release: StudioReviewedResumeAct | null): boolean {
+ if (action.authorizedEpoch !== holdId || action.releaseHoldId !== holdId) return false;
+ if (action.status !== "pending" || action.owner !== null || action.claimId !== null || action.paid !== false) return false;
+ if (action.studioStudySource !== undefined || action.studioRendererSource !== undefined) return false;
+ return action.studioWorkId === undefined || !(release?.agentWork.some((item) => item.workId === action.studioWorkId) ?? false);
+}
+
 /** The action identity an enqueue of this job would carry. Reads only. */
 export async function studioMediaJobIdentity(db: StateDatabase, address: StudioAddress, input: StudioMediaJobInput): Promise<{ readonly actionId: string; readonly logicalStepId: string; readonly inputDigest: string }> {
  const checked = jobSchema.safeParse(input);
@@ -325,7 +348,8 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
   if (stored.inputDigest !== inputDigest || stored.logicalStepId !== logicalStepId) throw new StateConflict("media logical step was already queued with different input");
   return { actionId, payload: stored };
  }
- if (outstanding.length > 0) throw new StateConflict("an action is outstanding for this production");
+ const blocking = await blockingStudioActions(db, address, outstanding, options.expectedWorkEpoch);
+ if (blocking.length > 0) throw new StateConflict("an action is outstanding for this production");
  const expectedOrdinal = await nextStudioAdmissionOrdinal(db, address.accountId, { productionId: address.productionId, logicalStepId, inputBindingDigest: inputDigest });
  const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) };
  const clock = options.clock ?? Date.now;
