@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { studioActJournalPath, type StudioJournalAct } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioAccessOf } from "../../src/hosted/studio/access.ts";
@@ -106,8 +107,11 @@ for (const target of ["frame", "home"] as const) {
   test(`member ${target} exposes only the count and hides failures after access is revoked`, async () => {
     const { db, rt } = await world();
     const invitation = await inviteToStudioProduction({ db, clock }, ADDRESS, {
-      owner: OWNER, email: MEMBER_EMAIL, role: "approver", mintAccount: async () => {
-        await db.transaction(async (tx) => tx.create(`studioAccounts/${MEMBER_ID}`, { format: "studio-account-v1", email: MEMBER_EMAIL, createdAt: CLOCK_MS }));
+      owner: OWNER, email: MEMBER_EMAIL, role: "approver", mintAccount: async (email) => {
+        await db.transaction(async (tx) => {
+          tx.create(`studioIdentities/${createHash("sha256").update(email).digest("hex")}`, { format: "studio-identity-v1", email, accountId: MEMBER_ID, createdAt: CLOCK_MS });
+          tx.create(`studioAccounts/${MEMBER_ID}`, { format: "studio-account-v1", email, createdAt: CLOCK_MS });
+        });
         return MEMBER_ID;
       },
     });

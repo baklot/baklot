@@ -1094,7 +1094,9 @@ describe("Archive in the browser", () => {
 });
 
 /** Where the maker's seal sits once the page is scrolled to its end: in the page's flow, over no words and no control. */
-function sealOver(page: Page): Promise<string[]> {
+async function sealOver(page: Page): Promise<string[]> {
+  // The identity script mounts the seal on an animation frame after the screen sets data-ready.
+  await page.waitForSelector(".maker-seal", { state: "attached" });
   return page.evaluate(() => {
     const seal = document.querySelector(".maker-seal");
     if (seal === null) return ["the page has no seal"];
@@ -1121,6 +1123,33 @@ function sealOver(page: Page): Promise<string[]> {
 }
 
 describe("Pause in the browser", () => {
+  test("the seal measurement waits for identity to mount after screen readiness", async () => {
+    const page = await session.context.newPage();
+    try {
+      await page.setViewportSize({ width: 360, height: 844 });
+      await page.addInitScript(() => {
+        const request = window.requestAnimationFrame.bind(window);
+        const pending: FrameRequestCallback[] = [];
+        window.requestAnimationFrame = (callback) => { pending.push(callback); return pending.length; };
+        Reflect.set(window, "__releaseStudioFrames", () => {
+          window.requestAnimationFrame = request;
+          for (const callback of pending) request(callback);
+        });
+      });
+      await open(page, "/studio", "studio");
+      expect(await page.locator(".maker-seal").count()).toBe(0);
+      const measured = sealOver(page);
+      await page.evaluate(() => {
+        const release = Reflect.get(window, "__releaseStudioFrames");
+        if (typeof release !== "function") throw new Error("frame release missing");
+        release();
+      });
+      expect(await measured).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, TIMEOUT_MS);
+
   test("follow-on from approved work: the owner's line over the production's page with Pause and review, the count on the owner's own rows, one step said as one", async () => {
     const page = session.page;
     production("prod_night").followOn = 2;
