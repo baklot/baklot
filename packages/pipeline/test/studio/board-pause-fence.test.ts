@@ -15,11 +15,13 @@ import { deriveStudioBoard } from "../../src/hosted/studio/board.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
+import { makeStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
 import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { pauseStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { readStudioWorkFence, StudioWorkStopped } from "../../src/hosted/studio/resume-hold.ts";
@@ -122,5 +124,22 @@ describe("board derive fence", () => {
     expect(await readStudioArtifact(w.db, { ...address, artifactId: "board" })).toBeNull();
     expect(outcome).toBeInstanceOf(StudioWorkStopped);
     expect((outcome as StudioWorkStopped).message).toBe("production_paused");
+  });
+
+  test("a planner call with no epoch, in an active production that was held (epoch E), refuses the board write with work_epoch_changed and writes nothing", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    expect((await recompileStudioPlan(w.db, address, { clock: w.clock })).failures).toEqual([]);
+    await pauseStudioProduction(w.rt, address, person, async () => true);
+    const view = await readStudioResumeView(w.rt, address, person, async () => true);
+    await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
+    expect(await readStudioWorkFence(w.db, address)).toEqual({ state: "active", epoch: view.holdId });
+
+    const outcome = await makeStudioStudies(w.rt, address, { stageId: "storyboard" }).then(() => null, (error: unknown) => error);
+
+    expect(await readStudioArtifact(w.db, { ...address, artifactId: "board" })).toBeNull();
+    expect(await w.driver.list!(BUCKET, { prefix: "store-v2/", limit: 10 })).toEqual([]);
+    expect(outcome).toBeInstanceOf(StudioWorkStopped);
+    expect((outcome as StudioWorkStopped).message).toBe("work_epoch_changed");
   });
 });
