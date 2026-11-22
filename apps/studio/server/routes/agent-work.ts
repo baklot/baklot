@@ -94,7 +94,13 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
             if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
             return { workId: queued.workId, dispatch: true };
           }
-          return queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
+          const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
+          // Before any hold, Make again has no journal continuation to request the runner.
+          if (epoch === null && result.workId !== null && result.dispatch && rt.workDispatcher !== undefined) {
+            const dispatch = await requestAgentWorkDispatch(rt, address, epoch);
+            if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
+          }
+          return result;
         });
         ctx.json(200, makeAgainAnswerOf(result));
       },
