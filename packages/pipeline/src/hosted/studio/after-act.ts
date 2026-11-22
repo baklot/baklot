@@ -240,6 +240,7 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
   { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
 ];
+
 /** Advance each installed owner in order after the act's record has been written. */
 export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held"> {
   let epoch: string | null | undefined = expectedEpoch;
