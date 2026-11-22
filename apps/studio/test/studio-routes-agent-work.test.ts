@@ -12,6 +12,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipel
 import { studioDigest, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { claimAgentRunner, releaseAgentRunner } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { clearStudioOpenWork, readStudioOpenWork, sweepStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioRuntimeOf } from "../server/app.ts";
@@ -387,6 +388,39 @@ describe("Make again (L-AGENTS 3.4 item 4, addenda 81 and 84)", () => {
       expect(again.status).toBe(200);
       expect(member(jsonOf(again), "workId")).toBe(workId);
       expect(launches).toHaveLength(1);
+    });
+  }
+
+  for (const consumed of [false, true]) {
+    test(`a repeat Make again after permit expiry matches main with a ${consumed ? "consumed" : "pending"} ticket`, async () => {
+      const w = await world();
+      const productionId = await createProduction(w.stack, w.owner, `agent-again-expired-${consumed}`);
+      const address = { accountId: w.owner.accountId, productionId };
+      await heldWork(w, address);
+      expect((await saveExecutor(w, w.owner, { executor: "studio", expectedRevision: 0 })).status).toBe(200);
+      let now = Date.now();
+      w.rt.clock = () => now;
+      const launches: StudioAddress[] = [];
+      w.rt.workDispatcher = { async dispatch(target, permit) { await permit.authorize(); launches.push(target); } };
+      const path = againPath(productionId, PAGES);
+      const first = await send(w.stack, "POST", path, { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+      expect(first.status).toBe(200);
+      const workId = member(jsonOf(first), "workId");
+      expect(typeof workId).toBe("string");
+      expect(launches).toEqual([address]);
+      const launch = (await readAgentWorkIndex(w.rt.db, address)).launch;
+      if (!launch?.sendPermit || launch.nextAttemptAtMs === undefined) throw new Error("launch permit missing");
+      if (consumed) {
+        const runner = await claimAgentRunner(w.rt, address, { attemptId: launch.attemptId, epoch: null });
+        if (!runner) throw new Error("runner did not claim the ticket");
+        await releaseAgentRunner(w.rt, address, runner);
+      }
+      now = Math.max(launch.nextAttemptAtMs, launch.sendPermit.expiresAtMs + w.rt.maxClockSkewMs) + 1;
+      const again = await send(w.stack, "POST", path, { ...w.owner, json: { viewDigest: await viewDigestOf(w, w.owner, productionId) } });
+      expect(again.status).toBe(409);
+      expect(jsonOf(again)).toEqual({ error: "nothing_to_make_again" });
+      expect((await readAgentWork(w.rt.db, address, String(workId)))?.state).toBe("queued");
+      expect(launches).toEqual([address]);
     });
   }
 
