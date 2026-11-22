@@ -200,6 +200,23 @@ describe("the one-byte change and the failing control (B5)", () => {
   }
  });
 
+ test("control-plane byte changes move exactly the instrument closures that contain them", () => {
+  const files = [
+   ["packages/pipeline/src/hosted/production-state.ts", "Account IDs must come"],
+   ["packages/pipeline/src/hosted/operation-state.ts", "Ordered arrays are significant"],
+  ] as const;
+  for (const [file, phrase] of files) {
+   const affected = Object.entries(INSTRUMENT_MODULES).filter(([, module]) =>
+    SHARED_IMPLEMENTATION_FILES.includes(file) || Object.hasOwn(importClosure(module, readRepo), file)).map(([id]) => id).sort();
+   if (file.endsWith("/production-state.ts")) expect(affected).toEqual(Object.keys(INSTRUMENT_MODULES).sort());
+   const changed = buildGateRelease(withChangedByte(file, phrase));
+   const moved = Object.keys(BASE.instruments).filter((id) =>
+    changed.instruments[id]!.implementationDigest !== BASE.instruments[id]!.implementationDigest).sort();
+   expect(moved).toEqual(affected);
+   for (const id of Object.keys(BASE.instruments)) expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  }
+ });
+
  test("a commercial adapter change moves only new preflight's implementation digest", () => {
   const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
   for (const id of Object.keys(BASE.instruments)) {
