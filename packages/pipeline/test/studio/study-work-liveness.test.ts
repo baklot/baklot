@@ -324,6 +324,7 @@ describe("study work liveness", () => {
     expect(w.sent).toHaveLength(0);
     expect((await w.db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId)))?.reservedMicros ?? 0).toBe(0);
     expect(await readStudioStudyRequest(w.db, address, "storyboard")).toMatchObject({ state: "active", trigger: `call:${callId}`, authorizedEpoch: first });
+    expect(await (await import("../../src/hosted/studio/intent-generation.ts")).planStudioStudies(w.rt, address, "storyboard")).toEqual({ kind: "waiting", reason: "The preceding stage has not been accepted." });
   }, 120_000);
 
   // Finding 7b (inverse). An agent-authority held gate from an earlier hold is outstanding beside the owner's accept. The accept
