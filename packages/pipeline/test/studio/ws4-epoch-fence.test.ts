@@ -310,6 +310,14 @@ describe("WS4 the caller's epoch reaches the render port", () => {
     expect(calls.epochs).toEqual([epoch]);
   });
 
+  test("renderStudioReel hands the run's epoch to every render call it makes", async () => {
+    const world = await reelWorld(17);
+    const epoch = await resumedHold(world.db, world.address);
+    await renderStudioReel(world.rt, world.address, "voice", epoch);
+    expect(world.jobs.length).toBeGreaterThan(0);
+    expect(world.jobs.every(({ expectedEpoch }) => expectedEpoch === epoch)).toBe(true);
+  });
+
   test("the output grant guard that studioRuntimeOf builds for a render carries the caller's epoch", async () => {
     // The production is active and was never held, so its epoch is null. A caller that began under another epoch must be refused.
     const db = new MemoryStateDatabase();
