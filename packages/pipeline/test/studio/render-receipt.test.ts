@@ -33,23 +33,25 @@ function receipt(): StudioRenderOutcome {
     argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", ...inputs, "-filter_complex", graph, "-map", "[out]", "-vn", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-y", "/workspace/segment.m4a"], wallMs: 1,
   };
 }
-function port(result: StudioRenderOutcome, calls: { address: unknown; job: unknown; owner: unknown }[] = []): StudioToolPort {
-  return { async run(sentAddress, sentJob, sentOwner) { calls.push({ address: sentAddress, job: sentJob, owner: sentOwner }); return result; } };
+function port(result: StudioRenderOutcome, calls: { address: unknown; job: unknown; owner: unknown }[] = [], epochs: (string | null)[] = []): StudioToolPort {
+  return { async run(sentAddress, sentJob, sentOwner, sentEpoch) { calls.push({ address: sentAddress, job: sentJob, owner: sentOwner }); epochs.push(sentEpoch); return result; } };
 }
 
 describe("studio render receipts", () => {
   test("accepts an exact mixed-audio receipt and forwards the exact address, job and owner", async () => {
-    const calls: { address: unknown; job: unknown; owner: unknown }[] = [], expected = receipt();
-    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(expected, calls) }, address, job, owner, null)).toEqual(expected);
+    const calls: { address: unknown; job: unknown; owner: unknown }[] = [], epochs: (string | null)[] = [], expected = receipt();
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(expected, calls, epochs) }, address, job, owner, null)).toEqual(expected);
     expect(calls).toEqual([{ address, job, owner }]);
+    expect(epochs).toEqual([null]);
     const reordered = { ...job, inputs: [job.inputs[3]!, job.inputs[1]!, job.inputs[0]!, job.inputs[2]!] };
     expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(expected) }, address, reordered, owner, null)).toEqual(expected);
   });
 
   test("forwards a different owner without silently substituting the original", async () => {
     const wrongOwner: StudioToolOutputOwner = { unitId: "reel/sound", operation: "reel_other" };
-    const checked: StudioToolPort = { async run(sentAddress, sentJob, sentOwner) {
+    const checked: StudioToolPort = { async run(sentAddress, sentJob, sentOwner, sentEpoch) {
       if (sentAddress !== address || sentJob !== job || sentOwner !== owner) throw new Error("wrong owner or address");
+      if (sentEpoch !== null) throw new Error("wrong epoch");
       return receipt();
     } };
     await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: checked }, address, job, wrongOwner, null)).rejects.toThrow("wrong owner or address");
