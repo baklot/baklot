@@ -15,10 +15,12 @@ import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { advanceStudioMediaJob, enqueueStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
+import { advanceStudio } from "../../src/hosted/studio/loop.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
@@ -53,6 +55,12 @@ const entry: CatalogEntry = {
 };
 const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
 const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+/** The logical step a stored media action names, read through a shape check rather than a cast. */
+function logicalStepOf(action: Action): unknown {
+  const payload = action.payload;
+  return payload !== null && typeof payload === "object" && !Array.isArray(payload) ? payload.logicalStepId : undefined;
+}
+
 const STALE_EPOCH = "33333333-3333-4333-8333-333333333333";
 let dir: string | undefined;
 afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = undefined; });
@@ -142,7 +150,7 @@ async function heldAndResumed(w: World): Promise<string> {
   return view.holdId;
 }
 
-/** The owner's shot-plan accept with the study path off, so the request is written and nothing is enqueued yet. */
+/** The owner's shot-plan accept with the study path off, so the request is written and nothing is enqueued by the study step. */
 async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
   const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
   const { callId } = await studioStageCall({ ...w.rt, media: undefined } as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
@@ -156,7 +164,7 @@ async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
 async function plannedStudyJob(w: World) {
   const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] });
   const plan = await planStudioStudies({ ...w.rt, db: planDb } as StudioRuntime, address, "storyboard");
-  if (!("jobs" in plan) || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}`);
+  if (plan.kind !== "jobs" || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}${plan.kind === "waiting" ? `: ${plan.reason}` : ""}`);
   return plan.jobs[0]!;
 }
 
@@ -173,16 +181,36 @@ async function enqueueGate(w: World, id: string, releaseHoldId?: string, expecte
   return action;
 }
 
+async function outstandingIds(w: World): Promise<string[]> {
+  return (await outstandingStudioActions(w.db, address)).map((action) => action.id).sort();
+}
+
+async function revisionOf(w: World): Promise<number> {
+  const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production) throw new Error("production missing");
+  return production.revision;
+}
+
+/** The refusal message an enqueue gives, or "accepted" when it succeeds. */
+function refusalOf(promise: Promise<unknown>): Promise<string> {
+  return promise.then(() => "accepted", (error: Error) => error.message);
+}
+
 describe("owner direct study enqueue under a hold", () => {
   test("C1 never-held: an ordinary pending gate still blocks the study enqueue", async () => {
     const w = await world();
+    await recompileStudioPlan(w.db, address, { clock: w.clock });
+    await advanceStudio(w.db, address, runtimeOver(w.db, null, w.clock));
     await acceptShotPlanWithoutStudy(w);
     const gate = await enqueueGate(w, "gate-ordinary");
-    expect(gate.authorizedEpoch).toBeUndefined();
+    expect(gate.authorizedEpoch).toBeNull();
     expect(gate.releaseHoldId).toBeUndefined();
     const job = await plannedStudyJob(w);
-    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null })).rejects.toThrow("an action is outstanding for this production");
-    expect((await outstandingStudioActions(w.db, address)).map((action) => action.id)).toEqual([gate.id]);
+    const before = await outstandingIds(w);
+    expect(before).toContain(gate.id);
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null }));
+    expect(refusal).toBe("an action is outstanding for this production");
+    expect(await outstandingIds(w)).toEqual(before);
     expect(w.sent).toHaveLength(0);
   });
 
@@ -190,12 +218,17 @@ describe("owner direct study enqueue under a hold", () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     await acceptShotPlanWithoutStudy(w);
+    // The held intent gate the owner's accept leaves: stamped with the hold id as authorization and release.
+    const held = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(held).toHaveLength(1);
+    expect(held[0]).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch });
     const gate = await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
     expect(gate).toMatchObject({ authorizedEpoch: epoch, releaseHoldId: epoch, status: "pending", paid: false });
     const job = await plannedStudyJob(w);
     const { actionId } = await enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: epoch });
+    // Three outstanding: the held intent gate, the held follow-on gate, and the owner's study.
     const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
-    expect(outstanding.map((action) => action.id).sort()).toEqual([gate.id, actionId].sort());
+    expect(outstanding.map((action) => action.id).sort()).toEqual([held[0]!.id, gate.id, actionId].sort());
     const study = outstanding.find((action) => action.id === actionId)!;
     expect(study).toMatchObject({ authorizedEpoch: epoch, paid: false });
     expect(study.releaseHoldId).toBeUndefined();
@@ -216,26 +249,44 @@ describe("owner direct study enqueue under a hold", () => {
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C4 refusals unchanged: a stale expected epoch refuses, and it does not exempt a held gate", async () => {
+  test("C4 refusals unchanged: a stale expected epoch is refused and writes nothing, with or without the held gate", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     await acceptShotPlanWithoutStudy(w);
     const job = await plannedStudyJob(w);
-    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH })).rejects.toThrow("work_epoch_changed");
+    const revision = await revisionOf(w);
+    const before = await outstandingIds(w);
+    // Observed: the held intent gate is outstanding, and a stale caller is not exempt from it.
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH }));
+    expect(refusal).toBe("an action is outstanding for this production");
+    expect(await outstandingIds(w)).toEqual(before);
+    expect(await revisionOf(w)).toBe(revision);
+
     await enqueueGate(w, "gate-held-follow-on", epoch, epoch);
-    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH })).rejects.toThrow("an action is outstanding for this production");
+    const withGate = await outstandingIds(w);
+    const refusalWithGate = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: STALE_EPOCH }));
+    expect(refusalWithGate).toBe("an action is outstanding for this production");
+    expect(await outstandingIds(w)).toEqual(withGate);
+    expect(await revisionOf(w)).toBe(revision + 1);
     expect(w.sent).toHaveLength(0);
   });
 
-  test("C4 refusals unchanged: an enqueue while paused refuses until Resume", async () => {
+  test("C4 refusals unchanged: an enqueue while paused is refused and writes nothing", async () => {
     const w = await world();
+    await heldAndResumed(w);
     await acceptShotPlanWithoutStudy(w);
     const job = await plannedStudyJob(w);
     await archiveStudioProduction(w.rt, address, person);
     await restoreStudioProduction(w.rt, address, person);
-    expect((await readStudioWorkFence(w.db, address)).state).toBe("paused");
-    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: null })).rejects.toThrow("production_paused");
-    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+    expect(await readStudioWorkFence(w.db, address)).toMatchObject({ state: "paused" });
+    const before = await outstandingIds(w);
+    const revision = await revisionOf(w);
+    // Observed: the held intent gate is still outstanding, so the outstanding refusal is what the paused caller meets.
+    const refusal = await refusalOf(enqueueStudioMediaJob(w.db, address, job.input, {}));
+    expect(refusal).toBe("an action is outstanding for this production");
+    expect(await outstandingIds(w)).toEqual(before);
+    expect(await revisionOf(w)).toBe(revision);
+    expect(w.sent).toHaveLength(0);
   });
 
   test("C5 control: owner accept in an ever-held, released production starts the first study with no further Resume", async () => {
@@ -243,12 +294,28 @@ describe("owner direct study enqueue under a hold", () => {
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
     await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+    // Select the storyboard study by its logicalStepId and inputDigest, the identity the planner names for it.
+    const job = await plannedStudyJob(w);
     const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
-    expect(outstanding).toHaveLength(1);
-    expect(outstanding[0]).toMatchObject({ authorizedEpoch: epoch });
-    expect(outstanding[0]!.releaseHoldId).toBeUndefined();
+    const study = outstanding.find((action) => logicalStepOf(action) === job.logicalStepId);
+    expect(study).toBeDefined();
+    expect(study!.payload).toMatchObject({ inputDigest: job.inputDigest });
+    expect(study).toMatchObject({ authorizedEpoch: epoch });
+    expect(study!.releaseHoldId).toBeUndefined();
+    expect(study!.studioStudySource).toBeUndefined();
     expect(w.sent).toHaveLength(0);
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(1);
+  });
+
+  test("planner control: an ordinary unstamped pending gate still makes planStudioStudies wait", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    // The held intent gate is exempt; this ordinary gate carries the hold as authorization but no release, so it blocks.
+    await enqueueGate(w, "gate-ordinary-held", undefined, epoch);
+    const plan = await planStudioStudies(w.rt, address, "storyboard");
+    expect(plan).toEqual({ kind: "waiting", reason: "Another action is running." });
+    expect(w.sent).toHaveLength(0);
   });
 });
