@@ -68,6 +68,33 @@ function snapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
   if (!(documents instanceof Map)) throw new Error("missing local test store");
   return structuredClone(documents);
 }
+
+function assertOnlyReviewedPlanPublished(
+  before: Map<unknown, unknown>, after: Map<unknown, unknown>, scope: string, digest: string,
+): { readonly manifestPath: string; readonly pagePath: string } {
+  const manifestPath = `${scope}/stateValues/studio-document-${digest.slice(7)}`;
+  const pagePath = `${manifestPath}/pages/000000000000`;
+  expect([...after.keys()].filter((path) => !before.has(path)).sort()).toEqual([manifestPath, pagePath].sort());
+  const existing = new Map(after);
+  existing.delete(manifestPath);
+  existing.delete(pagePath);
+  expect(existing).toEqual(before);
+  const page = after.get(pagePath) as {
+    readonly format: string; readonly scope: string; readonly kind: string; readonly digest: string;
+    readonly ordinal: number; readonly bytes: number; readonly chunkDigest: string; readonly data: string;
+  };
+  const bytes = Buffer.from(page.data, "base64");
+  expect(`sha256:${createHash("sha256").update(bytes).digest("hex")}`).toBe(digest);
+  expect(after.get(manifestPath)).toEqual({
+    format: "json-pages-manifest-v1", scope,
+    ref: { format: "json-pages-v1", kind: "studio-document", digest, bytes: bytes.length, pageCount: 1 },
+  });
+  expect(page).toEqual({
+    format: "json-page-v1", scope, kind: "studio-document", digest, ordinal: 0,
+    bytes: bytes.length, chunkDigest: digest, data: bytes.toString("base64"),
+  });
+  return { manifestPath, pagePath };
+}
 function watched(db: StateDatabase): { readonly db: StateDatabase; readonly writes: string[] } {
   const writes: string[] = [];
   return {
@@ -788,6 +815,18 @@ describe("studio archive holds and owner Resume", () => {
 
   test("a failed reviewed plan write leaves the wake discoverable for a later retry", async () => {
     const db = await studioFixture();
+    const retryAddress = { ...ADDRESS, productionId: "other-retry-control" };
+    await db.transaction(async (tx) => tx.create(hostedProductionPath(retryAddress.accountId, retryAddress.productionId), {
+      id: retryAddress.productionId, revision: 1, status: "active", state: { format: "test" }, updatedAtMs: NOW,
+    } satisfies Production));
+    const retryToken = await db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, retryAddress, NOW, null);
+      const saved = journal.append({ kind: "plan_assessed", actionId: "retry-bookkeeping-control" });
+      journal.write();
+      return saved;
+    });
+    const retryJournal = await readStudioActJournal(db, retryAddress);
+    if (!retryJournal?.entries[retryToken.key]) throw new Error("retry control missing");
     await paused(db);
     const view = await readStudioResumeView(runtime(db), ADDRESS, OWNER, allowed);
     await resumeStudioProduction(runtime(db), ADDRESS, OWNER, view, allowed);
@@ -800,33 +839,57 @@ describe("studio archive holds and owner Resume", () => {
     const after = snapshot(db);
     const scope = hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId);
     const digest = act.intent.compile.compiledDigest;
-    const manifestPath = `${scope}/stateValues/studio-document-${digest.slice(7)}`;
-    const pagePath = `${manifestPath}/pages/000000000000`;
-    expect([...after.keys()].filter((path) => !before.has(path)).sort()).toEqual([manifestPath, pagePath].sort());
-    const existing = new Map(after);
-    existing.delete(manifestPath);
-    existing.delete(pagePath);
-    expect(existing).toEqual(before);
-    const page = after.get(pagePath) as { readonly data: string };
-    const bytes = Buffer.from(page.data, "base64");
-    expect(`sha256:${createHash("sha256").update(bytes).digest("hex")}`).toBe(digest);
-    expect(after.get(manifestPath)).toEqual({
-      format: "json-pages-manifest-v1", scope,
-      ref: { format: "json-pages-v1", kind: "studio-document", digest, bytes: bytes.length, pageCount: 1 },
-    });
-    expect(page).toEqual({
-      format: "json-page-v1", scope, kind: "studio-document", digest, ordinal: 0,
-      bytes: bytes.length, chunkDigest: digest, data: bytes.toString("base64"),
-    });
+    const { manifestPath, pagePath } = assertOnlyReviewedPlanPublished(before, after, scope, digest);
+    const pointerPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT);
+    const holdPath = studioResumeHoldPath(ADDRESS), retryPath = studioActJournalPath(retryAddress);
+    const titlePath = studioTitlePath(ADDRESS.accountId, ADDRESS.productionId);
+    const hold = after.get(holdPath) as { readonly wake: string };
+    const title = after.get(titlePath) as { readonly title: string };
+    const manifest = after.get(manifestPath) as Record<string, unknown>;
+    const page = after.get(pagePath) as Record<string, unknown>;
+    const extraPath = `${scope}/unexpected/control`;
+    expect(after.has(pointerPath)).toBe(false);
+    expect(hold.wake).toBe("pending");
+    expect(retryJournal.entries[retryToken.key]!.failures).toBe(0);
+    expect(after.get(retryPath)).toEqual(retryJournal);
+    expect(title.title).toBe("A local production");
+    expect(after.has(extraPath)).toBe(false);
+    const mutations: readonly { readonly path: string; readonly value: unknown }[] = [
+      { path: pointerPath, value: { revision: 1, digest } },
+      { path: holdPath, value: { ...hold, wake: "done" } },
+      {
+        path: retryPath, value: {
+          ...retryJournal, entries: {
+            ...retryJournal.entries, [retryToken.key]: { ...retryJournal.entries[retryToken.key]!, failures: 1, dueAtMs: NOW + 60_000 },
+          }
+        }
+      },
+      { path: titlePath, value: { ...title, title: "Unexpected title" } },
+      { path: extraPath, value: { changed: true } },
+      { path: manifestPath, value: { ...manifest, format: "invalid" } },
+      { path: pagePath, value: { ...page, digest: studioDigest("different plan") } },
+    ];
+    for (const mutation of mutations) {
+      const changed = new Map(after);
+      changed.set(mutation.path, mutation.value);
+      expect(changed.get(mutation.path)).not.toEqual(after.get(mutation.path));
+      expect(() => assertOnlyReviewedPlanPublished(before, changed, scope, digest)).toThrow();
+    }
+    assertOnlyReviewedPlanPublished(before, after, scope, digest);
     expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "pending" });
     expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
 
     const retry = watched(db);
     await nudgeStudioWork(wakeRuntime(retry.db), ADDRESS, { budgetMs: 10_000 });
-    const pointerPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, PLAN_ARTIFACT);
     expect(retry.writes.filter((path) => path === pointerPath)).toHaveLength(1);
-    expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: 1, digest: act.intent.compile.compiledDigest });
+    expect(retry.writes.filter((path) => path.startsWith(`${scope}/stateValues/`))).toEqual([]);
+    const afterRetry = snapshot(db);
+    expect(afterRetry.get(manifestPath)).toEqual(after.get(manifestPath));
+    expect(afterRetry.get(pagePath)).toEqual(after.get(pagePath));
+    expect([...afterRetry.keys()].filter((path) =>
+      typeof path === "string" && path.startsWith(`${scope}/stateValues/`) && !after.has(path))).toEqual([]);
+    expect(await readStudioPlanPointer(db, ADDRESS)).toMatchObject({ revision: 1, digest });
     expect(await readStudioResumeHold(db, ADDRESS)).toMatchObject({ state: "released", wake: "done" });
   });
 
