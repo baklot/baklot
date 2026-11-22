@@ -1,10 +1,10 @@
 import { randomBytes } from "node:crypto";
-import { studioAgentWorkIndexSchema } from "../../../../core/src/studio/agent-work.ts";
+import { studioAgentWorkIndexSchema, type StudioAgentWorkIndex } from "../../../../core/src/studio/agent-work.ts";
 import { hostedProductionPath, type Production, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
-import { agentWorkIndexPath, readAgentWorkIndex } from "./agent-records.ts";
+import { agentWorkIndexPath, readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isStudioState } from "./kind.ts";
@@ -35,10 +35,29 @@ export async function agentDispatchBlocksArchive(
     || (index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs > nowMs - maxClockSkewMs);
 }
 
+/** A freshly queued owner retry may skip only the launch backoff, never the runner or send-permit fences. */
+export interface StudioMakeAgainLaunch { readonly makeAgainWorkId: string }
+type AgentDispatchResult = { readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true };
+
+async function makeAgainSkipsRetryDelay(
+  tx: Pick<StateTransaction, "get">, address: StudioAddress, index: StudioAgentWorkIndex,
+  previous: NonNullable<StudioAgentWorkIndex["launch"]>, expectedEpoch: string | null | undefined,
+  epoch: string | null, makeAgain: StudioMakeAgainLaunch | undefined,
+): Promise<boolean> {
+  if (makeAgain === undefined || expectedEpoch !== null || epoch !== null) return false;
+  if (!index.open.some((entry) => entry.workId === makeAgain.makeAgainWorkId && entry.state === "queued")) return false;
+  const work = await readAgentWork(tx, address, makeAgain.makeAgainWorkId);
+  return work !== null && work.productionId === address.productionId && work.state === "queued" && work.startedBy.kind === "make_again"
+    && work.startedBy.stageId === work.stageId && work.startedBy.person.kind === "person" && work.startedBy.person.accountId === address.accountId
+    && work.authorizedEpoch === null && work.releaseHoldId === undefined && Date.parse(work.createdAt) > Date.parse(previous.at);
+}
+
 /** A launch request follows the committed act. Its result never changes queued work. */
+export function requestAgentWorkDispatch(rt: StudioRuntime, address: StudioAddress, expectedEpoch: null, expectedExecutorRevision: number | undefined, makeAgain: StudioMakeAgainLaunch): Promise<AgentDispatchResult>;
+export function requestAgentWorkDispatch(rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number): Promise<AgentDispatchResult>;
 export async function requestAgentWorkDispatch(
-  rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number,
-): Promise<{ readonly ok: true } | { readonly ok: false; readonly error: unknown; readonly deferred?: true }> {
+  rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number, makeAgain?: StudioMakeAgainLaunch,
+): Promise<AgentDispatchResult> {
   if (rt.workDispatcher === undefined) return { ok: false, error: new Error("agent work dispatcher is unavailable"), deferred: true };
   const now = () => (rt.clock ?? Date.now)();
   try {
@@ -61,7 +80,7 @@ export async function requestAgentWorkDispatch(
       if (index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
       const previous = index.launch;
       const due = previous?.nextAttemptAtMs ?? (previous ? Date.parse(previous.at) + AGENT_LAUNCH_RETRY_MS : 0);
-      if (previous && nowMs < due) return null;
+      if (previous && nowMs < due && !await makeAgainSkipsRetryDelay(tx, address, index, previous, expectedEpoch, fence.epoch, makeAgain)) return null;
       if (!await hasClaimableStudioWorkInTransaction(tx, address, index, taskFor, nowMs, rt.maxClockSkewMs)) return null;
       const sameTicket = previous !== undefined && previous.epoch === fence.epoch && previous.consumed !== true
         && (previous.executorRevision === undefined || previous.executorRevision === choice.revision);

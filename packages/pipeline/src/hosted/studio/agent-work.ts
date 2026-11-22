@@ -2213,6 +2213,8 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
     // Before the first hold, Make again only creates the requested retry.
     const journal = expectedEpoch === null ? null : await prepareStudioActJournal(tx, address, now, expectedEpoch);
     const token = journal?.append({ kind: "make_again", stageId: input.stageId, workId: id });
+    // The no-hold path has no journal to pin this retry for the scheduled sweep.
+    const markOpen = expectedEpoch === null ? await (await import("./open-work-index.ts")).prepareStudioOpenWork(tx, address, now) : null;
     const nextGate: Action | null = gateAction === null ? null : {
       ...gateAction, studioWorkId: id, studioWorkHandoff: {
         format: "studio-work-handoff-v1", workId: id, previousWorkId: previous.workId,
@@ -2221,9 +2223,10 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
       },
     };
     if (nextGate !== null && !validStudioWorkHandoff(nextGate.studioWorkHandoff)) throw new StateConflict("invalid gate retry handoff");
-    assertStateMutationBudget([old, next, nextIndex, nextOpen, ...(nextGate === null ? [] : [nextGate]), ...(journal?.mutationDocuments() ?? [])]);
+    assertStateMutationBudget([old, next, nextIndex, nextOpen, ...(nextGate === null ? [] : [nextGate]), ...(journal?.mutationDocuments() ?? []), ...(markOpen?.documents ?? [])]);
     tx.set(agentWorkPath(address, old.workId), old); tx.create(agentWorkPath(address, id), next); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
     if (nextGate !== null) tx.set(hostedActionPath(address.accountId, nextGate.id), nextGate);
+    markOpen?.();
     journal?.write();
     return { workId: id, dispatch: choice.choice === "studio", ...(token === undefined ? {} : { token }) };
   });

@@ -89,6 +89,12 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           const now = (rt.clock ?? Date.now)();
           const runnerActive = index.runner !== null && index.runner.expiresAtMs > now + rt.maxClockSkewMs;
           const queued = state.work.find((work) => work.state === "queued");
+          // The first press already queued this retry; a live send may still start its runner.
+          const queuedRetry = state.work.find((work) => work.state === "queued" && work.startedBy.kind === "make_again");
+          if (epoch === null && queuedRetry !== undefined && !state.work.some((work) => work.state === "held" || work.state === "unusable")
+            && index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > now) {
+            return { workId: queuedRetry.workId, dispatch: choice.choice === "studio" };
+          }
           if (queued !== undefined && choice.choice === "studio" && rt.workDispatcher !== undefined && !runnerActive && index.launch?.state === "failed") {
             const dispatch = await requestAgentWorkDispatch(rt, address, epoch);
             if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
@@ -97,7 +103,7 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
           const result = await queueMakeAgain(rt, address, { person, stageId, viewDigest, options }, epoch);
           // Before any hold, Make again has no journal continuation to request the runner.
           if (epoch === null && result.workId !== null && result.dispatch && rt.workDispatcher !== undefined) {
-            const dispatch = await requestAgentWorkDispatch(rt, address, epoch);
+            const dispatch = await requestAgentWorkDispatch(rt, address, null, undefined, { makeAgainWorkId: result.workId });
             if (!dispatch.ok) await assertStudioWorkActive(rt.db, address, epoch);
           }
           return result;

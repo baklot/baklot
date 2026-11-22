@@ -24,6 +24,18 @@ async function startedWithWork() {
   return db;
 }
 
+async function setFreshMakeAgain(db: Awaited<ReturnType<typeof startedProduction>>, atMs: number) {
+  const work = await readAgentWork(db, ADDRESS, workFixture.workId);
+  if (!work) throw new Error("queued work missing");
+  const at = new Date(atMs).toISOString();
+  const retry = studioAgentWorkRecordSchema.parse({
+    ...work, authorizedEpoch: null, startedBy: { kind: "make_again", stageId: work.stageId, id: `again_${"c".repeat(32)}`, at, person: OWNER },
+    createdAt: at, updatedAt: at,
+  });
+  await db.transaction(async (tx) => tx.set(agentWorkPath(ADDRESS, retry.workId), retry));
+  return retry;
+}
+
 describe("agent work launch bookkeeping", () => {
   test("archive blocks a new launch and a late launcher cannot update metadata", async () => {
     const db = await startedWithWork();
@@ -70,6 +82,149 @@ describe("agent work launch bookkeeping", () => {
     expect(await agentDispatchBlocksArchive(db, ADDRESS, now, rt.maxClockSkewMs)).toBe(true);
     expect((await readAgentWorkIndex(db, ADDRESS)).launch).toMatchObject({ consumed: true, attemptId: launch.attemptId, sendPermit: launch.sendPermit });
     await releaseAgentRunner(rt, ADDRESS, lease!);
+  });
+
+  test("a fresh no-hold Make again cannot replace a live send permit, then reuses its ticket once", async () => {
+    const db = await startedWithWork();
+    const watched = countingWrites(db);
+    let now = CLOCK_MS;
+    const permits: StudioAgentLaunchPermit[] = [];
+    const rt = {
+      ...runtimeOver(watched.db, null, () => now), workDispatcher: {
+        async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) { await permit.authorize(); permits.push(permit); },
+      }
+    };
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).ok).toBe(true);
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    now += 10_000;
+    const retry = await setFreshMakeAgain(db, now);
+    const mark = watched.writes();
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: retry.workId })).toMatchObject({ ok: false, deferred: true });
+    expect(watched.writes()).toBe(mark);
+    expect(await readAgentWorkIndex(db, ADDRESS)).toMatchObject({ launch: first });
+    expect(await agentDispatchBlocksArchive(db, ADDRESS, now, rt.maxClockSkewMs)).toBe(true);
+    expect(permits).toHaveLength(1);
+    now = first.sendPermit!.expiresAtMs + rt.maxClockSkewMs + 1;
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: retry.workId })).ok).toBe(true);
+    const second = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    expect(second.attemptId).toBe(first.attemptId);
+    expect(second.sendPermit?.nonce).not.toBe(first.sendPermit?.nonce);
+    expect(permits).toHaveLength(2);
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    expect(runner).not.toBeNull();
+    await releaseAgentRunner(rt, ADDRESS, runner!);
+    const beforeDuplicate = watched.writes();
+    expect(await claimAgentRunner(rt, ADDRESS, { attemptId: second.attemptId, epoch: null })).toBeNull();
+    expect(watched.writes()).toBe(beforeDuplicate);
+  });
+
+  test("a fresh owner retry cannot waive a live runner lease", async () => {
+    const db = await startedWithWork();
+    const watched = countingWrites(db);
+    let now = CLOCK_MS, sends = 0;
+    const rt = {
+      ...runtimeOver(watched.db, null, () => now), workDispatcher: {
+        async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) { await permit.authorize(); sends++; },
+      }
+    };
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).ok).toBe(true);
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    if (!runner) throw new Error("runner did not claim");
+    now += 31_001;
+    const retry = await setFreshMakeAgain(db, now);
+    const mark = watched.writes();
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: retry.workId })).toMatchObject({ ok: false, deferred: true });
+    expect(watched.writes()).toBe(mark);
+    expect(sends).toBe(1);
+    await releaseAgentRunner(rt, ADDRESS, runner);
+  });
+
+  test("automatic launches keep their backoff, and an owner retry cannot waive it twice", async () => {
+    const db = await startedWithWork();
+    const watched = countingWrites(db);
+    let now = CLOCK_MS, sends = 0;
+    const rt = {
+      ...runtimeOver(watched.db, null, () => now), workDispatcher: {
+        async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) { await permit.authorize(); sends++; },
+      }
+    };
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).ok).toBe(true);
+    now += 31_001;
+    const retry = await setFreshMakeAgain(db, now);
+    const mark = watched.writes();
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).toMatchObject({ ok: false, deferred: true });
+    expect(watched.writes()).toBe(mark);
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: retry.workId })).ok).toBe(true);
+    expect(sends).toBe(2);
+    now += 31_001;
+    const beforeReplay = watched.writes();
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: retry.workId })).toMatchObject({ ok: false, deferred: true });
+    expect(watched.writes()).toBe(beforeReplay);
+    expect(sends).toBe(2);
+  });
+
+  test("only a fresh retry from this production's owner can waive launch backoff", async () => {
+    for (const defect of ["unknown", "not_make_again", "other_owner", "old_retry"] as const) {
+      const db = await startedWithWork();
+      const watched = countingWrites(db);
+      let now = CLOCK_MS, sends = 0;
+      const rt = {
+        ...runtimeOver(watched.db, null, () => now), workDispatcher: {
+          async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) { await permit.authorize(); sends++; },
+        }
+      };
+      expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).ok).toBe(true);
+      now += 31_001;
+      const retry = await setFreshMakeAgain(db, now);
+      const bad = studioAgentWorkRecordSchema.parse({
+        ...retry,
+        ...(defect === "old_retry" ? { createdAt: new Date(CLOCK_MS).toISOString() } : {}),
+        startedBy: {
+          ...retry.startedBy,
+          ...(defect === "not_make_again" ? { kind: "commission" } : {}),
+          ...(defect === "other_owner" ? { person: { kind: "person", accountId: "another-owner" } } : {}),
+        },
+      });
+      await db.transaction(async (tx) => tx.set(agentWorkPath(ADDRESS, retry.workId), bad));
+      const mark = watched.writes();
+      const id = defect === "unknown" ? `work_${"f".repeat(64)}` : retry.workId;
+      expect(await requestAgentWorkDispatch(rt, ADDRESS, null, 1, { makeAgainWorkId: id })).toMatchObject({ ok: false, deferred: true });
+      expect(watched.writes()).toBe(mark);
+      expect(sends).toBe(1);
+    }
+  });
+
+  test("a released epoch cannot use the no-hold owner retry waiver", async () => {
+    const db = await startedWithWork();
+    const watched = countingWrites(db);
+    let now = CLOCK_MS, sends = 0;
+    const rt = {
+      ...runtimeOver(watched.db, null, () => now), workDispatcher: {
+        async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) { await permit.authorize(); sends++; },
+      }
+    };
+    expect((await requestAgentWorkDispatch(rt, ADDRESS, null, 1)).ok).toBe(true);
+    now += 31_001;
+    const retry = await setFreshMakeAgain(db, now);
+    const holdId = "12345678-1234-4123-8123-123456789abc", previewDigest = `sha256:${"a".repeat(64)}`;
+    const at = new Date(now).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioResumeHoldPath(ADDRESS), {
+        format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: OWNER,
+        source: { kind: "legacy_archive_entry" }, state: "released", release: { previewDigest, at, by: OWNER }, wake: "done"
+      });
+      tx.set(studioResumeActPath(ADDRESS, holdId), {
+        format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: OWNER,
+        approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [],
+        agentWork: [{ workId: retry.workId, inputBindingDigest: retry.inputBindingDigest, executor: "studio" }]
+      });
+    });
+    const mark = watched.writes();
+    // @ts-expect-error A held or released epoch cannot request the no-hold waiver.
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, holdId, 1, { makeAgainWorkId: retry.workId })).toMatchObject({ ok: false, deferred: true });
+    expect(watched.writes()).toBe(mark);
+    expect(sends).toBe(1);
   });
 
   test("a missing dispatcher defers while a transport failure is reported without its payload", async () => {
