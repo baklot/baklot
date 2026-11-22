@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { BudgetRepository, productionBudgetPath, reservationPath, validateReservationBudgetKind, type Budget, type Reservation } from "./budget-state.ts";
 import { validateAccountedOperation, type OperationAccounting, type VerifiedAccountingObservation } from "./operation-accounting.ts";
 export type { OperationAccounting, VerifiedAccountingObservation };
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, studioWorkHandoffAuthorizes } from "./production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, studioGateRetryAuthorizes } from "./production-state.ts";
 import type { Action, Json, Lease, Production, StateDatabase, StateTransaction } from "./production-state.ts";
 import { hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, readActionOperationIndexInTransaction, type ActionOperationIndex } from "./operation-index.ts";
 import { hostedOperationPath } from "./operation-paths.ts";
@@ -312,7 +312,7 @@ async function reviewedOperationRelease(tx: StateTransaction, accountId: string,
   const scope = studioReleaseScope(work, epoch);
   if (scope === null) {
    if ((actionScope !== null || action.studioWorkHandoff !== undefined)
-    && !await studioWorkHandoffAuthorizes(tx, address, action as Action, work, epoch)) throw new StateConflict("agent action release provenance unavailable");
+    && !await studioGateRetryAuthorizes(tx, address, action as Action, work, epoch)) throw new StateConflict("agent action release provenance unavailable");
    return undefined;
   }
   const act = await readStudioReviewedRelease(tx, address, epoch);

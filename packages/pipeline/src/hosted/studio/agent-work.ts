@@ -9,7 +9,8 @@ import { digestSchema, engineGateSchema, type CreativeStation, type StatusReason
 import { studioReviewRenditionFile, type StudioReviewItems } from "../../../../core/src/studio/review-media.ts";
 import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer } from "../../../../core/src/studio/revision.ts";
-import { hostedActionPath, hostedProductionPath, StateConflict, studioWorkHandoffAuthorizes, validStudioWorkHandoff, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionId } from "../controller.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, studioGateRetryAuthorizes, validStudioWorkHandoff, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
 import type { StudioReplayScope } from "./after-act.ts";
@@ -58,6 +59,10 @@ export const AGENT_STUDIO_LEASE_MS = 300_000;
 export const AGENT_ASSISTANT_LEASE_MS = 1_800_000;
 export type AgentWorkLease = NonNullable<StudioAgentWorkRecord["lease"]>;
 export type AgentRunnerLease = NonNullable<StudioAgentWorkIndex["runner"]>;
+
+export function studioAgentWorkActionId(address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string {
+  return hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
+}
 
 function nowOf(rt: StudioRuntime): number {
   const now = (rt.clock ?? Date.now)();
@@ -394,8 +399,8 @@ async function currentRevisionMakers(reader: StudioReader, address: StudioAddres
 }
 
 /**
- * Retire only revision reads whose bound source has a proven newer revision.
- * A caller drains the returned cursor before treating launch recovery as idle.
+ * Retire revision reads whose source has a proven newer revision. Running
+ * connected reads must also be expired and have no possible Studio liability.
  */
 export async function retireObsoleteStudioRevisionReads(
   rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup,
@@ -420,13 +425,23 @@ export async function retireObsoleteStudioRevisionReads(
     let scanned = 0;
     for (const entry of entries) {
       scanned++;
-      if (entry.state !== "queued") continue;
+      if (entry.state !== "queued" && entry.state !== "running") continue;
       const work = await readAgentWork(tx, address, entry.workId);
       if (!work || work.stageId !== entry.stageId || work.kind !== entry.kind || work.state !== entry.state || work.executor !== entry.executor
         || !open.items.some((item) => item.productionId === address.productionId && item.workId === entry.workId)) {
         throw new StateValueIntegrityError("agent work indexes disagree");
       }
-      if (work.kind !== "read" || work.subject?.kind !== "revision" || work.lease !== null || !workTaskEnabled(taskFor, work)) continue;
+      if (work.kind !== "read" || work.subject?.kind !== "revision" || !workTaskEnabled(taskFor, work)) continue;
+      if (work.state === "queued") {
+        if (work.lease !== null) continue;
+      } else {
+        // Keep the boundary itself, then check ordinal zero in the same
+        // transaction. Studio creates that action before any provider operation.
+        if (work.executor !== "assistant" || work.lease === null || !work.lease.owner.startsWith("assistant:")
+          || work.lease.owner.length === "assistant:".length || work.lease.expiresAtMs + rt.maxClockSkewMs >= now
+          || work.operationIds.length !== 0 || work.hold !== null || work.resultId !== null
+          || await tx.get(hostedActionPath(address.accountId, studioAgentWorkActionId(address, work, 0))) !== null) continue;
+      }
       const subject = work.subject;
       const base = work.bases[0];
       if (work.bases.length !== 1 || !base || base.artifactId !== subject.artifactId || base.revision !== subject.revision || base.digest !== subject.digest
@@ -1254,7 +1269,7 @@ export async function hasClaimableStudioWorkInTransaction(
         || payload.binding === undefined || work.inputBindingDigest !== studioDigest({ actionId: action.id, binding: payload.binding })
         || !gateActionClaimable(action, now, skew)) continue;
       if ((work.startedBy.kind === "make_again" || action.studioWorkHandoff !== undefined) && studioReleaseScope(work, fence.epoch) === null
-        && !await studioWorkHandoffAuthorizes(tx, address, action, work, fence.epoch, "studio")) continue;
+        && !await studioGateRetryAuthorizes(tx, address, action, work, fence.epoch, "studio")) continue;
     }
     eligible = true;
   }
@@ -1969,7 +1984,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       await assertEnvironment(tx, address, env);
       const action = await tx.get<Action>(hostedActionPath(address.accountId, work.subject.actionId));
       if ((work.startedBy.kind === "make_again" || action?.studioWorkHandoff !== undefined) && studioReleaseScope(work, fence.epoch) === null
-        && (!action || !await studioWorkHandoffAuthorizes(tx, address, action, work, fence.epoch, requested))) return null;
+        && !await studioGateRetryAuthorizes(tx, address, action, work, fence.epoch, requested)) return null;
       const gate = currentAgentGate(action, work.subject.actionId, address, gateView);
       staleRead = gate === null;
       if (gate !== null) {
@@ -2038,7 +2053,7 @@ export async function agentWorkFinishedOrigin(reader: StudioReader, rt: StudioRu
   if (!retained && work.subject?.kind === "gate") {
     const action = await reader.get<Action>(hostedActionPath(address.accountId, work.subject.actionId));
     if ((work.startedBy.kind === "make_again" || action?.studioWorkHandoff !== undefined)
-      && (!action || !await studioWorkHandoffAuthorizes(reader, address, action, work, fence.epoch))) throw new StateConflict("gate retry authorization changed");
+      && !await studioGateRetryAuthorizes(reader, address, action, work, fence.epoch)) throw new StateConflict("gate retry authorization changed");
   }
   return { retained, work };
 }

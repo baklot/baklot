@@ -3,7 +3,6 @@ import { validateStudioPointer, type StudioPointer } from "../../../../core/src/
 import { studioReviewRenditionFile } from "../../../../core/src/studio/review-media.ts";
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StudioAgentHoldMedia } from "../../../../core/src/studio/agent-work.ts";
-import { hostedActionId } from "../controller.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, type ProviderOperation } from "../operation-state.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
@@ -13,7 +12,7 @@ import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructi
 import { agentRowMakers } from "./agent-makers.ts";
 import type { StudioAgentOutput, StudioAgentReviewSourcePort, StudioAgentWorkRecord, StudioHostedExecutor } from "./agent-ports.ts";
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
-import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
+import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, studioAgentWorkActionId, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
@@ -60,7 +59,6 @@ class HeldFollowOnChanged extends StateConflict {
   constructor() { super("held follow-on changed"); }
 }
 const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/${attempt}`;
-const actionIdOf = (address: StudioAddress, work: StudioAgentWorkRecord, ordinal: number): string => hostedActionId(address.productionId, `agent-work/${work.workId}/${ordinal}`, work.inputBindingDigest);
 
 /** Only a new, finished and granted copy permits a free pre-admission retry. */
 async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, transition: Transition): Promise<boolean> {
@@ -166,7 +164,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
         const transition: Transition = { workId: work.workId, lease, runner: context.runner };
         const gate = work.kind === "read" && work.subject?.kind === "gate";
         const gateId = gate && work.subject?.kind === "gate" ? work.subject.actionId : null;
-        let actionId = gateId ?? actionIdOf(address, work, 0);
+        let actionId = gateId ?? studioAgentWorkActionId(address, work, 0);
         const repository = new ProductionRepository(rt.db, address.accountId, { ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs });
         const operationClass = work.kind === "read" ? "model-review" : "agent-authoring";
         let actionLease: Lease | null = null;
@@ -223,7 +221,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               const index = await rt.db.get(hostedActionOperationIndexPath(address.accountId, actionId));
               const members = index === null ? [] : await operationsOf(rt, address, actionId, work);
               if (members.some((operation) => operation.state !== "not_submitted")) return hold("submission_unknown", "The earlier result is unavailable and will not be sent again.");
-              actionId = actionIdOf(address, work, ++ordinal);
+              actionId = studioAgentWorkActionId(address, work, ++ordinal);
               action = await rt.db.get<Action>(hostedActionPath(address.accountId, actionId));
             }
           }
