@@ -99,7 +99,7 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
     const heldPath = hostedActionPath(session.accountId, heldAction.id);
     await rt.db.transaction(async (tx) => {
       tx.create(heldPath, heldAction);
-      tx.create(`${hostedProductionPath(session.accountId, productionId)}/studyRequests/storyboard`, { format: "studio-study-request-v1", stageId: "storyboard", trigger: "call:fixture", state: "held", lastActionId: heldAction.id });
+      tx.create(`${hostedProductionPath(session.accountId, productionId)}/studyRequests/storyboard`, { format: "studio-study-request-v1", stageId: "storyboard", trigger: "call:fixture", state: "held", authorizedEpoch: null, lastActionId: heldAction.id });
     });
     await page.reload({ waitUntil: "load" });
     await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');

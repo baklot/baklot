@@ -362,6 +362,7 @@ describe("owner direct study enqueue under a hold", () => {
 
     // (d) One sweep starts each study exactly once: each send is reserved against the cap at start.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    expect((await readStudioWorkFence(w.db, address)).epoch).toBe(epoch);
     expect(w.sent).toHaveLength(4);
     expect(await reservedMicrosOf(w)).toBe(4 * RESERVED_PER_STUDY_MICROS);
     for (const job of jobs) {
