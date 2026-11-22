@@ -244,9 +244,12 @@ describe("study holds", () => {
     // One sweep runs the named study once, under the release.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(2);
-    const scoped = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((action) => action.releaseHoldId === view.holdId);
-    expect(scoped).toHaveLength(1);
-    expect(scoped[0]!.studioStudySource).toMatchObject({ stageId: "storyboard", trigger: "call:call_shot_plan" });
+    // listActions returns only pending or running actions, so the finished study is read by the id its request names.
+    const named = await readStudioStudyRequest(w.db, address, "storyboard");
+    const finished = named?.lastActionId === undefined ? null : await w.db.get<Action>(hostedActionPath(address.accountId, named.lastActionId));
+    expect(finished).not.toBeNull();
+    expect(finished!.releaseHoldId).toBe(view.holdId);
+    expect(finished!.studioStudySource).toMatchObject({ stageId: "storyboard", trigger: "call:call_shot_plan" });
 
     // The replay adds none.
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
