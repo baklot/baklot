@@ -274,25 +274,33 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
 }
 
 /**
- * The outstanding actions that block an enqueue. The one exception is a held follow-on: a pending action stamped with the
- * production's current hold id as both its authorization and its release, with no lease, no payment, no released study or
- * renderer source, and no reviewed agent work. Only a caller that names the current hold id (or names none) can use it. A
- * stale caller, a paused production and an archived production exempt nothing.
+ * The outstanding actions that block an enqueue or a plan. A held follow-on is exempt: a pending action stamped with a hold id
+ * as both its authorization and its release, from any hold, with no lease, no payment, no study or renderer source and no agent
+ * binding. It carries no authority until a Resume names it. An action the applied release names will run, so it is not held and
+ * keeps blocking until it has run. A stale caller (expectedWorkEpoch names another epoch) and an inactive fence exempt nothing.
+ * A preview (paused fence) applies the same stored shape, and treats a free instrument gate as named, because the Resume it
+ * previews names every such gate. Ordinary pending actions always block.
  */
-export async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined): Promise<readonly Action[]> {
+export async function blockingStudioActions(db: StateDatabase, address: StudioAddress, outstanding: readonly Action[], expectedWorkEpoch: string | null | undefined, preview = false): Promise<readonly Action[]> {
  if (!outstanding.some((action) => action.releaseHoldId !== undefined)) return outstanding;
+ if (preview) return outstanding.filter((action) => !isHeldFollowOn(action) || namedByPreview(action));
  const fence = await readStudioWorkFence(db, address);
  if (fence.state !== "active" || fence.epoch === null || (expectedWorkEpoch !== undefined && expectedWorkEpoch !== fence.epoch)) return outstanding;
- const holdId = fence.epoch;
- const release = await readStudioReviewedRelease(db, address, holdId);
- return outstanding.filter((action) => !isHeldFollowOn(action, holdId, release));
+ const release = await readStudioReviewedRelease(db, address, fence.epoch);
+ return outstanding.filter((action) => !isHeldFollowOn(action) || (release?.instrumentGates.some((gate) => gate.actionId === action.id) ?? false));
 }
 
-function isHeldFollowOn(action: Action, holdId: string, release: StudioReviewedResumeAct | null): boolean {
- if (action.authorizedEpoch !== holdId || action.releaseHoldId !== holdId) return false;
+function isHeldFollowOn(action: Action): boolean {
+ if (typeof action.authorizedEpoch !== "string" || action.releaseHoldId !== action.authorizedEpoch) return false;
  if (action.status !== "pending" || action.owner !== null || action.claimId !== null || action.paid !== false) return false;
  if (action.studioStudySource !== undefined || action.studioRendererSource !== undefined) return false;
- return action.studioWorkId === undefined || !(release?.agentWork.some((item) => item.workId === action.studioWorkId) ?? false);
+ return action.studioWorkId === undefined && action.studioWorkHandoff === undefined;
+}
+
+/** A free instrument gate is named by every Resume that lists it, so a preview treats it as the release it previews would name it. */
+function namedByPreview(action: Action): boolean {
+ const payload = action.payload as { readonly authority?: unknown; readonly cost?: unknown } | null;
+ return payload !== null && typeof payload === "object" && payload.authority === "instrument" && payload.cost === "free";
 }
 
 /** The action identity an enqueue of this job would carry. Reads only. */

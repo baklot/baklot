@@ -166,7 +166,7 @@ export async function prepareStudioStudyContinuation(rt: StudioRuntime, address:
       return { availability: "blocked", jobs: [], revalidate };
     }
   }
-  const plan = await planStudioStudies(rt, address, request.stageId);
+  const plan = await planStudioStudies(rt, address, request.stageId, { preview: true });
   if (plan.kind === "complete") return null;
   if (plan.kind === "waiting") return { availability: plan.reason === "Another action is running." ? "waiting" : "blocked", jobs: [], revalidate };
   const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))

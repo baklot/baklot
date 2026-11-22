@@ -13,15 +13,15 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, closeProductionAgentWork, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
-import { STUDIO_MEDIA_ACTION_KIND, STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { advanceStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { STUDIO_GATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND, STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { advanceStudioMediaJob, blockingStudioActions, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
@@ -35,6 +35,13 @@ import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from 
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { prepareStudioStudyRequest, readStudioStudyRequest } from "../../src/hosted/studio/study-request.ts";
 import { advanceStudioStudyRequests, resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
+import { enqueueStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
+import { INTENT_UNIT } from "../../src/hosted/studio/contract.ts";
+import { advanceStudio } from "../../src/hosted/studio/loop.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
+import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
 import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
@@ -127,7 +134,10 @@ function sweepOf(w: World): StudioWorkRuntime {
     async stepGeneration() { return "nothing"; },
     async afterWork(target, actionId, epoch, scope) { return afterStudioAct(rt, target, { kind: "action_finished", actionId }, epoch, scope); },
     deliverJournalAct: (target, token, epoch) => deliverStudioJournalAct(rt, target, token, epoch),
-    async resumeGates() { },
+    async resumeGates(target, _gates, epoch, untilMs) {
+      if (untilMs <= w.clock()) return;
+      await advanceStudio(w.db, target, { isProven: w.rt.isProven, catalog: w.rt.catalog, measure: w.rt.measure, clock: w.clock, release: w.rt.release ?? STUDIO_GATE_RELEASE, leaseMs: 60_000, maxClockSkewMs: 0, expectedEpoch: epoch });
+    },
     async reconcileUnknown() { return "held"; },
     async settle() { return 0; },
     async productions() { return [address.productionId]; },
@@ -289,4 +299,125 @@ describe("study work liveness", () => {
     expect(pocAction?.releaseHoldId).toBeUndefined();
     expect(pocAction?.studioStudySource).toBeUndefined();
   }, 120_000);
+
+  // Finding 7a. An owner accept's held free instrument gate is named by the Resume. The carried storyboard row waits for that
+  // gate, the Resume is not refused, the gate runs, and the accept the study was planned from is now stale: no image is sent,
+  // nothing is reserved, and the request stays listed for a fresh owner accept.
+  test("finding 7a: a held instrument gate named by a Resume makes the row wait; the Resume succeeds; the stale accept sends nothing", async () => {
+    const w = await world();
+    const first = await heldAndResumed(w);
+    await recompileStudioPlan(w.db, address, { clock: w.clock });
+    const callId = await acceptShotPlanWithoutStudy(w);
+    const [gate] = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(gate).toMatchObject({ kind: STUDIO_GATE_ACTION_KIND, status: "pending", paid: false, authorizedEpoch: first, releaseHoldId: first });
+    expect(gate!.payload).toMatchObject({ authority: "instrument", cost: "free" });
+
+    await archiveStudioProduction(w.rt, address, person);
+    await restoreStudioProduction(w.rt, address, person);
+    const view = await readStudioResumeView(w.rt, address, person, async () => true);
+    expect(view.items.find((item) => item.id === "study:storyboard")).toMatchObject({ kind: "study", availability: "waiting" });
+    await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
+    expect(await readStudioWorkFence(w.db, address)).toEqual({ state: "active", epoch: view.holdId });
+
+    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
+    expect(await w.db.get<Action>(hostedActionPath(address.accountId, gate!.id))).toMatchObject({ status: "succeeded" });
+    expect(w.sent).toHaveLength(0);
+    expect((await w.db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId)))?.reservedMicros ?? 0).toBe(0);
+    expect(await readStudioStudyRequest(w.db, address, "storyboard")).toMatchObject({ state: "active", trigger: `call:${callId}`, authorizedEpoch: first });
+  }, 120_000);
+
+  // Finding 7b (inverse). An agent-authority held gate from an earlier hold is outstanding beside the owner's accept. The accept
+  // leaves its own free instrument gate, which the Resume names, so the row waits on that gate. The agent gate is not named by
+  // the Resume and must not block: the preview's blocking set holds only the named instrument gate, and the agent gate stays
+  // held and unclaimed.
+  test("finding 7b: an earlier hold's held agent gate is outside the preview blocking set; only the named instrument gate blocks", async () => {
+    const w = await world();
+    const first = await heldAndResumed(w);
+    await recompileStudioPlan(w.db, address, { clock: w.clock });
+    await startStudioIntent(w.db, address, { clock: w.clock });
+    const agent = await enqueueStudioGateAction(w.db, address, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { release: f3Release(), expectedEpoch: first, releaseHoldId: first, clock: w.clock, maxClockSkewMs: 0 });
+    expect(agent.action).toMatchObject({ kind: STUDIO_GATE_ACTION_KIND, status: "pending", authorizedEpoch: first, releaseHoldId: first });
+    expect(agent.action.payload).toMatchObject({ authority: "agent" });
+    await acceptShotPlanWithoutStudy(w);
+    await archiveStudioProduction(w.rt, address, person);
+    await restoreStudioProduction(w.rt, address, person);
+    expect(await readStudioWorkFence(w.db, address)).toMatchObject({ state: "paused" });
+
+    const outstanding = (await outstandingStudioActions(w.db, address)) as Action[];
+    const instrument = outstanding.find((item) => item.id !== agent.action.id);
+    expect(outstanding.map((item) => item.id).sort()).toEqual([agent.action.id, instrument!.id].sort());
+    expect(instrument!.payload).toMatchObject({ authority: "instrument", cost: "free" });
+    const previewBlocking = await blockingStudioActions(w.db, address, outstanding, undefined, true);
+    expect(previewBlocking.map((item) => item.id)).toEqual([instrument!.id]);
+    expect(await planStudioStudies(w.rt, address, "storyboard", { preview: true })).toEqual({ kind: "waiting", reason: "Another action is running." });
+    expect(await w.db.get<Action>(hostedActionPath(address.accountId, agent.action.id))).toMatchObject({ status: "pending", owner: null, claimId: null, authorizedEpoch: first, releaseHoldId: first });
+    expect(w.sent).toHaveLength(0);
+  }, 120_000);
+
+  // Finding 7c. An ordinary pending action, with no hold stamp, still makes the study row waiting and blocks the enqueue.
+  test("finding 7c: an ordinary unstamped pending action still makes the study row waiting and blocks the enqueue", async () => {
+    const w = await world();
+    const first = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const ordinary = await enqueueStampedGate(w, "gate-ordinary", first, false);
+    expect(ordinary).toMatchObject({ status: "pending", authorizedEpoch: first });
+    expect(ordinary.releaseHoldId).toBeUndefined();
+
+    await archiveStudioProduction(w.rt, address, person);
+    await restoreStudioProduction(w.rt, address, person);
+    const view = await readStudioResumeView(w.rt, address, person, async () => true);
+    expect(view.items.find((item) => item.id === "study:storyboard")).toMatchObject({ kind: "study", availability: "waiting" });
+    const job = await storyboardJobFromAcceptedFixture();
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, {})).rejects.toThrow("an action is outstanding for this production");
+    expect(w.sent).toHaveLength(0);
+    expect((await outstandingStudioActions(w.db, address)).map((item) => item.id)).toContain(ordinary.id);
+  }, 120_000);
+
+  // Finding 7e. An earlier hold's held follow-on that is already claimed and running still blocks: the planner waits and the
+  // enqueue is refused with the outstanding message.
+  test("finding 7e: a held follow-on from an earlier hold that is running or claimed still blocks the planner and the enqueue", async () => {
+    const w = await world();
+    const first = await heldAndResumed(w);
+    await recompileStudioPlan(w.db, address, { clock: w.clock });
+    await acceptShotPlanWithoutStudy(w);
+    const [gate] = (await outstandingStudioActions(w.db, address)) as Action[];
+    expect(gate).toMatchObject({ authorizedEpoch: first, releaseHoldId: first, status: "pending" });
+    await w.db.transaction(async (tx) => {
+      tx.set(hostedActionPath(address.accountId, gate!.id), { ...gate!, status: "running", owner: "claim-owner", claimId: "claim-running", expiresAtMs: w.clock() + 600_000 } as unknown as Json);
+    });
+    expect(await planStudioStudies(w.rt, address, "storyboard")).toEqual({ kind: "waiting", reason: "Another action is running." });
+    const job = await storyboardJobFromAcceptedFixture();
+    await expect(enqueueStudioMediaJob(w.db, address, job.input, { expectedWorkEpoch: first })).rejects.toThrow("an action is outstanding for this production");
+    expect(w.sent).toHaveLength(0);
+  }, 120_000);
 });
+
+/** The owner's shot-plan accept with the study path off: the request is written and the held intent gate it leaves is outstanding. */
+async function acceptShotPlanWithoutStudy(w: World): Promise<string> {
+  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as unknown as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+  return callId;
+}
+
+/** A gate stamped with the given hold as its authorization, held (release equal to it) or ordinary (no release). */
+async function enqueueStampedGate(w: World, id: string, epoch: string, held: boolean): Promise<Action> {
+  const repo = new ProductionRepository(w.db, address.accountId, { clock: w.clock, maxClockSkewMs: 0 });
+  const production = (await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId)))!;
+  const { action } = await repo.enqueue({
+    productionId: address.productionId, expectedRevision: production.revision, nextStatus: "active", nextState: production.state, expectedWorkEpoch: epoch,
+    action: { id, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: { format: "study-work-liveness-gate" }, ...(held ? { releaseHoldId: epoch } : {}) },
+  });
+  return action;
+}
+
+/** The storyboard study job an accepted shot plan plans, planned in a world where nothing is outstanding. */
+async function storyboardJobFromAcceptedFixture() {
+  const planned = await world();
+  await acceptStage(planned.db, "shot-plan", "call_shot_plan");
+  const plan = await planStudioStudies(planned.rt, address, "storyboard");
+  if (plan.kind !== "jobs") throw new Error(`expected a storyboard study, got ${plan.kind}`);
+  return plan.jobs[0]!;
+}
+
+/** The stage view options the owner's accept reads with, as the owner-direct controls use them. */
+const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };

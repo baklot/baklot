@@ -86,13 +86,13 @@ function prompt(parts: readonly (string | undefined)[], feedback: readonly strin
  * Name every study the stage still needs, in plan order, without enqueuing or writing. A storyboard names one job per
  * shot that needs a study; a proof of concept names at most one. The caller decides what to enqueue and when.
  */
-export async function planStudioStudies(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage): Promise<StudioStudyPlan> {
+export async function planStudioStudies(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, options: { readonly preview?: true } = {}): Promise<StudioStudyPlan> {
   if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
   const initialAcceptance = await acceptedInput(rt, address, stageId === "storyboard" ? "shot-plan" : "directions");
   if (initialAcceptance === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
   const startedBy = { stageId: initialAcceptance.stageId, callId: initialAcceptance.callId };
   const outstanding = await outstandingStudioActions(rt.db, address);
-  if ((await blockingStudioActions(rt.db, address, outstanding, undefined)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
   const rawConstraints = state.artifacts.get("constraints");
   const checkedConstraints = rawConstraints?.content == null ? null : validateConstraints(rawConstraints.content);
