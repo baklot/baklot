@@ -5,7 +5,7 @@ import { STUDIO_TECHNIQUE_RUN_FORMAT, validateStudioTechniqueRun, type StudioTec
 import { hostedProductionPath, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { studioArtifactPointerPath, type StudioRuntime } from "./contract.ts";
-import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { studioCandidate } from "./evaluation.ts";
 import { resolveStudioSelector, studioArtifactInputDigest } from "./graph.ts";
 import { loadStageBindingSource } from "./stage-calls.ts";
@@ -19,6 +19,8 @@ export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   readonly availability: StudioTechniqueAvailability;
   readonly implementations: Readonly<Record<string, StudioTechniqueImplementation>>;
   readonly controls: StudioTechniqueControls;
+  /** The work epoch this run was authorized under. A later pause, archive or epoch stops the run before its first tool call. */
+  readonly expectedEpoch: string | null;
 }
 export type StudioTechniqueRunResult =
   | { readonly kind: "held"; readonly reason: "no_technique"; readonly missing: string; readonly line: string }
@@ -45,7 +47,7 @@ function requireMeasurementEvidence(
   tools: StudioTechniqueResult["tools"],
 ): void {
   if (measurement.tool !== checker.tool || measurement.command !== checker.command || !measurement.argv ||
-      !measurement.values || (measurement.status === "passed" && Object.keys(measurement.values).length === 0)) {
+    !measurement.values || (measurement.status === "passed" && Object.keys(measurement.values).length === 0)) {
     throw new Error(`measurement evidence missing or mismatched: ${measurement.guarantee}`);
   }
   const command = registry.tools.commandsById[`${checker.tool}/${checker.command}`];
@@ -111,7 +113,8 @@ async function assertMechanicalBase(rt: StudioRuntime, address: StudioAddress, s
 }
 
 /** Selects again for this request; no person or agent chooses the implementation. */
-export async function runTechnique(rt: StudioRuntime, address: StudioAddress, job: StudioTechniqueRunJob): Promise<StudioTechniqueRunResult> {
+export async function runTechnique(input: StudioRuntime, address: StudioAddress, job: StudioTechniqueRunJob): Promise<StudioTechniqueRunResult> {
+  const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, job.expectedEpoch)).db };
   const ask = studioTechniqueAskSchema.safeParse(job.ask);
   if (!ask.success) throw new Error("invalid technique ask");
   const checkedJob = { ...job, ask: ask.data };
@@ -148,7 +151,7 @@ export async function runTechnique(rt: StudioRuntime, address: StudioAddress, jo
   const runId = `run_${randomBytes(16).toString("hex")}`;
   const clock = rt.clock ?? Date.now;
   const startedAt = new Date(clock()).toISOString();
-  const result = await implementation.run(rt, address, { job: checkedJob, technique: choice.technique, requirements: choice.requirements, runId, basePublication });
+  const result = await implementation.run(rt, address, { job: checkedJob, technique: choice.technique, requirements: choice.requirements, runId, basePublication, expectedEpoch: job.expectedEpoch });
   const measurements = result.measurements.map((measurement) => {
     const guarantee = choice.technique.guarantees.find((entry) => entry.id === measurement.guarantee);
     if (!guarantee) throw new Error(`measurement is not a technique guarantee: ${measurement.guarantee}`);

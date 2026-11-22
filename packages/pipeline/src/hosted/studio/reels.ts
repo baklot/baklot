@@ -13,7 +13,7 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import type { StudioRenderJob, StudioRenderOutcome, StudioToolOutputOwner } from "./agent-ports.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "./artifact-store.ts";
 import { readStudioProductionView } from "./controller.ts";
-import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactPointerPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "./contract.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
@@ -37,7 +37,8 @@ const KIND_ORDER: readonly StudioSourceLedgerWhat[] = [
 
 
 /** Checks each distinct file once and records the result against every current revision. */
-export async function buildStudioSourceLedger(rt: StudioRuntime, address: StudioAddress): Promise<StudioSourceLedgerRecord> {
+export async function buildStudioSourceLedger(input: StudioRuntime, address: StudioAddress, expectedEpoch: string | null): Promise<StudioSourceLedgerRecord> {
+  const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, expectedEpoch)).db };
   if (!rt.media) throw new StateConflict("the media store is unavailable");
   const store = rt.media.store;
   if (!store.checkIntegrity) throw new StateConflict("the media store cannot check file integrity");
@@ -382,12 +383,13 @@ type ReelOutput = { readonly digest: string; readonly bytes: number; readonly me
 async function runReelJob(
   rt: StudioRuntime, address: StudioAddress, owner: StudioToolOutputOwner, command: string, input: string,
   output: string, graph: string, inputs: StudioRenderJob["inputs"], mediaType: ReelOutput["mediaType"],
+  expectedEpoch: string | null,
 ): Promise<ReelOutput> {
   const job: StudioRenderJob = {
     schemaVersion: 1, jobId: `reel_${randomBytes(16).toString("hex")}`, command,
     params: { input, output, graph }, inputs, deadlineMs: 600000,
   };
-  const outcome: StudioRenderOutcome = await runStudioRenderJob(rt, address, job, owner);
+  const outcome: StudioRenderOutcome = await runStudioRenderJob(rt, address, job, owner, expectedEpoch);
   const file = outcome.outputs.find((entry) => entry.name === output);
   if (!file || file.mediaType !== mediaType) throw new StudioReelUnavailable("the render did not produce the requested reel");
   return { digest: file.digest, bytes: file.bytes, mediaType };
@@ -399,6 +401,7 @@ function segmentSamples(segment: StudioReelSegment, fps: number): number {
 
 async function renderReelSegment(
   rt: StudioRuntime, address: StudioAddress, owner: StudioToolOutputOwner, plan: StudioReelPlan, segment: StudioReelSegment,
+  expectedEpoch: string | null,
 ): Promise<ReelOutput> {
   const picture = plan.stage === "takes";
   const items = segment.items.filter((item): item is StudioReelItem & { readonly source: StudioReelFile } => item.source !== null);
@@ -432,15 +435,15 @@ async function renderReelSegment(
     });
   }
   return runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-segment`, input, output, graph, inputs,
-    picture ? "video/mp4" : "audio/mp4");
+    picture ? "video/mp4" : "audio/mp4", expectedEpoch);
 }
 
 /** Renders a plan's bounded jobs; publishing the result still requires the caller's commit fence. */
-export async function renderStudioReelSegments(rt: StudioRuntime, address: StudioAddress, plan: StudioReelPlan): Promise<ReelOutput> {
+export async function renderStudioReelSegments(rt: StudioRuntime, address: StudioAddress, plan: StudioReelPlan, expectedEpoch: string | null): Promise<ReelOutput> {
   if (!plan.items.some((item) => item.source !== null)) throw new StudioReelUnavailable("the stage has nothing to show yet");
   const owner: StudioToolOutputOwner = { unitId: `reel/${plan.stage}`, operation: `reel_${randomBytes(16).toString("hex")}` };
   const segments: ReelOutput[] = [];
-  for (const segment of plan.segments) segments.push(await renderReelSegment(rt, address, owner, plan, segment));
+  for (const segment of plan.segments) segments.push(await renderReelSegment(rt, address, owner, plan, segment, expectedEpoch));
   if (segments.length === 1) return segments[0]!;
   const picture = plan.stage === "takes";
   const input = picture ? "segment-%d.mp4" : "segment-%d.m4a";
@@ -452,13 +455,14 @@ export async function renderStudioReelSegments(rt: StudioRuntime, address: Studi
     ? studioPictureJoinGraph(plan.segments.map((segment) => segment.duration))
     : studioAudioJoinGraph(plan.segments.map((segment) => segmentSamples(segment, plan.fps)));
   return runReelJob(rt, address, owner, `ffmpeg/reel-${picture ? "picture" : "audio"}-join`,
-    input, output, graph, inputs, picture ? "video/mp4" : "audio/mp4");
+    input, output, graph, inputs, picture ? "video/mp4" : "audio/mp4", expectedEpoch);
 }
 
 /** Renders the planned sources and publishes only against the same artifact and review fence. */
 export async function renderStudioReel(
-  rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, timing: StudioReelTiming = { animatic: null },
+  input: StudioRuntime, address: StudioAddress, stage: StudioReelStage, expectedEpoch: string | null, timing: StudioReelTiming = { animatic: null },
 ): Promise<StudioReelRender> {
+  const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, expectedEpoch)).db };
   const artifactId = `reel/${stage}`;
   const fence = await studioCommitFence(rt.db, address);
   const plan = await studioReelPlan(rt, address, stage, timing);
@@ -468,7 +472,7 @@ export async function renderStudioReel(
     sameReelInputs(current.revision.inputs, plan.inputs)) {
     return { kind: "current", artifactId, revision: current.revision.revision, digest: current.revision.digest, unplaced: plan.unplaced };
   }
-  const output = await renderStudioReelSegments(rt, address, plan);
+  const output = await renderStudioReelSegments(rt, address, plan, expectedEpoch);
   const revision = await writeStudioArtifact(rt.db, {
     ...address, artifactId, type: REEL_ARTIFACT_TYPE[stage], baseRevision: current?.revision.revision ?? null,
     content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest,
@@ -484,8 +488,9 @@ export async function renderStudioReel(
 
 /** Queues a review copy only while the planned reel and its inputs remain current. */
 export async function requestStudioReelReviewMedia(
-  rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, timing: StudioReelTiming = { animatic: null },
+  input: StudioRuntime, address: StudioAddress, stage: StudioReelStage, expectedEpoch: string | null, timing: StudioReelTiming = { animatic: null },
 ): Promise<StudioReviewMediaRequestResult> {
+  const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, expectedEpoch)).db };
   if (!rt.media) throw new StudioReelUnavailable("the media store is unavailable");
   const artifactId = `reel/${stage}`;
   const fence = await studioCommitFence(rt.db, address);
@@ -509,7 +514,7 @@ export async function requestStudioReelReviewMedia(
       pointer.revision !== current.revision.revision || pointer.digest !== current.revision.digest) {
       throw new StudioReelUnavailable("the reel or its inputs moved while the review was requested");
     }
-  });
+  }, expectedEpoch);
 }
 
 /** A program may be shown only with the exact input revisions used to make it. */

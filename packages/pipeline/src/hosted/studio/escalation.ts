@@ -15,7 +15,7 @@ import { studioShotAttempts } from "./attempts.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
 import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioAttempt, type StudioControllerHead, type StudioRuntime } from "./contract.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
-import { sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, sameStudioCommitFence, studioCommitFence, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioCheckCalls } from "./control-standing.ts";
 import { studioRequestShape } from "./request-shape.ts";
 import { challengeIdOf, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "./review.ts";
@@ -318,7 +318,8 @@ export interface StudioEscalationApplyOptions {
  readonly assertApprovedChoice?: (tx: StateTransaction, decision: StudioReviewDecision, choice: StudioEscalationChoice) => Promise<void>;
 }
 /** Install routing and its create-only application together. This function never enqueues or sends a generation. */
-export async function applyStudioEscalationOutcome(rt: StudioRuntime, address: StudioAddress, decisionId: string, options: StudioEscalationApplyOptions): Promise<void> {
+export async function applyStudioEscalationOutcome(input: StudioRuntime, address: StudioAddress, decisionId: string, options: StudioEscalationApplyOptions, expectedEpoch: string | null): Promise<void> {
+ const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, expectedEpoch)).db };
  if (await readStudioEscalationApplied(rt.db, address, decisionId) !== null) return;
  const decision = await signedDecision(rt.db, address, decisionId);
  if (decision.subject.kind !== "shot" || decision.outcome === undefined) throw new StudioEscalationRefused("choice_unavailable", "The escalation has no shot or outcome.");

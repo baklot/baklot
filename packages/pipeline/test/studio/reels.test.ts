@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import type { ArtifactType } from "../../../core/src/studio/common.ts";
@@ -16,6 +16,7 @@ import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
 import { buildStudioReviewTimeline } from "../../src/hosted/studio/review-timeline.ts";
 import { renderStudioReel, renderStudioReelSegments, requestStudioReelReviewMedia, studioReelPlan, studioReelReviewSource, studioReelSegments, type StudioReelItem, type StudioReelPlan } from "../../src/hosted/studio/reels.ts";
 import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../src/hosted/studio/tools.ts";
+import { StudioWorkStopped, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { f3Policy, interposed, seedF3 } from "./fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 
@@ -260,7 +261,7 @@ describe("production reel publication", () => {
     const w = await reelWorld(2);
     const items = Array.from({ length: 17 }, (_, index) => item(`SH${index + 1}`, index * 12 + 3, true));
     const reelPlan: StudioReelPlan = { ...plan(), frames: 208, items, segments: studioReelSegments(items, 208), markers: [] };
-    const result = await renderStudioReelSegments(w.rt, w.address, reelPlan);
+    const result = await renderStudioReelSegments(w.rt, w.address, reelPlan, null);
     expect(result.mediaType).toBe("video/mp4");
     expect(w.jobs.map(({ job }) => [job.command, job.inputs.length])).toEqual([
       ["ffmpeg/reel-picture-segment", 15], ["ffmpeg/reel-picture-segment", 2], ["ffmpeg/reel-picture-join", 2],
@@ -282,7 +283,7 @@ describe("production reel publication", () => {
   test("renders 17 sourced clips in two segments and joins them, then returns the current revision", async () => {
     const w = await reelWorld(17);
     const plan = await studioReelPlan(w.rt, w.address, "voice");
-    const made = await renderStudioReel(w.rt, w.address, "voice");
+    const made = await renderStudioReel(w.rt, w.address, "voice", null);
     expect(made.kind).toBe("made");
     expect(made.unplaced).toEqual([{ id: "d1", reason: "dialogue has no authored timing" }]);
     expect(w.jobs.map(({ job }) => [job.command, job.inputs.length])).toEqual([
@@ -310,11 +311,11 @@ describe("production reel publication", () => {
     });
     expect(plan.inputs).toHaveLength(18);
     expect(plan.inputs.some((input) => input.artifactId === "voice-take/d1/1")).toBe(false);
-    const again = await renderStudioReel(w.rt, w.address, "voice");
+    const again = await renderStudioReel(w.rt, w.address, "voice", null);
     expect(again).toEqual({ ...made, kind: "current" });
     expect(w.jobs).toHaveLength(3);
 
-    const requested = await requestStudioReelReviewMedia(w.rt, w.address, "voice");
+    const requested = await requestStudioReelReviewMedia(w.rt, w.address, "voice", null);
     const review = await studioReviewMediaFor(w.db, w.address, "voice", made.revision);
     expect(review?.record).toMatchObject({ id: requested.id, stageId: "voice", version: made.revision });
     const bytes = w.payloads.get(review!.record.sourceDigest);
@@ -334,7 +335,7 @@ describe("production reel publication", () => {
     const plan = await studioReelPlan(w.rt, w.address, "voice");
     expect(plan.unplaced).toEqual([{ id: "d1", reason: "dialogue has no authored timing" }]);
     expect(plan.items.some((entry) => entry.id === "d1")).toBe(false);
-    const made = await renderStudioReel(w.rt, w.address, "voice");
+    const made = await renderStudioReel(w.rt, w.address, "voice", null);
     expect(made.unplaced).toEqual(plan.unplaced);
     expect(w.jobs).toHaveLength(1);
     expect(w.jobs[0]!.job.inputs.map((input) => input.mediaType)).toEqual(["audio/wav", "audio/mpeg"]);
@@ -346,7 +347,7 @@ describe("production reel publication", () => {
 
   test("a same-digest source revision still changes reel lineage", async () => {
     const w = await reelWorld(2);
-    const original = await renderStudioReel(w.rt, w.address, "voice");
+    const original = await renderStudioReel(w.rt, w.address, "voice", null);
     const oldPlan = await studioReelPlan(w.rt, w.address, "voice");
     const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "voice-take/l1/1" });
     if (!source?.revision.inputDigest) throw new Error("fixture voice source is missing");
@@ -358,7 +359,7 @@ describe("production reel publication", () => {
     const nextPlan = await studioReelPlan(w.rt, w.address, "voice");
     expect(nextPlan.inputDigest).toBe(oldPlan.inputDigest);
     expect(nextPlan.inputs.find((input) => input.artifactId === source.revision.artifactId)?.revision).toBe(source.revision.revision + 1);
-    const next = await renderStudioReel(w.rt, w.address, "voice");
+    const next = await renderStudioReel(w.rt, w.address, "voice", null);
     expect(next.kind).toBe("made");
     expect(next.revision).toBe(original.revision + 1);
     expect(w.jobs).toHaveLength(2);
@@ -366,7 +367,7 @@ describe("production reel publication", () => {
 
   test("refuses an empty reel before sending a render job", async () => {
     const { rt, address } = await f3Runtime();
-    await expect(renderStudioReel(rt, address, "takes")).rejects.toThrow("the stage has nothing to show yet");
+    await expect(renderStudioReel(rt, address, "takes", null)).rejects.toThrow("the stage has nothing to show yet");
     expect(await readStudioArtifact(rt.db, { ...address, artifactId: "reel/takes" })).toBeNull();
   });
 
@@ -378,7 +379,7 @@ describe("production reel publication", () => {
       if (!beats?.content) throw new Error("fixture beats are missing");
       await w.document("beats", "beats", beats.content);
     });
-    await expect(renderStudioReel(w.rt, w.address, "voice")).rejects.toThrow("artifacts or reviews moved");
+    await expect(renderStudioReel(w.rt, w.address, "voice", null)).rejects.toThrow("artifacts or reviews moved");
     expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "reel/voice" })).toBeNull();
   });
 
@@ -392,13 +393,13 @@ describe("production reel publication", () => {
         tx.set(path, { ...(previous ?? {}), sequence: (previous?.sequence ?? 0) + 1 });
       });
     });
-    await expect(renderStudioReel(w.rt, w.address, "voice")).rejects.toThrow("artifacts or reviews moved");
+    await expect(renderStudioReel(w.rt, w.address, "voice", null)).rejects.toThrow("artifacts or reviews moved");
     expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "reel/voice" })).toBeNull();
   });
 
   test("does not queue review media when the review fence moves inside its transaction", async () => {
     const w = await reelWorld(2);
-    const made = await renderStudioReel(w.rt, w.address, "voice");
+    const made = await renderStudioReel(w.rt, w.address, "voice", null);
     const interpose = interposed(w.db);
     interpose.arm(async () => {
       await w.db.transaction(async (tx) => {
@@ -407,13 +408,13 @@ describe("production reel publication", () => {
         tx.set(path, { ...(previous ?? {}), sequence: (previous?.sequence ?? 0) + 1 });
       });
     });
-    await expect(requestStudioReelReviewMedia({ ...w.rt, db: interpose.db }, w.address, "voice")).rejects.toThrow("reel or its inputs moved");
+    await expect(requestStudioReelReviewMedia({ ...w.rt, db: interpose.db }, w.address, "voice", null)).rejects.toThrow("reel or its inputs moved");
     expect(await studioReviewMediaFor(w.db, w.address, "voice", made.revision)).toBeNull();
   });
 
   test("does not queue review media if the reel pointer moves without an index change", async () => {
     const w = await reelWorld(2);
-    const made = await renderStudioReel(w.rt, w.address, "voice");
+    const made = await renderStudioReel(w.rt, w.address, "voice", null);
     const current = await readStudioArtifact(w.db, { ...w.address, artifactId: "reel/voice" });
     if (!current) throw new Error("fixture reel is missing");
     const interpose = interposed(w.db);
@@ -424,7 +425,36 @@ describe("production reel publication", () => {
         });
       });
     });
-    await expect(requestStudioReelReviewMedia({ ...w.rt, db: interpose.db }, w.address, "voice")).rejects.toThrow("reel or its inputs moved");
+    await expect(requestStudioReelReviewMedia({ ...w.rt, db: interpose.db }, w.address, "voice", null)).rejects.toThrow("reel or its inputs moved");
     expect(await studioReviewMediaFor(w.db, w.address, "voice", made.revision)).toBeNull();
+  });
+});
+
+describe("WS4 reel publication under a hold", () => {
+  async function pause(db: MemoryStateDatabase, address: { accountId: string; productionId: string }): Promise<void> {
+    await db.transaction(async (tx) => {
+      tx.create(studioResumeHoldPath(address), {
+        format: "studio-resume-hold-v1", holdId: randomUUID(), archivedAt: "2026-11-21T10:00:00.000Z",
+        archivedBy: { kind: "person", accountId: address.accountId }, source: { kind: "pause_act", id: "1795176000000-pause-0123456789abcdef0123456789abcdef" }, state: "held",
+      });
+    });
+  }
+
+  test("a pause between the render and the publish publishes no reel", async () => {
+    const w = await reelWorld(2);
+    w.setRunHook(() => pause(w.db, w.address));
+    await expect(renderStudioReel(w.rt, w.address, "voice", null)).rejects.toBeInstanceOf(StudioWorkStopped);
+    expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "reel/voice" })).toBeNull();
+  });
+
+  test("a paused production starts no reel render and queues no review copy", async () => {
+    const w = await reelWorld(2);
+    await pause(w.db, w.address);
+    const payloads = w.payloads.size;
+    await expect(renderStudioReel(w.rt, w.address, "voice", null)).rejects.toBeInstanceOf(StudioWorkStopped);
+    await expect(requestStudioReelReviewMedia(w.rt, w.address, "voice", null)).rejects.toBeInstanceOf(StudioWorkStopped);
+    expect(w.jobs).toHaveLength(0);
+    expect(w.payloads.size).toBe(payloads);
+    expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "reel/voice" })).toBeNull();
   });
 });

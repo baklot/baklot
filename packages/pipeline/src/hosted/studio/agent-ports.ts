@@ -102,5 +102,6 @@ export interface StudioToolOutputOwner {
   readonly operation: string;
 }
 export interface StudioToolPort {
-  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner): Promise<StudioRenderOutcome>;
+  /** Output grants are written only while the production stays active under expectedEpoch, the epoch the caller fenced with. */
+  run(address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null): Promise<StudioRenderOutcome>;
 }

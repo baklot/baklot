@@ -40,10 +40,10 @@ function port(result: StudioRenderOutcome, calls: { address: unknown; job: unkno
 describe("studio render receipts", () => {
   test("accepts an exact mixed-audio receipt and forwards the exact address, job and owner", async () => {
     const calls: { address: unknown; job: unknown; owner: unknown }[] = [], expected = receipt();
-    expect(await runStudioRenderJob({ tools: port(expected, calls) }, address, job, owner)).toEqual(expected);
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(expected, calls) }, address, job, owner, null)).toEqual(expected);
     expect(calls).toEqual([{ address, job, owner }]);
     const reordered = { ...job, inputs: [job.inputs[3]!, job.inputs[1]!, job.inputs[0]!, job.inputs[2]!] };
-    expect(await runStudioRenderJob({ tools: port(expected) }, address, reordered, owner)).toEqual(expected);
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(expected) }, address, reordered, owner, null)).toEqual(expected);
   });
 
   test("forwards a different owner without silently substituting the original", async () => {
@@ -52,8 +52,8 @@ describe("studio render receipts", () => {
       if (sentAddress !== address || sentJob !== job || sentOwner !== owner) throw new Error("wrong owner or address");
       return receipt();
     } };
-    await expect(runStudioRenderJob({ tools: checked }, address, job, wrongOwner)).rejects.toThrow("wrong owner or address");
-    await expect(runStudioRenderJob({ tools: checked }, { ...address, productionId: "other" }, job, owner)).rejects.toThrow("wrong owner or address");
+    await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: checked }, address, job, wrongOwner, null)).rejects.toThrow("wrong owner or address");
+    await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: checked }, { ...address, productionId: "other" }, job, owner, null)).rejects.toThrow("wrong owner or address");
   });
 
   test("passes the exact owner and address to the real port's scoped artifact store", async () => {
@@ -64,7 +64,7 @@ describe("studio render receipts", () => {
       media: { store: { artifactStore(scope: unknown) { scopes.push(scope); throw new Error("scope captured"); } } },
     } as unknown as StudioServerDeps;
     const rt = studioRuntimeOf(deps);
-    await expect(runStudioRenderJob(rt, address, job, owner)).rejects.toThrow("scope captured");
+    await expect(runStudioRenderJob(rt, address, job, owner, null)).rejects.toThrow("scope captured");
     expect(scopes).toEqual([{ ...address, ...owner }]);
   });
 
@@ -78,7 +78,7 @@ describe("studio render receipts", () => {
       { ...expected, outputs: [{ ...expected.outputs[0]!, name: "other.m4a" }] },
       { ...expected, outputs: [{ ...expected.outputs[0]!, mediaType: "video/mp4" }] },
     ];
-    for (const result of bad) await expect(runStudioRenderJob({ tools: port(result as StudioRenderOutcome) }, address, job, owner)).rejects.toThrow();
+    for (const result of bad) await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result as StudioRenderOutcome) }, address, job, owner, null)).rejects.toThrow();
   });
 
   test("refuses reordered file paths and per-file demuxer options", async () => {
@@ -94,7 +94,7 @@ describe("studio render receipts", () => {
     const relative = [...expected.argv];
     relative[first] = "clip-0.audio";
     for (const argv of [paths, options, format, relative]) {
-      await expect(runStudioRenderJob({ tools: port({ ...expected, argv }) }, address, job, owner)).rejects.toThrow("argv");
+      await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port({ ...expected, argv }) }, address, job, owner, null)).rejects.toThrow("argv");
     }
   });
 
@@ -104,7 +104,7 @@ describe("studio render receipts", () => {
     const gap = { ...job, inputs: [job.inputs[0]!, job.inputs[2]!, job.inputs[3]!] };
     const badGraph = { ...job, params: { ...job.params, graph: `${graph},movie=x` } };
     const wrongCount = { ...job, params: { ...job.params, graph: studioAudioSegmentGraph({ samples: 100, clips: clips.slice(0, 3) }) } };
-    for (const input of [unsupported, gap, badGraph, wrongCount]) await expect(runStudioRenderJob({ tools }, address, input, owner)).rejects.toThrow();
+    for (const input of [unsupported, gap, badGraph, wrongCount]) await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools }, address, input, owner, null)).rejects.toThrow();
     expect(calls).toEqual([]);
   });
   test("accepts a single-input probe with no outputs and refuses changed demuxer options", async () => {
@@ -115,10 +115,10 @@ describe("studio render receipts", () => {
       argv: ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json",
         "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "/workspace/take.mp4"],
     };
-    expect(await runStudioRenderJob({ tools: port(result) }, address, probe, owner)).toEqual(result);
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result) }, address, probe, owner, null)).toEqual(result);
     const argv = [...result.argv];
     argv[argv.indexOf("-enable_drefs") + 1] = "1";
-    await expect(runStudioRenderJob({ tools: port({ ...result, argv }) }, address, probe, owner)).rejects.toThrow("argv");
+    await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port({ ...result, argv }) }, address, probe, owner, null)).rejects.toThrow("argv");
   });
 
 
@@ -128,8 +128,8 @@ describe("studio render receipts", () => {
       params: { input: "take.mp4", graph: loopGraph, output: "loop.mp4" }, inputs: [{ name: "take.mp4", digest, bytes: 10, mediaType: "video/mp4" }] };
     const result: StudioRenderOutcome = { ...receipt(), jobId: loop.jobId, outputs: [{ name: "loop.mp4", digest, bytes: 100, mediaType: "video/mp4" }],
       argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", "/workspace/take.mp4", "-filter_complex", loopGraph, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", "/workspace/loop.mp4"] };
-    expect(await runStudioRenderJob({ tools: port(result) }, address, loop, owner)).toEqual(result);
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result) }, address, loop, owner, null)).toEqual(result);
     const unprofiled: StudioRenderJob = { ...loop, command: "whisper/transcribe", params: { input: "take.mp4", output: "transcript" } };
-    await expect(runStudioRenderJob({ tools: port(result) }, address, unprofiled, owner)).rejects.toThrow("no media profile");
+    await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result) }, address, unprofiled, owner, null)).rejects.toThrow("no media profile");
   });
 });

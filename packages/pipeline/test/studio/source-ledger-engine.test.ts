@@ -42,7 +42,7 @@ describe("source ledger media verification", () => {
   test("checks each distinct file once, records a digest mismatch and persists it", async () => {
     const damaged = f3MediaDigest("board-study/SH02");
     const w = await world({ damaged });
-    const ledger = await buildStudioSourceLedger(w.rt, w.seeded.address);
+    const ledger = await buildStudioSourceLedger(w.rt, w.seeded.address, null);
     expect(ledger.files).toHaveLength(w.seeded.mediaIds.length);
     expect(ledger.files.find((file) => file.digest === damaged)?.matched).toBe(false);
     expect(ledger.files.filter((file) => file.digest !== damaged).every((file) => file.matched)).toBe(true);
@@ -54,14 +54,14 @@ describe("source ledger media verification", () => {
   test("refuses unavailable media without writing a ledger", async () => {
     for (const reason of ["not_granted", "object_missing", "unreadable"] as const) {
       const w = await world({ unavailable: f3MediaDigest("board-study/SH02"), reason });
-      await expect(buildStudioSourceLedger(w.rt, w.seeded.address)).rejects.toThrow(`source ledger media is unavailable: board-study/SH02 (${reason})`);
+      await expect(buildStudioSourceLedger(w.rt, w.seeded.address, null)).rejects.toThrow(`source ledger media is unavailable: board-study/SH02 (${reason})`);
       expect(await w.db.get(w.path)).toBeNull();
     }
   });
 
   test("refuses a media port without an integrity method", async () => {
     const w = await world({ noIntegrity: true });
-    await expect(buildStudioSourceLedger(w.rt, w.seeded.address)).rejects.toThrow("the media store cannot check file integrity");
+    await expect(buildStudioSourceLedger(w.rt, w.seeded.address, null)).rejects.toThrow("the media store cannot check file integrity");
     expect(await w.db.get(w.path)).toBeNull();
   });
 });

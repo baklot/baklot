@@ -295,7 +295,7 @@ describe("tool and technique registries", () => {
             measurements: [{ guarantee: "operation-exact", status: "passed" }], outputs: [{ artifactId: "take/shot1", revision: 1, digest: `sha256:${"a".repeat(64)}` }],
           })
         }
-      },
+      }, expectedEpoch: null
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") {
@@ -331,7 +331,7 @@ describe("tool and technique registries", () => {
     const observed = countingWrites(new MemoryStateDatabase());
     const execute = (result: StudioTechniqueResult) => runTechnique(runtimeOver(observed.db, null), ADDRESS, {
       ...job, registry: measuredRegistry, availability, controls: { isRegistered: () => true, isArmed: () => true },
-      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", digest, run: async () => result } },
+      implementations: { "z-tools": { module: "techniques/z-tools.ts", export: "run", digest, run: async () => result } }, expectedEpoch: null
     });
     for (const candidate of invalid) {
       await expect(execute(candidate)).rejects.toThrow(/measurement (evidence|execution) missing or mismatched/);
@@ -358,7 +358,7 @@ describe("tool and technique registries", () => {
               measurements: [{ guarantee: "operation-exact", tool, command, argv, values: { frame: 12 }, status: "passed" }], outputs: [],
             })
           }
-        },
+        }, expectedEpoch: null
       });
     };
     const video = ["ffmpeg", "-nostdin", "-y", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", "/workspace/take.mp4", "-vf", "select=eq(n\\,12)", "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"];
@@ -392,7 +392,7 @@ describe("tool and technique registries", () => {
             tools: [], models: [], measurements: [{ guarantee: "still-approved-first", status: "passed" }], outputs: [],
           })
         }
-      },
+      }, expectedEpoch: null
     });
     expect(result.kind).toBe("recorded");
     if (result.kind === "recorded") expect(result.run.measurements[0]!.status).toBe("passed");

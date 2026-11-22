@@ -141,7 +141,7 @@ describe("escalation application", () => {
   await decide(world.db, world.release, OWNER, version.version, { outcome: { kind: "stop_shot" } });
   const review = await loadStudioReviewState(world.db, ADDRESS);
   const decision = review.versions.find((item) => item.version.version === version.version)!.decisions[0]!;
-  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }), applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads })]);
+  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }, null), applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }, null)]);
   expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toMatchObject({ decisionId: decision.id, shotId: "SH03", context: "still", afterAttempt: 2, outcome: { kind: "stop_shot" } });
   expect(await world.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/${decision.id}`)).not.toBeNull();
  });
@@ -170,7 +170,7 @@ describe("escalation application", () => {
    tx.create(studioReviewDecisionPath(ACCOUNT, ADDRESS.productionId, decisionId), decision);
    tx.set(statePath, { ...state, decisionIds: [...state.decisionIds, decisionId] });
   });
-  await expect(applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads })).rejects.toMatchObject({ code: "choice_unavailable" });
+  await expect(applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads }, null)).rejects.toMatchObject({ code: "choice_unavailable" });
   expect(await readStudioEscalationApplied(world.db, ADDRESS, decisionId)).toBeNull();
   expect(await loadStudioAppliedEscalations(world.db, ADDRESS, await loadStudioReviewState(world.db, ADDRESS))).toEqual([]);
   await expect(enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH03", artifact: "shot-still" }, { release: world.release, clock })).rejects.toThrow("an escalation is required");
@@ -184,7 +184,7 @@ describe("escalation application", () => {
   };
   const outcome = selected.outcome;
   if (outcome.kind !== "execute_substitution" || !("model" in outcome) || outcome.model === undefined) throw new Error("fixture selected no model");
-  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved }), applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved })]);
+  await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved }, null), applyStudioEscalationOutcome(world.rt, ADDRESS, decisionId, { reads: world.reads, assertApprovedChoice: approved }, null)]);
   const marker = await readStudioEscalationApplied(world.db, ADDRESS, decisionId);
   const routing = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "routing/shot/SH03" });
   if (marker === null || routing === null) throw new Error("model substitution did not persist its marker and routing");

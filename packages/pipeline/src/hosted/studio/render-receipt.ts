@@ -2,9 +2,10 @@ import { basename, isAbsolute } from "node:path";
 import { validateStudioRenderJob, validateStudioRenderOutcome } from "../../../../core/src/studio/render-job.ts";
 import type { StudioRenderJob, StudioRenderOutcome, StudioToolOutputOwner } from "./agent-ports.ts";
 import type { StudioRuntime } from "./contract.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { studioProductionGraphInputs } from "./l-prod-graphs.ts";
 import { loadStudioToolRegistry, studioMediaInputOptions, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, studioToolInputCoder, studioToolOutputSuffix } from "./tools.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 
 const GRAPH_COMMANDS: Readonly<Record<string, true>> = {
   "reel-picture-segment": true, "reel-picture-join": true, "reel-audio-segment": true, "reel-audio-join": true,
@@ -13,8 +14,9 @@ const GRAPH_COMMANDS: Readonly<Record<string, true>> = {
 
 /** Accept only the receipt for the exact profiled job sent to the owner-scoped port. */
 export async function runStudioRenderJob(
-  rt: Pick<StudioRuntime, "tools">, address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner,
+  rt: Pick<StudioRuntime, "db" | "tools">, address: StudioAddress, job: StudioRenderJob, owner: StudioToolOutputOwner, expectedEpoch: string | null,
 ): Promise<StudioRenderOutcome> {
+  const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   if (!rt.tools) throw new Error("the render worker is unavailable");
   const registry = loadStudioToolRegistry();
   const parsed = validateStudioRenderJob(job, registry.commands);
@@ -53,7 +55,8 @@ export async function runStudioRenderJob(
   const expectedNames = Object.entries(command.params).filter(([, param]) => param.kind === "output")
     .map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
   if (new Set(expectedNames).size !== expectedNames.length) throw new Error("invalid render output bindings");
-  const outcome = await rt.tools.run(address, job, owner);
+  await assertStudioWorkActive(fenced.db, address, expectedEpoch);
+  const outcome = await rt.tools.run(address, job, owner, expectedEpoch);
   if (!validateStudioRenderOutcome(outcome).valid || outcome.jobId !== job.jobId || outcome.status !== "ok" || outcome.reason !== null ||
     outcome.tool.id !== command.tool || outcome.tool.version !== registry.byId[command.tool]?.version) throw new Error("the render outcome does not match the command");
   const actualNames = outcome.outputs.map(output => output.name).sort();
