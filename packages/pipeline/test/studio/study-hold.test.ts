@@ -22,7 +22,7 @@ import { outstandingStudioActions } from "../../src/hosted/studio/controller-cor
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { advanceStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
-import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
@@ -375,6 +375,8 @@ describe("study holds", () => {
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(1);
     expect((await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((action) => action.releaseHoldId === view.holdId)).toEqual([]);
+    // A Resume view reads only a paused production. The owner's Pause re-opens the review, and the row is listed again.
+    await pauseStudioProduction(w.rt, address, person, async () => true);
     const after = await readStudioResumeView(w.rt, address, person, async () => true);
     expect(after.items.find((item) => item.id === "study:storyboard")).toMatchObject({ kind: "study" });
   });
