@@ -43,7 +43,7 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
       await writeStudioArtifact(rt.db, { ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
     }
     await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: [], inputDigest: studioDigest({ fixture: "concept" }) });
-    await deriveStudioBoard(rt, address);
+    await deriveStudioBoard(rt, address, null);
     const { page } = browser;
     await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/storyboard`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');

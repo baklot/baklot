@@ -43,7 +43,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   let boardChanged = false;
   if (current.stageId === "storyboard") {
     const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
-    const board = await deriveStudioBoard(rt, address);
+    const board = await deriveStudioBoard(rt, address, epoch);
     boardChanged = board !== null && board.revision !== before;
   }
   const plan = await planStudioStudies(rt, address, current.stageId);

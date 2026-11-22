@@ -181,7 +181,7 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
  * a stage never has two studies outstanding. The options carry the epoch and any reviewed release that authorizes it.
  */
 export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: StudioStudyStage } & StudioMediaEnqueueOptions): Promise<StudioStudyProgress> {
-  if (input.stageId === "storyboard") await deriveStudioBoard(rt, address);
+  if (input.stageId === "storyboard") await deriveStudioBoard(rt, address, input.expectedWorkEpoch ?? null);
   const plan = await planStudioStudies(rt, address, input.stageId);
   if (plan.kind === "waiting") return plan;
   if (plan.kind === "complete") return { kind: "complete", boardRevision: null };

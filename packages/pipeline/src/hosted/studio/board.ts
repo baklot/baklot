@@ -8,6 +8,7 @@ import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
+import { assertStudioWorkActive } from "./resume-hold.ts";
 
 export interface StudioBoardEntry {
   readonly shotId: string;
@@ -16,7 +17,7 @@ export interface StudioBoardEntry {
 }
 
 /** Derive the ordered board from the current plan and only current, permitted studies. */
-export async function deriveStudioBoard(rt: StudioRuntime, address: StudioAddress): Promise<{ readonly revision: number; readonly digest: string; readonly entries: readonly StudioBoardEntry[] } | null> {
+export async function deriveStudioBoard(rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null): Promise<{ readonly revision: number; readonly digest: string; readonly entries: readonly StudioBoardEntry[] } | null> {
   if (rt.media === undefined) return null;
   const fence = await studioArtifactFence(rt.db, address);
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
@@ -63,8 +64,10 @@ export async function deriveStudioBoard(rt: StudioRuntime, address: StudioAddres
   if (!binding.ok) throw new StateConflict(`board inputs are unavailable: ${binding.reasons.join("; ")}`);
   const guard = async (tx: StateTransaction) => {
     if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("board inputs moved");
+    await assertStudioWorkActive(tx, address, expectedEpoch);
   };
   const bytes = new TextEncoder().encode(canonicalStateJson(index));
+  await assertStudioWorkActive(rt.db, address, expectedEpoch);
   const stored = await withArtifactScope({ untilMs: Date.now() + rt.leaseMs }, () => rt.media!.store.put({ ...address, unitId: "storyboard", operation: "studio-records" }, bytes, "application/json", guard));
   if (stored.digest !== digest) throw new StateConflict("board content digest changed");
   const revision = await writeStudioArtifact(rt.db, {

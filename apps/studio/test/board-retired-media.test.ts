@@ -36,14 +36,14 @@ for (const shared of [false, true]) {
         if (!input.ok || !shot) throw new Error("study input missing");
         await writeStudioArtifact(rt.db, { ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake study", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
       }
-      await deriveStudioBoard(rt, address);
+      await deriveStudioBoard(rt, address, null);
       const url = `/api/studio/productions/${encodeURIComponent(productionId)}/stages/storyboard/media/${retiredDigest.slice(7)}`;
       expect((await send(stack, "GET", url, { cookie: session.cookie })).status).toBe(200);
       const shot = await readStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH01" });
       if (!shot?.content || typeof shot.content !== "object" || Array.isArray(shot.content)) throw new Error("shot missing");
       await writeStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH01", type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: person, origin: "human_edit", summary: "Prohibit generated imagery" });
       expect((await recompileStudioPlan(rt.db, address)).failures).toEqual([]);
-      const board = await deriveStudioBoard(rt, address);
+      const board = await deriveStudioBoard(rt, address, null);
       if (!board) throw new Error("board retirement missing");
       const index = await readStudioBoardIndex(rt.db, address, board.revision, board.digest);
       expect(index?.retiredStudies.map((item) => item.study.digest)).toEqual([retiredDigest]);
