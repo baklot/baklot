@@ -14,6 +14,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, studioGateRetryA
 import { assertStateMutationBudget, canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
 import type { StudioReplayScope } from "./after-act.ts";
+import { runFreeIntentInstruments } from "./loop.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { studioAgentWorkId } from "./agent-work-id.ts";
@@ -864,6 +865,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   if (act.kind === "work_finished" && !studioAgentWorkIdSchema.safeParse(act.workId).success) return { workIds: [], dispatch: false };
   const commission = await commissionOf(rt, address);
   if (act.kind === "commission" && commission === null) return { workIds: [], dispatch: false };
+  if (preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
   const env = await prepareEnvironment(rt, address);
   const view = await env.source.productionView();
   const proposals: NewWork[] = [];

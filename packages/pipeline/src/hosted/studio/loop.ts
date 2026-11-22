@@ -570,10 +570,10 @@ async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "
 }
 
 /** Step: run each intent instrument gate that has no evidence on its live binding (L51, L52 step 6). */
-async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
+async function enqueueInstrumentGates(loop: Loop, costs: readonly ("free" | "judged")[] = ["free", "judged"]): Promise<boolean> {
  let changed = false;
  for (const gate of studioInstrumentGates()) {
-  for (const cost of ["free", "judged"] as const) {
+  for (const cost of costs) {
    const view = await currentView(loop);
    if (!view.state.policy.gates.some((record) => record.station === INTENT_STATION && record.unitKind === INTENT_UNIT.kind && record.gate === gate && record.authorities.includes("instrument"))) continue;
    const nodes = nodesOfCost(view.state, INTENT_UNIT, gate, cost);
@@ -611,6 +611,20 @@ async function enqueueInstrumentGates(loop: Loop): Promise<boolean> {
   }
  }
  return changed;
+}
+
+/**
+ * Runs the free intent instruments whose live binding has no evidence, before an agent read is judged. The art-director
+ * reads of a study need the board's instrument evidence for the binding the study finished on, and the refresh that
+ * previously supplied it runs only from the release refresh. Free only: a judged (model) instrument never runs here.
+ * Writes nothing once that evidence exists, and nothing under an epoch, a scope or a preview.
+ */
+export async function runFreeIntentInstruments(db: StateDatabase, address: StudioAddress, runtime: StudioAdvanceRuntime): Promise<void> {
+ const fenced = await fenceStudioWorkDatabase(db, address, runtime.expectedEpoch);
+ if (fenced.epoch !== null || runtime.scope !== undefined) return;
+ const loop: Loop = { db: fenced.db, address, epoch: null, rt: resolve(runtime), actions: [], waiting: [], intentStarted: false };
+ await requireStudio(loop.db, address);
+ await enqueueInstrumentGates(loop, ["free"]);
 }
 
 /** Step: enqueue the agent assessment for each gate whose instruments passed on the live binding (L87). */
