@@ -299,6 +299,19 @@ describe("WS4 a production resumed under a new epoch refuses work started under 
     expect(await readStudioArtifact(world.db, { ...world.address, artifactId: "reel/voice" })).toBeNull();
     expect(documentsOf(world.db)).toEqual(resumed.documents!);
   });
+
+  test("buildStudioSourceLedger writes no ledger when a Resume lands before its commit", async () => {
+    const world = await reelWorld(17);
+    const store = world.rt.media!.store;
+    let armed = true;
+    const midRun = { ...store, checkIntegrity: async (...args: unknown[]) => {
+      if (armed) { armed = false; await resumedHold(world.db, world.address); }
+      return (store.checkIntegrity as (...values: unknown[]) => Promise<unknown>)(...args);
+    } };
+    const rt = { ...world.rt, media: { ...world.rt.media!, store: midRun } } as unknown as StudioRuntime;
+    await expect(buildStudioSourceLedger(rt, world.address, null)).rejects.toBeInstanceOf(StudioWorkStopped);
+    expect([...documentsOf(world.db).keys()].some((key) => key.endsWith("/sourceLedger/current"))).toBe(false);
+  });
 });
 
 describe("WS4 the caller's epoch reaches the render port", () => {

@@ -10,6 +10,9 @@ import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/prov
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioArtifactIndexPath, studioDigest, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewVersionStatePath, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioAppliedEscalations, readStudioEscalationApplied, studioEscalationAppliedPath } from "../../src/hosted/studio/applied-escalations.ts";
+import { StudioWorkStopped } from "../../src/hosted/studio/resume-hold.ts";
+import { resumedHold } from "./fixtures/hold.ts";
+import { interposed } from "./fixtures/produce-production.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
 import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
 import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
@@ -144,6 +147,17 @@ describe("escalation application", () => {
   await Promise.all([applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }, null), applyStudioEscalationOutcome(world.rt, ADDRESS, decision.id, { reads: world.reads }, null)]);
   expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toMatchObject({ decisionId: decision.id, shotId: "SH03", context: "still", afterAttempt: 2, outcome: { kind: "stop_shot" } });
   expect(await world.db.get(`${hostedProductionPath(ACCOUNT, ADDRESS.productionId)}/escalationApplied/${decision.id}`)).not.toBeNull();
+ });
+ test("applying an escalation commits no marker when a Resume lands before its commit", async () => {
+  const world = await exhaustedWorld();
+  const version = await openStudioEscalation(world.db, ADDRESS, "SH03", opening(world.release), OPTIONS);
+  await decide(world.db, world.release, OWNER, version.version, { outcome: { kind: "stop_shot" } });
+  const review = await loadStudioReviewState(world.db, ADDRESS);
+  const decision = review.versions.find((item) => item.version.version === version.version)!.decisions[0]!;
+  const hooked = interposed(world.db);
+  hooked.arm(async () => { await resumedHold(world.db, ADDRESS); });
+  await expect(applyStudioEscalationOutcome({ ...world.rt, db: hooked.db }, ADDRESS, decision.id, { reads: world.reads }, null)).rejects.toBeInstanceOf(StudioWorkStopped);
+  expect(await readStudioEscalationApplied(world.db, ADDRESS, decision.id)).toBeNull();
  });
  test("a model decision cannot be applied without a challenge-bound ceiling authority", async () => {
   const world = await exhaustedWorld();
