@@ -240,6 +240,15 @@ export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AF
   { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
 ];
+/**
+ * Under a hold, an act's direct studies start before intent. A held intent gate takes the production's one outstanding slot,
+ * which would keep an owner's study waiting for a Resume. Intent still runs, and its gate waits behind the study until the
+ * study's own completion re-runs intent under the same hold.
+ */
+function afterActSteps(epoch: string | null, scope: StudioReplayScope | undefined) {
+  if (scope !== undefined || epoch === null) return STUDIO_AFTER_ACT_STEPS;
+  return ["study", "intent", "agent"].map((name) => STUDIO_AFTER_ACT_STEPS.find((step) => step.name === name)!);
+}
 
 /** Advance each installed owner in order after the act's record has been written. */
 export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<"delivered" | "stopped" | "held"> {
@@ -279,7 +288,7 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       }
     }
     let held = false;
-    for (const step of STUDIO_AFTER_ACT_STEPS) {
+    for (const step of afterActSteps(epoch, scope)) {
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);

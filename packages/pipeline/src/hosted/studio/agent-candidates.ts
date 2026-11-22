@@ -1,3 +1,4 @@
+import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { randomBytes } from "node:crypto";
 import {
   STUDIO_AGENT_CANDIDATE_FORMAT, STUDIO_AGENT_CANDIDATE_HEAD_FORMAT,
@@ -422,6 +423,9 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
       writePreparedStudioArtifactRevisions(tx, preparedRevisions, [{ path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false }], journal.mutationDocuments());
       journal.write();
+      const study = studioStudyForCall({ stageId: state.candidate.stageId, call: "accept", callId: state.candidate.candidateId });
+      const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { stageId: study.stageId, trigger: study.trigger, authorizedEpoch: state.workEpoch });
+      studyWrite?.write(tx);
       staged.flush();
       return { revisions: preparedRevisions.map((item) => item.record), token };
     });
@@ -522,11 +526,14 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };
     const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: state.candidate.stageId, callIds: [...(state.callsHead?.callIds ?? []), callId] };
-    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments()]);
+    const study = studioStudyForCall({ stageId: state.candidate.stageId, call: "send_back", callId });
+    const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { stageId: study.stageId, trigger: study.trigger, authorizedEpoch: state.workEpoch });
+    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? [])]);
     tx.create(studioStageCallPath(address, state.candidate.stageId, callId), checked.value);
     tx.set(studioStageCallsHeadPath(address, state.candidate.stageId), nextHead);
     tx.set(agentCandidatePath(address, input.candidateId), next);
     journal.write();
+    studyWrite?.write(tx);
     return journalToken;
   });
   return { callId, token, epoch: state.workEpoch };
