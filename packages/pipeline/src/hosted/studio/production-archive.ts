@@ -12,7 +12,7 @@ import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendC
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { readStudioContinuationState, readStudioHeldRoots, type StudioHeldRoots } from "./follow-on.ts";
+import { readStudioCapturedHeldRoots, readStudioContinuationState, readStudioHeldRoots, type StudioHeldRoots } from "./follow-on.ts";
 import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
@@ -20,7 +20,7 @@ import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import { readStudioArchived, studioArchivedPath, STUDIO_ARCHIVED_FORMAT, type StudioArchivedEntry } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { abandonStudioStaleReviewWork, inspectStudioReviewArchive, recoverStudioReviewWork } from "./review-media.ts";
-import { readStudioResumeHold, readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
+import { readStudioWorkFence, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, type StudioResumeHold } from "./resume-hold.ts";
 import { studioSendPermitsBlockArchive } from "./send-permit.ts";
 import { withStudioSpendRead } from "./spend.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -196,74 +196,23 @@ async function hasVerifiedArchiveCoverage(tx: StateTransaction, address: StudioA
   }
 }
 
-const objectRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
-const heldToken = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const heldJournalKey = /^sha256:[0-9a-f]{64}$/;
-
-function capturedRoots(value: unknown): StudioHeldRoots | null {
-  if (!objectRecord(value) || Object.keys(value).sort().join(",") !== "afterWork,journal"
-    || !Array.isArray(value.journal) || value.journal.length > 32 || !Array.isArray(value.afterWork) || value.afterWork.length > 32) return null;
-  const journal: { key: string; tokenId: string }[] = [], afterWork: { actionId: string; tokenId: string }[] = [];
-  for (const entry of value.journal) {
-    if (!objectRecord(entry) || Object.keys(entry).sort().join(",") !== "key,tokenId" || typeof entry.key !== "string"
-      || !heldJournalKey.test(entry.key) || typeof entry.tokenId !== "string" || !heldToken.test(entry.tokenId)
-      || (journal.length > 0 && journal[journal.length - 1]!.key >= entry.key)) return null;
-    journal.push({ key: entry.key, tokenId: entry.tokenId });
-  }
-  for (const entry of value.afterWork) {
-    if (!objectRecord(entry) || Object.keys(entry).sort().join(",") !== "actionId,tokenId" || typeof entry.actionId !== "string"
-      || entry.actionId.length === 0 || Buffer.byteLength(entry.actionId, "utf8") > 500
-      || typeof entry.tokenId !== "string" || !heldToken.test(entry.tokenId)
-      || (afterWork.length > 0 && afterWork[afterWork.length - 1]!.actionId >= entry.actionId)) return null;
-    afterWork.push({ actionId: entry.actionId, tokenId: entry.tokenId });
-  }
-  return { journal, afterWork };
-}
-
-/** Only identities captured by this hold, still present with the same tokens, contribute to the display. */
-async function readCapturedHeldRoots(reader: Pick<StateTransaction, "get">, address: StudioAddress, holdId: string | null): Promise<StudioHeldRoots | null> {
-  if (holdId === null) return null;
-  const hold = await readStudioResumeHold(reader, address);
-  if (hold === null || hold.state !== "held" || hold.holdId !== holdId || hold.source.kind === "legacy_archive_entry") return null;
-  const act = hold.source.kind === "pause_act" ? "pause" : "archive";
-  if (!new RegExp(`^\\d+-${act}-[a-f0-9]{32}$`).test(hold.source.id)) return null;
-  const event = await reader.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/archiveActs/${hold.source.id}`);
-  if (!objectRecord(event) || event.format !== `studio-${act}-act-v1` || event.act !== act || event.holdId !== holdId) return null;
-  const roots = capturedRoots(event.followOn);
-  if (roots === null) return null;
-  const [{ readStudioActJournal }, { readStudioAfterWork }] = await Promise.all([import("./act-journal-store.ts"), import("./work-index.ts")]);
-  const [journal, afterWork] = await Promise.all([readStudioActJournal(reader, address), readStudioAfterWork(reader, address)]);
-  return {
-    journal: roots.journal.filter((entry) => journal?.entries[entry.key]?.tokenId === entry.tokenId),
-    afterWork: roots.afterWork.filter((entry) => afterWork?.obligations[entry.actionId]?.tokenId === entry.tokenId),
-  };
-}
-
-/** Display-only follow-on count; legacy, moved or unverifiable holds have no count. */
-export async function readStudioHoldFollowOn(db: StateDatabase, address: StudioAddress, holdId: string): Promise<number> {
-  try {
-    return await db.transaction(async (tx) => {
-      const roots = await readCapturedHeldRoots(tx, address, holdId);
-      return roots === null ? 0 : roots.journal.length + roots.afterWork.length;
-    });
-  } catch (error) {
-    if (error instanceof StateConflict || error instanceof StateValueIntegrityError) return 0;
-    throw error;
-  }
-}
 
 /** The production revision fences new actions; fresh action documents fence claims and reclaims. */
-export async function archiveStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
-  return holdStudioProduction(rt, address, person, "archive");
+export async function archiveStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
+  return holdStudioProduction(rt, address, person, "archive", ownerFence);
 }
 
 /** Pause keeps the production visible and waits for explicit owner Resume. */
-export async function pauseStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
-  return holdStudioProduction(rt, address, person, "pause");
+export async function pauseStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
+  if (typeof ownerFence !== "function") throw new StateConflict("invalid pause owner fence");
+  return holdStudioProduction(rt, address, person, "pause", ownerFence);
 }
 
-async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, act: "archive" | "pause"): Promise<{ readonly changed: boolean }> {
+type StudioOwnerFence = (tx: StateTransaction) => Promise<boolean>;
+
+async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, act: "archive" | "pause", ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
+  if (ownerFence !== undefined && typeof ownerFence !== "function") throw new StateConflict("invalid archive owner fence");
   const productionPath = hostedProductionPath(address.accountId, address.productionId);
   let movedAttempts = 0;
   const attemptedRecoveries = new Set<string>();
@@ -272,6 +221,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
     const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null } | { recover: readonly string[]; epoch: string | null }> => {
+      if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
       const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
         hasVerifiedArchiveCoverage(tx, address),
@@ -413,7 +363,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         return "cleanup";
       }
       try {
-        followOn = fence.state === "paused" ? await readCapturedHeldRoots(tx, address, fence.epoch) ?? undefined : await readStudioHeldRoots(tx, address);
+        followOn = fence.state === "paused" ? await readStudioCapturedHeldRoots(tx, address, fence.epoch) ?? undefined : await readStudioHeldRoots(tx, address);
       } catch (error) {
         if (!(error instanceof StateConflict) && !(error instanceof StateValueIntegrityError)) throw error;
       }
@@ -475,9 +425,11 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
 }
 
 /** Restore visibility while retaining the hold. Legacy archives acquire a compatibility hold atomically. */
-export async function restoreStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson): Promise<{ readonly changed: boolean }> {
+export async function restoreStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
+  if (ownerFence !== undefined && typeof ownerFence !== "function") throw new StateConflict("invalid restore owner fence");
   const changed = await rt.db.transaction(async (tx) => {
+    if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
     const [index, archived, production] = await Promise.all([
       tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId),
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),

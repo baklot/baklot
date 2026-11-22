@@ -703,6 +703,14 @@ export function studioMoney(micros: number): string {
   return `$${Math.floor(units / 10_000)}.${String(units % 10_000).padStart(4, "0")}`;
 }
 
+/** Formats a micro-dollar amount exactly, retaining at least two decimal places. */
+export function studioExactMoney(micros: number): string {
+  if (!Number.isSafeInteger(micros) || micros < 0) throw new StateValueIntegrityError("invalid money amount");
+  const dollars = Math.floor(micros / 1_000_000);
+  const fraction = String(micros % 1_000_000).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+  return `$${dollars}.${fraction}`;
+}
+
 async function spendOf(db: StateDatabase, address: StudioAddress, stageId?: StageId): Promise<StudioSpendView> {
   const budgets = new BudgetRepository(db, address.accountId);
   const budget = stageId === undefined ? await budgets.getProductionBudget(address.productionId)

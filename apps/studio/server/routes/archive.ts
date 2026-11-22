@@ -1,10 +1,10 @@
 import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import {
-  archiveStudioProduction, pauseStudioProduction, readStudioArchivedView, readStudioHoldFollowOn, restoreStudioProduction, StudioArchiveRefused,
+  archiveStudioProduction, pauseStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused,
 } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction, StudioResumeRefused } from "../../../../packages/pipeline/src/hosted/studio/production-resume.ts";
-import { studioMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { studioExactMoney } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioResumePage, StudioResumeReply } from "../../web/api.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { studioOwnerActOptions } from "../limits.ts";
@@ -70,13 +70,16 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         requireEmptyBody(ctx);
         const address = { accountId: session.accountId, productionId };
         const person = { kind: "person" as const, accountId: session.accountId };
+        const checkOwner = studioOwnerActOptions(ctx.deps, session.token).ownerFence;
+        if (checkOwner === undefined) throw new Error("the owner fence is missing");
+        const ownerFence = (tx: StateTransaction) => checkOwner(tx, session.accountId, person);
         try {
           if (act === "pause") {
-            const result = await pauseStudioProduction(rt, address, person);
+            const result = await pauseStudioProduction(rt, address, person, ownerFence);
             ctx.json(200, { productionId, paused: true, changed: result.changed });
           } else {
-            if (act === "archive") await archiveStudioProduction(rt, address, person);
-            else await restoreStudioProduction(rt, address, person);
+            if (act === "archive") await archiveStudioProduction(rt, address, person, ownerFence);
+            else await restoreStudioProduction(rt, address, person, ownerFence);
             ctx.json(200, { productionId, archived: act === "archive" });
           }
         } catch (error) {
@@ -107,10 +110,9 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         try {
           const view = await readStudioResumeView(rt, address, person,
             (tx: StateTransaction) => ownerFence(tx, session.accountId, person));
-          const page: StudioResumePage & { readonly followOn: number } = {
+          const page: StudioResumePage = {
             ...view,
-            followOn: await readStudioHoldFollowOn(rt.db, address, view.holdId),
-            amounts: { spent: studioMoney(view.budget.spentMicros), reserved: studioMoney(view.budget.reservedMicros), remaining: studioMoney(view.budget.remainingMicros) },
+            amounts: { spent: studioExactMoney(view.budget.spentMicros), reserved: studioExactMoney(view.budget.reservedMicros), remaining: studioExactMoney(view.budget.remainingMicros) },
           };
           ctx.json(200, page);
         } catch (error) {

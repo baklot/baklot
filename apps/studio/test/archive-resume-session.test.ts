@@ -2,10 +2,12 @@ import { expect, test } from "bun:test";
 import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
+import { studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, readStudioResumeAct, readStudioResumeHold, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { seedStudioStarter } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
+import { TEST_READINESS } from "../proof/archive-readiness-fixture.ts";
 import { ArchiveResumeObserver, type Barrier } from "../proof/archive-resume-observer.ts";
 import { accountPath, mintAccountId, writeIdentity, type StudioAccountRecord } from "../server/identity.ts";
 import { openSession, sessionCookieName } from "../server/session.ts";
@@ -33,6 +35,19 @@ async function seedHeld(db: ArchiveResumeObserver, accountId: string, now: numbe
       format: STUDIO_RESUME_HOLD_FORMAT, holdId: HOLD_ID, archivedAt: at,
       archivedBy: { kind: "person", accountId }, source: { kind: "archive_act", id: "archive-session-control" }, state: "held",
     });
+  });
+}
+
+async function seedActive(db: ArchiveResumeObserver, accountId: string, now: number): Promise<void> {
+  const address = { accountId, productionId: PRODUCTION_ID };
+  await seedStudioStarter(db, address, { kind: "person", accountId }, { clock: () => now });
+  await ensureStudioTitle(db, address, TITLE);
+  await ensureStudioIndexEntry(db, accountId, PRODUCTION_ID, new Date(now).toISOString());
+  await db.transaction(async (tx) => {
+    tx.set(productionBudgetPath(accountId, PRODUCTION_ID), {
+      limitMicros: 1_000_000, spentMicros: 100_000, reservedMicros: 0, breached: false, revision: 1,
+    });
+    tx.set(studioChangeSendReadinessPath(address), TEST_READINESS);
   });
 }
 
@@ -154,3 +169,151 @@ for (const scenario of ["preview", "snapshot refusal", "preparation refusal", "s
     }
   }, 300_000);
 }
+
+for (const act of ["pause", "archive", "restore"] as const) {
+  for (const change of ["sign-out", "standing changed"] as const) {
+    test(`${act} refuses when ${change} follows the initial owner check`, async () => {
+      const db = new ArchiveResumeObserver();
+      const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED], testOnlySimulatedHoldWriterCutover: async () => true });
+      let barrier: Barrier | undefined;
+      try {
+        const session = await signIn(stack, LISTED);
+        const address = { accountId: session.accountId, productionId: PRODUCTION_ID };
+        const root = `/api/studio/productions/${PRODUCTION_ID}`;
+        await seedActive(db, session.accountId, stack.deps.clock.now());
+        if (act === "restore") {
+          const archived = await send(stack, "POST", `${root}/archive`, { ...session, json: {} });
+          expect(archived.status).toBe(200);
+        }
+        const beforeHold = await readStudioResumeHold(db, address);
+        barrier = db.pauseAfterRead((path) => path === (act === "restore"
+          ? accountPath(session.accountId) : hostedProductionPath(session.accountId, PRODUCTION_ID)));
+        const pending = send(stack, "POST", `${root}/${act}`, { ...session, json: {} });
+        void pending.catch(() => undefined);
+        await Promise.race([
+          barrier.reached,
+          pending.then((reply) => { throw new Error(`${act} returned ${reply.status} before the barrier`); }),
+        ]);
+        if (change === "standing changed") {
+          const account = await db.get<StudioAccountRecord>(accountPath(session.accountId));
+          if (account === null) throw new Error("owner account missing");
+          await db.transaction(async (tx) => {
+            tx.set(accountPath(session.accountId), { ...account, email: MEMBER_EMAIL });
+            tx.set(studioInviteeIndexPath(MEMBER_EMAIL), { format: "studio-invitee-v1", entries: [] });
+          });
+        } else {
+          const signedOut = await send(stack, "POST", "/auth/sign-out", session);
+          expect(signedOut.status).toBe(200);
+        }
+        const beforeRelease = db.snapshot();
+        const mark = db.mark();
+        const vendorCount = stack.vendor.served();
+        barrier.release();
+        barrier = undefined;
+        const reply = await pending;
+        expect(reply.status).toBe(404);
+        expect(jsonOf(reply)).toEqual({ error: "not_found" });
+        expect(db.writesSince(mark)).toEqual([]);
+        expect(db.snapshot()).toBe(beforeRelease);
+        expect(await readStudioResumeHold(db, address)).toEqual(beforeHold);
+        expect(stack.vendor.served()).toBe(vendorCount);
+      } finally {
+        barrier?.release();
+        await stack.close();
+      }
+    }, 300_000);
+  }
+}
+
+test("an authorized owner can Pause, Archive and Restore", async () => {
+  const db = new ArchiveResumeObserver();
+  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED], testOnlySimulatedHoldWriterCutover: async () => true });
+  try {
+    const session = await signIn(stack, LISTED);
+    await seedActive(db, session.accountId, stack.deps.clock.now());
+    const root = `/api/studio/productions/${PRODUCTION_ID}`;
+    const paused = await send(stack, "POST", `${root}/pause`, { ...session, json: {} });
+    expect(paused.status).toBe(200);
+    expect(jsonOf(paused)).toEqual({ productionId: PRODUCTION_ID, paused: true, changed: true });
+    for (const act of ["archive", "restore"] as const) {
+      const reply = await send(stack, "POST", `${root}/${act}`, { ...session, json: {} });
+      expect(reply.status).toBe(200);
+      expect(jsonOf(reply)).toEqual({ productionId: PRODUCTION_ID, archived: act === "archive" });
+    }
+    expect(await readStudioResumeHold(db, { accountId: session.accountId, productionId: PRODUCTION_ID }))
+      .toMatchObject({ state: "held", source: { kind: "archive_act" } });
+  } finally {
+    await stack.close();
+  }
+}, 300_000);
+
+for (const remainingMicros of [1_234_549, 50]) {
+  test(`Resume displays and approves exactly ${remainingMicros} remaining micro-dollars`, async () => {
+    const db = new ArchiveResumeObserver();
+    const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+    try {
+      const session = await signIn(stack, LISTED);
+      const address = { accountId: session.accountId, productionId: PRODUCTION_ID };
+      await seedHeld(db, session.accountId, stack.deps.clock.now());
+      const budgetPath = productionBudgetPath(session.accountId, PRODUCTION_ID);
+      const budget = { limitMicros: 100_000 + remainingMicros, spentMicros: 100_000, reservedMicros: 0, breached: false, revision: 2 };
+      await db.transaction(async (tx) => tx.set(budgetPath, budget));
+      const path = `/api/studio/productions/${PRODUCTION_ID}/resume`;
+      const current = await send(stack, "GET", path, { cookie: session.cookie });
+      expect(current.status).toBe(200);
+      const page = jsonOf(current) as {
+        holdId: string; previewDigest: string; budget: { remainingMicros: number };
+        amounts: { spent: string; reserved: string; remaining: string }; refusal: unknown;
+      };
+      expect(page.refusal).toBeNull();
+      expect(page.budget.remainingMicros).toBe(remainingMicros);
+      expect(page.amounts).toEqual({
+        spent: "$0.10", reserved: "$0.00", remaining: remainingMicros === 50 ? "$0.00005" : "$1.234549",
+      });
+      await db.transaction(async (tx) => tx.set(budgetPath, { ...budget, limitMicros: budget.limitMicros + 1, revision: 3 }));
+      const changedSnapshot = db.snapshot();
+      const mark = db.mark();
+      const stale = await send(stack, "POST", path, {
+        ...session, json: { holdId: page.holdId, previewDigest: page.previewDigest },
+      });
+      expect(stale.status).toBe(409);
+      expect(jsonOf(stale)).toMatchObject({ error: "preview_changed" });
+      expect(db.writesSince(mark)).toEqual([]);
+      expect(db.snapshot()).toBe(changedSnapshot);
+      await db.transaction(async (tx) => tx.set(budgetPath, budget));
+      const reply = await send(stack, "POST", path, {
+        ...session, json: { holdId: page.holdId, previewDigest: page.previewDigest },
+      });
+      expect(reply.status).toBe(200);
+      expect(jsonOf(reply)).toMatchObject({ productionId: PRODUCTION_ID, holdId: page.holdId, changed: true });
+      expect(await readStudioResumeAct(db, address, page.holdId)).toMatchObject({
+        previewDigest: page.previewDigest, approvedHeadroomMicros: remainingMicros,
+      });
+    } finally {
+      await stack.close();
+    }
+  }, 300_000);
+}
+
+test("Resume displays exact spent and reserved micro-dollars even when work cannot be released", async () => {
+  const db = new ArchiveResumeObserver();
+  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
+  try {
+    const session = await signIn(stack, LISTED);
+    await seedHeld(db, session.accountId, stack.deps.clock.now());
+    await db.transaction(async (tx) => tx.set(productionBudgetPath(session.accountId, PRODUCTION_ID), {
+      limitMicros: 1_358_055, spentMicros: 123_456, reservedMicros: 50, breached: false, revision: 2,
+    }));
+    const mark = db.mark();
+    const reply = await send(stack, "GET", `/api/studio/productions/${PRODUCTION_ID}/resume`, { cookie: session.cookie });
+    expect(reply.status).toBe(200);
+    expect(jsonOf(reply)).toMatchObject({
+      budget: { spentMicros: 123_456, reservedMicros: 50, remainingMicros: 1_234_549 },
+      amounts: { spent: "$0.123456", reserved: "$0.00005", remaining: "$1.234549" },
+      refusal: { code: "unresolved_work" },
+    });
+    expect(db.writesSince(mark)).toEqual([]);
+  } finally {
+    await stack.close();
+  }
+}, 300_000);

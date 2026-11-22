@@ -70,8 +70,8 @@ export interface StudioPauseReply {
 export type { StudioResumeItem, StudioResumeRefusalCode, StudioResumeView };
 
 /**
- * Review waiting work as the resume route sends it: the server's view, with its spend, reservation and what is left to
- * reserve in the studio's money words, which the page prints as they are.
+ * Review waiting work from one owner-checked snapshot. The displayed spend, reservation and remaining amount represent
+ * the exact micro-dollar values bound by the preview, and followOn counts the captured roots in that same snapshot.
  */
 export interface StudioResumePage extends StudioResumeView {
   readonly amounts: { readonly spent: string; readonly reserved: string; readonly remaining: string };

@@ -403,6 +403,12 @@ describe("production archive", () => {
   test("a legacy compatibility hold and visibility change commit or roll back together", async () => {
     const db = await cutoverFixture("legacy-restore");
     const before = storeSnapshot(db);
+    const denied = observed(db);
+    await expect(restoreStudioProduction(runtime(denied.db), ADDRESS, OWNER, async () => false)).rejects.toMatchObject({ code: "not_found" });
+    expect(denied.writes).toEqual([]);
+    expect(storeSnapshot(db)).toEqual(before);
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
+    expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
     const failing = wrapSimulatedMemoryDatabase(db, {
       get: <T>(path: string) => db.get<T>(path),
       listActions: (account, productionId) => db.listActions(account, productionId),
@@ -417,7 +423,7 @@ describe("production archive", () => {
     expect(storeSnapshot(db)).toEqual(before);
     expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
     expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
-    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER, async () => true)).toEqual({ changed: true });
     expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
     expect(await db.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "legacy_archive_entry" } });
     expect(await readStudioWorkFence(db, ADDRESS)).toMatchObject({ state: "paused" });

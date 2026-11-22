@@ -115,7 +115,7 @@ async function reviseScript(db: StateDatabase, broken = false): Promise<void> {
 describe("derived plan update in the Resume wake", () => {
   test("applies only the reviewed plan after Resume and does not compile it twice", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     expect(await readStudioPlanPointer(db, ADDRESS)).toBeNull();
     const wake = observed(db);
     await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
@@ -138,7 +138,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("a failed plan write leaves the wake discoverable for a retry", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const { compile } = await release(db);
     const wake = observed(db, true);
     await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
@@ -155,7 +155,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("a crash after the plan commit finishes the wake without another revision", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const { compile } = await release(db);
     const wake = observed(db, false, true);
     await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
@@ -172,9 +172,9 @@ describe("derived plan update in the Resume wake", () => {
 
   test("a new Pause fences the pending wake and the next Resume reviews it again", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const first = await release(db);
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const wake = observed(db);
     await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
     expect(wake.writes).not.toContain(PLAN_PATH);
@@ -190,7 +190,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("Pause winning during compilation fences the old epoch before its plan write", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const first = await release(db);
     const wake = observed(db);
     let paused = false;
@@ -199,7 +199,7 @@ describe("derived plan update in the Resume wake", () => {
       async get<T>(path: string): Promise<T | null> {
         if (path === PLAN_PATH && !paused) {
           paused = true;
-          await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+          await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
         }
         return wake.db.get<T>(path);
       },
@@ -219,7 +219,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("a changed binding stays pending until the owner reviews the new compile", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const first = await release(db);
     await reviseScript(db);
     const wake = observed(db), logs: string[] = [];
@@ -230,7 +230,7 @@ describe("derived plan update in the Resume wake", () => {
     expect((await readStudioOpenWork(db)).some((entry) => entry.productionId === ADDRESS.productionId)).toBe(true);
     expect(logs.some((line) => line.includes("resume plan binding changed"))).toBe(true);
 
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const second = await release(db);
     expect(second.compile.compiledDigest).not.toBe(first.compile.compiledDigest);
     await nudgeStudioWork(wakeRuntime(wake.db), ADDRESS, { budgetMs: 10_000 });
@@ -240,7 +240,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("an unavailable compile binding does not silently finish the wake", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     await release(db);
     await reviseScript(db, true);
     const projection = await prepareStudioIntentContinuation(studioRuntime(db), ADDRESS);
@@ -255,7 +255,7 @@ describe("derived plan update in the Resume wake", () => {
 
   test("an already-current later authorized plan makes the old reviewed wake a no-op", async () => {
     const db = await starter();
-    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER);
+    await pauseStudioProduction(studioRuntime(db), ADDRESS, OWNER, allowed);
     const { compile } = await release(db);
     await reviseScript(db);
     const later = await recompileStudioPlan(db, ADDRESS, { clock });

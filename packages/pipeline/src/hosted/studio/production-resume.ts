@@ -15,6 +15,7 @@ import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-wor
 import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { readStudioHoldFollowOn } from "./follow-on.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import type { StudioRendererWaitProjection } from "./generation.ts";
@@ -540,7 +541,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   };
 }
 
-export async function readStudioResumeView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<StudioResumeView> {
+export async function readStudioResumeView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<StudioResumeView & { readonly followOn: number }> {
   owner(address, person);
   if (typeof ownerFence !== "function") throw new StateConflict("invalid resume owner fence");
   const authorize = async (tx: StateTransaction): Promise<void> => {
@@ -551,7 +552,9 @@ export async function readStudioResumeView(rt: StudioRuntime, address: StudioAdd
       const prepared = await prepareSnapshot(rt, address);
       return await rt.db.transaction(async (tx) => {
         await authorize(tx);
-        return (await snapshotInTransaction(tx, rt, address, prepared)).view;
+        const { view } = await snapshotInTransaction(tx, rt, address, prepared);
+        const followOn = await readStudioHoldFollowOn(tx, address, view.holdId);
+        return { ...view, followOn };
       });
     }
     catch (error) {

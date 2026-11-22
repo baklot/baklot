@@ -4,8 +4,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
 import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
-import { readStudioContinuationState, studioContinuationCounts } from "../../src/hosted/studio/follow-on.ts";
-import { readStudioHoldFollowOn } from "../../src/hosted/studio/production-archive.ts";
+import { readStudioContinuationState, readStudioHoldFollowOn, studioContinuationCounts } from "../../src/hosted/studio/follow-on.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 const address = { accountId: "count-owner", productionId: "count-film" };
