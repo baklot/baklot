@@ -178,7 +178,7 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     for (const request of studyRequests) {
       if (request.state === "complete") continue;
       const projection = await prepareStudioStudyContinuation(rt, address, request);
-      const plan = projection?.availability === "ready" ? await planStudioStudies(rt, address, request.stageId) : null;
+      const plan = projection?.availability === "ready" ? await planStudioStudies(rt, address, request.stageId, { preview: true }) : null;
       const order = plan?.kind === "jobs" ? plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest })) : null;
       studyEffects.push({ request, projection, order });
     }
