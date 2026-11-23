@@ -161,7 +161,7 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
  * the controller head or an action (L18).
  */
 export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioEditDecisionRederive> {
- const fence = await readStudioWorkFence(db, address);
+ const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
  const soundEdit = state.artifacts.get(SOUND_EDIT_ARTIFACT);
