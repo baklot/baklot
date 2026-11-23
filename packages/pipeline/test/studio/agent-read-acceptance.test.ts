@@ -252,4 +252,23 @@ describe("agent reads wait for their required inputs", () => {
     expect(await eligible(env)).toBe(false);
     expect(await eligible(await agentWork.prepareAgentInputEnvironment(rt, ADDRESS))).toBe(false);
   });
+
+  test("a renewal keeps a claimed read's lease after its input bindings move: the inputs were gated when the read was claimed (#304 review)", async () => {
+    const db = await startedProduction();
+    const rt = runtimeOver(db, null);
+    await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    const workId = await queueVoiceRead(db, rt);
+    await accept(rt, db, "pages");
+    await accept(rt, db, "people");
+    const runner = await agentWork.claimAgentRunner(rt, ADDRESS);
+    if (runner === null) throw new Error("studio runner unavailable");
+    const claimed = await agentWork.claimAgentWork(rt, ADDRESS, { workId, owner: "studio-work", runner, taskFor: dialogueVoiceTasks });
+    if (!claimed?.lease) throw new Error("the read was not claimed");
+    // The script moves under the accepted pages call while the read runs. A renewal is not a new claim and must keep the lease.
+    await moveScriptBinding(db);
+    const renewed = await agentWork.claimAgentWork(rt, ADDRESS, { workId, owner: "studio-work", runner, taskFor: dialogueVoiceTasks });
+    expect(renewed?.state).toBe("running");
+    expect(renewed?.lease?.claimId).toBe(claimed.lease.claimId);
+    await agentWork.releaseAgentRunner(rt, ADDRESS, runner);
+  });
 });
