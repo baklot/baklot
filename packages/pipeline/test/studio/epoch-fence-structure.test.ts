@@ -25,6 +25,7 @@ export const ENTRY_POINTS: readonly EntryPoint[] = [
   { name: "armStudioActionAfterWork", argument: 5, form: "present" },
   { name: "openStudioReviewVersion", argument: 3, form: "options" },
   { name: "prepareStudioDecision", argument: 3, form: "options" },
+  { name: "openStudioIntentReview", argument: 4, form: "options" },
 ];
 
 export interface Excused {
@@ -178,6 +179,8 @@ describe("the epoch analyzer", () => {
       await armStudioActionAfterWork(rt, address, id, until, guard);
       await openStudioReviewVersion(db, address, input, { expectedEpoch: null });
       await prepareStudioDecision(db, address, input);
+      await openStudioIntentReview(db, address, "board", input, options);
+      await openStudioIntentReview(db, address, "board", input, { ...options, expectedEpoch: epoch });
       store.writeStudioArtifact(db, write, { expectedEpoch: epoch });
     }
   `;
@@ -197,6 +200,8 @@ describe("the epoch analyzer", () => {
       ["armStudioActionAfterWork", false],
       ["openStudioReviewVersion", true],
       ["prepareStudioDecision", false],
+      ["openStudioIntentReview", false],
+      ["openStudioIntentReview", true],
       ["writeStudioArtifact", true],
     ]);
     expect(new Set(calls.map((call) => call.enclosing))).toEqual(new Set(["a"]));

@@ -13,7 +13,7 @@ import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.t
 import { memberFencedDatabase } from "../../src/hosted/studio/member-fence.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView } from "../../src/hosted/studio/greenlight.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
-import { openStudioReviewVersion, prepareStudioDecision } from "../../src/hosted/studio/review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
@@ -114,8 +114,35 @@ function revokingAfterCheck(db: StateDatabase, after: number): { readonly db: St
   };
 }
 
-/** A ready greenlight for an owner, with a member approver invited to it. The member's access and view are read through the real paths. */
-async function memberWorld() {
+/**
+ * Pauses and resumes the production at the second read of its resume hold. The first read is the epoch read of a greenlight,
+ * so the second comes after that read and before the greenlight's review opens. The pause moves the epoch in between.
+ */
+function pausingAtSecondHoldRead(db: MemoryStateDatabase): { readonly db: StateDatabase; readonly paused: () => boolean } {
+  const holdPath = studioResumeHoldPath(address);
+  let reads = 0;
+  let paused = false;
+  return {
+    paused: () => paused,
+    db: {
+      get: async <T>(path: string) => {
+        if (path === holdPath) {
+          reads += 1;
+          if (reads === 2) {
+            paused = true;
+            await pauseAndResume(db);
+          }
+        }
+        return db.get<T>(path);
+      },
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction<T>(body),
+    },
+  };
+}
+
+/** A studio production whose plan and board gates have passed, so its greenlight has evidence. Its work fence has no hold history. */
+async function passedGatesWorld() {
   const db = await studioWorld();
   const release = gateReleaseFor(address.productionId);
   await startStudioIntent(db, address, { clock });
@@ -125,6 +152,12 @@ async function memberWorld() {
     if (lease === null) throw new Error("gate fixture could not claim action");
     await finishStudioGateAction(db, address, { lease, expectedRevision: queued.production.revision, outcome: { result: "pass", evidenceId: queued.action.id, instrumentAvailable: true, detail: "control fixture" } }, { clock, maxClockSkewMs: 1000 });
   }
+  return { db, release };
+}
+
+/** A ready greenlight for an owner, with a member approver invited to it. The member's access and view are read through the real paths. */
+async function memberWorld() {
+  const { db, release } = await passedGatesWorld();
   const production = await db.get<Production>(hostedProductionPath(accountId, address.productionId));
   const policyVersion = (production?.state as Record<string, unknown> | undefined)?.["policyVersion"];
   if (typeof policyVersion !== "number") throw new Error("policy version is missing");
@@ -211,6 +244,24 @@ describe("epoch-pinned writes", () => {
     // Under the current epoch the same decision prepares, so the refusal is the epoch's doing.
     const current = await readStudioWorkFence(db, address);
     const prepared = await prepareStudioDecision(db, address, input, { clock, expectedEpoch: current.epoch });
+    expect(prepared.challengeId).toStartWith("challenge-");
+  });
+
+  test("G1: a greenlight prepared without an epoch opens its review under the epoch it read first; a hold before the open refuses it and writes no review", async () => {
+    const { db, release } = await passedGatesWorld();
+    const view = await readStudioGreenlightView(db, address, release);
+    if (!view.ok) throw new Error(`greenlight fixture is not ready: ${JSON.stringify(view.reasons)}`);
+    // The second hold read comes after the greenlight's epoch read and before its review opens.
+    const holds = pausingAtSecondHoldRead(db);
+    await expect(prepareStudioGreenlight(holds.db, address, { actor: owner, release, viewingDigest: view.digest }, { clock }))
+      .rejects.toMatchObject({ name: "StudioWorkStopped" });
+    expect(holds.paused()).toBe(true);
+    expect((await loadStudioReviewState(db, address)).versions).toEqual([]);
+
+    // Under the current epoch the same greenlight prepares, so the refusal is the epoch's doing.
+    const current = await readStudioGreenlightView(db, address, release);
+    if (!current.ok) throw new Error(`greenlight is not ready after the hold: ${JSON.stringify(current.reasons)}`);
+    const prepared = await prepareStudioGreenlight(db, address, { actor: owner, release, viewingDigest: current.digest }, { clock });
     expect(prepared.challengeId).toStartWith("challenge-");
   });
 

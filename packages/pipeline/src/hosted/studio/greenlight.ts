@@ -275,7 +275,7 @@ async function greenlightVersion(
  db: StateDatabase,
  address: StudioAddress,
  input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding; readonly access: StudioAccess | null },
- options: StudioClockOptions,
+ options: StudioClockOptions & { readonly expectedEpoch: string | null },
 ): Promise<StudioReviewVersion> {
  const fence = await studioArtifactFence(db, address);
  const documents = studioShownDocuments("board", await loadStudioArtifacts(db, address));
@@ -296,7 +296,7 @@ async function greenlightVersion(
   address,
   "board",
   { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
-  options,
+  { ...options, expectedEpoch: options.expectedEpoch },
  );
 }
 
@@ -364,7 +364,7 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
  if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
  await assertGreenlightNotes(db, address, decision, input.candidateBinding);
 
- const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, options);
+ const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, { ...options, expectedEpoch: workEpoch });
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
  const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access, input.candidateBinding), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest, ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }) }, { ...options, expectedEpoch: workEpoch });
  return {
