@@ -7,7 +7,7 @@ import { verifyPublishedJsonValueByDigest, type StateScope, type StateValueKind 
 import { savedInterpretationWriteOffEvidence } from "./change-quote.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
-import { readStudioLedger, type LedgerReadout, type LedgerRow } from "./provider-views.ts";
+import { readStudioLedger, type LedgerRow } from "./provider-views.ts";
 import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -60,18 +60,6 @@ export interface StudioSpendPage {
  readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "answer_saved" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
-}
-export interface StudioSpendTotals {
- readonly spentMicros: number;
- readonly reservedMicros: number;
- readonly spent: string;
- readonly reserved: string;
- readonly productions: readonly ({ readonly productionId: string } & StudioSpendAmounts)[];
- readonly library: StudioSpendAmounts;
- readonly byCategory: readonly StudioCategorySpendRow[];
- readonly byCategoryRoundingNote: string | null;
- readonly note: string | null;
- readonly line: string;
 }
 
 const EARLIER_WORK = "Earlier work is counted in the total and is not listed here yet.";
@@ -171,12 +159,6 @@ export function studioProviderName(provider: string): string {
 async function stageSpendFrom(db: StateDatabase, address: StudioAddress, stageId: StageId, rows: readonly LedgerRow[]): Promise<Figures & { limitMicros: number | null }> {
  const budget = checkedBudget(await db.get<Budget>(stationBudgetPath(address.accountId, address.productionId, stageId)));
  return studioStageFigures(rows, stageId, budget);
-}
-
-/** A stage without its own limit still includes its operations. */
-export async function studioStageSpend(db: StateDatabase, address: StudioAddress, stageId: StageId): Promise<{ spentMicros: number; reservedMicros: number; limitMicros: number | null }> {
- productionAddress(address);
- return withStudioSpendRead(db, async (snapshot) => stageSpendFrom(snapshot, address, stageId, (await readStudioLedger(snapshot, address)).rows));
 }
 
 function categoryRows(rows: readonly LedgerRow[], headline: Figures): { rows: StudioCategorySpendRow[]; missing: boolean } {
@@ -352,9 +334,6 @@ type TotalsInput = { readonly productionIds: readonly string[]; readonly library
 
 /** Read each charged production and each requested library/checks ledger from one snapshot. */
 async function spendTotalsFrom(snapshot: StateDatabase, accountId: string, input: TotalsInput): Promise<{
- readonly ids: readonly string[];
- readonly results: readonly { productionId: string; headline: StudioSpendView; ledger: LedgerReadout }[];
- readonly libraryRows: readonly LedgerRow[];
  readonly rows: readonly LedgerRow[];
  readonly total: Figures;
 }> {
@@ -378,24 +357,7 @@ async function spendTotalsFrom(snapshot: StateDatabase, accountId: string, input
  const rows = [...new Map([...results.flatMap(({ ledger }) => ledger.rows), ...libraryRows, ...checksRows].map((row) => [row.operationId, row])).values()];
  const specialRows = [...new Map([...libraryRows, ...checksRows].map((row) => [row.operationId, row])).values()];
  const total = add(sum(results.map(({ headline }) => headline)), sum(specialRows));
- return { ids, results, libraryRows, rows, total };
-}
-
-/** Subtree totals include the supplied productions and distinct library operations in the supplied scopes. */
-export function studioSpendTotals(db: StateDatabase, accountId: string, input: { readonly productionIds: readonly string[]; readonly libraryScopes?: readonly OperationLedgerLayer[] }): Promise<StudioSpendTotals> {
- return withStudioSpendRead(db, async (snapshot) => {
-  const { ids, results, libraryRows, rows, total } = await spendTotalsFrom(snapshot, accountId, input);
-  const productions = results.map(({ productionId, headline }) => ({ productionId, ...figures(headline.spentMicros, headline.reservedMicros) }));
-  const libraryAmounts = sum(libraryRows);
-  const library = figures(libraryAmounts.spentMicros, libraryAmounts.reservedMicros);
-  const categories = categoryRows(rows, total);
-  const line = !nonzero(total) ? "Nothing spent yet."
-   : `${studioMoney(total.spentMicros)} spent across ${ids.length} ${ids.length === 1 ? "production" : "productions"}${nonzero(libraryAmounts) ? " and the shared library" : ""}${total.reservedMicros > 0 ? ` · ${studioMoney(total.reservedMicros)} reserved for work in progress` : ""}`;
-  return {
-   ...figures(total.spentMicros, total.reservedMicros), productions, library, byCategory: categories.rows,
-   byCategoryRoundingNote: roundingNote(categories.rows, total), note: categories.missing ? EARLIER_WORK : null, line
-  };
- });
+ return { rows, total };
 }
 
 /** Bound all work started by a call against the caps and budget snapshot admission enforces. */
