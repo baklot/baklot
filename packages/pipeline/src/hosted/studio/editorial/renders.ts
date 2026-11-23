@@ -1,0 +1,578 @@
+import { createHash } from "node:crypto";
+import {
+  studioEditorialRenderId, validateStudioEditorialRender, validateStudioEditorialRenderIndex,
+  type StudioEditorialRender, type StudioEditorialRenderIndex,
+} from "../../../../../core/src/studio/editorial-render.ts";
+import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../../../../core/src/studio/program-render.ts";
+import type { StudioPointer } from "../../../../../core/src/studio/revision.ts";
+import type { ProgramInputSource, ProgramWorkerOutput, ProgramWorkerResult, StudioProgramWorker } from "../../../../../bridge/src/program-client.ts";
+import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../production-state.ts";
+import { withArtifactScope } from "../../../../../core/src/gcs-store.ts";
+import { canonicalStateJson, StateValueIntegrityError } from "../../state-values.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
+import { putMediaFacts, type StudioProbedMedia, type StudioSilenceReport } from "./facts.ts";
+
+/** A claimed record runs under this lease, and every step renews it. */
+const LEASE_MS = 10 * 60 * 1000;
+/** A queued record this old is started again by the next request for it. */
+const RESTART_AFTER_MS = 60 * 1000;
+/** The claim after the last allowed attempt fails worker_unavailable without running. */
+const MAX_ATTEMPTS = 3;
+/** Input bytes are verified and forwarded in chunks of this size, so memory does not grow with the input. */
+const CHUNK_BYTES = 8 * 1024 * 1024;
+const WORKER = { service: "studio-assembly", vcpu: 8, memoryGib: 16 } as const;
+/** The kinds whose probe and silence measurements are written as media facts. */
+const FACT_KINDS: Readonly<Record<string, true>> = { probe: true, pauses: true };
+const REVISION_SUMMARY = { "cut-proxy": "Cut proxy", "program-mix": "Program mix", "finished-cut": "Finished cut" } as const;
+
+type ArtifactRef = StudioEditorialRender["inputs"][number];
+type PlanInput = StudioProgramPlan["inputs"][number];
+type FailureCode = NonNullable<StudioEditorialRender["failure"]>["code"];
+type Subject = StudioEditorialRender["subject"];
+type Claim = { readonly runner: string; readonly attempt: number };
+
+export type StudioEditorialRenderState = StudioEditorialRender["state"];
+/** What a run did with its record. `retry` means the record is queued again for a later attempt. */
+export type StudioEditorialRenderDisposition = "finished" | "failed" | "settled" | "busy" | "lost" | "retry" | "missing";
+export interface StudioEditorialRenderRun {
+  readonly disposition: StudioEditorialRenderDisposition;
+  readonly record: StudioEditorialRender | null;
+  /** Set on `retry`: what the failed attempt raised, for the job's log. */
+  readonly detail?: string;
+}
+
+export interface StudioEditorialRenderInput {
+  readonly kind: StudioEditorialRender["kind"];
+  readonly subject: Subject;
+  readonly plan: StudioProgramPlan;
+  readonly inputs: readonly ArtifactRef[];
+  readonly writes: StudioEditorialRender["writes"];
+  readonly timeline: StudioEditorialRender["timeline"];
+}
+
+/** Requesting a render stores the plan and starts a job, so it needs the store and the jobs port. */
+export type StudioEditorialRequestRuntime = Pick<StudioRuntime, "db" | "clock"> & {
+  readonly media: { readonly store: StudioMediaStore };
+  readonly editorial: StudioEditorialRuntime;
+};
+
+/** Running a render needs the store for its inputs and outputs, and the worker. The clock is optional. */
+export interface StudioEditorialRenderRuntime {
+  readonly db: StateDatabase;
+  readonly clock?: () => number;
+  readonly media: { readonly store: StudioMediaStore };
+  readonly editorial: { readonly worker: StudioProgramWorker | null };
+}
+
+/** A refusal of the request itself. Nothing was written. */
+export class StudioEditorialRenderRefused extends Error {
+  constructor(readonly code: "invalid_plan" | "invalid_subject" | "invalid_writes", message: string) {
+    super(message);
+    this.name = "StudioEditorialRenderRefused";
+  }
+}
+
+/** A render that cannot finish, with the failure code its record carries. */
+class EditorialFailure extends Error {
+  constructor(readonly code: FailureCode, detail: string) {
+    super(detail);
+    this.name = "EditorialFailure";
+  }
+}
+
+/** The claim this execution holds is no longer the record's claim. Nothing more is written. */
+class EditorialClaimLost extends Error {
+  constructor() {
+    super("the render claim was lost");
+    this.name = "EditorialClaimLost";
+  }
+}
+
+/** An input revision moved after the render began, so the revision it would write is stale. */
+class EditorialInputsMoved extends Error {
+  constructor(artifactId: string) {
+    super(`render input ${artifactId} moved`);
+    this.name = "EditorialInputsMoved";
+  }
+}
+
+function iso(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/** The record at `<production>/editorialRenders/<base64url(renderId)>`. */
+export function editorialRenderPath(address: StudioAddress, renderId: string): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/editorialRenders/${Buffer.from(renderId, "utf8").toString("base64url")}`;
+}
+
+/** The index at `<production>/editorialRenderIndex/current`: the render of each subject, and the renders still open. */
+export function editorialRenderIndexPath(address: StudioAddress): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/editorialRenderIndex/current`;
+}
+
+function subjectKey(subject: Subject): string {
+  return `${subject.stageId}/${subject.version ?? subject.candidateId}`;
+}
+
+function withRender(index: StudioEditorialRenderIndex, renderId: string, key: string, open: boolean): StudioEditorialRenderIndex {
+  const rest = index.open.filter((id) => id !== renderId);
+  return { ...index, bySubject: { ...index.bySubject, [key]: renderId }, open: open ? [...rest, renderId] : rest };
+}
+
+function checkedRecord(value: StudioEditorialRender): StudioEditorialRender {
+  const checked = validateStudioEditorialRender(value);
+  if (!checked.valid) throw new StateValueIntegrityError("editorial render record is invalid");
+  return checked.value;
+}
+
+function checkedIndex(value: StudioEditorialRenderIndex): StudioEditorialRenderIndex {
+  const checked = validateStudioEditorialRenderIndex(value);
+  if (!checked.valid) throw new StateValueIntegrityError("editorial render index is invalid");
+  return checked.value;
+}
+
+async function readRecord(reader: Pick<StateTransaction, "get">, address: StudioAddress, renderId: string): Promise<StudioEditorialRender | null> {
+  const raw = await reader.get<unknown>(editorialRenderPath(address, renderId));
+  if (raw === null) return null;
+  const checked = validateStudioEditorialRender(raw);
+  if (!checked.valid || checked.value.renderId !== renderId || checked.value.productionId !== address.productionId) {
+    throw new StateValueIntegrityError("editorial render record does not match its address");
+  }
+  return checked.value;
+}
+
+async function readIndex(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioEditorialRenderIndex> {
+  const raw = await reader.get<unknown>(editorialRenderIndexPath(address));
+  if (raw === null) return { format: "studio-editorial-render-index-v1", schemaVersion: 1, bySubject: {}, open: [] };
+  const checked = validateStudioEditorialRenderIndex(raw);
+  if (!checked.valid) throw new StateValueIntegrityError("editorial render index is invalid");
+  return checked.value;
+}
+
+/** The record as the reader's transaction sees it. A claimed render is one whose attempt and runner still match. */
+async function readClaimed(reader: Pick<StateTransaction, "get">, address: StudioAddress, renderId: string, claim: Claim): Promise<StudioEditorialRender> {
+  const record = await readRecord(reader, address, renderId);
+  if (record === null || record.state !== "running" || record.attempt !== claim.attempt || record.lease?.runner !== claim.runner) {
+    throw new EditorialClaimLost();
+  }
+  return record;
+}
+
+/**
+ * Requests a render. The record and the index are written in one transaction. The plan is first stored under its
+ * digest, so every record names a plan a job can read. The same plan renders once: a request for a settled plan with
+ * the same inputs changes nothing, and a queued record older than a minute is started again.
+ */
+export async function requestEditorialRender(
+  rt: StudioEditorialRequestRuntime,
+  address: StudioAddress,
+  input: StudioEditorialRenderInput,
+): Promise<{ readonly renderId: string; readonly state: StudioEditorialRenderState; readonly started: boolean }> {
+  const checked = validateStudioProgramPlan(input.plan);
+  if (!checked.valid) throw new StudioEditorialRenderRefused("invalid_plan", "the render plan is not valid");
+  const plan = checked.value;
+  if (plan.kind !== input.kind) throw new StudioEditorialRenderRefused("invalid_plan", "the plan is of another kind");
+  const { subject, writes } = input;
+  if ((subject.version === null) === (subject.candidateId === null)) {
+    throw new StudioEditorialRenderRefused("invalid_subject", "a subject names exactly one version or one candidate");
+  }
+  if (subject.candidateId !== null && writes !== null) throw new StudioEditorialRenderRefused("invalid_writes", "a candidate render writes no revision");
+
+  const planDigest = studioDigest(plan);
+  const renderId = studioEditorialRenderId(input.kind, planDigest);
+  const key = subjectKey(subject);
+  const now = (rt.clock ?? Date.now)();
+  const stamp = iso(now);
+  const path = editorialRenderPath(address, renderId);
+  if (await rt.db.get<unknown>(path) === null) {
+    // A record is written only after its plan, so the job can always read the plan its record names.
+    const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
+    // The store's cache requires an artifact scope around every write, as the board and the media jobs do.
+    const stored = await withArtifactScope({ untilMs: Date.now() + LEASE_MS }, () => rt.media.store.put(owner, new TextEncoder().encode(canonicalStateJson(plan)), "application/json"));
+    if (stored.digest !== planDigest) throw new StateValueIntegrityError("stored plan digest differs from the plan");
+  }
+
+  const result = await rt.db.transaction(async (tx) => {
+    const existing = await readRecord(tx, address, renderId);
+    const index = await readIndex(tx, address);
+    const indexPath = editorialRenderIndexPath(address);
+    if (existing === null) {
+      tx.create(path, checkedRecord({
+        format: "studio-editorial-render-v1", schemaVersion: 1, renderId, productionId: address.productionId,
+        kind: input.kind, profile: plan.profile, planDigest, subject, inputs: [...input.inputs], writes,
+        state: "queued", attempt: 0, lease: null, outcome: null, timeline: input.timeline, failure: null,
+        worker: WORKER, createdAt: stamp, updatedAt: stamp,
+      }));
+      tx.set(indexPath, checkedIndex(withRender(index, renderId, key, true)));
+      return { state: "queued" as const, start: true };
+    }
+    const sameInputs = canonicalStateJson([existing.inputs, existing.writes, existing.timeline])
+      === canonicalStateJson([input.inputs, writes, input.timeline]);
+    const retarget = (value: StudioEditorialRender, open: boolean, start: boolean) => {
+      tx.set(indexPath, checkedIndex(withRender(index, renderId, key, open)));
+      return { state: value.state, start };
+    };
+    switch (existing.state) {
+      case "failed":
+        return retarget(existing, false, false);
+      case "running":
+        return retarget(existing, true, false);
+      case "queued": {
+        if (!sameInputs) {
+          tx.set(path, checkedRecord({ ...existing, inputs: [...input.inputs], writes, timeline: input.timeline, updatedAt: stamp }));
+          return retarget(existing, true, false);
+        }
+        const stale = now - Date.parse(existing.updatedAt) > RESTART_AFTER_MS;
+        if (stale) tx.set(path, checkedRecord({ ...existing, updatedAt: stamp }));
+        return retarget(existing, true, stale);
+      }
+      case "finished": {
+        if (sameInputs) return retarget(existing, false, false);
+        // The plan is the same, but the revision it writes must follow the current inputs, so the render runs again.
+        const requeued = checkedRecord({
+          ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
+          inputs: [...input.inputs], writes, timeline: input.timeline, updatedAt: stamp,
+        });
+        tx.set(path, requeued);
+        return retarget(requeued, true, true);
+      }
+    }
+  });
+  const started = result.start
+    ? await rt.editorial.jobs.start({ accountId: address.accountId, productionId: address.productionId, renderId })
+    : false;
+  return { renderId, state: result.state, started };
+}
+
+/** The record of one render. Null when it does not exist. */
+export async function readEditorialRender(db: Pick<StateDatabase, "get">, address: StudioAddress, renderId: string): Promise<StudioEditorialRender | null> {
+  return readRecord(db, address, renderId);
+}
+
+/** The render the index shows for a subject: a stage's current version, or one of its candidates. */
+export async function editorialRenderFor(
+  db: Pick<StateDatabase, "get">,
+  address: StudioAddress,
+  stageId: string,
+  versionOrCandidate: number | string,
+): Promise<StudioEditorialRender | null> {
+  const index = await readIndex(db, address);
+  const renderId = index.bySubject[`${stageId}/${versionOrCandidate}`];
+  return renderId === undefined ? null : readRecord(db, address, renderId);
+}
+
+type ClaimResult =
+  | { readonly kind: "claimed"; readonly record: StudioEditorialRender; readonly claim: Claim }
+  | { readonly kind: "failed" | "settled" | "busy" | "missing"; readonly record: StudioEditorialRender | null };
+
+/** Claims a queued record, or a running record whose lease has expired. The fourth claim fails the record instead. */
+async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, runner: string, now: number): Promise<ClaimResult> {
+  return rt.db.transaction(async (tx): Promise<ClaimResult> => {
+    const record = await readRecord(tx, address, renderId);
+    if (record === null) return { kind: "missing", record: null };
+    if (record.state === "finished" || record.state === "failed") return { kind: "settled", record };
+    if (record.state === "running" && record.lease !== null && record.lease.untilMs > now) return { kind: "busy", record };
+    const attempt = record.attempt + 1;
+    if (attempt > MAX_ATTEMPTS) {
+      const index = await readIndex(tx, address);
+      const failed = checkedRecord({
+        ...record, state: "failed", lease: null,
+        failure: { code: "worker_unavailable", detail: `no attempt ran after ${MAX_ATTEMPTS} attempts` },
+        updatedAt: iso(now),
+      });
+      tx.set(editorialRenderPath(address, renderId), failed);
+      tx.set(editorialRenderIndexPath(address), checkedIndex(withRender(index, renderId, subjectKey(record.subject), false)));
+      return { kind: "failed", record: failed };
+    }
+    const running = checkedRecord({ ...record, state: "running", attempt, lease: { runner, untilMs: now + LEASE_MS }, updatedAt: iso(now) });
+    tx.set(editorialRenderPath(address, renderId), running);
+    return { kind: "claimed", record: running, claim: { runner, attempt } };
+  });
+}
+
+async function renewClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number): Promise<void> {
+  const stamp = now();
+  await rt.db.transaction(async (tx) => {
+    const record = await readClaimed(tx, address, renderId, claim);
+    tx.set(editorialRenderPath(address, renderId), checkedRecord({
+      ...record, lease: { runner: claim.runner, untilMs: stamp + LEASE_MS }, updatedAt: iso(stamp),
+    }));
+  });
+}
+
+/**
+ * Runs the worker under the claim's lease. A timer renews the lease while the render runs, so a render longer than one
+ * lease is not claimed a second time. A renewal after the claim is lost is refused and ignored: the render's result is
+ * then discarded when it settles.
+ */
+async function renderUnderLease(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  renderId: string,
+  claim: Claim,
+  now: () => number,
+  render: () => Promise<ProgramWorkerResult>,
+): Promise<ProgramWorkerResult> {
+  const timer = setInterval(() => {
+    renewClaim(rt, address, renderId, claim, now).catch((error: unknown) => {
+      if (!(error instanceof EditorialClaimLost)) console.error("Editorial render lease renewal failed", error);
+    });
+  }, LEASE_MS / 3);
+  try {
+    return await render();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+async function releaseClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number): Promise<StudioEditorialRender> {
+  const stamp = iso(now());
+  return rt.db.transaction(async (tx) => {
+    const record = await readClaimed(tx, address, renderId, claim);
+    const queued = checkedRecord({ ...record, state: "queued", lease: null, updatedAt: stamp });
+    tx.set(editorialRenderPath(address, renderId), queued);
+    return queued;
+  });
+}
+
+interface Settlement {
+  readonly state: "finished" | "failed";
+  readonly outcome: StudioProgramOutcome | null;
+  readonly failure: StudioEditorialRender["failure"];
+  /** The probes and silences of a probe or pause render, written in the same transaction. */
+  readonly facts?: { readonly probes: readonly StudioProbedMedia[]; readonly silences: StudioSilenceReport; readonly tool: StudioProgramOutcome["tool"] };
+}
+
+/** Writes the terminal record and closes the index entry in one transaction, if this execution still holds the claim. */
+async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number, settlement: Settlement): Promise<StudioEditorialRender> {
+  const stamp = iso(now());
+  return rt.db.transaction(async (tx) => {
+    const record = await readClaimed(tx, address, renderId, claim);
+    const index = await readIndex(tx, address);
+    if (settlement.facts !== undefined) {
+      await putMediaFacts(tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
+    }
+    const settled = checkedRecord({
+      ...record, state: settlement.state, lease: null, outcome: settlement.outcome, failure: settlement.failure, updatedAt: stamp,
+    });
+    tx.set(editorialRenderPath(address, renderId), settled);
+    tx.set(editorialRenderIndexPath(address), checkedIndex(withRender(index, renderId, subjectKey(record.subject), false)));
+    return settled;
+  });
+}
+
+/** The plan the record names, read from the store and checked against its digest and its record's kind. */
+async function readPlan(store: StudioMediaStore, address: StudioAddress, record: StudioEditorialRender): Promise<StudioProgramPlan> {
+  const stored = await store.stat(address, record.planDigest);
+  if (stored === null) throw new EditorialFailure("source_missing", "the render plan is not in the store");
+  const bytes = await store.readRange(address, record.planDigest, { start: 0, end: stored.bytes - 1 });
+  if (bytes === null || bytes.byteLength !== stored.bytes) throw new EditorialFailure("source_missing", "the render plan could not be read");
+  if (`sha256:${createHash("sha256").update(bytes).digest("hex")}` !== record.planDigest) {
+    throw new EditorialFailure("invalid_plan", "the stored plan does not match its digest");
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new EditorialFailure("invalid_plan", "the stored plan is not JSON");
+  }
+  const checked = validateStudioProgramPlan(value);
+  if (!checked.valid || checked.value.kind !== record.kind) throw new EditorialFailure("invalid_plan", "the stored plan is not this render's plan");
+  return checked.value;
+}
+
+async function readChunk(store: StudioMediaStore, address: StudioAddress, input: PlanInput, start: number): Promise<Uint8Array> {
+  const end = Math.min(input.bytes, start + CHUNK_BYTES) - 1;
+  const bytes = await store.readRange(address, input.digest, { start, end });
+  if (bytes === null || bytes.byteLength !== end - start + 1) throw new EditorialFailure("source_missing", "an input could not be read from the store");
+  return bytes;
+}
+
+/**
+ * One plan input, verified against the plan and its digest before the worker sees it. The worker receives a stream
+ * that reads the store again in chunks, so no input is held in memory.
+ */
+async function sourceOf(store: StudioMediaStore, address: StudioAddress, input: PlanInput): Promise<ProgramInputSource> {
+  if (input.bytes < 1) throw new EditorialFailure("input_mismatch", "an input is empty");
+  const stored = await store.stat(address, input.digest);
+  if (stored === null) throw new EditorialFailure("source_missing", "an input is not in the store");
+  if (stored.bytes !== input.bytes || stored.mediaType !== input.mediaType) {
+    throw new EditorialFailure("input_mismatch", "an input's size or media type differs from the plan");
+  }
+  const hash = createHash("sha256");
+  for (let start = 0; start < input.bytes; start += CHUNK_BYTES) hash.update(await readChunk(store, address, input, start));
+  if (`sha256:${hash.digest("hex")}` !== input.digest) throw new EditorialFailure("input_mismatch", "an input's bytes do not match its digest");
+  return {
+    digest: input.digest,
+    mediaType: input.mediaType,
+    bytes: input.bytes,
+    open: async () => {
+      let offset = 0;
+      return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (offset >= input.bytes) {
+            controller.close();
+            return;
+          }
+          const chunk = await readChunk(store, address, input, offset);
+          offset += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+      });
+    },
+  };
+}
+
+/** Stores one worker output from its verified path under the render's owner, and reads it back. */
+async function storeOutput(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, output: ProgramWorkerOutput): Promise<StudioStoredMedia> {
+  const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
+  const stored = await rt.media.store.artifactStore(owner, async (tx) => { await readClaimed(tx, address, renderId, claim); }).put(output.path, output.mediaType);
+  if (stored.digest !== output.digest || stored.bytes !== output.bytes) throw new EditorialFailure("render_failed", "an output changed after it was verified");
+  const media = await rt.media.store.stat(address, stored.digest);
+  if (media === null) throw new Error("a stored render output is not readable from this production");
+  return media;
+}
+
+/**
+ * Writes the revision the render names, only if the render's inputs and the artifact's base are still current. Returns
+ * false when they moved, so the record finishes without a revision. A lost claim throws and writes nothing.
+ */
+async function writeRevision(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  record: StudioEditorialRender,
+  claim: Claim,
+  program: StudioStoredMedia,
+): Promise<boolean> {
+  const writes = record.writes;
+  if (writes === null) return false;
+  const { accountId, productionId } = address;
+  const artifactId = writes.artifactId;
+  const current = await readStudioArtifact(rt.db, { accountId, productionId, artifactId });
+  const refs: readonly ArtifactRef[] = [...record.inputs, ...writes.inputs];
+  try {
+    await writeStudioArtifact(rt.db, {
+      accountId, productionId, artifactId, type: artifactId, baseRevision: current?.pointer.revision ?? null,
+      content: null, digest: program.digest, author: { kind: "system", component: "studio.editorial" }, origin: "transform",
+      summary: REVISION_SUMMARY[artifactId], inputs: writes.inputs, inputDigest: writes.inputDigest,
+    }, {
+      ...(rt.clock === undefined ? {} : { clock: rt.clock }),
+      guard: async (tx) => {
+        await readClaimed(tx, address, record.renderId, claim);
+        for (const ref of refs) {
+          const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, ref.artifactId));
+          if (pointer === null || pointer.revision !== ref.revision || pointer.digest !== ref.digest) throw new EditorialInputsMoved(ref.artifactId);
+        }
+      },
+    });
+    return true;
+  } catch (error) {
+    if (error instanceof EditorialClaimLost) throw error;
+    const after = await readStudioArtifact(rt.db, { accountId, productionId, artifactId });
+    const moved = (current?.pointer.revision ?? null) !== (after?.pointer.revision ?? null) || (current?.pointer.digest ?? null) !== (after?.pointer.digest ?? null);
+    if (error instanceof EditorialInputsMoved || moved) return false;
+    throw error;
+  }
+}
+
+function mediaTypeOf(plan: StudioProgramPlan, digest: string): string {
+  const input = plan.inputs.find((item) => item.digest === digest);
+  if (input === undefined) throw new EditorialFailure("render_failed", "a probe names an input the plan does not carry");
+  return input.mediaType;
+}
+
+/** The worker returned. Settles the record as finished or failed, storing outputs and the revision first. */
+async function conclude(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  record: StudioEditorialRender,
+  claim: Claim,
+  plan: StudioProgramPlan,
+  work: ProgramWorkerResult,
+  now: () => number,
+): Promise<StudioEditorialRenderRun> {
+  const outcome = work.outcome;
+  if (outcome.status !== "ok") {
+    const failed = await settleClaim(rt, address, record.renderId, claim, now, {
+      state: "failed", outcome, failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
+    });
+    return { disposition: "failed", record: failed };
+  }
+  const stored = new Map<string, StudioStoredMedia>();
+  for (const output of work.outputs) stored.set(output.name, await storeOutput(rt, address, record.renderId, claim, output));
+  if (record.writes !== null) {
+    const program = stored.get("program");
+    if (program === undefined) throw new EditorialFailure("render_failed", "the render produced no program output");
+    await writeRevision(rt, address, record, claim, program);
+  }
+  const facts = FACT_KINDS[record.kind] === true
+    ? { probes: outcome.probes.map((probe) => ({ ...probe, mediaType: mediaTypeOf(plan, probe.digest) })), silences: outcome.silences, tool: outcome.tool }
+    : undefined;
+  const finished = await settleClaim(rt, address, record.renderId, claim, now, {
+    state: "finished", outcome, failure: null, ...(facts === undefined ? {} : { facts }),
+  });
+  return { disposition: "finished", record: finished };
+}
+
+/** A failed attempt. Terminal failures settle the record; anything else queues it for a later attempt. */
+async function recover(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  record: StudioEditorialRender,
+  claim: Claim,
+  now: () => number,
+  error: unknown,
+  outcome: StudioProgramOutcome | null,
+): Promise<StudioEditorialRenderRun> {
+  try {
+    if (error instanceof EditorialFailure) {
+      const failed = await settleClaim(rt, address, record.renderId, claim, now, {
+        state: "failed", outcome, failure: { code: error.code, detail: error.message.slice(0, 500) },
+      });
+      return { disposition: "failed", record: failed };
+    }
+    const queued = await releaseClaim(rt, address, record.renderId, claim, now);
+    const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "unknown error";
+    return { disposition: "retry", record: queued, detail };
+  } catch (other) {
+    if (other instanceof EditorialClaimLost) return { disposition: "lost", record: null };
+    throw other;
+  }
+}
+
+/**
+ * Runs one render: claims its record, verifies and sends the plan and inputs, stores the outputs, writes the revision
+ * when its inputs are current, and settles the record. A second execution of a settled record does nothing; a second
+ * execution of a running record reports busy. A lost claim writes nothing.
+ */
+export async function runStudioEditorialRender(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  renderId: string,
+  options: { readonly runner: string },
+): Promise<StudioEditorialRenderRun> {
+  const now = (): number => (rt.clock ?? Date.now)();
+  const claimed = await claimRender(rt, address, renderId, options.runner, now());
+  if (claimed.kind !== "claimed") return { disposition: claimed.kind, record: claimed.record };
+  const { record, claim } = claimed;
+  let work: ProgramWorkerResult | null = null;
+  try {
+    const plan = await readPlan(rt.media.store, address, record);
+    const sources: ProgramInputSource[] = [];
+    for (const input of plan.inputs) sources.push(await sourceOf(rt.media.store, address, input));
+    await renewClaim(rt, address, renderId, claim, now);
+    const worker = rt.editorial.worker;
+    if (worker === null) throw new EditorialFailure("worker_unavailable", "this process cannot reach the render worker");
+    work = await renderUnderLease(rt, address, renderId, claim, now, () => worker.render(plan, sources));
+    await renewClaim(rt, address, renderId, claim, now);
+    return await conclude(rt, address, record, claim, plan, work, now);
+  } catch (error) {
+    if (error instanceof EditorialClaimLost) return { disposition: "lost", record: null };
+    return await recover(rt, address, record, claim, now, error, work?.outcome ?? null);
+  } finally {
+    if (work !== null) await work.release().catch((error: unknown) => { console.error("Editorial render output release failed", error); });
+  }
+}
