@@ -71,10 +71,11 @@ describe("tools and techniques views", () => {
       } else expect(view.detail.licence).toBeNull();
     }
     const remotion = studioToolView("remotion", { registry, stages });
-    expect(registry.tools.byId.remotion?.commercialUse).toMatchObject({
-      value: "conditional", met: true, condition: "Jason confirmed Baklot qualifies for Remotion's free licence as a for-profit organization with up to three employees.",
+    expect(registry.tools.byId.remotion?.commercialUse).toEqual({
+      value: "conditional", met: false, source: "docs/plans/studio-application/research/tools/remotion.md",
+      condition: "Whether Baklot qualifies for Remotion's free licence (a for-profit organization with up to three employees) or needs a Company License is not recorded yet. Jason must supply that fact.",
     });
-    expect(remotion?.facts.find((fact) => fact.label === "Commercial work")?.value).toBe("Allowed");
+    expect(remotion?.facts.find((fact) => fact.label === "Commercial work")?.value).toBe("Not confirmed. Whether Baklot qualifies for Remotion's free licence (a for-profit organization with up to three employees) or needs a Company License is not recorded yet. Jason must supply that fact.");
     expect(studioToolView("product-measure", { registry, stages })?.techniques.map((item) => item.name)).toContain("Stage the real product");
     expect(studioToolView("__proto__", { registry, stages })).toBeNull();
     expect(studioToolView("missing", { registry, stages })).toBeNull();

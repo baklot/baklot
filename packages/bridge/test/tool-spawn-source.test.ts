@@ -6,7 +6,11 @@ import { dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
-import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
+import { ASSEMBLY_COMMANDS, assemblyCommandSet } from "../../pipeline/src/hosted/studio/assembly-commands.ts";
+import { conformAudioFilter, linearConformFilter } from "../../assembly/src/assemble.ts";
+import { filmLookFilterGraph, grainPlateSource, type FilmLookOptions } from "../../assembly/src/film-look.ts";
+import type { LoudnessExpectation } from "../../core/src/ports.ts";
 
 const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const WORKER_ROOTS = ["packages/bridge/inspection-worker", "packages/bridge/assembly-worker", "packages/bridge/render-worker"];
@@ -251,18 +255,9 @@ const ALLOWED: Readonly<Record<string, number>> = {
   "packages/gates/src/shot-continuity.ts#motionAnalysis": 1,
   "packages/gates/src/review/strip.ts#probeVideoDimensions": 1,
   "packages/gates/src/review/strip.ts#extractRawFrames": 1,
-  // The legacy assembler uses fixed ffprobe/ffmpeg and the fixed Bun bundle entry.
-  "packages/assembly/src/assemble.ts#probeFrameCount": 1,
-  "packages/assembly/src/assemble.ts#probeAudioDurationSeconds": 1,
-  "packages/assembly/src/assemble.ts#probeVideoDurationSeconds": 1,
-  "packages/assembly/src/assemble.ts#ffprobeReport": 1,
-  "packages/assembly/src/assemble.ts#stitchChunkRenders": 1,
-  "packages/assembly/src/assemble.ts#conformDeliveryLoudness": 1,
-  "packages/assembly/src/assemble.ts#conformDeliveryLoudnessLinear": 1,
-  "packages/assembly/src/assemble.ts#hasAudioStream": 1,
-  "packages/assembly/src/assemble.ts#measureIntegratedLoudness": 1,
+  // CARRY 153: the bundle child is this runtime with a stdin payload, the parent's environment, its root as cwd and a stderr
+  // file. The command runner carries none of those, so this start stays until it can. The other assembler starts are declared.
   "packages/assembly/src/bundle-subprocess.ts#runBundleChild": 1,
-  "packages/assembly/src/film-look.ts#applyFilmLook": 1,
 };
 function counts(sites: readonly Site[]): Record<string, number> {
   const counts: Record<string, number> = Object.create(null) as Record<string, number>;
@@ -612,33 +607,90 @@ describe("worker process source boundary", () => {
       expect(found[0]!.arguments.map((arg) => arg.getText(gates))).toEqual(["path"]);
     }
   });
-  test("legacy assembly uses fixed executables, including its bundle entry", () => {
-    const assembly = moduleSource("packages/assembly/src/assemble.ts");
-    const sites = starts(join(ROOT, "packages/assembly/src/assemble.ts"));
-    expect(sites).toHaveLength(9);
-    for (const site of sites) {
-      const first = siteArguments(site)[0];
-      if (site.functionName === "stitchChunkRenders") {
-        expect(first?.getText(assembly)).toBe("args");
-        const body = functionDeclaration(assembly, "stitchChunkRenders").body!.getText(assembly);
-        expect(body).toContain('const args = ["ffmpeg",');
-        expect(body).not.toMatch(/args\s*\[\s*0\s*\]\s*=/);
-        expect(body).not.toMatch(/args\.(unshift|splice|shift|reverse|sort)\s*\(/);
-      } else {
-        expect(first && ts.isArrayLiteralExpression(first)).toBe(true);
-        if (first && ts.isArrayLiteralExpression(first)) {
-          const executable = first.elements[0];
-          expect(executable && ts.isStringLiteral(executable) && ["ffmpeg", "ffprobe"].includes(executable.text)).toBe(true);
-        }
-      }
+  test("assembly starts are declared commands, and the bundle child is the one process start left", () => {
+    // CARRY 150 and 153: the probes, stitch, conform, loudness and film look each run a declared assembly command.
+    const files = ["packages/assembly/src/assemble.ts", "packages/assembly/src/film-look.ts"];
+    for (const file of files) expect(starts(join(ROOT, file))).toEqual([]);
+    const used = new Set<string>();
+    for (const file of files) {
+      const visit = (node: ts.Node) => {
+        if (ts.isStringLiteral(node) && node.text.startsWith("assembly-") && !node.text.startsWith("assembly-job-")) used.add(node.text);
+        ts.forEachChild(node, visit);
+      };
+      visit(moduleSource(file));
     }
-    const film = starts(join(ROOT, "packages/assembly/src/film-look.ts"))[0]!;
-    const argv = siteArguments(film)[0];
-    expect(argv && ts.isArrayLiteralExpression(argv) && argv.elements[0]?.getText(film.source)).toBe('"ffmpeg"');
+    expect([...used].sort()).toEqual(Object.keys(ASSEMBLY_COMMANDS).map((key) => key.slice(key.indexOf("/") + 1)).sort());
     const bundle = moduleSource("packages/assembly/src/bundle-subprocess.ts");
     expect(functionDeclaration(bundle, "bundleInSubprocess").body!.getText(bundle)).toContain('path.resolve(__dirname, "bundle-entry.ts")');
-    const start = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"))[0]!;
-    expect(siteArguments(start)[0]?.getText(bundle)).toBe("[process.execPath, entryScript]");
+    const bundleStarts = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"));
+    expect(bundleStarts).toHaveLength(1);
+    expect(siteArguments(bundleStarts[0]!)[0]?.getText(bundle)).toBe("[process.execPath, entryScript]");
+  });
+  test("the assembly declaration is the reviewed grammar's document, and every command loads through the safety grammar", () => {
+    expect(readFileSync(join(ROOT, "contracts/studio/tool-commands/assembly.json"), "utf8")).toBe(`${JSON.stringify(assemblyCommandSet(), null, 2)}\n`);
+    const ids = loadStudioToolRegistry().commands.filter((command) => command.id.startsWith("assembly-")).map((command) => `${command.tool}/${command.id}`);
+    expect(ids).toEqual(Object.keys(ASSEMBLY_COMMANDS));
+    const declared = loadStudioToolRegistry().commandsById["ffmpeg/assembly-loudness"]!;
+    expect(() => validateStudioCommandSafety({ ...declared, argv: [...declared.argv, "-y"] })).toThrow("assembly-loudness: argv differs from its reviewed grammar");
+  });
+  test("each declared assembly argv is the argv the assembler built before, with its values as parameters", () => {
+    const before: Readonly<Record<string, readonly string[]>> = {
+      "ffprobe/assembly-frame-count": ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", "<input>"],
+      "ffprobe/assembly-audio-duration": ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "<input>"],
+      "ffprobe/assembly-video-duration": ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=duration,time_base,duration_ts", "-of", "json", "<input>"],
+      "ffprobe/assembly-wav-streams": ["ffprobe", "-v", "error", "-show_streams", "-show_entries", "stream=codec_type,codec_name,sample_rate,channels,time_base,duration_ts", "-of", "json", "<input>"],
+      "ffprobe/assembly-timing-packets": ["ffprobe", "-v", "error", "-show_streams", "-show_packets", "-show_entries", "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts", "-of", "json", "<input>"],
+      "ffprobe/assembly-audio-present": ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", "<input>"],
+      "ffmpeg/assembly-stitch-picture": ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", "<video>", "-map", "0:v:0", "-c:v", "copy", "-r", "<fps>", "-movflags", "+faststart", "<output>"],
+      "ffmpeg/assembly-stitch-program": ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", "<video>", "-f", "concat", "-safe", "0", "-i", "<audio>", "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-r", "<fps>", "-c:a", "aac", "-b:a", "320k", "-cutoff", "18000", "-movflags", "+faststart", "<output>"],
+      "ffmpeg/assembly-conform-audio": ["ffmpeg", "-y", "-i", "<input>", "-c:v", "copy", "-af", "<filter>", "-c:a", "aac", "<output>"],
+      "ffmpeg/assembly-conform-linear": ["ffmpeg", "-y", "-v", "error", "-i", "<input>", "-map", "0:v?", "-map", "0:a", "-c:v", "copy", "-af", "<filter>", "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2", "-movflags", "+faststart", "<output>"],
+      "ffmpeg/assembly-loudness": ["ffmpeg", "-nostats", "-i", "<input>", "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
+      "ffmpeg/assembly-film-look": ["ffmpeg", "-y", "-v", "error", "-i", "<input>", "-f", "lavfi", "-i", "<plate>", "-filter_complex", "<graph>", "-map", "[v]", "-map", "0:a?", "-c:v", "libx264", "-preset", "slow", "-tune", "grain", "-crf", "<crf>", "-pix_fmt", "yuv420p", "-profile:v", "high", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-fps_mode", "cfr", "-r", "<fps>", "-frames:v", "<frames>", "-c:a", "copy", "-movflags", "+faststart", "<output>"],
+    };
+    const commands = loadStudioToolRegistry().commandsById;
+    expect(Object.keys(before).sort()).toEqual(Object.keys(ASSEMBLY_COMMANDS).sort());
+    for (const [key, argv] of Object.entries(before)) {
+      expect(commands[key]!.argv.map((part) => (typeof part === "string" ? part : `<${part.param}>`))).toEqual([...argv]);
+    }
+  });
+  test("generated filters, plates and graphs match the declared patterns, and nothing else does", () => {
+    const accepts = (id: string, name: string, value: string) => new RegExp(`^(?:${ASSEMBLY_COMMANDS[`ffmpeg/${id}`]!.params[name]!.pattern})$`).test(value);
+    const want: LoudnessExpectation = { targetLufs: -16, toleranceLu: 1, maxLoudnessRangeLu: 11, maxTruePeakDbfs: -1 };
+    for (const seconds of [0.5, 12.345678, 4.166666666666667]) expect(accepts("assembly-conform-audio", "filter", conformAudioFilter(want, seconds))).toBe(true);
+    for (const gain of [-3.2146, 0, 12.5]) for (const ceiling of [-2, -1.5, -0.25]) expect(accepts("assembly-conform-linear", "filter", linearConformFilter(gain, ceiling))).toBe(true);
+    const look: FilmLookOptions = { grainStrength: 9, grainSigma: 0.8, grainSeed: 42, weavePx: { x: 0.6, y: 0.4 }, crf: 18 };
+    expect(accepts("assembly-film-look", "plate", grainPlateSource({ fps: 30, frames: 150, width: 1920, height: 1080 }))).toBe(true);
+    expect(accepts("assembly-film-look", "graph", filmLookFilterGraph({ fps: 24, frames: 240, width: 1920, height: 1080, look }))).toBe(true);
+    expect(accepts("assembly-film-look", "graph", filmLookFilterGraph({ fps: 25, frames: 10, width: 640, height: 360, look: { ...look, grainStrength: 0, weavePx: { x: 0, y: 0 } } }))).toBe(true);
+    expect(accepts("assembly-film-look", "graph", "[0:v]null[v]")).toBe(false);
+    expect(accepts("assembly-conform-audio", "filter", "acompressor,volume=10")).toBe(false);
+  });
+  test("Remotion's Chromium start is the one start outside the command runner, and its sandbox is the proof", () => {
+    // CARRY 167: @remotion/renderer (assemble.ts:7) starts Chromium and the compositor itself (BrowserRunner.js:82, compositor.js).
+    // The sandbox confines that tree. Its proof is the deployed assembler canary, which renders through RemotionAssembler under
+    // the sandbox launcher, and proveSandboxConfinement, which checks the confinement the canary relies on.
+    expect(moduleSource("packages/assembly/src/assemble.ts").text).toContain('import { renderMedia, selectComposition } from "@remotion/renderer";');
+    const canary = readFileSync(join(ROOT, "packages/bridge/assembly-worker/assembly-canary.ts"), "utf8");
+    expect(canary).toContain('proveSandboxConfinement("assembler")');
+    expect(canary).toContain("assembly=rendered");
+    expect(readFileSync(join(ROOT, "packages/bridge/src/sandbox-canary.ts"), "utf8")).toContain("export async function proveSandboxConfinement(");
+    expect(readFileSync(join(ROOT, "packages/bridge/src/sandbox-launch.ts"), "utf8")).toContain("export function deployedLauncherRefusal(");
+  });
+  test("the named exception list holds one assembly entry, runBundleChild, and a second start in any scanned path fails", () => {
+    // CARRY 153: the bundle child is this runtime, run with a stdin payload, the parent's environment, its root as cwd and a
+    // stderr file. The command runner passes none of those, so the start stays direct. It is the one assembly exception.
+    const named = "packages/assembly/src/bundle-subprocess.ts#runBundleChild";
+    const assemblyLibrary = (key: string) => key.startsWith("packages/assembly/src/");
+    expect(Object.keys(ALLOWED).filter(assemblyLibrary)).toEqual([named]);
+    const found = counts(allSites());
+    expect(Object.keys(found).filter(assemblyLibrary)).toEqual([named]);
+    expect(found[named]).toBe(1);
+    expect(Object.keys(found).filter((key) => !Object.hasOwn(ALLOWED, key))).toEqual([]);
+    const bundle = moduleSource("packages/assembly/src/bundle-subprocess.ts");
+    const [site] = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"));
+    const line = bundle.getLineAndCharacterOfPosition(site!.node.getStart(bundle)).line;
+    expect(bundle.text.split("\n").slice(Math.max(0, line - 3), line).join("\n")).toContain("CARRY 153");
   });
   test("transcription declarations match the four worker invocations", () => {
     const source = moduleSource("packages/bridge/src/inspection/transcribe.ts");

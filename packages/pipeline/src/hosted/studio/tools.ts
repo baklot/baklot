@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { validateStudioTool, type StudioTool } from "../../../../core/src/studio/tool.ts";
 import { validateStudioToolCommandReferences, type StudioToolCommand } from "../../../../core/src/studio/tool-command.ts";
 import { assertProgramCommand, programCommandFor } from "./program-commands.ts";
+import { assemblyCommandFor, assertAssemblyCommand } from "./assembly-commands.ts";
 
 export interface StudioToolRegistry {
   readonly tools: readonly StudioTool[];
@@ -192,6 +193,7 @@ const MEDIA_INPUTS: Readonly<Record<string, {
 export function validateStudioCommandSafety(command: StudioToolCommand): void {
   const program = programCommandFor(command.tool, command.id);
   if (program) { assertProgramCommand(command, program); return; }
+  if (assemblyCommandFor(command.tool, command.id)) { assertAssemblyCommand(command); return; }
   for (const [name, parameter] of Object.entries(command.params)) {
     if (["text", "filter", "time"].includes(parameter.kind) && parameter.pattern === null) throw new Error(`${name}: parameter needs a pattern`);
     if (parameter.kind === "number" && (parameter.min === null || parameter.max === null || !Number.isFinite(parameter.min) || !Number.isFinite(parameter.max))) {
@@ -316,6 +318,7 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
     if (!mediaType || !program.mediaTypes.includes(mediaType)) throw new Error("unsupported media type");
     return [];
   }
+  if (assemblyCommandFor(command.tool, command.id)) return null;
   const profile = MEDIA_INPUTS[`${command.tool}/${command.id}`];
   if (!profile || parameter !== "input") return null;
   if (!mediaType || !profile.mediaTypes.includes(mediaType)) throw new Error("unsupported media type");
@@ -377,6 +380,7 @@ export function studioToolArgvTemplate(command: StudioToolCommand, mediaTypes: r
 /** Text is data only, never a Blender argv position or an interpreter program. */
 export function isSafeStudioCommandText(command: StudioToolCommand, value: string): boolean {
   if (programCommandFor(command.tool, command.id)) return true;
+  if (assemblyCommandFor(command.tool, command.id)) return true;
   if (command.argv[0] === "ffmpeg") return /^(?:wav|mp3|mov|flac)$/.test(value);
   return command.argv[0] === "blender" &&
     ["normalize-model", "turntable", "render-into-plate", "staging-guide", "mark-sign"].includes(command.id) &&

@@ -292,6 +292,8 @@ async function runBundleChild(
 ): Promise<BundleSubprocessResult> {
   const { entryScript, rootDir, entryPoint, publicDir, outDir, cleanupOutDir, stderrFile } = context;
   const startTime = Date.now();
+  // CARRY 153, the named exception: the bundle child is this runtime, run with a stdin payload, the parent's whole
+  // environment, its root as cwd and a stderr file. The command runner passes none of those, so this start stays direct.
   const proc = Bun.spawn([process.execPath, entryScript], {
     cwd: rootDir,
     stdin: "pipe",

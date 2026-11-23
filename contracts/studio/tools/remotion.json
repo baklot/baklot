@@ -33,8 +33,8 @@
   },
   "commercialUse": {
     "value": "conditional",
-    "condition": "Jason confirmed Baklot qualifies for Remotion's free licence as a for-profit organization with up to three employees.",
-    "met": true,
+    "condition": "Whether Baklot qualifies for Remotion's free licence (a for-profit organization with up to three employees) or needs a Company License is not recorded yet. Jason must supply that fact.",
+    "met": false,
     "source": "docs/plans/studio-application/research/tools/remotion.md"
   },
   "dependencies": [

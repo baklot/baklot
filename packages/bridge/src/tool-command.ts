@@ -307,7 +307,7 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
   const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
   const collect = (target: Buffer[]) => (chunk: Buffer) => {
     size += chunk.length;
-    if (size > (toolId === "ffprobe" && commandId === "review-keyframes" ? 32 * 1024 * 1024 : MAX_OUTPUT)) stop(new Error("tool command output exceeded its limit"));
+    if (size > (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets") ? 32 * 1024 * 1024 : MAX_OUTPUT)) stop(new Error("tool command output exceeded its limit"));
     else target.push(chunk);
   };
   child.stdout.on("data", collect(stdout));
