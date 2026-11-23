@@ -41,14 +41,24 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     }
   }
   let boardChanged = false;
+  // A decision-started study creates its first board index when a job result arrives, or when it completes without jobs.
+  // The owner's rejection judged the board as it stood, and starting the study must not rewrite that judged board.
+  let deferred = false;
   if (current.stageId === "storyboard") {
     const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
-    const board = await deriveStudioBoard(rt, address, epoch);
-    boardChanged = board !== null && board.revision !== before;
+    deferred = before === null && current.lastActionId === undefined && current.trigger.startsWith("decision:");
+    if (!deferred) {
+      const board = await deriveStudioBoard(rt, address, epoch);
+      boardChanged = board !== null && board.revision !== before;
+    }
   }
   const plan = await planStudioStudies(rt, address, current.stageId);
   if (plan.kind === "waiting") return { outcome: "waiting", boardChanged };
   if (plan.kind === "complete") {
+    if (deferred) {
+      const board = await deriveStudioBoard(rt, address, epoch);
+      if (board !== null) boardChanged = true;
+    }
     // The reads are queued before the request is marked complete. A failed read leaves the request active, so the retry queues them.
     // A held read is the normal outcome in an ever-held production: it is reported to the caller, not thrown here.
     let heldReads = false;
