@@ -11,7 +11,7 @@
  * `provider_estimate`, which the admission refuses (L43). A failed read yields no quote.
  */
 import { createHash } from "node:crypto";
-import type { OperationClass } from "../../../core/src/operation-classes.ts";
+import type { OperationClass, ServiceCapability } from "../../../core/src/operation-classes.ts";
 import { knownValue, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { STUDIO_QUOTE_READS, studioRouteFor, type StudioRoute } from "../../../core/src/provider-endpoints.ts";
@@ -29,7 +29,7 @@ import { recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT, type StudioQuo
 type StudioQuoteInput = Parameters<StudioQuoteSource["quote"]>[0];
 
 /** The provider's service capability for each class: a tariff whose capability differs does not price the class. */
-export const SERVICE_CAPABILITY: Partial<Record<OperationClass, string>> = {
+export const SERVICE_CAPABILITY: Partial<Record<OperationClass, ServiceCapability>> = {
   "shot-still": "image",
   "poc-study": "image",
   "board-study": "image",
@@ -39,10 +39,10 @@ export const SERVICE_CAPABILITY: Partial<Record<OperationClass, string>> = {
   "scratch-narration": "speech",
   "temp-score": "music",
   "shot-video": "video",
-  "lip-sync": "video",
+  "lip-sync": "lip_sync",
   "final-voice": "speech",
   score: "music",
-  "sound-effect": "sound",
+  "sound-effect": "sound_effect",
 };
 
 /** Micro-USD in one cent of Atlas's upper bound: 1 cent is 10 000 micro-USD. */
