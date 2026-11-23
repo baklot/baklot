@@ -1,0 +1,396 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { defaultClassRoutingRecords } from "../../../core/src/default-class-routing.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { MODEL_CAPABILITIES, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { operationInputDigest } from "../../src/hosted/operation-state.ts";
+import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { studioDigest, studioSubjectKey, type StudioMediaTransport, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { deriveStudioBoard } from "../../src/hosted/studio/board.ts";
+import { readStudioBoardIndex, studioBoardIndexPath } from "../../src/hosted/studio/board-index-record.ts";
+import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
+import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
+import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { planStudioStudies, type StudioStudyJobPlan } from "../../src/hosted/studio/intent-generation.ts";
+import type { StudioCompileDocument } from "../../src/hosted/studio/plan-compile.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
+import { advanceStudioMediaJob, studioMediaJobIdentity, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { archiveStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
+import { commissionStudioProduction, readStudioPolicy } from "../../src/hosted/studio/production.ts";
+import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
+import { openStudioReviewVersion, prepareStudioDecision, recordStudioDecision, studioLiveFence } from "../../src/hosted/studio/review.ts";
+import { readStudioWorkFence } from "../../src/hosted/studio/resume-hold.ts";
+import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
+import { advanceStudioStudyPass } from "../../src/hosted/studio/study-work.ts";
+import { readStudioStudyRequest, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
+import { withSimulatedHoldWriterCutover, wrapSimulatedMemoryDatabase } from "./fixtures/hold-cutover-simulation.ts";
+import { runtimeOver } from "./fixtures/change-harness.ts";
+import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } from "./fixtures/produce-production.ts";
+
+// Controls for the board index of a storyboard study that a decision starts. The board index is the storyboard's own index
+// of studies, written by deriveStudioBoard. "Start" is the study's first pass. Expected results on 77b7954 (the PR head
+// before the refinement): (a) fails, because the board exists right after the decision; (b), (c), (d) and the planner
+// control pass. On 039c15b (the refinement) all five pass. Helpers are copied from owner-direct-hold.test.ts,
+// study-work-liveness.test.ts and approver-rejection-hold.test.ts.
+
+const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
+const person = { kind: "person", accountId: address.accountId } as const;
+const OWNER: StudioPerson = { kind: "person", accountId: address.accountId };
+const board = { kind: "production" } as const;
+const UNKNOWN = { unknown: true } as const;
+const measured = { kind: "measurement" as const, observedAt: "2026-11-16T00:00:00Z" };
+const entry: CatalogEntry = {
+  schemaVersion: 1, provider: "fal", model: "fal-ai/flux/dev", name: "Test image", identity: UNKNOWN, quoteRate: UNKNOWN,
+  operationClasses: ["poc-study", "board-study"], capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((key) => [key, { value: true, source: measured }])) as CatalogEntry["capabilities"],
+  limits: { durationSeconds: UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
+  outputHosts: UNKNOWN, rate: { requestsPerMinute: UNKNOWN, concurrentJobs: UNKNOWN }, region: UNKNOWN,
+  licence: { commercialUse: { value: "allowed" as const, source: measured } }, deprecation: UNKNOWN, listPrice: UNKNOWN, revision: `sha256:${"2".repeat(64)}`,
+};
+const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
+const options: StudioStageViewOptions = { reads: { release: f3Release(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+/** The fake quote's maximumMicroUsd, which each study reserves against the production budget when it starts. */
+const RESERVED_PER_STUDY_MICROS = 100;
+/** A fixed clock, so write paths and digests are the same on every run and on every checkout. */
+const NOW = Date.parse("2026-11-16T12:00:00.000Z");
+const INJECTED = "injected crash after the study's board derive";
+/** The digest of the normalized write set of the owner's accept, captured on 77b7954. Stage call and study ids are normalized. */
+const ACCEPT_WRITE_SET_DIGEST = "sha256:e36541924d589f911fadf7f93507539b434a0a24a400158e5bd9f4796ddfeb6c";
+const dirs: string[] = [];
+afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+
+interface World {
+  readonly db: MemoryStateDatabase;
+  readonly rt: StudioRuntime;
+  readonly media: StudioMediaRuntime;
+  readonly sent: unknown[];
+  readonly uploads: string[];
+  readonly clock: () => number;
+}
+
+/** The constraints document with one production-level generated-imagery prohibition, which makes every shot text-only. */
+function withTextOnly(doc: StudioCompileDocument): StudioCompileDocument {
+  if (doc.artifactId !== "constraints") return doc;
+  const content = doc.content;
+  if (content === null || typeof content !== "object" || Array.isArray(content) || !Array.isArray(content.prohibitions)) throw new Error("the constraints document has no prohibitions array");
+  return { ...doc, content: { ...content, prohibitions: [...content.prohibitions, { kind: "generated_imagery", detail: "Generated imagery is prohibited in this production." }] } };
+}
+
+/** The F3 production with its shot contracts, board-study caps, a fake image route, and a counting transport. */
+async function world(setup: { readonly textOnly?: boolean } = {}): Promise<World> {
+  const db = new MemoryStateDatabase();
+  const now = NOW;
+  const clock = () => now;
+  const classRouting = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries }).records;
+  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 100_000, policy: f3Policy(OWNER), classRouting }, { clock });
+  await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
+  await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
+  for (const doc of f3Documents()) {
+    const document = setup.textOnly === true ? withTextOnly(doc) : doc;
+    await writeStudioArtifact(db, { ...address, artifactId: document.artifactId, type: document.type, baseRevision: null, content: document.content, author: person, origin: "human_edit", summary: "Test production" }, { clock });
+  }
+  await db.transaction(async (tx) => {
+    tx.create(studioChangeSendReadinessPath(address), { format: STUDIO_CHANGE_SEND_READINESS_FORMAT, sourceRevision: "a".repeat(40), verifiedAt: new Date(now).toISOString(), coverage: { changeSends: true, reviewMedia: true }, evidence: { kind: "post_cutover_create", writerDrain: "decision-study-board-fixture" } });
+  });
+  await db.transaction(async (tx) => {
+    tx.create(studioTitlePath(address.accountId, address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Decision study board controls" });
+    tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
+    tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, "fal")}`, { schema: 1, revision: 1, state: "active" });
+  });
+  const dir = await mkdtemp(join(tmpdir(), "decision-study-board-"));
+  dirs.push(dir);
+  const driver = new MemoryGcsStorageDriver();
+  const uploads: string[] = [];
+  const upload = driver.upload.bind(driver);
+  driver.upload = async (bucket, objectPath, data, uploadOptions) => {
+    uploads.push(`${bucket}/${objectPath}`);
+    return upload(bucket, objectPath, data, uploadOptions);
+  };
+  const store = createStudioMediaStore({ db, bucket: "decision-study-board", driver, cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
+  const sent: unknown[] = [];
+  const transport: StudioMediaTransport = {
+    async prepare(request) {
+      if (!("kind" in request)) throw new Error("expected media request");
+      const route = studioRouteFor(request.provider, request.operationClass);
+      if (!route) throw new Error("missing fake route");
+      return { operationClass: request.operationClass, transport: { endpointId: route.endpointId, url: "https://vendor.test.invalid/submit", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request };
+    },
+    async send(prepared) {
+      sent.push(prepared.handle);
+      return { providerJobId: `fal-req-${sent.length}`, result: { bytes: syntheticPng(320, 180), mediaType: "image/png" } };
+    },
+  };
+  const media: StudioMediaRuntime = {
+    release: f3Release(), transport, quotes: { async quote({ candidate }) { return { ...candidate, accountId: address.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: RESERVED_PER_STUDY_MICROS, source: "provider_facts", current: true }; } },
+    artifacts: store.artifactStore({ ...address, unitId: "test", operation: "fixture" }), resultStore: (owner, guard) => store.artifactStore(owner, guard),
+    credentials: { forOperation: async () => "fake-key", forRead: async () => "fake-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
+    maxClockSkewMs: 0, workerId: "test", leaseMs: 60_000, clock, measuredDuration: async () => null, downloadMedia: async () => { throw new Error("unexpected download"); },
+  };
+  const base = runtimeOver(db, null, clock);
+  const rt = withSimulatedHoldWriterCutover({ ...base, release: f3Release(), media: { store, tool: null, jobs: { start: async () => true }, notify: async () => { } } } as StudioRuntime);
+  return { db, rt, media, sent, uploads, clock };
+}
+
+/** A database view that records each commit's document writes, grouped by commit. */
+function recording(db: MemoryStateDatabase): { readonly db: StateDatabase; readonly transactions: string[][] } {
+  const transactions: string[][] = [];
+  return {
+    transactions,
+    db: wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction<T>((tx) => {
+        const own: string[] = [];
+        transactions.push(own);
+        return body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, value) => { own.push(`create ${path}`); tx.create(path, value); },
+          set: (path, value) => { own.push(`set ${path}`); tx.set(path, value); },
+          delete: (path) => { own.push(`delete ${path}`); tx.delete(path); },
+        });
+      }),
+    }),
+  };
+}
+
+/** A database view whose first commit that completes the storyboard request throws before it writes anything. */
+function crashingAtCompletion(db: MemoryStateDatabase): { readonly db: StateDatabase; readonly crashed: () => boolean } {
+  let crashed = false;
+  const requestPath = studioStudyRequestPath(address, "storyboard");
+  return {
+    crashed: () => crashed,
+    db: wrapSimulatedMemoryDatabase(db, {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction<T>((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        create: (path, value) => tx.create(path, value),
+        set: (path, value) => {
+          const completesRequest = value !== null && typeof value === "object" && !Array.isArray(value) && "state" in value && value.state === "complete";
+          if (!crashed && path === requestPath && completesRequest) {
+            crashed = true;
+            throw new Error(INJECTED);
+          }
+          tx.set(path, value);
+        },
+        delete: (path) => tx.delete(path),
+      })),
+    }),
+  };
+}
+
+function callIdOf(value: unknown): string {
+  if (value !== null && typeof value === "object" && "callId" in value && typeof value.callId === "string") return value.callId;
+  throw new Error("the accept returned no call id");
+}
+
+/** Archive, restore and Resume with nothing named: the production is ever-held, its hold released, and no study is named. */
+async function heldAndResumed(w: World): Promise<string> {
+  await archiveStudioProduction(w.rt, address, person);
+  await restoreStudioProduction(w.rt, address, person);
+  const view = await readStudioResumeView(w.rt, address, person, async () => true);
+  await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
+  const fence = await readStudioWorkFence(w.db, address);
+  expect(fence).toEqual({ state: "active", epoch: view.holdId });
+  return view.holdId;
+}
+
+/** The owner's shot-plan accept with the study path off, so the shot plan is accepted and no storyboard study is written. */
+async function acceptShotPlanWithoutStudy(w: World): Promise<void> {
+  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+  const rt: StudioRuntime = { ...w.rt, media: undefined };
+  await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+}
+
+/** The study jobs the accepted shot plan needs now, planned from the live state. */
+async function plannedJobs(w: World): Promise<readonly StudioStudyJobPlan[]> {
+  const plan = await planStudioStudies(w.rt, address, "storyboard");
+  if (plan.kind !== "jobs") throw new Error(`expected study jobs, got ${plan.kind}${plan.kind === "waiting" ? `: ${plan.reason}` : ""}`);
+  return plan.jobs;
+}
+
+/**
+ * The owner's rejection of the storyboard board, recorded through the review functions. The bindings are the version's own,
+ * so the live check passes, as in approver-rejection-hold.test.ts. Returns the decision id.
+ */
+async function rejectStoryboard(w: World, db: StateDatabase): Promise<string> {
+  const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  const binding = {
+    artifactDigest: studioDigest("storyboard artifact"), inputDigest: studioDigest("storyboard input"), rubricDigest: studioDigest("storyboard rubric"),
+    configDigest: studioDigest("storyboard config"), controlDigest: studioDigest("storyboard control"), implementationDigest: studioDigest("storyboard implementation"),
+  };
+  const version = await openStudioReviewVersion(db, address, {
+    stage: "board", subject: board, binding, eligibleReviewersByRole: { owner: [OWNER] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production!.revision,
+  }, { clock: w.clock });
+  const prepared = await prepareStudioDecision(db, address, { actor: OWNER, version: version.version, decision: { value: "reject", reason: "Change the board." } }, { clock: w.clock });
+  const policy = await readStudioPolicy(db, address);
+  const live = { artifactFence: await studioLiveFence(db, address, policy.version), bindings: { [studioSubjectKey("board", board)]: binding } };
+  const decisions = await recordStudioDecision(db, address, { actor: OWNER, challengeId: prepared.challengeId, response: {} }, {
+    clock: w.clock, live, verifier: { verify: async () => ({ credentialId: "credential-owner" }) },
+  });
+  expect(decisions).toHaveLength(1);
+  return decisions[0]!.id;
+}
+
+/** The after-act step for the decision's journal entry, delivered as the front door delivers it. */
+async function deliverDecisionAct(w: World, epoch: string | null, db: StateDatabase = w.db): Promise<void> {
+  const journal = await readStudioActJournal(w.db, address);
+  const decisions = Object.values(journal?.entries ?? {}).filter((item) => item.act.kind === "decision");
+  expect(decisions).toHaveLength(1);
+  const rt: StudioRuntime = { ...w.rt, db };
+  await deliverStudioJournalAct(rt, address, decisions[0]!, epoch);
+}
+
+/** Runs one enqueued study job to its result, then delivers that result's after-act step, as the sweep does. */
+async function completeJob(w: World, actionId: string, epoch: string | null): Promise<void> {
+  for (let step = 0; step < 8; step++) {
+    if ((await w.db.get<Action>(hostedActionPath(address.accountId, actionId)))?.status === "succeeded") break;
+    await advanceStudioMediaJob(w.db, address, actionId, { ...w.media, claimDeadlineMs: w.clock() + 60_000, expectedWorkEpoch: epoch });
+  }
+  expect((await w.db.get<Action>(hostedActionPath(address.accountId, actionId)))?.status).toBe("succeeded");
+  const rt: StudioRuntime = { ...w.rt, db: w.db };
+  await afterStudioAct(rt, address, { kind: "action_finished", actionId }, epoch);
+}
+
+/** The board artifact's pointer and revision, or null when no board has been derived. */
+async function boardOf(db: StateDatabase) {
+  return readStudioArtifact(db, { ...address, artifactId: "board" });
+}
+
+describe("decision-started storyboard study: when the board index appears", () => {
+  test("(a) first job: no board exists until a job result is applied; then exactly revision 1, naming the new study", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const jobs = await plannedJobs(w);
+    const firstArtifact = jobs[0]!.input.result.artifactId;
+    const shotId = firstArtifact.slice("board-study/".length);
+    const recorded = recording(w.db);
+    await rejectStoryboard(w, recorded.db);
+    await deliverDecisionAct(w, epoch, recorded.db);
+
+    // Right after the decision and its after-act: the study has started and is waiting for a job result.
+    expect(await boardOf(w.db)).toBeNull();
+    expect(await w.db.get(studioBoardIndexPath(address, 1))).toBeNull();
+    const request = await readStudioStudyRequest(w.db, address, "storyboard");
+    expect(request).toMatchObject({ trigger: expect.stringMatching(/^decision:/), state: "active", authorizedEpoch: epoch });
+    expect(request?.releaseHoldId).toBeUndefined();
+    const actionId = request?.lastActionId;
+    expect(actionId).toBe((await studioMediaJobIdentity(w.db, address, jobs[0]!.input)).actionId);
+
+    // After the first job's result and the next pass: exactly one board revision, and the index names the new study.
+    await completeJob(w, actionId!, epoch);
+    const derived = await boardOf(w.db);
+    expect(derived?.pointer.revision).toBe(1);
+    expect(await w.db.get(studioBoardIndexPath(address, 1))).not.toBeNull();
+    expect(await w.db.get(studioBoardIndexPath(address, 2))).toBeNull();
+    const index = await readStudioBoardIndex(w.db, address, 1, derived!.pointer.digest);
+    const study = await readStudioArtifact(w.db, { ...address, artifactId: firstArtifact });
+    expect(study?.pointer.revision).toBe(1);
+    expect(index?.entries.find((item) => item.shotId === shotId)?.study).toMatchObject({ artifactId: firstArtifact, revision: 1, digest: study?.pointer.digest });
+  });
+
+  test("(b) complete without jobs: the board is derived once, in the decision's own request", async () => {
+    const w = await world({ textOnly: true });
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    expect(await planStudioStudies(w.rt, address, "storyboard")).toEqual({ kind: "complete" });
+    const recorded = recording(w.db);
+    await rejectStoryboard(w, recorded.db);
+    await deliverDecisionAct(w, epoch, recorded.db);
+
+    const request = await readStudioStudyRequest(w.db, address, "storyboard");
+    expect(request).toMatchObject({ state: "complete", authorizedEpoch: epoch });
+    const derived = await boardOf(w.db);
+    expect(derived?.pointer.revision).toBe(1);
+    expect(await w.db.get(studioBoardIndexPath(address, 1))).not.toBeNull();
+    expect(await w.db.get(studioBoardIndexPath(address, 2))).toBeNull();
+    const index = await readStudioBoardIndex(w.db, address, 1, derived!.pointer.digest);
+    expect(index?.entries.every((item) => item.textOnly && item.study === null)).toBe(true);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("(c) owner accept: the board is derived at start, before any job, with the write set the PR head writes", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    const recorded = recording(w.db);
+    const uploadsBefore = w.uploads.length;
+    const rt: StudioRuntime = { ...w.rt, db: recorded.db };
+    const callId = callIdOf(await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
+
+    const request = await readStudioStudyRequest(w.db, address, "storyboard");
+    expect(request).toMatchObject({ trigger: `call:${callId}`, callStageId: "shot-plan", state: "active", authorizedEpoch: epoch });
+    expect((await boardOf(w.db))?.pointer.revision).toBe(1);
+    expect(await w.db.get(studioBoardIndexPath(address, 1))).not.toBeNull();
+    expect(await w.db.get(studioBoardIndexPath(address, 2))).toBeNull();
+
+    // The stage call id, and the study unit and action ids derived from it, are random per run: they are normalized to placeholders.
+    const writeSet = {
+      transactions: recorded.transactions.map((commit) => commit.map((path) => path.replace(/call_[0-9a-f]+/g, "call_<id>").replace(/actions\/[A-Za-z0-9_-]+/g, "actions/<id>"))),
+      uploads: w.uploads.slice(uploadsBefore),
+    };
+    const digest = studioDigest(writeSet);
+    expect(digest).toBe(ACCEPT_WRITE_SET_DIGEST);
+  });
+
+  test("(d) crash after the board derive: the retry leaves one revision and one index, completes once, and reports no board change", async () => {
+    const w = await world({ textOnly: true });
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    await rejectStoryboard(w, w.db);
+    const crash = crashingAtCompletion(w.db);
+    await expect(advanceStudioStudyPass({ ...w.rt, db: crash.db }, address, epoch)).rejects.toThrow(INJECTED);
+    expect(crash.crashed()).toBe(true);
+
+    // The derive committed before the crash, and the request is still active.
+    expect((await boardOf(w.db))?.pointer.revision).toBe(1);
+    expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.state).toBe("active");
+
+    const retry = await advanceStudioStudyPass({ ...w.rt, db: w.db }, address, epoch);
+    expect(retry.boardChanged).toBe(false);
+    expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.state).toBe("complete");
+    expect((await boardOf(w.db))?.pointer.revision).toBe(1);
+    expect(await w.db.get(studioBoardIndexPath(address, 1))).not.toBeNull();
+    expect(await w.db.get(studioBoardIndexPath(address, 2))).toBeNull();
+  });
+
+  test("planner control: planStudioStudies gives the same jobs, or the same waiting reason, with the board index absent or derived", async () => {
+    // Waiting: no accepted shot plan.
+    const unaccepted = await world();
+    const waitingAbsent = await planStudioStudies(unaccepted.rt, address, "storyboard");
+    expect(waitingAbsent).toEqual({ kind: "waiting", reason: "The preceding stage has not been accepted." });
+    expect(await boardOf(unaccepted.db)).toBeNull();
+    await deriveStudioBoard(unaccepted.rt, address, null);
+    expect((await boardOf(unaccepted.db))?.pointer.revision).toBe(1);
+    expect(await planStudioStudies(unaccepted.rt, address, "storyboard")).toEqual(waitingAbsent);
+
+    // Jobs: an accepted shot plan with every shot needing a study.
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await acceptShotPlanWithoutStudy(w);
+    const absent = await plannedJobs(w);
+    expect(await boardOf(w.db)).toBeNull();
+    await deriveStudioBoard(w.rt, address, epoch);
+    expect((await boardOf(w.db))?.pointer.revision).toBe(1);
+    const derived = await plannedJobs(w);
+    // Identity is the same with the index absent or derived: unit id, input digest, action id, and every authorization field
+    // except the plan-time source fingerprint, which is the only field that moves.
+    expect(derived.map((job) => [job.input.unit.id, job.inputDigest, job.actionId, job.logicalStepId])).toEqual(absent.map((job) => [job.input.unit.id, job.inputDigest, job.actionId, job.logicalStepId]));
+    expect(derived.map((job) => ({ ...job.input, studyAuthorization: job.input.studyAuthorization && { ...job.input.studyAuthorization, source: null } }))).toEqual(absent.map((job) => ({ ...job.input, studyAuthorization: job.input.studyAuthorization && { ...job.input.studyAuthorization, source: null } })));
+    expect(derived.map((job) => job.input.studyAuthorization?.source.artifacts)).not.toEqual(absent.map((job) => job.input.studyAuthorization?.source.artifacts));
+  });
+});
