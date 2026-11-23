@@ -391,7 +391,8 @@ export function compileStudioPlanFromState(state: StudioBindingState): StudioPla
  * writes a new production-plan revision (origin transform, authored by the system). Never touches the production document.
  */
 export async function recompileStudioPlan(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly reviewedCompile?: StudioResumeIntent["compile"] } = {}): Promise<StudioRecompile> {
- db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
  const fence = await studioArtifactFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const pointer = pointerOf(state);
@@ -431,6 +432,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   },
   {
    ...(options.clock ? { clock: options.clock } : {}),
+   expectedEpoch: fenced.epoch,
    guard: async (tx) => {
     if (await studioArtifactFence(tx, address) !== fence) {
      if (options.reviewedCompile !== undefined) throw new StudioIntentBindingChanged();
@@ -999,7 +1001,8 @@ function currentStillArtifactId(state: StudioBindingState, shotId: string): stri
  * Review writes never move the production revision, the head or an action (L18).
  */
 export async function openStudioStillRound(db: StateDatabase, address: StudioAddress, input: StudioStillRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
- db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -1008,12 +1011,13 @@ export async function openStudioStillRound(db: StateDatabase, address: StudioAdd
  if (shotIds.length === 0) throw new StudioControllerRefused("a still round names at least one shot", ["no shot is named"]);
  const items = shotIds.map((shotId) => stillRoundItem(state, shotId));
  const candidates = Object.fromEntries(shotIds.map((shotId) => [shotId, currentStillArtifactId(state, shotId)]));
- return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, options);
+ return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
- db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -1023,12 +1027,13 @@ export async function openStudioCutReview(db: StateDatabase, address: StudioAddr
  if (cutWaiting !== undefined) throw new StudioControllerRefused("the cut review waits for the cut's prerequisites", [`cut_lock ${cutWaiting}`]);
  const gate = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!gate.ok) throw new StudioControllerRefused("the cut review is not bound", gate.reasons);
- return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence, reviewSequence }, options);
+ return openStudioReviewVersion(db, address, { stage: "cut", subject: { kind: "production" }, binding: gate.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /** Opens an intent review: the greenlight for board or plan, or the screening (L22). */
 export async function openStudioIntentReview(db: StateDatabase, address: StudioAddress, stage: StudioIntentReviewStage, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
- db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const production = await studioProduction(db, address);
@@ -1036,7 +1041,7 @@ export async function openStudioIntentReview(db: StateDatabase, address: StudioA
  const gate: EngineGate = stage === "screening" ? "screening" : "greenlight";
  const bound = studioGateBinding(state, INTENT_UNIT, gate);
  if (!bound.ok) throw new StudioControllerRefused(`the ${stage} review is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production), artifactFence, reviewSequence }, options);
+ return openStudioReviewVersion(db, address, { stage, subject: { kind: "production" }, binding: bound.binding, ...openingOf(input, production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /**
@@ -1044,7 +1049,8 @@ export async function openStudioIntentReview(db: StateDatabase, address: StudioA
  * the shot needs none. The binding is the escalation decision's over the shot's contract, stills and takes.
  */
 export async function openStudioEscalation(db: StateDatabase, address: StudioAddress, shotId: string, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
- db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
  const view = await readStudioProductionView(db, address, input.release);
@@ -1053,7 +1059,7 @@ export async function openStudioEscalation(db: StateDatabase, address: StudioAdd
  if (!attempts.escalation.required) throw new StudioControllerRefused(`shot ${shotId} needs no escalation`, [`its still and take budgets are not used up for ${shotId}`]);
  const bound = studioDecisionBinding(view.state, "escalation", { kind: "shot", shotId });
  if (!bound.ok) throw new StudioControllerRefused(`the escalation of ${shotId} is not bound`, bound.reasons);
- return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production), artifactFence, reviewSequence }, options);
+ return openStudioReviewVersion(db, address, { stage: "escalation", subject: { kind: "shot", shotId }, binding: bound.binding, ...openingOf(input, view.production), artifactFence, reviewSequence }, { ...options, expectedEpoch: fenced.epoch });
 }
 
 /**
