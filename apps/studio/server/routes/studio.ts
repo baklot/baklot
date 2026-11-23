@@ -96,7 +96,7 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
    path: "/api/studio/new",
    handle: async (ctx) => {
     const session = await requireBrowserSession(ctx);
-    const choices: StudioNewProductionChoices = await studioNewProductionChoices(rt, { kind: "person", accountId: session.accountId });
+    const choices: StudioNewProductionChoices = await studioNewProductionChoices(rt, { kind: "person", accountId: session.accountId }, ctx.url.searchParams.get("part"));
     ctx.json(200, choices);
    },
   },
