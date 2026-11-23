@@ -108,16 +108,19 @@ export async function assertFieldAlignment(page: Page, screen: FieldAlignmentScr
     ? `${at}: no label wraps`
     : `${at}: ${wrapped.length} wrapped label(s) measured: ${wrapped.map((label) => `${label.name} (${label.lines} lines)`).join(", ")}`);
 
-  // The fields of a row start on one top edge.
+  // The fields of a row start on one top edge. Only a row with two or more fields has an edge to line up: a one-column
+  // screen has none, and the line below says so rather than comparing a row with itself.
   const spread = (values: readonly number[]): number => (values.length === 0 ? 0 : Math.max(...values) - Math.min(...values));
   const shared = measured.rows.filter((row) => row.members.length > 1);
-  for (const row of measured.rows) {
+  for (const row of shared) {
     if (spread(row.tops) > TOLERANCE_PX) misses.push(`row ${row.members.join(", ")}: top edges ${row.tops.map(px).join(", ")} differ by ${px(spread(row.tops))}`);
   }
   if (measured.rows.length === 0) misses.push("no row of fields to measure");
   const lowered = shared.filter((row) => spread(row.fieldTops) > TOLERANCE_PX);
-  lines.push(`${at}: ${measured.rows.length} rows, ${shared.length} with fields side by side; top edges equal in every row (largest difference ${px(Math.max(0, ...measured.rows.map((row) => spread(row.tops))))})${
-    lowered.length === 0 ? "" : `; a wrapped label lowers its own field in ${lowered.map((row) => `${row.members.join(", ")} (by ${px(spread(row.fieldTops))})`).join("; ")}`}`);
+  lines.push(shared.length === 0
+    ? `${at}: no two fields share a row at this width, so no row is checked`
+    : `${at}: ${shared.length} of ${measured.rows.length} rows have fields side by side, and their top edges are equal (largest difference ${px(Math.max(...shared.map((row) => spread(row.tops))))})${
+      lowered.length === 0 ? "" : `; a wrapped label lowers its own field in ${lowered.map((row) => `${row.members.join(", ")} (by ${px(spread(row.fieldTops))})`).join("; ")}`}`);
 
   // Nothing runs past the viewport or out of the form.
   const overflow = measured.scrollWidth - measured.innerWidth;

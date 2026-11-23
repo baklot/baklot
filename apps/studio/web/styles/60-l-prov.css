@@ -142,7 +142,7 @@
 /* ---- Spending limits: the form's groups run across it, each phase's stage budgets fold under the phase ------------- */
 /* Every field is its label over its well, 8px apart as identity.css spaces a label from its field. The fields of a row, and
    the production budget's hint beside them, start on one top edge, so labels read along one line; a label that wraps
-   lowers only its own well. This overrides the grid's end alignment in 20-account.css. */
+   lowers only its own well. */
 .limits-form { align-items: start; }
 .limits-form .limits-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
 .limits-form .limits-field > label + :is(input, select) { margin-top: 0; }

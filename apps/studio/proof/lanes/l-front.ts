@@ -4,8 +4,9 @@ import type { LaneStack } from "../lanes.ts";
 /**
  * W1-FRONT: the visitor's way to the commission form, on the local stack, signed in. A film is made under a new client and
  * a new campaign and is seen in the production list. A podcast is made under a new series, and its Shot list says the studio
- * cannot make it yet. A production opened in that series, through the real choices route, starts at its episode's medium and
- * story. The label gaps and top alignment on both screens are measured by the PATH runner.
+ * cannot make it yet. Once that series holds the podcast, the place decides the defaults: with no place a new production
+ * starts at Fiction and Picture and sound, and one opened in the series starts at that episode's story and Sound only. The
+ * label gaps and top alignment on both screens are measured by the PATH runner.
  */
 export const name = "l-front";
 
@@ -15,6 +16,7 @@ const CAMPAIGN_TITLE = "Harbor launch film";
 const SHOW = "Night desk";
 const PODCAST_TITLE = "Night desk pilot";
 const PODCAST_STORY = "factual essay";
+const FICTION = "scripted fiction";
 const SHOT_LIST_LINE = "The studio cannot make this stage yet.";
 
 function requireThat(value: unknown, message: string): asserts value {
@@ -26,21 +28,19 @@ async function openNew(page: Page, origin: string, query = ""): Promise<void> {
   await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
 }
 
+/** The story and medium the form holds now, as the page's own fields show them. */
+async function defaultsShown(page: Page): Promise<{ readonly story: string; readonly medium: string }> {
+  const story = await page.inputValue("#new-story");
+  const medium = await page.inputValue("#new-medium");
+  return { story, medium };
+}
+
 /** Create answers by opening the new production on its brief; the production id is the brief's path segment. */
 async function sendAndOpenBrief(page: Page): Promise<string> {
   await page.click('form[data-action="create"] button[type="submit"]');
   await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 20_000 });
   await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
   return decodeURIComponent(new URL(page.url()).pathname.split("/")[2] ?? "");
-}
-
-/** The id of the person's project with this title, read from the choices route the page itself calls. */
-async function projectIdTitled(page: Page, title: string): Promise<string | null> {
-  return page.evaluate(async (wanted: string) => {
-    const response = await fetch("/api/studio/new", { credentials: "same-origin", headers: { accept: "application/json" } });
-    const choices = await response.json() as { projects: { projectId: string; title: string }[] };
-    return choices.projects.find((project) => project.title === wanted)?.projectId ?? null;
-  }, title);
 }
 
 export async function run(stack: LaneStack): Promise<readonly string[]> {
@@ -66,10 +66,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(listed === 1, `the production list shows ${CAMPAIGN_TITLE} ${listed} time(s), not once`);
   lines.push(`home: the production list shows ${CAMPAIGN_TITLE} once`);
 
-  // The control: a production opened with no place starts at the defaults, not at a sibling's.
   await openNew(page, origin);
-  requireThat(await page.inputValue("#new-story") === "scripted fiction", "a new production with no place did not start at Fiction");
-
   await page.fill("#new-title", PODCAST_TITLE);
   await page.getByLabel("A new project").check();
   await page.selectOption("#new-part-kind", "series");
@@ -86,14 +83,21 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(line === SHOT_LIST_LINE, `the podcast's Shot list says "${line}", not "${SHOT_LIST_LINE}"`);
   lines.push(`podcast: ${PODCAST_TITLE} under a new series opens on its brief; its Shot list says "${SHOT_LIST_LINE}"`);
 
-  // The sibling defaults on the real route: a production opened in that series starts at its episode's story and medium.
-  const series = await projectIdTitled(page, SHOW);
-  requireThat(series !== null, `the choices do not list ${SHOW}`);
+  // The series now holds an episode, so the place has a sibling to offer. The control is the pair: with no place the page
+  // starts at the defaults, and opened in the series it starts at that episode's story and medium.
+  await openNew(page, origin);
+  const none = await defaultsShown(page);
+  requireThat(none.story === FICTION && none.medium === "picture", `with no place a new production starts at story "${none.story}" and medium "${none.medium}", not Fiction and Picture and sound`);
+  lines.push("defaults: with no place, a new production starts at Fiction and Picture and sound");
+  const choices = await page.evaluate(async () => {
+    const response = await fetch("/api/studio/new", { credentials: "same-origin", headers: { accept: "application/json" } });
+    return await response.json() as { projects: { projectId: string; title: string }[] };
+  });
+  const series = choices.projects.find((project) => project.title === SHOW)?.projectId ?? null;
+  if (series === null) throw new Error(`the choices do not list ${SHOW}`);
   await openNew(page, origin, `?part=${encodeURIComponent(series)}`);
-  const story = await page.inputValue("#new-story");
-  const medium = await page.inputValue("#new-medium");
-  requireThat(story === PODCAST_STORY, `a new production in ${SHOW} starts at story "${story}", not "${PODCAST_STORY}"`);
-  requireThat(medium === "audio", `a new production in ${SHOW} starts at "${medium}", not Sound only`);
-  lines.push(`siblings: a new production opened in ${SHOW} starts at its episode's story (${PODCAST_STORY}) and Sound only`);
+  const sibling = await defaultsShown(page);
+  requireThat(sibling.story === PODCAST_STORY && sibling.medium === "audio", `a new production in ${SHOW} starts at story "${sibling.story}" and medium "${sibling.medium}", not factual essay and Sound only`);
+  lines.push(`defaults: in ${SHOW}, a new production starts at its episode's story (${PODCAST_STORY}) and Sound only`);
   return lines;
 }
