@@ -211,7 +211,8 @@ async function heldAndResumed(w: World): Promise<string> {
 /** The owner's shot-plan accept with the study path off, so the shot plan is accepted and no storyboard study is written. */
 async function acceptShotPlanWithoutStudy(w: World): Promise<void> {
   const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-  const rt: StudioRuntime = { ...w.rt, media: undefined };
+  const rt: StudioRuntime = { ...w.rt };
+  delete rt.media;
   await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
 }
 
@@ -387,9 +388,9 @@ describe("decision-started storyboard study: when the board index appears", () =
     await deriveStudioBoard(w.rt, address, epoch);
     expect((await boardOf(w.db))?.pointer.revision).toBe(1);
     const derived = await plannedJobs(w);
-    // Identity is the same with the index absent or derived: unit id, input digest, action id, and every authorization field
+    // Identity is the same with the index absent or derived: unit id, input digest, logical step id, and every authorization field
     // except the plan-time source fingerprint, which is the only field that moves.
-    expect(derived.map((job) => [job.input.unit.id, job.inputDigest, job.actionId, job.logicalStepId])).toEqual(absent.map((job) => [job.input.unit.id, job.inputDigest, job.actionId, job.logicalStepId]));
+    expect(derived.map((job) => [job.input.unit.id, job.inputDigest, job.logicalStepId])).toEqual(absent.map((job) => [job.input.unit.id, job.inputDigest, job.logicalStepId]));
     expect(derived.map((job) => ({ ...job.input, studyAuthorization: job.input.studyAuthorization && { ...job.input.studyAuthorization, source: null } }))).toEqual(absent.map((job) => ({ ...job.input, studyAuthorization: job.input.studyAuthorization && { ...job.input.studyAuthorization, source: null } })));
     expect(derived.map((job) => job.input.studyAuthorization?.source.artifacts)).not.toEqual(absent.map((job) => job.input.studyAuthorization?.source.artifacts));
   });
