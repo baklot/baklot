@@ -385,10 +385,6 @@ function requestCount(requests: readonly RecordedRequest[], method: string, path
   return requests.filter((item) => item.method === method && new URL(item.url).pathname === pathname).length;
 }
 
-function hostCount(requests: readonly RecordedRequest[], host: string): number {
-  return requests.filter((item) => new URL(item.url).hostname === host).length;
-}
-
 /** A file stored under this production's grant and recorded as a current artifact, for use as a job input. */
 async function localMediaInput(stack: LaneStack, input: { readonly unitId: string; readonly artifactId: string; readonly type: "take" | "voice-take"; readonly bytes: Uint8Array; readonly mediaType: string }): Promise<StudioInputRef> {
   const { db, media } = stack.local.deps;
@@ -399,8 +395,8 @@ async function localMediaInput(stack: LaneStack, input: { readonly unitId: strin
   return { artifactId: input.artifactId, revision: 1, digest: stored.digest, mediaType: input.mediaType, durationSeconds: stored.durationSeconds };
 }
 
-/** A held route refuses before any submit: no operation, no ledger row and no provider submit. `expected` names the hold it must give. */
-async function refuseUnroutedJob(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput, submits: SubmitCount, expected = "result route is not yet verified"): Promise<string> {
+/** A held route refuses before any submit: no operation, no ledger row and no provider submit. `expected` names the hold it must give; `note`, when given, marks a route with no fetch-policy row and says why it cannot send. */
+async function refuseUnroutedJob(stack: LaneStack, address: StudioAddress, input: StudioMediaJobInput, submits: SubmitCount, expected = "result route is not yet verified", note?: string): Promise<string> {
   const { db } = stack.local.deps;
   const ledgerBefore = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
   const jobsBefore = submits.jobs();
@@ -409,7 +405,9 @@ async function refuseUnroutedJob(stack: LaneStack, address: StudioAddress, input
   const outcome = run.result.outcome;
   requireThat(outcome?.outcome === "held" && outcome.reason === "route_unavailable" && outcome.detail.includes(expected) && run.result.operationId === null && submits.jobs() === jobsBefore && submits.posts() === postsBefore && (await readOperationLedger(db, stack.accountId, stack.productionId)).length === ledgerBefore, `${input.operationClass} was not held before its submit: ${JSON.stringify(outcome)}`);
   const pin = input.pin;
-  return `${pin?.provider ?? "unpinned"} ${input.operationClass} (${pin?.model ?? "none"}): held before send, reason route_unavailable: ${outcome?.outcome === "held" ? outcome.detail : ""}; 0 submits, 0 operations`;
+  const held = outcome?.outcome === "held" ? outcome.detail : "";
+  if (note === undefined) return `${pin?.provider ?? "unpinned"} ${input.operationClass} (${pin?.model ?? "none"}): held before send, reason route_unavailable: ${held}; 0 submits, 0 operations`;
+  return `${pin?.provider ?? "unpinned"} ${input.operationClass} (${pin?.model ?? "none"}): no row, refused before send, reason route_unavailable: ${held}; ${note}; 0 submits, 0 operations`;
 }
 
 /** A job the enqueue refuses writes nothing: no ledger row and no open action. */
@@ -418,13 +416,6 @@ async function refusedAtEnqueue(db: StateDatabase, address: StudioAddress, input
   const message = await enqueueStudioMediaJob(db, address, input).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error));
   requireThat(message !== null && (await readOperationLedger(db, address.accountId, address.productionId)).length === ledgerBefore && (await outstandingDetails(db, address)).length === 0, `${input.operationClass} was accepted or left a row: ${String(message)}`);
   return message ?? "";
-}
-
-/** The ledger's reading of one operation, as the spend page keeps it. */
-async function settlementOf(db: StateDatabase, address: StudioAddress, operationId: string | null): Promise<string> {
-  const row = (await readStudioLedger(db, address)).rows.find((item) => item.operationId === operationId);
-  if (row === undefined) throw new Error(`no ledger row for operation ${operationId}`);
-  return `ledger basis ${row.basis}, settled ${row.settledMicros ?? "not yet"} micro-USD of ${row.maximumMicros} quoted`;
 }
 
 export async function run(initial: LaneStack): Promise<readonly string[]> {
@@ -674,42 +665,32 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   }
   lines.push("stages: Sources, Animatic and Takes retain their finished costs without an earlier-work note");
   lines.push(`activity: ${activity.runs.length} runs remain visible after settlement`);
-  // The sends run after the settlement checks above: a fal study that stays reserved would fail the owner write-off check.
-  const fetchedBeforePoc = hostCount(stack.providers.fal.requests, "v3.fal.media");
-  const fluxPoc = await drive(stack, address, {
-    operationClass: "poc-study", unit: { kind: "test", id: "fal-poc" }, stationId: "proof-of-concept", scope: null, draft: STILL_DRAFT, technique: null,
-    pin: { provider: "fal", model: "fal-ai/flux/dev" }, attempt: 1, result: { artifactId: "poc-study/1", type: "poc-study", summary: "Local fal study", inputs: [] },
-  });
-  requireThat(fluxPoc.result.outcome?.outcome === "result" && fluxPoc.result.outcome.provider === "fal" && requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/dev") === 1 && hostCount(stack.providers.fal.requests, "v3.fal.media") === fetchedBeforePoc + 1, `fal poc-study did not send once and fetch its image: ${JSON.stringify(fluxPoc.result.outcome)} ${fluxPoc.log.join("; ")}`);
-  await sweepStudioWork(fluxPoc.work, { budgetMs: 60_000 });
-  lines.push(`poc-study: fal.flux sent once to fal-ai/flux/dev and fetched its image from v3.fal.media; not settled (${await settlementOf(db, address, fluxPoc.result.operationId)}): the fake's synchronous fal response has no x-fal-request-id, which billing needs to bind`);
-  const fetchedBeforeStill = hostCount(stack.providers.fal.requests, "v3.fal.media");
-  const fluxStill = await drive(stack, address, {
-    operationClass: "shot-still", unit: { kind: "technique", id: "fal-mark" }, stationId: "sources", scope: null, draft: STILL_DRAFT, technique: "place-the-mark",
-    pin: { provider: "fal", model: "fal-ai/flux/schnell" }, attempt: 1, result: { artifactId: "technique-image/fal-mark/1", type: "source", summary: "Local fal place-the-mark image", inputs: [] },
-  });
-  requireThat(fluxStill.result.outcome?.outcome === "result" && fluxStill.result.outcome.provider === "fal" && requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/schnell") === 1 && hostCount(stack.providers.fal.requests, "v3.fal.media") === fetchedBeforeStill + 1, `fal shot-still did not send once and fetch its image: ${JSON.stringify(fluxStill.result.outcome)} ${fluxStill.log.join("; ")}`);
-  await sweepStudioWork(fluxStill.work, { budgetMs: 60_000 });
-  lines.push(`shot-still: fal.flux sent once to fal-ai/flux/schnell (as the place-the-mark technique image) and fetched its image from v3.fal.media; not settled (${await settlementOf(db, address, fluxStill.result.operationId)}): the same missing x-fal-request-id`);
-  const lip = await drive(stack, address, {
-    operationClass: "lip-sync", unit: { kind: "test", id: "kie-lip-sync" }, stationId: "takes", scope: null, draft: { kind: "lip_sync", video: take, audio: voice }, technique: null,
-    pin: { provider: "kie", model: LIP_SYNC_MODEL }, attempt: 1, result: { artifactId: "take/provider-proof-lip-sync/1", type: "take", summary: "Local KIE lip sync", inputs: [] },
-  });
-  requireThat(lip.result.outcome?.outcome === "result" && lip.result.outcome.provider === "kie" && stack.providers.kie.jobs().filter((job) => job.model === LIP_SYNC_MODEL).length === 1, `KIE lip-sync did not create one task: ${JSON.stringify(lip.result.outcome)} ${lip.log.join("; ")}`);
-  await sweepStudioWork(lip.work, { budgetMs: 60_000 });
-  lines.push(`lip-sync: KIE ${LIP_SYNC_MODEL} created one task and fetched its result; not settled by the lane's work sweeps (${await settlementOf(db, address, lip.result.operationId)})`);
+  // The fal flux studies have no fetch-policy row, so each is refused before any send or reservation. They run after the settlement checks above.
+  const falFlux: SubmitCount = { jobs: () => stack.providers.fal.jobs.length, posts: () => requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/dev") + requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/schnell") };
+  lines.push(await refuseUnroutedJob(stack, address, { operationClass: "poc-study", unit: { kind: "test", id: "fal-poc" }, stationId: "proof-of-concept", scope: null, draft: STILL_DRAFT, technique: null, pin: { provider: "fal", model: "fal-ai/flux/dev" }, attempt: 1, result: { artifactId: "poc-study/1", type: "poc-study", summary: "Local fal study", inputs: [] } }, falFlux, "result route is not yet verified", "fal.flux is synchronous, and its synchronous route has no request id the vendor documents, so billing cannot bind a send"));
+  lines.push(await refuseUnroutedJob(stack, address, { operationClass: "shot-still", unit: { kind: "technique", id: "fal-mark" }, stationId: "sources", scope: null, draft: STILL_DRAFT, technique: "place-the-mark", pin: { provider: "fal", model: "fal-ai/flux/schnell" }, attempt: 1, result: { artifactId: "technique-image/fal-mark/1", type: "source", summary: "Local fal place-the-mark image", inputs: [] } }, falFlux, "result route is not yet verified", "the place-the-mark image on fal.flux is synchronous, and its synchronous route has no request id the vendor documents, so billing cannot bind a send"));
+  await refuseUnroutedJob(stack, address, { operationClass: "lip-sync", unit: { kind: "test", id: "kie-lip-sync" }, stationId: "takes", scope: null, draft: { kind: "lip_sync", video: take, audio: voice }, technique: null, pin: { provider: "kie", model: LIP_SYNC_MODEL }, attempt: 1, result: { artifactId: "take/provider-proof-lip-sync/1", type: "take", summary: "Local KIE lip sync", inputs: [] } }, kieSubmits);
+  lines.push("lip-sync: no row; refused before send (route_unavailable); 0 submits, 0 operations; unproven: a completed KIE poll cannot be verified by the settlement store (storage_unavailable from storageCall in media-store.ts, reached from artifact-registry-v2.ts get via settleMetered), so no settlement is proven.");
   const kieEditJobs = kieSubmits.jobs(), kieEditPosts = kieSubmits.posts();
   const kieEdit = await drive(stack, address, {
     operationClass: "shot-edit", unit: { kind: "test", id: "kie-shot-edit" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Change the light", area: null }, technique: "edit-by-note",
     pin: { provider: "kie", model: "happyhorse/video-edit" }, attempt: 1, result: { artifactId: "take/provider-proof-kie-edit/1", type: "take", summary: "Local KIE shot edit", inputs: [] },
   });
-  const kieEditHeld = kieEdit.result.outcome?.outcome === "held" && kieEdit.result.outcome.reason === "quote_unavailable" && kieEdit.result.operationId === null && kieSubmits.jobs() === kieEditJobs && kieSubmits.posts() === kieEditPosts;
-  requireThat(kieEditHeld, `KIE shot-edit did not hold at its quote before any submit: ${JSON.stringify(kieEdit.result.outcome)}`);
-  lines.push(`shot-edit: KIE happyhorse/video-edit not run; held before send, reason quote_unavailable: ${kieEdit.result.outcome?.outcome === "held" ? kieEdit.result.outcome.detail : ""}; 0 submits, 0 operations`);
+  const kieEditHeld = kieEdit.result.outcome?.outcome === "held" && kieEdit.result.outcome.reason === "route_unavailable" && kieEdit.result.outcome.detail.includes("result route is not yet verified") && kieEdit.result.operationId === null && kieSubmits.jobs() === kieEditJobs && kieSubmits.posts() === kieEditPosts;
+  requireThat(kieEditHeld, `KIE shot-edit was not refused before its submit: ${JSON.stringify(kieEdit.result.outcome)}`);
+  lines.push(`shot-edit: no row, KIE happyhorse/video-edit refused before send, reason route_unavailable: ${kieEdit.result.outcome?.outcome === "held" ? kieEdit.result.outcome.detail : ""}; 0 submits, 0 operations`);
+  const kieVideoPolicy = studioFetchPolicy({ provider: "kie", model: "kling-3.0/video", operationClass: "shot-video" }, "kie.video");
+  requireThat(kieVideoPolicy === null, "KIE shot-video unexpectedly has a fetch-policy row");
+  lines.push("shot-video (KIE kling-3.0/video): no row, not run. It needs an approved start still, and its settlement shares the KIE credit path, which is unproven on the fake here. studioFetchPolicy is null; 0 submits");
+  const atlasVideoPolicy = studioFetchPolicy({ provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", operationClass: "shot-video" }, "atlas.video");
+  requireThat(atlasVideoPolicy === null, "Atlas shot-video unexpectedly has a fetch-policy row");
   const videoRefusal = await refusedAtEnqueue(db, address, { operationClass: "shot-video", unit: { kind: "test", id: "atlas-shot-video" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Move the light", area: null }, technique: null, pin: { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video" }, attempt: 1, result: { artifactId: "take/provider-proof-shot-video/1", type: "take", summary: "Local shot video", inputs: [] } });
-  lines.push(`shot-video: not run; enqueueStudioMediaJob refused shot-video as a media job ("${videoRefusal}"), so no submit; a shot video also needs its approved still, which this lane does not grant`);
+  lines.push(`shot-video (Atlas Cloud, atlas.video): no row, not run. studioFetchPolicy is null because no Atlas result host is documented. Shot video is not a media job: enqueueStudioMediaJob refused it ("${videoRefusal}") with no route check, send or ledger row; 0 submits`);
   const boardRefusal = await refusedAtEnqueue(db, address, { operationClass: "board-study", unit: { kind: "test", id: "fal-board" }, stationId: "storyboard", scope: null, draft: STILL_DRAFT, technique: null, pin: { provider: "fal", model: "fal-ai/flux/dev" }, attempt: 1, result: { artifactId: "board-study/provider-proof-shot", type: "board-study", summary: "Local board study", inputs: [] } });
   lines.push(`board-study: not run; enqueueStudioMediaJob refused it before any route check ("${boardRefusal}"), because a storyboard study binds to a shot in the production's shot plan and this commissioned production has none`);
+  const atlasBoardPolicy = studioFetchPolicy({ provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev", operationClass: "board-study" }, "atlas.image");
+  requireThat(atlasBoardPolicy === null, "Atlas board-study unexpectedly has a fetch-policy row");
+  lines.push("board-study (Atlas Cloud, atlas.image): no row, not run. studioFetchPolicy is null because no Atlas result host is documented. The lane cannot drive it as a media job: a storyboard study binds to a shot in an accepted shot plan, and this commissioned production has none; 0 sends");
   const external = initial.session.nonLoopbackRequests();
   const refused = initial.local.vendor.refused();
   requireThat(external.length === 0 && refused === 0, `lane proof made non-loopback requests: ${external.join(", ")}; refused vendor requests ${refused}`);

@@ -84,8 +84,17 @@ describe("hosted media fetch client", () => {
   expect(Buffer.from(result.bytes)).toEqual(bytes); expect(result.mediaType).toBe("model/gltf-binary");
   expect(calls.audience).toBe("https://broker.example.com");
   expect(calls.headers?.[":path"]).toBe("/fetch"); expect(calls.headers?.authorization).toBe("Bearer test-token");
-  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal", url: "https://v3.fal.media/result.glb" });
+  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal", types: ["model/gltf-binary"], url: "https://v3.fal.media/result.glb" });
   expect(calls.closed).toBe(true);
+ });
+
+ test("sends exactly the allowed types it was given, and the legacy body without them", async () => {
+  const { downloader, calls } = harness({ type: "image/webp" });
+  await downloader("studio.fal", "https://v3.fal.media/a", ["image/png", "image/webp"]);
+  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal", types: ["image/png", "image/webp"], url: "https://v3.fal.media/a" });
+  const legacy = harness({ type: "image/png" });
+  await legacy.downloader("fal.flux", "https://v3.fal.media/a");
+  expect(JSON.parse(legacy.calls.body!)).toEqual({ provider: "fal.flux", url: "https://v3.fal.media/a" });
  });
 
  test("rejects a returned type outside the exact route list and leaves the legacy default unchanged", async () => {

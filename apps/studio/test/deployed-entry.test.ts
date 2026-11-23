@@ -95,7 +95,7 @@ describe("studio deployed entry", () => {
         expect(String(url)).toBe("https://broker.example/fetch");
         expect(init?.redirect).toBe("error");
         expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fake-token");
-        expect(init?.body).toBe(JSON.stringify({ provider: "studio.fal", url: "https://fal.media/result" }));
+        expect(init?.body).toBe(JSON.stringify({ provider: "studio.fal", types: ["image/png"], url: "https://fal.media/result" }));
         const bytes = new Uint8Array([1, 2, 3]);
         return new Response(bytes, {
           headers: {

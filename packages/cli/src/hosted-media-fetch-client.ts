@@ -29,6 +29,7 @@ export function createHostedMediaDownloader(
    : await (await auth!.getIdTokenClient(audience)).idTokenProvider.fetchIdToken(audience);
   if (!token || /[\r\n]/.test(token)) throw new Error("Media fetch broker authentication failed");
   options.assertLeaseActive();
+  const requestBody = JSON.stringify({ provider, types: allowedMediaTypes === undefined ? undefined : [...allowedMediaTypes], url: mediaUrl });
   let status = 0, mediaType = "", digest = "", declaredLength: string | undefined;
   const receive = async (source: AsyncIterable<Uint8Array>): Promise<{ bytes: Uint8Array; mediaType: string }> => {
    const allowedType = allowedMediaTypes === undefined
@@ -54,7 +55,7 @@ export function createHostedMediaDownloader(
     const response = await dependencies.fetch(`${audience}/fetch`, {
      method: "POST", redirect: "error", signal: controller.signal,
      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-     body: JSON.stringify({ provider, url: mediaUrl }),
+     body: requestBody,
     });
     status = response.status; mediaType = response.headers.get("content-type") ?? ""; digest = response.headers.get("x-backlot-digest") ?? "";
     declaredLength = response.headers.get("content-length") ?? undefined;
@@ -85,7 +86,7 @@ export function createHostedMediaDownloader(
   request.once("close", () => reject(new Error("Media fetch response invalid")));
   const timer = setTimeout(() => { request.close(constants.NGHTTP2_CANCEL); session.destroy(); }, options.timeoutMs);
   try {
-   try { request.end(JSON.stringify({ provider, url: mediaUrl })); } catch (error) { reject(error); }
+   try { request.end(requestBody); } catch (error) { reject(error); }
    await responseReady;
    return await receive(request);
   } finally { clearTimeout(timer); request.close(); session.close(); }
