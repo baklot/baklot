@@ -12,6 +12,8 @@ export const STUDIO_RESUME_HOLD_FORMAT = "studio-resume-hold-v1";
 export const STUDIO_RESUME_MANIFEST_MAX_ENTRIES = 1024;
 export const STUDIO_RESUME_MANIFEST_MAX_BYTES = 900_000;
 export const STUDIO_RESUME_APPROVAL_READ_LIMIT = 28;
+/** Study requests one release may name: one per stage and trigger, and bounded like the other manifest lists. */
+export const STUDIO_RESUME_STUDY_LIMIT = 32;
 
 export type StudioResumeHold = {
   readonly format: typeof STUDIO_RESUME_HOLD_FORMAT;
@@ -62,6 +64,9 @@ interface StudioResumeActBase {
 export interface StudioLegacyResumeAct extends StudioResumeActBase {
   readonly format: "studio-resume-act-v1";
 }
+export interface StudioResumeStudyJob { readonly logicalStepId: string; readonly inputDigest: string }
+/** A study request this release starts. Its jobs are the only identities the sweep may enqueue for it. */
+export interface StudioResumeStudy { readonly stageId: "storyboard" | "proof-of-concept"; readonly trigger: string; readonly jobs: readonly StudioResumeStudyJob[] }
 export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly format: "studio-resume-act-v2";
   readonly approvedHeadroomMicros: number;
@@ -73,6 +78,8 @@ export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly intent?: StudioResumeIntent;
   /** Reads created by this owner's Resume; absent on earlier v2 acts. */
   readonly approvalReads?: readonly StudioResumeApprovalRead[];
+  /** Study requests this owner's Resume released; absent on earlier v2 acts. */
+  readonly studies?: readonly StudioResumeStudy[];
 }
 export type StudioResumeAct = StudioLegacyResumeAct | StudioReviewedResumeAct;
 /** One shared authority balance for all metered descendants of a reviewed release. */
@@ -158,6 +165,26 @@ function validIntent(value: unknown): value is StudioResumeIntent {
   return true;
 }
 
+function validStudies(value: unknown): value is readonly StudioResumeStudy[] {
+  if (!Array.isArray(value) || value.length > STUDIO_RESUME_STUDY_LIMIT) return false;
+  let previous = "";
+  for (const entry of value) {
+    if (!object(entry) || Object.keys(entry).sort().join(",") !== "jobs,stageId,trigger" || (entry.stageId !== "storyboard" && entry.stageId !== "proof-of-concept")
+      || !boundedText(entry.trigger) || !/^(call|decision):\S+$/.test(entry.trigger) || !Array.isArray(entry.jobs) || entry.jobs.length === 0
+      || entry.jobs.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES) return false;
+    const key = `${entry.stageId}\n${entry.trigger}`;
+    if (key <= previous) return false;
+    previous = key;
+    let previousJob = "";
+    for (const job of entry.jobs) {
+      if (!object(job) || Object.keys(job).sort().join(",") !== "inputDigest,logicalStepId" || !boundedText(job.logicalStepId)
+        || typeof job.inputDigest !== "string" || !digest.test(job.inputDigest) || (job.logicalStepId as string) <= previousJob) return false;
+      previousJob = job.logicalStepId as string;
+    }
+  }
+  return true;
+}
+
 
 export function studioResumeHoldPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/resumeHold`;
@@ -201,6 +228,7 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
   const expectedKeys = ["act", "afterWork", "agentWork", "approvedHeadroomMicros", "at", "by", "format", "holdId", "instrumentGates", "journal", "previewDigest", "rendererWaits"];
   if (Object.hasOwn(value, "intent")) expectedKeys.push("intent");
   if (Object.hasOwn(value, "approvalReads")) expectedKeys.push("approvalReads");
+  if (Object.hasOwn(value, "studies")) expectedKeys.push("studies");
   if (Object.keys(value).sort().join(",") !== expectedKeys.sort().join(",")
     || (Object.hasOwn(value, "intent") && !validIntent(value.intent))
     || !Number.isSafeInteger(value.approvedHeadroomMicros) || (value.approvedHeadroomMicros as number) < 0
@@ -221,6 +249,7 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
       && typeof entry.inputBindingDigest === "string" && digest.test(entry.inputBindingDigest)
       && (entry.executor === "assistant" || entry.executor === "studio")
       && creativeStationSchema.safeParse(entry.stageId).success && studioAgentRoleIdSchema.safeParse(entry.role).success))
+    || (Object.hasOwn(value, "studies") && !validStudies(value.studies))
     || Buffer.byteLength(JSON.stringify(value), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) throw new StateConflict("invalid resume wake manifest");
   if (Array.isArray(value.approvalReads)) {
     const actionIds = new Set<string>();

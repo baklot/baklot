@@ -31,6 +31,8 @@ import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/stud
 import { StudioAdmissionHeld } from "../../../packages/pipeline/src/hosted/studio/admission.ts";
 import { executeStudioGeneration, loadStudioGenerationContext, resumeStudioRendererWait, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../../packages/pipeline/src/hosted/studio/generation.ts";
 import type { StudioRendererWaitEntry } from "../../../packages/pipeline/src/hosted/studio/renderer-wait.ts";
+import type { StudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-request.ts";
+import { resumeStudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-work.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/studio/provider-asset.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -880,6 +882,8 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
    resumeRendererWait: (address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null) =>
     resumeStudioRendererWait(db, address, entry, { release: studio.release ?? STUDIO_GATE_RELEASE, clock, ...(expectedEpoch === undefined ? {} : { expectedEpoch }) }),
   }),
+  resumeStudyRequest: (address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number) =>
+   resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),
   async reconcileUnknown(address, operation, guard, saved, save, deadlines) {
    const release = await providerPermitUntil(deadlines.admissionUntilMs, clock);
    if (release === null) return "pending";

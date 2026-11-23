@@ -58,7 +58,7 @@ export type StudioMediaIntegrity =
   | { readonly kind: "unavailable"; readonly reason: "not_granted" | "object_missing" | "unreadable" };
 
 export interface StudioMediaStore {
-  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard, reviewSend?: StudioReviewSend): Promise<StudioStoredMedia>;
+  put(owner: StudioMediaOwner, bytes: Uint8Array, mediaType: string, guard?: StudioMediaWriteGuard, reviewSend?: StudioReviewSend, fenceEpoch?: string | null): Promise<StudioStoredMedia>;
   putLayer(owner: StudioLayerMediaOwner, bytes: Uint8Array, mediaType: string): Promise<StudioStoredMedia>;
   statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null>;
   readRangeLayer(accountId: string, layer: StudioLayer, digest: string, range: { readonly start: number; readonly end: number }, signal?: AbortSignal): Promise<Uint8Array | null>;

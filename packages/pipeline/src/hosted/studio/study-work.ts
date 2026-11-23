@@ -1,0 +1,185 @@
+import { hostedActionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
+import { readStudioArtifact } from "./artifact-store.ts";
+import { deriveStudioBoard } from "./board.ts";
+import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
+import { advanceStudioStageReads, StudioFollowOnHeld, type StudioReplayScope } from "./after-act.ts";
+import type { StudioRuntime } from "./contract.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
+import { planStudioStudies, type StudioStudyStage } from "./intent-generation.ts";
+import { enqueueStudioMediaJob } from "./media-jobs.ts";
+import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
+
+/**
+ * The study engine. It is loaded on demand from the after-act step and the sweep: a static import would put generation
+ * on the front-door import closure, which the closure test forbids.
+ */
+
+type Advance = "done" | "waiting" | "queued" | "complete" | "held";
+/** A released pass names exactly these jobs, for this request, under this release. */
+interface NamedPass { readonly release: StudioReviewedResumeAct; readonly named: ReadonlySet<string> }
+
+/**
+ * Advance one request by at most one job. A direct request (pass is null) enqueues the next job of this epoch; a released
+ * request enqueues only a job its release names. Every write is fenced by the request's own trigger and stamp.
+ */
+async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, pass: NamedPass | null): Promise<{ readonly outcome: Advance; readonly boardChanged: boolean; readonly heldReads?: boolean }> {
+  const current = await readStudioStudyRequest(rt.db, address, request.stageId);
+  if (current === null || current.state !== "active" || current.trigger !== request.trigger || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId) {
+    return { outcome: "done", boardChanged: false };
+  }
+  if (current.lastActionId !== undefined) {
+    const last = await rt.db.get<Action>(hostedActionPath(address.accountId, current.lastActionId));
+    if (last === null || last.status === "pending" || last.status === "running") return { outcome: "waiting", boardChanged: false };
+    const result = last.result;
+    if (result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome !== "result") {
+      const lastActionId = current.lastActionId;
+      await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "held", lastActionId }));
+      return { outcome: "held", boardChanged: false };
+    }
+  }
+  let boardChanged = false;
+  // A decision-started study creates its first board index when a job result arrives, or when it completes without jobs.
+  // The owner's rejection judged the board as it stood, and starting the study must not rewrite that judged board.
+  let deferred = false;
+  if (current.stageId === "storyboard") {
+    const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
+    deferred = before === null && current.lastActionId === undefined && current.trigger.startsWith("decision:");
+    if (!deferred) {
+      const board = await deriveStudioBoard(rt, address, epoch);
+      boardChanged = board !== null && board.revision !== before;
+    }
+  }
+  const plan = await planStudioStudies(rt, address, current.stageId);
+  if (plan.kind === "waiting") return { outcome: "waiting", boardChanged };
+  if (plan.kind === "complete") {
+    if (deferred) {
+      const board = await deriveStudioBoard(rt, address, epoch);
+      if (board !== null) boardChanged = true;
+    }
+    // The reads are queued before the request is marked complete. A failed read leaves the request active, so the retry queues them.
+    // A held read is the normal outcome in an ever-held production: it is reported to the caller, not thrown here.
+    let heldReads = false;
+    try { await finishRequest(rt, address, current, epoch); }
+    catch (error) { if (!(error instanceof StudioFollowOnHeld)) throw error; heldReads = true; }
+    const lastActionId = current.lastActionId;
+    await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "complete", ...(lastActionId === undefined ? {} : { lastActionId }) }));
+    return { outcome: "complete", boardChanged, heldReads };
+  }
+  const job = plan.jobs[0]!;
+  if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "done", boardChanged };
+  const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
+    ...(rt.clock === undefined ? {} : { clock: rt.clock }),
+    expectedWorkEpoch: epoch,
+    ...(pass !== null && epoch !== null ? { releaseHoldId: epoch, studioStudySource: { stageId: current.stageId, trigger: current.trigger, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest } } : {}),
+    guard: async (tx, actionId) => {
+      const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+      const value: StudioStudyRequest = { ...checked, lastActionId: actionId };
+      return () => { tx.set(studioStudyRequestPath(address, current.stageId), value); };
+    },
+  });
+  const stored = await readStudioStudyRequest(rt.db, address, current.stageId);
+  if (stored?.lastActionId !== enqueued.actionId) {
+    await rt.db.transaction((tx) => setStudioStudyRequestState(tx, address, current, { state: "active", lastActionId: enqueued.actionId }));
+  }
+  return { outcome: "queued", boardChanged };
+}
+
+/**
+ * Advisory reads for a finished batch: one pass that replays the request's own recorded call, so the agent step queues the
+ * art-director reads of every study the batch made. A decision-started request replays that decision.
+ */
+async function finishRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (request.trigger.startsWith("call:") && request.callStageId !== undefined) {
+    await advanceStudioStageReads(rt, address, { kind: "stage_call", stageId: request.callStageId, callId: request.trigger.slice("call:".length) }, epoch, scope);
+  } else if (request.trigger.startsWith("decision:")) {
+    await advanceStudioStageReads(rt, address, { kind: "decision", stageId: "storyboard", decisionIds: [request.trigger.slice("decision:".length)] }, epoch, scope);
+  }
+}
+
+/** What one pass did: whether the board changed, and whether a request's reads were held for owner review. */
+export interface StudioStudyPass { readonly boardChanged: boolean; readonly held: boolean }
+
+/**
+ * After an act: each direct request of this epoch starts its next job. A request stamped for an earlier epoch, or released
+ * by a Resume, is the sweep's to advance, so this step starts nothing under a scope. Every direct request is advanced even
+ * when another request's reads are held; the held signal is returned so the caller can finish its own step first.
+ */
+export async function advanceStudioStudyPass(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<StudioStudyPass> {
+  if (scope !== undefined) return { boardChanged: false, held: false };
+  let boardChanged = false;
+  let held = false;
+  for (const request of await readStudioStudyRequests(rt.db, address)) {
+    if (request.state !== "active" || request.releaseHoldId !== undefined || request.authorizedEpoch !== epoch) continue;
+    const step = await advanceRequest(rt, address, request, epoch, null);
+    boardChanged = boardChanged || step.boardChanged;
+    held = held || step.heldReads === true;
+  }
+  return { boardChanged, held };
+}
+
+/** The boolean form of the pass: it raises the held signal after every request has been advanced. */
+export async function advanceStudioStudyRequests(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<boolean> {
+  const pass = await advanceStudioStudyPass(rt, address, epoch, scope);
+  if (pass.held) throw new StudioFollowOnHeld();
+  return pass.boardChanged;
+}
+
+/**
+ * The sweep: advance one request only when the current Resume release names it. Defers without writing while fewer than
+ * the journal's owner reserve of after-work slots are free.
+ */
+export async function resumeStudioStudyRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<"done" | "waiting" | "deferred" | "stopped"> {
+  try {
+    await assertStudioWorkActive(rt.db, address, expectedEpoch);
+  } catch (error) {
+    if (error instanceof StudioWorkStopped) return "stopped";
+    throw error;
+  }
+  const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
+  const epoch = fenced.epoch;
+  const release = await readStudioReviewedRelease(fenced.db, address, epoch);
+  const entry = release?.studies?.find((item) => item.stageId === request.stageId && item.trigger === request.trigger);
+  if (release === null || entry === undefined || request.releaseHoldId !== epoch) return "done";
+  if ((rt.clock ?? Date.now)() >= untilMs) return "waiting";
+  const obligations = Object.keys((await readStudioAfterWork(fenced.db, address))?.obligations ?? {}).length;
+  if (STUDIO_AFTER_WORK_LIMIT - obligations < STUDIO_ACT_JOURNAL_OWNER_RESERVE) return "deferred";
+  const named = new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`));
+  const fencedRt: StudioRuntime = { ...rt, db: fenced.db };
+  const step = await advanceRequest(fencedRt, address, request, epoch, { release, named });
+  return step.outcome === "queued" || step.outcome === "waiting" ? "waiting" : "done";
+}
+
+/** What a Resume may name for one request. Read-only: it enqueues nothing and writes nothing. */
+export interface StudioStudyContinuation {
+  readonly availability: "ready" | "waiting" | "blocked";
+  /** Every job the request would run, sorted by identity for the release manifest. Empty unless ready. */
+  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string }[];
+  /** Fails with the resume snapshot moved if the request changed after the preview read it. */
+  revalidate(tx: StateTransaction): Promise<void>;
+}
+
+/** Null when nothing is left to start; the request completes on its next pass. */
+export async function prepareStudioStudyContinuation(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyContinuation | null> {
+  const revalidate = async (tx: StateTransaction): Promise<void> => {
+    try { await assertStudioStudyRequestCurrent(tx, address, request); }
+    catch { throw new StateConflict("resume snapshot moved"); }
+  };
+  if (request.state === "held") return { availability: "blocked", jobs: [], revalidate };
+  if (request.lastActionId !== undefined) {
+    const last = await rt.db.get<Action>(hostedActionPath(address.accountId, request.lastActionId));
+    if (last !== null && (last.status === "pending" || last.status === "running")) return { availability: "waiting", jobs: [], revalidate };
+    const result = last?.result;
+    if (last !== null && (last.status === "succeeded" || last.status === "failed") && result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome !== "result") {
+      return { availability: "blocked", jobs: [], revalidate };
+    }
+  }
+  const plan = await planStudioStudies(rt, address, request.stageId, { preview: true });
+  if (plan.kind === "complete") return null;
+  if (plan.kind === "waiting") return { availability: plan.reason === "Another action is running." ? "waiting" : "blocked", jobs: [], revalidate };
+  const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))
+    .sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0));
+  return { availability: "ready", jobs, revalidate };
+}

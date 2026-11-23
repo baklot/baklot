@@ -40,6 +40,7 @@ import {
   type StudioArtifactIndex,
   type StudioArtifactSnapshot,
 } from "./contract.ts";
+import { readStudioBoardIndex } from "./board-index-record.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
@@ -492,7 +493,11 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
         throw new StateValueIntegrityError("artifact revision record missing or mismatched");
       }
       const content = valueOf(contentResult);
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null };
+      const boardIndex = type === "board" && artifactId === "board" ? await readStudioBoardIndex(db, address, entry.revision, entry.digest) : null;
+      if (record.author.kind === "system" && record.author.component === "studio-records" && type === "board" && boardIndex === null) {
+        throw new StateValueIntegrityError("board index sidecar is missing");
+      }
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }) };
     }));
     return artifacts.map((result) => valueOf(result));
   }));

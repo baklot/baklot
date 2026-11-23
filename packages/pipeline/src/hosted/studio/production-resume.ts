@@ -27,6 +27,11 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
 import { readStudioAfterWork } from "./work-index.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
+import { readStudioStudyRequest, readStudioStudyRequests, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
+import type { StudioStudyContinuation } from "./study-work.ts";
+import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
+import { STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
+import { STUDIO_RESUME_STUDY_LIMIT, type StudioResumeStudy } from "./resume-hold.ts";
 
 export class StudioResumeRefused extends Error {
   readonly links: readonly { readonly text: string; readonly path: string }[];
@@ -96,6 +101,7 @@ interface ResumeSnapshot {
   readonly agentWork: readonly StudioResumeAgent[];
   readonly intent: StudioResumeIntent;
   readonly approvalReads: readonly StudioResumeApprovalRead[];
+  readonly studies: readonly StudioResumeStudy[];
   readonly executor: AgentExecutorChoice;
   readonly agentIndex: StudioAgentWorkIndex;
   readonly accountOpen: StudioAgentWorkOpen;
@@ -112,6 +118,8 @@ interface PreparedResumeSnapshot {
   readonly rendererEffects: readonly { readonly key: string; readonly projection: StudioRendererWaitProjection }[];
   readonly intentProjection: StudioIntentContinuationProjection;
   readonly afterWorkDigest: string;
+  readonly studyEffects: readonly { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[];
+  readonly studyRequestsDigest: string;
 }
 
 /** Outside listing detects newly enqueued actions through the production-revision fence. */
@@ -160,9 +168,24 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     if (error instanceof StateConflict && error.message === "intent preview moved") throw new StateConflict("resume snapshot moved");
     throw error;
   }
+  const studyRequests = await readStudioStudyRequests(rt.db, address);
+  const studyEffects: { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[] = [];
+  if (studyRequests.some((request) => request.state !== "complete")) {
+    // The study engine loads on demand, as the other read-only selectors here do, to keep the front-door closure clean.
+    const { prepareStudioStudyContinuation } = await import("./study-work.ts");
+    // The sweep walks each plan in its own order, so a named prefix must follow that order, not the projection's identity sort.
+    const { planStudioStudies } = await import("./intent-generation.ts");
+    for (const request of studyRequests) {
+      if (request.state === "complete") continue;
+      const projection = await prepareStudioStudyContinuation(rt, address, request);
+      const plan = projection?.availability === "ready" ? await planStudioStudies(rt, address, request.stageId, { preview: true }) : null;
+      const order = plan?.kind === "jobs" ? plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest })) : null;
+      studyEffects.push({ request, projection, order });
+    }
+  }
   return {
     production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects,
-    intentProjection, afterWorkDigest: studioDigest(afterWork)
+    intentProjection, afterWorkDigest: studioDigest(afterWork), studyEffects, studyRequestsDigest: studioDigest(studyRequests)
   };
 }
 
@@ -181,6 +204,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (fence.state === "archived") throw refusal(address, "archived");
   if (fence.state !== "paused" || hold === null || hold.state !== "held") throw refusal(address, "not_paused");
   if (!Number.isSafeInteger(production.revision) || production.revision < 0 || production.revision !== prepared.production.revision) throw new StateConflict("resume snapshot moved");
+  if (studioDigest(await readStudioStudyRequests(tx, address)) !== prepared.studyRequestsDigest) throw new StateConflict("resume snapshot moved");
   if (studioDigest(journal) !== prepared.journalDigest) throw new StateConflict("resume snapshot moved");
   for (const item of prepared.agentEffects) if (!await item.projection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
   if (prepared.gateProjection !== null && !await prepared.gateProjection.revalidate(tx)) throw new StateConflict("resume snapshot moved");
@@ -303,6 +327,45 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       }
     });
   }
+  // Study requests: one row each. A ready request names the leading jobs in plan order that fit the free study capacity, which keeps
+  // the owner's journal reserve free. The sweep walks the plan in that order and stops at the first unnamed job, so the rest stay
+  // outstanding in the request and appear on the next review.
+  const freeStudySlots = Math.max(0, STUDIO_AFTER_WORK_LIMIT - Object.keys(afterWork?.obligations ?? {}).length - STUDIO_ACT_JOURNAL_OWNER_RESERVE);
+  const studies: StudioResumeStudy[] = [];
+  let studyJobs = 0;
+  for (const { request, projection, order } of prepared.studyEffects) {
+    if (projection === null) continue;
+    await projection.revalidate(tx);
+    const storyboard = request.stageId === "storyboard";
+    const count = projection.jobs.length;
+    // The projection's jobs are sorted by identity. Only the planned order can be named as a prefix, so the planned set must be the same.
+    const planned = order ?? [];
+    const sameJobs = planned.length === count && planned.every((job) => projection.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
+    if (projection.availability === "ready" && !sameJobs) unresolved = true;
+    const named = projection.availability === "ready" && sameJobs ? planned.slice(0, Math.max(0, freeStudySlots - studyJobs)) : [];
+    const noun = storyboard ? "Storyboard" : "Proof of concept";
+    let availability: "ready" | "waiting" | "blocked" = projection.availability;
+    let cost: "priced_at_start" | "no_studio_charge" = "priced_at_start";
+    let label: string;
+    if (projection.availability !== "ready") label = `${noun}: ${projection.availability === "waiting" ? "study waiting for the current action" : "study blocked"}`;
+    else if (named.length === 0) {
+      availability = "waiting";
+      cost = "no_studio_charge";
+      label = `${noun}: study waiting for capacity`;
+    } else if (named.length < count) label = `${noun}: ${named.length} of ${count} ${count === 1 ? "study" : "studies"}`;
+    else label = storyboard ? `Storyboard: ${count} ${count === 1 ? "study" : "studies"}` : "Proof of concept: 1 study";
+    rows.push({
+      stageId: storyboard ? "storyboard" : "proof-of-concept", operationClass: storyboard ? "board-study" : "poc-study", item: {
+        id: `study:${request.stageId}`, kind: "study", label, availability, cost,
+      },
+    });
+    if (named.length > 0) {
+      studies.push({ stageId: request.stageId, trigger: request.trigger, jobs: [...named].sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0)) });
+      studyJobs += named.length;
+    }
+  }
+  studies.sort((a, b) => (`${a.stageId}\n${a.trigger}` < `${b.stageId}\n${b.trigger}` ? -1 : 1));
+  if (studies.length > STUDIO_RESUME_STUDY_LIMIT || studyJobs > freeStudySlots) unresolved = true;
   const continuationScopes: { operationClass: OperationClass; stationId: string }[] = [];
   const continuing = Object.keys(journal?.entries ?? {}).length > 0 || obligationIds.length > 0;
   const intent: { compile: StudioResumeIntent["compile"]; start: StudioResumeIntent["start"]; replan: StudioResumeIntent["replan"] } = { compile: null, start: null, replan: null };
@@ -492,7 +555,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const estimatedManifest = {
     format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: `sha256:${"0".repeat(64)}`,
     at: new Date(now).toISOString(), by: { kind: "person", accountId: address.accountId }, approvedHeadroomMicros: room(budget),
-    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork, intent, approvalReads,
+    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork, intent, approvalReads, ...(studies.length === 0 ? {} : { studies }),
   };
   if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
     || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
@@ -526,6 +589,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
     agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, measureInstalled: rt.measure !== undefined, reason,
+    studies,
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
@@ -533,6 +597,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   })));
   return {
     hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, executor, agentIndex, accountOpen, agentRecords,
+    studies,
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
@@ -570,6 +635,17 @@ export async function readStudioResumeView(rt: StudioRuntime, address: StudioAdd
     }
   }
   throw refusal(address, "preview_changed");
+}
+
+/** Stamps the study requests this Resume names with the hold's epoch, in the same commit that releases the hold. The sweep skips them; only the release starts them. */
+async function stampNamedStudyRequests(tx: StateTransaction, address: StudioAddress, studies: readonly StudioResumeStudy[], holdId: string): Promise<readonly { readonly path: string; readonly value: StudioStudyRequest }[]> {
+  const writes: { readonly path: string; readonly value: StudioStudyRequest }[] = [];
+  for (const study of studies) {
+    const request = await readStudioStudyRequest(tx, address, study.stageId);
+    if (request === null || request.trigger !== study.trigger) throw new StateConflict("resume snapshot moved");
+    writes.push({ path: studioStudyRequestPath(address, study.stageId), value: { ...request, authorizedEpoch: holdId, releaseHoldId: holdId } });
+  }
+  return writes;
 }
 
 /** The session and standing callback is supplied by the browser route and is rechecked in the committing transaction. */
@@ -612,6 +688,7 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: input.previewDigest, at, by: person,
         approvedHeadroomMicros: current.view.budget.remainingMicros, instrumentGates: current.instrumentGates,
         journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork, intent: current.intent, approvalReads: current.approvalReads,
+        ...(current.studies.length === 0 ? {} : { studies: current.studies }),
       } as const;
       const balance: StudioResumeBalance | null = current.hasMeteredWork ? {
         format: "studio-resume-balance-v1", holdId: hold.holdId, approvedHeadroomMicros: current.view.budget.remainingMicros,
@@ -624,10 +701,12 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         executor: current.executor, index: current.agentIndex, open: current.accountOpen, records: current.agentRecords,
         nowMs: now, maxClockSkewMs: rt.maxClockSkewMs,
       });
-      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents]);
+      const studyWrites = await stampNamedStudyRequests(tx, address, current.studies, hold.holdId);
+      assertStateMutationBudget([released, event, ...(balance === null ? [] : [balance]), ...(markOpen?.documents ?? []), ...approvals.documents, ...studyWrites.map((write) => write.value)]);
       tx.set(studioResumeHoldPath(address), released);
       tx.create(eventPath, event);
       if (balance !== null) tx.create(balancePath, balance);
+      for (const write of studyWrites) tx.set(write.path, write.value);
       markOpen?.();
       approvals.write();
       return { productionId: address.productionId, holdId: hold.holdId, changed: true };

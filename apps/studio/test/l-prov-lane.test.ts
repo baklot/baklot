@@ -1,3 +1,4 @@
+import { readdir } from "node:fs/promises";
 import { fixedAgentReadiness } from "../../../packages/pipeline/test/studio/fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../packages/core/src/measurability.ts";
@@ -31,7 +32,7 @@ async function saveCredential(db: MemoryStateDatabase, provider: string): Promis
 
 describe("lane runner selection", () => {
   const files = ["l-prov.ts", "frame.ts", "l-f.ts", "ignored.txt"];
-  test("the default runs all discovered lanes in order, and an exact selector runs only that lane", () => {
+  test("the default runs the proven lanes in order, and an exact selector runs only that lane", () => {
     expect(selectLaneFiles(files, [])).toEqual(["frame.ts", "l-f.ts", "l-prov.ts"]);
     expect(selectLaneFiles(files, ["--lane", "l-prov"])).toEqual(["l-prov.ts"]);
     expect(selectLaneFiles(files, ["--", "--lane", "l-prov"])).toEqual(["l-prov.ts"]);
@@ -41,6 +42,12 @@ describe("lane runner selection", () => {
     expect(() => selectLaneFiles(files, ["--lane", "../l-prov"])).toThrow("usage:");
     expect(() => selectLaneFiles(files, ["--lane"])).toThrow("usage:");
     expect(() => selectLaneFiles([], [])).toThrow("no lane proofs found");
+  });
+  test("over the real lanes directory, the default skips study-hold and keeps the other six, and --lane study-hold still selects it", async () => {
+    const names = await readdir(new URL("../proof/lanes/", import.meta.url));
+    expect(names).toContain("study-hold.ts");
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-assets.ts", "l-auth.ts", "l-f.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
   });
 });
 

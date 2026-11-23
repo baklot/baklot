@@ -73,7 +73,7 @@ export function fenceStudioReplayDatabase(db: StateDatabase, address: StudioAddr
 }
 
 
-export const STUDIO_AFTER_ACT_ORDER = ["intent", "agent", "production", "editorial", "delivery"] as const;
+export const STUDIO_AFTER_ACT_ORDER = ["intent", "study", "agent", "production", "editorial", "delivery"] as const;
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
@@ -223,9 +223,24 @@ async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: Stu
   if (needsReview || (expectedEpoch !== null && mediaReviewRequired)) throw new StudioFollowOnHeld();
 }
 
+/** The agent step for a stage-level act, for the study engine's advisory reads. It shares the after-act guards. */
+export async function advanceStudioStageReads(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  await advanceAgents(rt, address, act, expectedEpoch, scope);
+}
+
+/** Start the direct study requests of this epoch, or advance a released pass. Dynamic on purpose: a static import of the engine would put generation on the front-door closure, an exception to the static-import rule. */
+async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (rt.media === undefined) return;
+  const { advanceStudioStudyPass } = await import("./study-work.ts");
+  const pass = await advanceStudioStudyPass(rt, address, expectedEpoch, scope);
+  if (pass.boardChanged) await advanceIntent(rt, address, act, expectedEpoch, scope);
+  // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
+  if (pass.held) throw new StudioFollowOnHeld();
+}
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
   { name: "intent", run: advanceIntent },
+  { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
 ];
 

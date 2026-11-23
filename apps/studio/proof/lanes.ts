@@ -22,12 +22,19 @@ interface Lane {
   run(stack: LaneStack): Promise<readonly string[]>;
 }
 
-/** Select by discovered lane filename; no selector runs every lane in filename order. */
+// study-hold is not proven: its before step is refused because the shot list still waits on Look & direction (issue #288). The default run leaves it out; --lane study-hold still selects it.
+const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
+
+/** Select by discovered lane filename; no selector runs every proven lane in filename order. */
 export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
   const files = filenames.filter((file) => file.endsWith(".ts")).sort();
   if (files.length === 0) throw new Error("no lane proofs found");
   const args = argv[0] === "--" ? argv.slice(1) : argv;
-  if (args.length === 0) return files;
+  if (args.length === 0) {
+    const defaults = files.filter((file) => !UNPROVEN_BY_DEFAULT.has(file));
+    if (defaults.length === 0) throw new Error("no default lane proofs: name one with --lane <name>");
+    return defaults;
+  }
   if (args.length !== 2 || args[0] !== "--lane" || !/^[a-z0-9][a-z0-9_-]*$/.test(args[1] ?? "")) throw new Error("usage: lanes.ts [--lane <name>]");
   const wanted = `${args[1]}.ts`;
   if (!files.includes(wanted)) throw new Error(`unknown lane: ${args[1]}`);

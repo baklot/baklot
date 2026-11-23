@@ -14,6 +14,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, studioGateRetryA
 import { assertStateMutationBudget, canonicalStateJson, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
 import type { StudioReplayScope } from "./after-act.ts";
+import { runFreeIntentInstruments } from "./loop.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { studioAgentWorkId } from "./agent-work-id.ts";
@@ -618,7 +619,8 @@ async function collectAgentReadSubjects(
   for (const item of refs) {
     const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: item.artifactId, revision: item.revision });
     if (!artifact || artifact.pointer.revision !== item.revision || artifact.pointer.digest !== item.digest) continue;
-    if (selection === undefined && artifact.revision.author.kind !== "person") continue;
+    if (selection === undefined && artifact.revision.author.kind !== "person" &&
+      !(stage.maker.kind === "generation" && stage.artifacts.primary === null)) continue;
     const startedBy: StudioAgentWorkRecord["startedBy"] | null = artifact.revision.author.kind === "person"
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
@@ -863,6 +865,10 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   if (act.kind === "work_finished" && !studioAgentWorkIdSchema.safeParse(act.workId).success) return { workIds: [], dispatch: false };
   const commission = await commissionOf(rt, address);
   if (act.kind === "commission" && commission === null) return { workIds: [], dispatch: false };
+  // The study engine queues its art-director reads through stage_call and decision acts, which can reach this step without
+  // the intent step first. Those reads need the board's free instrument evidence before they are judged.
+  const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
+  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
   const env = await prepareEnvironment(rt, address);
   const view = await env.source.productionView();
   const proposals: NewWork[] = [];

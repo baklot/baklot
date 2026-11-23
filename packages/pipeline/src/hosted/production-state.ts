@@ -52,6 +52,8 @@ export interface Action {
  studioWorkHandoff?: StudioWorkHandoff;
  /** Exact held renderer input from which a reviewed retry was created. */
  studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string };
+ /** Named study released by a Resume: its request, and the job identity it authorizes. Refused unless released. */
+ studioStudySource?: { readonly stageId: string; readonly trigger: string; readonly logicalStepId: string; readonly inputDigest: string };
  createdAtMs: number;
  updatedAtMs: number;
  result: Json | null;
@@ -66,7 +68,7 @@ export interface Lease {
  workEpoch?: string | null;
  expiresAtMs: number;
 }
-export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json; releaseHoldId?: string; studioWorkId?: string; studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string } }
+export interface ActionSpec { id: string; kind: string; paid: boolean; payload: Json; releaseHoldId?: string; studioWorkId?: string; studioRendererSource?: { readonly logicalStepId: string; readonly actionId: string; readonly inputDigest: string }; studioStudySource?: { readonly stageId: string; readonly trigger: string; readonly logicalStepId: string; readonly inputDigest: string } }
 export interface EnqueueRequest {
  productionId: string;
  expectedRevision: number;
@@ -320,6 +322,8 @@ export class ProductionRepository {
   if (typeof request.action.paid !== "boolean") throw new Error("invalid paid flag");
   if (request.action.studioWorkId !== undefined && !/^work_[a-f0-9]{64}$/.test(request.action.studioWorkId)) throw new StateConflict("invalid studio work id");
   if (request.action.studioRendererSource !== undefined && request.action.releaseHoldId === undefined) throw new StateConflict("renderer release provenance missing");
+  if (request.action.studioStudySource !== undefined && request.action.releaseHoldId === undefined) throw new StateConflict("study release provenance missing");
+  if (request.action.kind === "studio.media" && request.action.releaseHoldId !== undefined && request.action.studioStudySource === undefined && request.action.studioRendererSource === undefined) throw new StateConflict("media release provenance missing");
   if (request.nextStatus !== "active" && request.nextStatus !== "awaiting_review") throw new Error("invalid next status");
   const pp = productionPath(this.accountKey, request.productionId);
   const ap = actionPath(this.accountKey, request.action.id);
@@ -332,6 +336,7 @@ export class ProductionRepository {
     if (request.action.studioWorkId !== undefined && existing.studioWorkId !== request.action.studioWorkId) throw new StateConflict("action work identity changed");
     if (request.action.releaseHoldId !== undefined && existing.releaseHoldId !== request.action.releaseHoldId) throw new StateConflict("action release identity changed");
     if (request.action.studioRendererSource !== undefined && JSON.stringify(existing.studioRendererSource) !== JSON.stringify(request.action.studioRendererSource)) throw new StateConflict("action renderer identity changed");
+    if (request.action.studioStudySource !== undefined && JSON.stringify(existing.studioStudySource) !== JSON.stringify(request.action.studioStudySource)) throw new StateConflict("action study identity changed");
     if (!production) throw new StateConflict("production not found");
     if (isStudioState(production.state)) {
      const fence = await readWorkFence(tx, this.accountId, request.productionId);
@@ -350,6 +355,9 @@ export class ProductionRepository {
     const release = await readStudioReviewedRelease(tx, { accountId: this.accountId, productionId: request.productionId }, workFence.epoch);
     const source = request.action.studioRendererSource;
     if (source !== undefined && (!release || !release.rendererWaits.some((item) => item.logicalStepId === source.logicalStepId && item.actionId === source.actionId && item.inputDigest === source.inputDigest))) throw new StateConflict("renderer release identity changed");
+    const study = request.action.studioStudySource;
+    if (study !== undefined && (!release || !release.studies?.some((entry) => entry.stageId === study.stageId && entry.trigger === study.trigger
+     && entry.jobs.some((job) => job.logicalStepId === study.logicalStepId && job.inputDigest === study.inputDigest)))) throw new StateConflict("study release identity changed");
    }
    if (request.guard !== undefined) await request.guard(tx);
    const now = this.now();
@@ -359,6 +367,7 @@ export class ProductionRepository {
     ...(workFence === null ? {} : { authorizedEpoch: workFence.epoch }),
     ...(request.action.releaseHoldId === undefined ? {} : { releaseHoldId: request.action.releaseHoldId }),
     ...(request.action.studioRendererSource === undefined ? {} : { studioRendererSource: request.action.studioRendererSource }),
+    ...(request.action.studioStudySource === undefined ? {} : { studioStudySource: request.action.studioStudySource }),
     ...(request.action.studioWorkId === undefined ? {} : { studioWorkId: request.action.studioWorkId })
    };
    if (action.paid) {

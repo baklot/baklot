@@ -3,7 +3,9 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { studioHasVisibleUnretiredMedia } from "../../../../packages/pipeline/src/hosted/studio/board-retirement-access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { loadStudioBindingState } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaStore } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { studioProjectsPath } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
@@ -46,8 +48,10 @@ async function optionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioCon
     listAgentGrants({ db: rt.db }, access.address.accountId), hasStudioPasskey(rt.db, access.person.accountId),
   ]);
   const requested = ctx.url.searchParams.get("tz") ?? "";
-  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
-    timeZone: TIME_ZONE.test(requested) ? requested : "UTC" };
+  return {
+    reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
+    timeZone: TIME_ZONE.test(requested) ? requested : "UTC"
+  };
 }
 
 /** Mount with the same runtime and media store as the stage routes. */
@@ -69,6 +73,13 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
     cache.set(key, { fingerprint, expires: now + CACHE_TTL_MS, digests });
     if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
     return digests;
+  }
+
+  async function assertUnretired(access: StudioAccess, view: Pick<StudioStageView, "made">, digest: string): Promise<void> {
+    const state = await loadStudioBindingState(rt.db, access.address, rt.release ?? STUDIO_GATE_RELEASE);
+    const retired = state.artifacts.get("board")?.boardIndex?.retiredStudies ?? [];
+    const prohibitions = state.plan.ok ? state.plan.plan.prohibitions : null;
+    if (!studioHasVisibleUnretiredMedia(view.made, digest, retired, prohibitions)) return notFound();
   }
 
   return [{
@@ -99,6 +110,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
           if (ctx.signal.aborted) return;
           const digest = `sha256:${hex}`;
           if (!digestsOf(access, stageId, view).has(digest)) return notFound();
+          await assertUnretired(access, view, digest);
           const store = rt.media?.store;
           if (store === undefined) return notFound();
           const requireMemberGrant = async () => {
@@ -116,6 +128,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
             const before = await readStudioStageCallView(rt, access.address, owner, stageId, options);
             const current = await readScopedStudioStageView(rt, access, stageId, options, ownerAgentGrants);
             if (!digestsOf(access, stageId, current).has(digest)) return notFound();
+            await assertUnretired(access, current, digest);
             const after = await readStudioStageCallView(rt, access.address, owner, stageId, options);
             const projectAfter = await rt.db.get(projectPath);
             if (studioDigest(before) !== studioDigest(after) || studioDigest(projectBefore) !== studioDigest(projectAfter)) return notFound();

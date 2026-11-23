@@ -35,7 +35,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
-import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStageBinding } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -46,12 +46,13 @@ import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, rea
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
-import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, f3Release, seedF3 } from "./fixtures/produce-production.ts";
+import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Documents, f3Policy, f3Release, seedF3 } from "./fixtures/produce-production.ts";
 
 const ACCOUNT = F3_ACCOUNT_ID;
 const ADDRESS = { accountId: ACCOUNT, productionId: F3_PRODUCTION_ID };
@@ -107,6 +108,10 @@ async function world(operationClass: OperationClass, providers: readonly string[
  const catalog = catalogOf(entries);
  const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: entries }).records;
  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
+ if (operationClass === "board-study") {
+  await placeStudioProduction(db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+  for (const doc of f3Documents()) await writeStudioArtifact(db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Board fixture" }, { clock: () => NOW });
+ }
  const budget = new BudgetRepository(db, ACCOUNT);
  if (options.library) await ensureStudioLibrary(db, ACCOUNT);
  await db.transaction(async (tx) => {
@@ -180,7 +185,7 @@ async function inputFor(w: Harness, operationClass: OperationClass, address = AD
  const definition = OPERATION_CLASSES[operationClass];
  const stationId = address.productionId === LIBRARY.productionId ? null : definition.owningStation.kind === "fixed" ? definition.owningStation.station as CreativeStation : "sources";
  const output = operationClass === "poc-study" ? "poc-study" : operationClass === "board-study" ? "board-study" : operationClass === "still-edit" ? "shot-still" : operationClass === "shot-edit" || operationClass === "lip-sync" ? "take" : operationClass === "model-3d" ? "source" : operationClass === "scratch-narration" || operationClass === "final-voice" ? "voice-take" : operationClass === "sound-effect" ? "sound" : "score-take";
- return { operationClass, unit: { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
+ return { operationClass, unit: { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: operationClass === "board-study" ? "board-study/SH02" : `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
 }
 
 function techniqueImage(technique: "composite-real-product" | "place-the-mark", library = false): StudioMediaJobInput {
@@ -792,6 +797,47 @@ describe("studio media jobs", () => {
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
   }
+ });
+
+ test("a board study records the graph input digest, not its action idempotency digest", async () => {
+  const w = await world("board-study", ["fal"]);
+  const input = await inputFor(w, "board-study");
+  const before = await loadStudioBindingState(w.db, ADDRESS);
+  const binding = studioArtifactInputDigest(before, input.result.artifactId);
+  if (!binding.ok) throw new Error(binding.reasons.join("; "));
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  expect(queued.payload.inputDigest).not.toBe(binding.digest);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  const artifact = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: input.result.artifactId });
+  expect(artifact?.revision.inputDigest).toBe(binding.digest);
+  expect(artifact?.revision.inputs?.map((ref) => ref.artifactId)).toEqual(["shot-contract/SH02", "constraints"]);
+  expect(studioArtifactCurrency(await loadStudioBindingState(w.db, ADDRESS), input.result.artifactId).current).toBe(true);
+ });
+
+ test("shot-level generated imagery prohibitions refuse before a provider call or reservation", async () => {
+  for (const shotId of F3_SHOT_IDS) {
+   const w = await world("board-study", ["fal"]);
+   const artifactId = `shot-contract/${shotId}`;
+   const shot = await readStudioArtifact(w.db, { ...ADDRESS, artifactId });
+   if (!shot || !shot.content || Array.isArray(shot.content) || typeof shot.content !== "object") throw new Error("shot missing");
+   await writeStudioArtifact(w.db, { ...ADDRESS, artifactId, type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
+   const base = await inputFor(w, "board-study");
+   await expect(enqueueStudioMediaJob(w.db, ADDRESS, { ...base, result: { ...base.result, artifactId: `board-study/${shotId}` } })).rejects.toThrow("prohibits generated imagery");
+   expect(w.sent).toEqual([]);
+   expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  }
+ });
+
+ test("a shot prohibited after enqueue is held without reserving or sending", async () => {
+  const w = await world("board-study", ["fal"]);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "board-study"), { clock: () => NOW });
+  const shot = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
+  if (!shot || !shot.content || Array.isArray(shot.content) || typeof shot.content !== "object") throw new Error("shot missing");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: shot.pointer.revision, content: { ...shot.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] }, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Prohibit generated imagery" }, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
  });
 
  test("a class with no route holds without reserving or sending", async () => {

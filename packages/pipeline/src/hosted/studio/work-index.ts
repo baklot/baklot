@@ -18,6 +18,7 @@ import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold
 import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
+import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
 
@@ -60,6 +61,8 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (journal && Object.keys(journal.entries).length > 0) return false;
   if (hold?.state === "released" && hold.wake === "pending") return false;
   if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
+  const studyRequests = await readStudioStudyRequests(tx, address);
+  if (!terminalProduction(currentProduction) && studyRequests.some((item) => item.state === "active")) return false;
   // Queue pins and the account index are read in the same transaction as the clear.
   // A runner or a launch ticket does not own the work: it can disappear before claiming.
   const accountIds = accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId);
@@ -102,6 +105,8 @@ export interface StudioWorkRuntime {
  reconcileUnknown(address: StudioAddress, operation: ProviderOperation, guard: (tx: StateTransaction) => Promise<void>, saved: StudioOxenReconcileState, save: (next: StudioOxenReconcileState) => Promise<void>, deadlines: { readonly admissionUntilMs: number; readonly claimUntilMs: number }): Promise<StudioReconcileResult>;
  settle(address: StudioAddress, expectedEpoch?: string | null): Promise<number>;
  resumeRendererWait?(address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null): Promise<StudioRendererResume>;
+ /** Advance one named study request from the Resume release. Returns "waiting" when it has nothing to start now. */
+ resumeStudyRequest?(address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<"done" | "waiting" | "deferred" | "stopped">;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
  accountsPage?(after: string | null, limit: number): Promise<readonly string[]>;
@@ -172,6 +177,7 @@ export interface AfterWorkIndex {
  readonly obligations: Readonly<Record<string, AfterWorkObligation>>;
 }
 const AFTER_WORK_LIMIT = 32;
+export const STUDIO_AFTER_WORK_LIMIT = AFTER_WORK_LIMIT;
 const AFTER_WORK_RETRY_MS = 60_000;
 const AFTER_WORK_RETRY_MAX_MS = 3_600_000;
 
@@ -217,11 +223,24 @@ export async function isReviewedRendererAction(reader: Pick<StateTransaction, "g
   && result?.outcome === "held" && result.reason === "renderer_unavailable";
 }
 
+/** A released study job is admitted only with the exact reviewed source named by the release act, and never otherwise. */
+export async function isReviewedStudyAction(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null): Promise<boolean> {
+ if (epoch === null || action.releaseHoldId !== epoch || action.authorizedEpoch !== epoch || action.productionId !== address.productionId || action.kind !== STUDIO_MEDIA_ACTION_KIND || action.paid !== false) return false;
+ const source = action.studioStudySource;
+ const payload = action.payload as { readonly logicalStepId?: unknown; readonly inputDigest?: unknown; readonly operationClass?: unknown } | null;
+ if (!source || !payload || payload.logicalStepId !== source.logicalStepId || payload.inputDigest !== source.inputDigest
+  || payload.operationClass !== (source.stageId === "storyboard" ? "board-study" : "poc-study")) return false;
+ const release = await readStudioReviewedRelease(reader, address, epoch);
+ return release?.studies?.some((entry) => entry.stageId === source.stageId && entry.trigger === source.trigger
+  && entry.jobs.some((job) => job.logicalStepId === source.logicalStepId && job.inputDigest === source.inputDigest)) === true;
+}
+
 export async function studioActionAdmitted(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null): Promise<boolean> {
+ if (action.studioStudySource !== undefined) return isReviewedStudyAction(reader, address, action, epoch);
  const release = await readStudioReviewedRelease(reader, address, epoch);
  if (studioReleaseScope(action, epoch) === null) return true;
  if (release === null) return false;
- return isReviewedRendererAction(reader, address, action, epoch);
+ return (await isReviewedRendererAction(reader, address, action, epoch)) || (await isReviewedStudyAction(reader, address, action, epoch));
 }
 
 
@@ -1136,6 +1155,13 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
     if (outcome === "stopped") return;
     if (outcome === "stale") await dropStudioRendererWait(rt.db, address, entry, epoch);
     else if (outcome === "deferred") await deferStudioRendererWait(rt.db, address, entry, rt.clock() + 3_600_000, epoch);
+   }
+  }
+  if (!terminalProduction(production) && rt.resumeStudyRequest) {
+   for (const request of await readStudioStudyRequests(rt.db, address)) {
+    if (request.state !== "active" || rt.clock() >= untilMs) continue;
+    await assertStudioWorkActive(rt.db, address, epoch);
+    if (await rt.resumeStudyRequest(address, request, epoch, untilMs) === "stopped") return;
    }
   }
   if (!terminalProduction(production)) {

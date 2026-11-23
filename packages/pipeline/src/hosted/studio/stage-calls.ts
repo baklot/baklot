@@ -17,6 +17,7 @@ import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
+import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -542,10 +543,13 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
   const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
   const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments()]);
+  const study = studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+  const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
+  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? [])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
   journal.write();
+  studyWrite?.write(tx);
   return { callId, continuation, epoch: workFence.epoch };
  });
 }
