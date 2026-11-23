@@ -2048,7 +2048,8 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       tx.set(agentWorkPath(address, work.workId), superseded); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
       return null;
     }
-    if (work.kind === "read" && work.subject?.kind !== "gate" && (env === null || !await gateEnvironmentCurrent(tx, address, env) || !await readInputsAccepted(env, work.stageId))) return null;
+    // A renewal keeps a read its claimant already holds. Its inputs were gated when it was claimed, and a later write to the production must not drop the lease.
+    if (!renewing && work.kind === "read" && work.subject?.kind !== "gate" && (env === null || !await gateEnvironmentCurrent(tx, address, env) || !await readInputsAccepted(env, work.stageId))) return null;
     if (env !== null && work.kind === "make") {
       await assertEnvironment(tx, address, env);
       const current = inputDigest(work.stageId, env, commission, address.productionId);
