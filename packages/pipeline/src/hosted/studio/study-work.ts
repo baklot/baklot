@@ -44,6 +44,12 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   // A decision-started study creates its first board index when a job result arrives, or when it completes without jobs.
   // The owner's rejection judged the board as it stood, and starting the study must not rewrite that judged board.
   let deferred = false;
+  // The deferral holds for job 1 only because the study-authorization source snapshot must stay valid until dispatch. That
+  // snapshot is compared at the enqueue guard (enqueueStudioMediaJob's guard), at admission (prepareMedia), and at dispatch
+  // (the media job's dispatch hook). It stays valid because every study pass returns "waiting" above, while job 1 is
+  // outstanding, so neither deriveStudioBoard call below runs before dispatch. Any other write in that window holds job 1
+  // with "The accepted input changed", which fails closed. A future change that derives the board in that window would hold
+  // job 1 with no obvious cause.
   if (current.stageId === "storyboard") {
     const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
     deferred = before === null && current.lastActionId === undefined && current.trigger.startsWith("decision:");

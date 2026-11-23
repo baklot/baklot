@@ -44,7 +44,7 @@ import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, f3Documents, f3Policy, f3Release } fro
 // Controls for the board index of a storyboard study that a decision starts. The board index is the storyboard's own index
 // of studies, written by deriveStudioBoard. "Start" is the study's first pass. Expected results on 77b7954 (the PR head
 // before the refinement): (a) fails, because the board exists right after the decision; (b), (c), (d) and the planner
-// control pass. On 039c15b (the refinement) all five pass. Helpers are copied from owner-direct-hold.test.ts,
+// control pass. On 4f238f0fa (the refinement) all five pass. Helpers are copied from owner-direct-hold.test.ts,
 // study-work-liveness.test.ts and approver-rejection-hold.test.ts.
 
 const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
