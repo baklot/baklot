@@ -4,7 +4,7 @@
 // head. Read-only transactions are intentionally not pinned: the claim gate (#281) adds some before the act-journal
 // write, and they carry no document.
 
-export const ACCEPT_WRITING_COMMITS: readonly (readonly string[])[] = [
+export const ACCEPT_WRITING_COMMITS: string[][] = [
   [
     "create hostedAccounts/ZjMtYWNjb3VudA/productions/ZjMtcHJvZHVjZQ/stageCalls/shot-plan/records/call_<id>",
     "set hostedAccounts/ZjMtYWNjb3VudA/productions/ZjMtcHJvZHVjZQ/stageCalls/shot-plan",
@@ -73,4 +73,4 @@ export const ACCEPT_WRITING_COMMITS: readonly (readonly string[])[] = [
   ],
 ];
 
-export const ACCEPT_UPLOADS: readonly string[] = ["decision-study-board/store-v2/sha256/2e/2eed64b2924e2877650df6b7e022eccf358bbe79da695d0d8f3316fd001ba7ce.meta.json"];
+export const ACCEPT_UPLOADS: string[] = ["decision-study-board/store-v2/sha256/2e/2eed64b2924e2877650df6b7e022eccf358bbe79da695d0d8f3316fd001ba7ce.meta.json"];

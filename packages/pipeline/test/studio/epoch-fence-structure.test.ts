@@ -41,13 +41,6 @@ export interface Excused {
  * lands. The test fails when an entry stops matching an unpinned call, so a fixed call cannot stay excused.
  */
 export const EXCUSED: readonly Excused[] = [
-  {
-    file: "packages/pipeline/src/hosted/studio/rounds.ts",
-    enclosing: "prepareStudioRoundCall",
-    callee: "prepareStudioDecision",
-    kind: "stopped",
-    reason: "Stopped and left unpinned. It writes a decision challenge over an unfenced database, and no production code calls prepareStudioRoundCall. Pinning needs an expectedEpoch input read at entry and passed at line 388. Each attempt, a three-hunk pin, reflowed unrelated lines of rounds.ts (diff stat 30 insertions, 16 deletions), because HEAD's rounds.ts is not formatter-clean, so each was restored to HEAD. Follow-up: format rounds.ts in its own change, pin it, then delete this entry.",
-  },
 ];
 
 export interface Call {
