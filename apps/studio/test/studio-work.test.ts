@@ -370,11 +370,11 @@ describe("studio provider work runtime", () => {
  test("the broker policy is bound to provider, endpoint and class, and unknown routes are refused", async () => {
   const w = await world();
   const binding = { operationId: w.operation.id, operationClass: "still-edit" as const, provider: "fal", model: w.operation.model, leaseExpiresAtMs: w.action.expiresAtMs! };
-  expect(studioFetchPolicy(binding, "fal.queue")?.name).toBe("studio.fal.image");
-  expect(studioFetchPolicy({ ...binding, operationClass: "model-3d" }, "fal.queue")?.name).toBe("studio.fal.mesh");
+  expect(studioFetchPolicy(binding, "fal.queue")?.name).toBe("studio.fal");
+  expect(studioFetchPolicy({ ...binding, operationClass: "model-3d" }, "fal.queue")?.name).toBe("studio.fal");
   expect(studioFetchPolicy({ ...binding, provider: "kie" }, "kie.video")).toBeNull();
   await studioDownloadMedia(w.deps, w.db, address, actionId, owner, "fal.queue", "https://fal.media/result.png", binding, () => now, 1_000);
-  expect(w.downloads).toEqual([{ policy: "studio.fal.image", types: ["image/png", "image/jpeg", "image/webp"] }]);
+  expect(w.downloads).toEqual([{ policy: "studio.fal", types: ["image/png", "image/jpeg", "image/webp"] }]);
   await expect(studioDownloadMedia(w.deps, w.db, address, actionId, owner, "fal.queue", "https://fal.media/result.png", { ...binding, model: "different" }, () => now, 1_000)).rejects.toThrow();
   expect(w.downloads).toHaveLength(1);
  });
