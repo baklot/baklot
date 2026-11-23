@@ -340,8 +340,8 @@ describe("decision-started storyboard study: when the board index appears", () =
 
     // The stage call id, and the study unit and action ids derived from it, are random per run: they are normalized to placeholders.
     const normalized = recorded.transactions.map((commit) => commit.map((path) => path.replace(/call_[0-9a-f]+/g, "call_<id>").replace(/actions\/[A-Za-z0-9_-]+/g, "actions/<id>")));
-    // Read-only transactions are not pinned. The #281 claim gate's environment preparation adds some before the act-journal
-    // write: four more empty commits than before the gate. Only the commits that write documents are pinned, in order.
+    // Read-only transactions are not pinned. Before the act-journal write, the #281 claim gate adds four empty transactions (105
+    // against origin/main's 101) and two environment preparations (4 against 2), one per pin that finds a queued read.
     expect(normalized.filter((commit) => commit.length > 0)).toEqual(ACCEPT_WRITING_COMMITS);
     expect(w.uploads.slice(uploadsBefore)).toEqual(ACCEPT_UPLOADS);
   });
