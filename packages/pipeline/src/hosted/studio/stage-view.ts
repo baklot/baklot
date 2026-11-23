@@ -620,9 +620,9 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       && (definition.decision.applies === "always" || (module.decision !== undefined && decisionView?.ready === true));
     const initialEngine = stageEngine(definition, production, null, relocationScope);
     const engineBlocksCall = initialEngine !== null && ["failed", "held", "stale", "running", "waiting_provider", "waiting_agent", "cancelled"].includes(initialEngine.status);
-    // A call on an empty binding cannot be recorded. Other stages need calls only when they can affect their status.
-    const watchCallsHead = selected === definition.id || (notApplicable === null && !engineBlocksCall && !decisionStage
-      && (binding.artifacts.length > 0 || binding.evidence.length > 0));
+    // Every applicable stage reads its call head, so an accepted call counts even when nothing is bound (#288). A decision
+    // stage takes its status from its decision record, and a blocking engine decides its own status.
+    const watchCallsHead = selected === definition.id || (notApplicable === null && !engineBlocksCall && !decisionStage);
     const [callsHead, decisionRecord, records, artifacts] = await Promise.all([
       watchCallsHead ? readStageCallsHead(db, address, definition.id) : Promise.resolve(null),
       decisionStage && definition.decision?.applies === "always" && (selected === definition.id || notApplicable === null)

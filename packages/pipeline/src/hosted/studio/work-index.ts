@@ -17,8 +17,9 @@ import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWor
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
 import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
 import type { StudioReplayScope } from "./after-act.ts";
-import { STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
+import { STUDIO_OPEN_WORK_IDLE_PASSES, STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, prepareStudioOpenWorkPass, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
 import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
+import { studioDigest } from "./contract.ts";
 
 const OPEN_STATES: Readonly<Partial<Record<ProviderOperation["state"], true>>> = { reserved: true, dispatching: true, acknowledged: true, result_ready: true, unknown: true };
 
@@ -62,7 +63,10 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
   if (hold?.state === "released" && hold.wake === "pending") return false;
   if (!terminalProduction(currentProduction) && rendererWait.length > 0) return false;
   const studyRequests = await readStudioStudyRequests(tx, address);
-  if (!terminalProduction(currentProduction) && studyRequests.some((item) => item.state === "active")) return false;
+  // Discovery keeps a production with an active study request only until that request has been idle for the whole bound. A
+  // parked request is read by the next Resume, and the next owner act or Resume writes the entry again.
+  const parked = (current.idlePasses ?? 0) >= STUDIO_OPEN_WORK_IDLE_PASSES;
+  if (!terminalProduction(currentProduction) && !parked && studyRequests.some((item) => item.state === "active")) return false;
   // Queue pins and the account index are read in the same transaction as the clear.
   // A runner or a launch ticket does not own the work: it can disappear before claiming.
   const accountIds = accountOpen.items.filter((item) => item.productionId === address.productionId).map((item) => item.workId);
@@ -87,6 +91,12 @@ export async function clearStudioOpenWork(db: StateDatabase, address: StudioAddr
 export type StudioWorkStep = "sent" | "polled" | "finished" | "held" | "nothing";
 export type StudioRefreshChecksPort = (db: StateDatabase, address: StudioAddress) => Promise<void>;
 
+/**
+ * What one sweep pass made of a study request: "deferred" when after-work capacity is short, "done" when the pass started or
+ * finished a job, or "waiting" with the reason the request names no job. A parked production logs that reason.
+ */
+export type StudioStudyResume = "done" | "deferred" | "stopped" | { readonly outcome: "waiting"; readonly reason: string };
+
 /** The process supplies the paid and media paths, avoiding a cycle through their enqueue code. */
 export interface StudioWorkRuntime {
  readonly db: StateDatabase;
@@ -105,8 +115,8 @@ export interface StudioWorkRuntime {
  reconcileUnknown(address: StudioAddress, operation: ProviderOperation, guard: (tx: StateTransaction) => Promise<void>, saved: StudioOxenReconcileState, save: (next: StudioOxenReconcileState) => Promise<void>, deadlines: { readonly admissionUntilMs: number; readonly claimUntilMs: number }): Promise<StudioReconcileResult>;
  settle(address: StudioAddress, expectedEpoch?: string | null): Promise<number>;
  resumeRendererWait?(address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null): Promise<StudioRendererResume>;
- /** Advance one named study request from the Resume release. Returns "waiting" when it has nothing to start now. */
- resumeStudyRequest?(address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<"done" | "waiting" | "deferred" | "stopped">;
+ /** Advance one study request for the sweep: `waiting` carries why it names no job; `deferred` waits for after-work capacity. */
+ resumeStudyRequest?(address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<StudioStudyResume>;
  reclaimStaging?(untilMs: number): Promise<StudioStagingReclaim>;
  refreshChecks?: StudioRefreshChecksPort;
  accountsPage?(after: string | null, limit: number): Promise<readonly string[]>;
@@ -273,9 +283,9 @@ async function armAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseM
 }
 
 /** Arm the same durable completion obligation used by the sweep, under the caller's live action fence. */
-export async function armStudioActionAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard: (tx: StateTransaction) => Promise<void>): Promise<void> {
+export async function armStudioActionAfterWork(rt: Pick<StudioWorkRuntime, "db" | "clock" | "leaseMs" | "maxClockSkewMs">, address: StudioAddress, actionId: string, untilMs: number, guard: (tx: StateTransaction) => Promise<void>, expectedEpoch?: string | null): Promise<void> {
  if (typeof guard !== "function") throw new StateConflict("after-work guard missing");
- const fence = await assertStudioWorkActive(rt.db, address);
+ const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
  if (await armAfterWork(rt, address, actionId, untilMs, fence.epoch, guard) === null) {
   await assertStudioWorkActive(rt.db, address, fence.epoch);
   throw new StateConflict("after-work deadline reached");
@@ -1114,13 +1124,35 @@ async function handoffResumeWake(rt: StudioWorkRuntime, address: StudioAddress, 
  });
 }
 
-async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, counts: WorkCounts): Promise<void> {
+/** A discovery entry as one pass observed it. Its revision guards the count write, and its count says whether a reset is due. */
+interface OpenWorkSnapshot { readonly revision: number; readonly idlePasses: number }
+/** One production's job state at one point of a pass. The digest is read only while a study request of the production is active. */
+interface StudioPassState { readonly activeStudy: boolean; readonly digest: string }
+/** A study request that names no job in one pass, with the reason. The sweep logs it when the production is parked. */
+interface StudioStudyWait { readonly stageId: string; readonly reason: string }
+
+/**
+ * The job state a pass can change: the production's outstanding actions, its study requests, its after-work obligations and its
+ * act journal. A production with no active study request is never idle, so the rest is read only for a production that has one.
+ */
+async function studioPassState(db: StateDatabase, address: StudioAddress): Promise<StudioPassState> {
+ const requests = await readStudioStudyRequests(db, address);
+ if (!requests.some((request) => request.state === "active")) return { activeStudy: false, digest: "" };
+ const [actions, afterWork, journal] = await Promise.all([
+  db.listActions(hostedAccountKey(address.accountId), address.productionId), readStudioAfterWork(db, address), readStudioActJournal(db, address),
+ ]);
+ const outstanding = actions.map(({ id, status, owner, claimId, expiresAtMs }) => ({ id, status, owner, claimId, expiresAtMs }))
+  .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+ return { activeStudy: true, digest: studioDigest({ requests, outstanding, afterWork, journal }) };
+}
+
+async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, untilMs: number, counts: WorkCounts, observed: OpenWorkSnapshot | null, expectedEpoch?: string | null): Promise<void> {
  // Index entries also carry their own revision; it must never select an artifact revision.
  address = { accountId: address.accountId, productionId: address.productionId };
  counts.productions++;
  let epoch: string | null;
  try {
-  const fenced = await fenceStudioWorkDatabase(rt.db, address);
+  const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   epoch = fenced.epoch;
   rt = { ...rt, db: fenced.db };
   await readStudioReviewedRelease(rt.db, address, epoch);
@@ -1136,6 +1168,13 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
   rt.log(`studio work failed: ${address.productionId}`);
   return false;
  };
+ let start: StudioPassState | null = null;
+ try { start = await studioPassState(rt.db, address); }
+ catch (error) { if (reportFailure(error)) return; }
+ const stepsAtStart = counts.steps;
+ const releasedAtStart = counts.released;
+ const settledAtStart = counts.settled;
+ const waits: StudioStudyWait[] = [];
  try { await applyReviewedPlanUpdate(rt, address, epoch); }
  catch (error) { if (reportFailure(error)) return; }
  try {
@@ -1161,7 +1200,10 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
    for (const request of await readStudioStudyRequests(rt.db, address)) {
     if (request.state !== "active" || rt.clock() >= untilMs) continue;
     await assertStudioWorkActive(rt.db, address, epoch);
-    if (await rt.resumeStudyRequest(address, request, epoch, untilMs) === "stopped") return;
+    const outcome = await rt.resumeStudyRequest(address, request, epoch, untilMs);
+    if (outcome === "stopped") return;
+    if (outcome === "deferred") waits.push({ stageId: request.stageId, reason: "the free after-work slots are below the owner reserve" });
+    else if (outcome !== "done") waits.push({ stageId: request.stageId, reason: outcome.reason });
    }
   }
   if (!terminalProduction(production)) {
@@ -1229,9 +1271,32 @@ async function workProduction(rt: StudioWorkRuntime, address: StudioAddress, unt
  if (rt.clock() < untilMs) {
   try {
    await handoffResumeWake(rt, address, untilMs, epoch, failed || agentHandoff === "deferred");
-   if (!failed && agentHandoff !== "deferred") await clearStudioOpenWork(rt.db, address, epoch);
+   let parked = false;
+   if (observed !== null && (observed.idlePasses > 0 || start?.activeStudy === true)) {
+    const snapshot = observed;
+    // A pass is idle only when it started no job, moved no job state and ran with an active study request.
+    const idle = !failed && agentHandoff === "idle" && start !== null && start.activeStudy && counts.steps === stepsAtStart
+     && counts.released === releasedAtStart && counts.settled === settledAtStart && (await studioPassState(rt.db, address)).digest === start.digest;
+    const idlePasses = await rt.db.transaction(async (tx) => {
+     const write = await prepareStudioOpenWorkPass(tx, address, { observedRevision: snapshot.revision, idle });
+     write();
+     return write.idlePasses;
+    });
+    parked = idle && idlePasses !== undefined && idlePasses >= STUDIO_OPEN_WORK_IDLE_PASSES && waits.length > 0;
+   }
+   if (!failed && agentHandoff !== "deferred") {
+    const cleared = await clearStudioOpenWork(rt.db, address, epoch);
+    // Logged only when the clear removes the entry, so a line never names a production that stayed in discovery.
+    if (cleared && parked) for (const wait of waits) rt.log(`studio study parked: ${address.productionId} ${wait.stageId}: ${wait.reason}`);
+   }
   } catch (error) { reportFailure(error); }
  }
+}
+
+/** The work epoch a pass reads before it fences. Undefined when unreadable: the pass's own fence then reports the same failure. */
+async function readPassEpoch(db: StateDatabase, address: StudioAddress): Promise<string | null | undefined> {
+ try { return (await readStudioWorkFence(db, address)).epoch; }
+ catch { return undefined; }
 }
 
 /** Advance only indexed, already-enqueued work and reserve part of the budget for release refresh. */
@@ -1242,7 +1307,8 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
  const entries = [...await readStudioOpenWork(rt.db)].sort((a, b) => a.sinceMs - b.sinceMs || a.accountId.localeCompare(b.accountId) || a.productionId.localeCompare(b.productionId));
  for (const entry of entries) {
   if (rt.clock() >= workUntilMs) break;
-  await withArtifactScope({ untilMs: workUntilMs }, () => workProduction(rt, entry, workUntilMs, counts));
+  const expectedEpoch = await readPassEpoch(rt.db, entry);
+  await withArtifactScope({ untilMs: workUntilMs }, () => workProduction(rt, entry, workUntilMs, counts, { revision: entry.revision, idlePasses: entry.idlePasses ?? 0 }, expectedEpoch));
  }
  const reclaimStaging = rt.reclaimStaging;
  if (!reclaimStaging) rt.log("studio review orphan collection unavailable");
@@ -1268,6 +1334,8 @@ export async function sweepStudioWork(rt: StudioWorkRuntime, options: { readonly
 export async function nudgeStudioWork(rt: StudioWorkRuntime, address: StudioAddress, options: { readonly budgetMs: number }): Promise<StudioWorkSweep> {
  const untilMs = deadline(rt, options.budgetMs);
  const counts: WorkCounts = { productions: 0, steps: 0, settled: 0, released: 0, orphansRemoved: 0 };
- await withArtifactScope({ untilMs }, () => workProduction(rt, address, untilMs, counts));
+ const expectedEpoch = await readPassEpoch(rt.db, address);
+ const observed = checkedIndex(await rt.db.get<StudioOpenWorkIndex>(INDEX_PATH)).entries[workKey(address)];
+ await withArtifactScope({ untilMs }, () => workProduction(rt, address, untilMs, counts, observed === undefined ? null : { revision: observed.revision, idlePasses: observed.idlePasses ?? 0 }, expectedEpoch));
  return { ...counts, refresh: { state: rt.refreshChecks && rt.accountsPage ? "partial" : "unavailable", refreshed: 0, failed: 0 } };
 }
