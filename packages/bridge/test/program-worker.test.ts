@@ -5,7 +5,6 @@ import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
 import type { AddressInfo } from "node:net";
 import { fileURLToPath } from "node:url";
 import { renderProgram } from "../../assembly/src/program/index.ts";
@@ -190,7 +189,14 @@ function h2Fetch(): typeof fetch {
     stream.once("error", reject);
     const status = await promise;
     stream.once("close", () => session.close());
-    return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array>, { status });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream.on("data", (chunk: Uint8Array) => controller.enqueue(chunk));
+        stream.once("end", () => controller.close());
+        stream.once("error", (error: Error) => controller.error(error));
+      },
+    });
+    return new Response(body, { status });
   };
   return send as unknown as typeof fetch;
 }
