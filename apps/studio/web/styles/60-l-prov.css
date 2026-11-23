@@ -140,18 +140,19 @@
 }
 
 /* ---- Spending limits: the form's groups run across it, each phase's stage budgets fold under the phase ------------- */
-/* Labels wrap to different lengths; each row of fields lines up on its inputs, the labels rising above them. */
-.limits-form { align-items: end; }
-.limits-form .limits-none { align-self: end; padding-bottom: 12px; }
-/* The production budget's hint sits beside its field, its last line level with the inputs' text, as .limits-none is. */
-.limits-form .limits-hint { align-self: end; padding-bottom: 12px; }
+/* Every field is its label over its well, 8px apart as identity.css spaces a label from its field. The fields of a row, and
+   the production budget's hint beside them, start on one top edge, so labels read along one line; a label that wraps
+   lowers only its own well. This overrides the grid's end alignment in 20-account.css. */
+.limits-form { align-items: start; }
+.limits-form .limits-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; }
+.limits-form .limits-field > label + :is(input, select) { margin-top: 0; }
 .limits-form .limits-group { grid-column: 1 / -1; min-width: 0; margin: 0; padding: 16px 0 0; border: 0; border-top: 1px solid var(--hair); }
 .limits-form .limits-group legend { float: left; width: 100%; padding: 0; font-weight: 650; }
 .limits-form .limits-group legend + .hint { clear: both; padding-top: 4px; max-width: 72ch; }
 .limits-form .limits-phase { margin-top: 10px; border-top: 1px solid var(--hair); }
 .limits-form .limits-phase:first-of-type { border-top: 0; }
 .limits-form .limits-phase > summary { padding: 4px 0; }
-.limits-form .limits-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: end; gap: 14px 20px; padding: 6px 0 14px; }
+.limits-form .limits-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); align-items: start; gap: 14px 20px; padding: 6px 0 14px; }
 .limits-form .limits-group > .limits-fields { padding-top: 14px; }
 
 /* ---- Narrow widths ------------------------------------------------------------------------------------------------- */
