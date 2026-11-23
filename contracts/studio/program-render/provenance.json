@@ -1,0 +1,99 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-cut.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "Two picture items with a voice and a looping sound bed."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan"
+    },
+    "valid-outcome.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "A finished synthetic worker outcome."
+      ],
+      "dropped": [],
+      "target": "#/$defs/outcome"
+    },
+    "invalid-join-count.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/program-render/valid-cut.json"
+      ],
+      "assumptions": [
+        "Removed the only join."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan",
+      "rejects": {
+        "layer": "mirror",
+        "field": "picture.joins"
+      }
+    },
+    "invalid-dissolve-zero-frames.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/program-render/valid-cut.json"
+      ],
+      "assumptions": [
+        "Made a zero-frame dissolve."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan",
+      "rejects": {
+        "layer": "mirror",
+        "field": "picture.joins[0].frames"
+      }
+    },
+    "invalid-257-inputs.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/program-render/valid-cut.json"
+      ],
+      "assumptions": [
+        "Replaced inputs with 257 entries."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/inputs",
+        "keyword": "maxItems"
+      }
+    },
+    "invalid-missing-input.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/program-render/valid-cut.json"
+      ],
+      "assumptions": [
+        "Removed a named input."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan",
+      "rejects": {
+        "layer": "mirror",
+        "field": "inputs"
+      }
+    },
+    "invalid-bed-without-loop.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/program-render/valid-cut.json"
+      ],
+      "assumptions": [
+        "Removed the bed loop choice."
+      ],
+      "dropped": [],
+      "target": "#/$defs/plan",
+      "rejects": {
+        "layer": "mirror",
+        "field": "sound.placements[1].loop"
+      }
+    }
+  }
+}

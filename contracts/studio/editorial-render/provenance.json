@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-render.json": {
+      "class": "synthetic",
+      "sources": [],
+      "assumptions": [
+        "A completed cut render with a derived id."
+      ],
+      "dropped": [],
+      "target": "#/$defs/render"
+    },
+    "valid-index.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json"
+      ],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/index"
+    },
+    "valid-media-facts.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json"
+      ],
+      "assumptions": [],
+      "dropped": [],
+      "target": "#/$defs/mediaFacts"
+    },
+    "invalid-render-id.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json#/renderId"
+      ],
+      "assumptions": [
+        "Replaced the derived render id."
+      ],
+      "dropped": [],
+      "target": "#/$defs/render",
+      "rejects": {
+        "layer": "mirror",
+        "field": "renderId"
+      }
+    },
+    "invalid-worker-size.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json#/worker/vcpu"
+      ],
+      "assumptions": [
+        "Changed the fixed worker size."
+      ],
+      "dropped": [],
+      "target": "#/$defs/render",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/worker/vcpu",
+        "keyword": "const"
+      }
+    }
+  }
+}
