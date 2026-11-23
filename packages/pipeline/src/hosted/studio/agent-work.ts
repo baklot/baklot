@@ -865,7 +865,10 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   if (act.kind === "work_finished" && !studioAgentWorkIdSchema.safeParse(act.workId).success) return { workIds: [], dispatch: false };
   const commission = await commissionOf(rt, address);
   if (act.kind === "commission" && commission === null) return { workIds: [], dispatch: false };
-  if (preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
+  // The study engine queues its art-director reads through stage_call and decision acts, which can reach this step without
+  // the intent step first. Those reads need the board's free instrument evidence before they are judged.
+  const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
+  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
   const env = await prepareEnvironment(rt, address);
   const view = await env.source.productionView();
   const proposals: NewWork[] = [];
