@@ -311,7 +311,7 @@ export function studioAccountSpend(db: StateDatabase, accountId: string, now: nu
   const index = storedIndex === null ? [] : parseStudioIndex(storedIndex);
   const productionIds = index.map((entry) => entry.productionId)
    .filter((id) => id !== STUDIO_LIBRARY_PRODUCTION_ID && id !== STUDIO_CHECKS_PRODUCTION_ID);
-  const { rows, total } = await spendTotalsFrom(snapshot, accountId, { productionIds, allLibrary: true, includeChecks: true });
+  const { rows, total } = await spendTotalsFrom(snapshot, accountId, productionIds);
   const providers = new Map<string, { provider: string; monthMicros: number; reservedMicros: number }>();
   let monthMicros = 0;
   for (const row of rows) {
@@ -330,14 +330,12 @@ export function studioAccountSpend(db: StateDatabase, accountId: string, now: nu
  });
 }
 
-type TotalsInput = { readonly productionIds: readonly string[]; readonly libraryScopes?: readonly OperationLedgerLayer[]; readonly allLibrary?: boolean; readonly includeChecks?: boolean };
-
-/** Read each charged production and each requested library/checks ledger from one snapshot. */
-async function spendTotalsFrom(snapshot: StateDatabase, accountId: string, input: TotalsInput): Promise<{
+/** Read each charged production and the library and checks ledgers from one snapshot. */
+async function spendTotalsFrom(snapshot: StateDatabase, accountId: string, productionIds: readonly string[]): Promise<{
  readonly rows: readonly LedgerRow[];
  readonly total: Figures;
 }> {
- const requestedIds = [...new Set(input.productionIds)];
+ const requestedIds = [...new Set(productionIds)];
  const records = await Promise.all(requestedIds.map((id) => snapshot.get<Production>(hostedProductionPath(accountId, id))));
  if (records.some((record, index) => record === null || record.id !== requestedIds[index])) {
   throw new StateConflict("studio production not found");
@@ -350,9 +348,8 @@ async function spendTotalsFrom(snapshot: StateDatabase, accountId: string, input
   return { productionId, headline, ledger };
  }));
  const [libraryRows, checksRows] = await Promise.all([
-  input.allLibrary ? readStudioLedger(snapshot, studioLibraryAddress(accountId)).then((ledger) => ledger.rows)
-   : libraryRowsFrom(snapshot, accountId, input.libraryScopes ?? []),
-  input.includeChecks ? readStudioLedger(snapshot, { accountId, productionId: STUDIO_CHECKS_PRODUCTION_ID }).then((ledger) => ledger.rows) : [],
+  readStudioLedger(snapshot, studioLibraryAddress(accountId)).then((ledger) => ledger.rows),
+  readStudioLedger(snapshot, { accountId, productionId: STUDIO_CHECKS_PRODUCTION_ID }).then((ledger) => ledger.rows),
  ]);
  const rows = [...new Map([...results.flatMap(({ ledger }) => ledger.rows), ...libraryRows, ...checksRows].map((row) => [row.operationId, row])).values()];
  const specialRows = [...new Map([...libraryRows, ...checksRows].map((row) => [row.operationId, row])).values()];
