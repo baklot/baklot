@@ -133,6 +133,7 @@ describe("the writer attestation document", () => {
       ["a writer missing", (v) => { v.writers = writers.slice(1); }],
       ["a writer unknown", (v) => { v.writers = [...writers, "studio-unknown"]; }],
       ["a writer twice", (v) => { v.writers = [writers[0], writers[0], ...writers.slice(2)]; }],
+      ["an unknown writer in place of a known one", (v) => { v.writers = [...writers.slice(1), "studio-unknown"]; }],
       ["writers not an array", (v) => { v.writers = "all"; }],
       ["no writers", (v) => { v.writers = []; }],
       ["an earlier image still running", (v) => { (v.drain as Record<string, unknown>).earlierImageExecutions = 1; }],
