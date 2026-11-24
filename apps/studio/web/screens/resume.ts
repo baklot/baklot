@@ -46,7 +46,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
   // What Resume lets continue, then what can still wait after it; neither promises that held work goes on by itself.
   const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
     h("p", { class: "meta" }, "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included."),
-    h("p", { class: "meta" }, "While a check waits for your next Resume, other work on this production can wait behind it until then, including work you approved, generation, locks and replans. A step you approved can also need another Resume if work you already authorized is still running."));
+    h("p", { class: "meta" }, "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own."));
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
@@ -166,7 +166,7 @@ export function resumeDoneScreen(frame: StudioProductionFrameView): HTMLElement 
     h(
       "p",
       { class: "glass-pane page-notice", role: "status", "data-resumed": true },
-      `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Other work can wait behind a held check until then, and a step you approved can need another Resume if work you authorized is still running. `,
+      `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. `,
       h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}` }, "Open it"),
     ),
   );

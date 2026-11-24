@@ -847,7 +847,7 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
       paused: document.querySelectorAll("main .paused-line").length,
-    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Other work can wait behind a held check until then, and a step you approved can need another Resume if work you authorized is still running. Open it", open: "/studio/prod_night", paused: 0 });
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. Open it", open: "/studio/prod_night", paused: 0 });
     expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
 
     // A production that is not paused has nothing to resume.
@@ -1285,7 +1285,7 @@ describe("Pause in the browser", () => {
       notice: 0,
       act: [
         "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
-        "While a check waits for your next Resume, other work on this production can wait behind it until then, including work you approved, generation, locks and replans. A step you approved can also need another Resume if work you already authorized is still running.",
+        "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own.",
       ],
     });
     expect([resumeStub.reads, resumeStub.posts]).toEqual([1, []]);
