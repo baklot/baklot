@@ -1,8 +1,9 @@
 import { HttpError, type StudioRouteModule } from "../http.ts";
-import { keyStatuses, prepareKeyRemove, prepareKeySave, recordKeyRemove, recordKeySave, testStudioKey } from "../keys.ts";
+import { keyStatuses, prepareKeyRemove, prepareKeySave, recordKeyRemove, recordKeySave, recordProofKey, testStudioKey } from "../keys.ts";
 import { relyingPartyOf } from "../passkeys.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readBrowserSession, refusals, stepReply, writeBrowserSession } from "./browser-act.ts";
+import { sessionCookieName, sessionTokenOf } from "../session.ts";
 import type { PasskeySessionOf } from "./passkeys.ts";
 
 function personOf(accountId: string): StudioPerson {
@@ -49,6 +50,13 @@ export function keysRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    handle: async (ctx) => {
     const session = await writeBrowserSession(ctx, sessionOf);
     const saved = await keyAction(() => recordKeySave(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson()));
+    // SR1-PROOF-KEY-PROVENANCE: a key an operator (proof) session saves is recorded against that session. Paid work on a proof
+    // account is admitted only for a key so recorded, so a key saved any other way, or by an earlier run, is never spent on.
+    const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+    if (session.operatorIssued) {
+     if (token === undefined) throw new HttpError(401, "unauthenticated");
+     await keyAction(() => recordProofKey(ctx.deps, session.accountId, token, saved));
+    }
     ctx.json(200, saved);
    },
   },

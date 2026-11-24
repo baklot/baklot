@@ -82,10 +82,11 @@ function studioOrImported(production: Production | null, productionId: string): 
     && state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
 }
 
-async function accountEmail(reader: Pick<StateTransaction, "get">, accountId: string): Promise<string | null> {
-  const record = await reader.get<{ readonly format?: unknown; readonly email?: unknown }>(`studioAccounts/${accountId}`);
+/** The account record's address and whether it holds a proof marker, or null when it is missing or malformed. */
+async function accountOf(reader: Pick<StateTransaction, "get">, accountId: string): Promise<{ readonly email: string; readonly proof: boolean } | null> {
+  const record = await reader.get<{ readonly format?: unknown; readonly email?: unknown; readonly proof?: unknown }>(`studioAccounts/${accountId}`);
   return record?.format === "studio-account-v1" && normalizedEmailSchema.safeParse(record.email).success
-    ? record.email as string : null;
+    ? { email: record.email as string, proof: record.proof !== undefined } : null;
 }
 
 /** Resolve an index entry against the invitation, withdrawal and current policy in the same snapshot. */
@@ -102,7 +103,7 @@ async function memberAccess(reader: Pick<StateTransaction, "get">, person: Studi
     reader.get<unknown>(studioPolicyPath(address.accountId, address.productionId, state.policyVersion as number)),
     reader.get<unknown>(studioInvitationPath(address, entry.invitationId)),
     reader.get<unknown>(studioInvitationWithdrawalPath(address, entry.invitationId)),
-    accountEmail(reader, address.accountId),
+    accountOf(reader, address.accountId).then((account) => account?.email ?? null),
   ]);
   if (withdrawal !== null || ownerEmail === null) return null;
   const policy = validateStudioPolicySnapshot(rawPolicy);
@@ -129,7 +130,8 @@ export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
   if (!opaqueAccountIdSchema.safeParse(session.accountId).success || !normalizedEmailSchema.safeParse(session.email).success
     || !productionIdSchema.safeParse(productionId).success) throw new StudioAccessRefused();
   const person: StudioPerson = { kind: "person", accountId: session.accountId };
-  if (await accountEmail(reader, session.accountId) !== session.email) throw new StudioAccessRefused();
+  const account = await accountOf(reader, session.accountId);
+  if (account?.email !== session.email) throw new StudioAccessRefused();
   const ownAddress = { accountId: session.accountId, productionId };
   const own = await reader.get<Production>(hostedProductionPath(session.accountId, productionId));
   if (studioOrImported(own, productionId)) {
@@ -137,6 +139,9 @@ export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
     return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email,
       authorization: { kind: "owner", email: session.email } };
   }
+  // SR1-PROOF-MEMBERSHIP: a proof account (the operator proof's) resolves only productions it owns. An operator session never
+  // becomes a member of another account's production, whatever grant or index names it.
+  if (account.proof) throw new StudioAccessRefused();
   const entries = studioMemberEntries(await reader.get<unknown>(studioMemberIndexPath(session.accountId)))
     .filter((entry) => entry.productionId === productionId);
   const matches: StudioAccess[] = [];
@@ -172,15 +177,15 @@ export async function assertStudioAccessCurrent(reader: Pick<StateTransaction, "
 export async function studioMemberProductions(db: StateDatabase, accountId: string): Promise<readonly { readonly ownerAccountId: string; readonly productionId: string }[]> {
   if (!opaqueAccountIdSchema.safeParse(accountId).success) return [];
   return db.transaction(async (tx) => {
-    const email = await accountEmail(tx, accountId);
-    if (email === null) return [];
+    const account = await accountOf(tx, accountId);
+    if (account === null || account.proof) return [];
     const entries = studioMemberEntries(await tx.get<unknown>(studioMemberIndexPath(accountId)));
     const person: StudioPerson = { kind: "person", accountId };
     const result: { ownerAccountId: string; productionId: string }[] = [];
     const seen = new Set<string>();
     for (const entry of entries) {
       const key = JSON.stringify([entry.ownerAccountId, entry.productionId]);
-      if (seen.has(key) || await memberAccess(tx, person, email, entry) === null) continue;
+      if (seen.has(key) || await memberAccess(tx, person, account.email, entry) === null) continue;
       seen.add(key);
       result.push({ ownerAccountId: entry.ownerAccountId, productionId: entry.productionId });
     }
