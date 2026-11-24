@@ -113,8 +113,9 @@ async function proposalRefusalRecorded(rt: StudioMadeAssetRuntime, accountId: st
  * A finished freeform make becomes the made version of its character: one pending shared proposal for the holder's cast,
  * with the made image as the character's reference. The proposal and the make's marking commit in one transaction, so a make
  * is proposed once, and the owner accepts exactly the version the page showed. A made make answers with the proposal it made.
- * A result or cast refused for integrity ends the make as abandoned. A proposal the writer refuses counts, and the third in a
- * row ends the make. Any other failure throws and leaves the make active for the next attempt. Nothing here writes a revision.
+ * A result or cast refused for integrity ends the make as abandoned. A definitive proposal refusal counts, and the third
+ * in a row ends the make. A transient view_changed does not count. Any other failure throws and leaves the make active for
+ * the next attempt. Nothing here writes a revision.
  */
 export async function proposeStudioMadeAsset(rt: StudioMadeAssetRuntime, accountId: string, input: StudioAssetResultInput): Promise<{ readonly proposalId: string; readonly asset: StudioAssetRef; readonly digest: string }> {
  const request = await readStudioAssetGenerationRequest(rt.db, accountId, input.requestId);
@@ -133,7 +134,8 @@ export async function proposeStudioMadeAsset(rt: StudioMadeAssetRuntime, account
   // A concurrent call marked this make made in its own transaction. Its proposal is this make's proposal.
   const current = await readStudioAssetGenerationRequest(rt.db, accountId, input.requestId);
   if (current?.status === "made" && current.proposalId !== undefined) return { proposalId: current.proposalId, asset, digest: outcome.digest };
-  if (error instanceof StudioSharedRefused) throw await proposalRefusalRecorded(rt, accountId, input.requestId, error);
+  // A transient view_changed (a placement or document that moved) is not a refusal of the make: the next attempt proposes again.
+  if (error instanceof StudioSharedRefused && error.code !== "view_changed") throw await proposalRefusalRecorded(rt, accountId, input.requestId, error);
   throw await refusalRecorded(rt, accountId, input.requestId, error);
  }
 }

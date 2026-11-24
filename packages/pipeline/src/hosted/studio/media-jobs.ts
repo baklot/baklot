@@ -395,6 +395,8 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
 export interface StudioAssetMediaEnqueueOptions extends StudioMediaEnqueueOptions {
  /** The authenticated server's owner and standing check, re-run inside the enqueue transaction. */
  readonly ownerFence: StudioAssetGenerationOwnerFence;
+ /** Writes that commit with the request: runs in the enqueue transaction after the request, its slot and its action are created. */
+ readonly alongside?: (tx: StateTransaction, created: { readonly requestId: string; readonly actionId: string }) => Promise<void> | void;
 }
 
 function assetMediaPayload(request: StudioAssetGenerationRequest): StudioMediaActionPayload {
@@ -446,6 +448,7 @@ export async function enqueueStudioAssetGeneration(db: StateDatabase, accountId:
     if (!actual.created || studioDigest(actual.request) !== studioDigest(request)) throw new StateConflict("asset request moved before enqueue");
     await markStudioOpenWork(tx, address, clock());
     actual.commit();
+    await options.alongside?.(tx, { requestId: actual.request.requestId, actionId: actual.request.actionId });
    },
   });
  } catch (error) {

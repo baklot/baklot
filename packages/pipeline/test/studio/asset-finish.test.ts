@@ -143,6 +143,23 @@ function placementChangesAtNextTransaction(db: MemoryStateDatabase): void {
 }
 
 /**
+ * For the next `count` proposals, the placement their write transaction reads is one the proposal did not see, so its own
+ * check refuses as transient. Only that transactional read changes; the stored placement and every other read do not.
+ */
+function placementReadChangedInNextProposals(db: MemoryStateDatabase, count: number): void {
+  const transaction = db.transaction.bind(db);
+  let remaining = count;
+  const seen = { schemaVersion: 1, projects: [], placements: [{ productionId: PRODUCTION, projectId: "own", placedAt: AT, placedBy: OWNER }] };
+  db.transaction = (async (body: Parameters<typeof transaction>[0]) => transaction((tx) => body({
+    ...tx,
+    get: (async (path: string) => {
+      if (remaining > 0 && path === studioProjectsPath(ACCOUNT)) { remaining--; return seen; }
+      return tx.get(path);
+    }) as typeof tx.get,
+  }))) as typeof db.transaction;
+}
+
+/**
  * Makes the proposal writer's own read of the placements, inside its transaction, refuse with an invalid document while the
  * control is on. That read is the writer's first check, so the refusal comes before any write.
  */
@@ -328,7 +345,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toMatchObject({ status: "abandoned" });
     expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
     expect(await w.db.get(CAST_INDEX)).toBeNull();
-    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The provider's result did not match the copy kept for it. Nothing was kept." });
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The provider's result did not match the copy kept for it, so nothing was kept as the asset. If the provider charged for this attempt, it was at most $0.0001." });
 
     // Advancing the settled action changes nothing and does not throw.
     expect(await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime)).toMatchObject({ kind: "nothing" });
@@ -400,7 +417,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
     expect(await w.db.get(CAST_INDEX)).toBeNull();
     expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "failed", outcome: { outcome: "failed", code: "proposal_refused" } });
-    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries. Nothing was kept. Make it again." });
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. If the provider charged for these attempts, each was at most $0.0001." });
 
     // The owner makes again in the same project: the slot is free, and a second character is requested and quoted.
     const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });
@@ -408,6 +425,32 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(second.asset).toEqual({ projectId: "own", type: "cast", key: "guide" });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
     expect(await readStudioAssetMaking(w.db, ACCOUNT, second.asset)).toMatchObject({ status: "quote", fee: { revision: 1, maximumMicros: 100 } });
+  });
+
+  test("three transient placement conflicts leave the make active, and the next attempt, with the placement settled, proposes it", async () => {
+    const w = await world({ unreachableAtProposal: true });
+    const made = await sentMake(w, "make-host-transient-three");
+    await expect(advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime)).rejects.toThrow("The result store is unreachable.");
+    const input = { requestId: made.requestId, actionId: made.actionId, artifacts: w.store };
+    const requestPath = studioAssetGenerationRequestPath(ACCOUNT, made.requestId);
+    const slotPath = studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast");
+
+    // Each of the next three proposals reads a placement it did not see, so its own check refuses as transient.
+    placementReadChangedInNextProposals(w.db, 3);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await expect(proposeStudioMadeAsset(w.rt, ACCOUNT, input)).rejects.toMatchObject({ code: "view_changed" });
+    }
+    // Transient refusals are not counted: the make stays active with its slot and its finished result.
+    expect(await w.db.get(requestPath)).toMatchObject({ status: "active" });
+    expect(await w.db.get(requestPath)).not.toHaveProperty("proposalRefusals");
+    expect(await w.db.get(slotPath)).toMatchObject({ requestId: made.requestId });
+    expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "done", outcome: { outcome: "result", digest: PNG_DIGEST } });
+    expect(await w.db.get(CAST_INDEX)).toBeNull();
+
+    // The placement has settled, so the next attempt proposes the make.
+    const proposed = await proposeStudioMadeAsset(w.rt, ACCOUNT, input);
+    expect(proposed).toMatchObject({ asset: CAST, digest: PNG_DIGEST });
+    expect(await w.db.get(requestPath)).toMatchObject({ status: "made", proposalId: proposed.proposalId });
   });
 
   test("a finished make that was never proposed is proposed by recoverStudioMadeAsset, and the accept chain runs as before", async () => {

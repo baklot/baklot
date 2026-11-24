@@ -6,13 +6,14 @@ import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
-import type { Json } from "../../src/hosted/production-state.ts";
-import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
-import type { StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
-import type { StudioMediaRequest, StudioMediaTransport, StudioQuoteSource, StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
+import { hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
+import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
+import { studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 
@@ -85,7 +86,7 @@ async function world(): Promise<World> {
     measuredDuration: async () => null, downloadMedia: async () => { throw new Error("no external downloads"); },
   };
   // The studio's media store holds the same bytes the runtime later verifies, so the upload is the base the make reads.
-  const media = { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: memory }).put(bytes, mediaType) } };
+  const media = studioMediaOver(db, memory);
   const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media } as unknown as StudioRuntime;
   return { db, rt, runtime, sent, setPrice(value: number) { price = value; } };
 }
@@ -107,6 +108,49 @@ async function makeHost(w: World, file: { readonly artifactId: string; readonly 
 async function decide(w: World, actionId: string, kind: "approve_asset_fee" | "decline_asset_fee", maximumMicros: number) {
   const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind, actionId, revision: 1, maximumMicros } }, ownerOptions);
   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
+}
+
+/** The studio's media store over one database and one artifact memory: the same bytes the runtime later verifies. */
+function studioMediaOver(db: MemoryStateDatabase, memory: MemoryArtifacts) {
+  return { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: memory }).put(bytes, mediaType) } };
+}
+
+/** A database whose first write to `path` throws inside its transaction, so that transaction does not commit. */
+function failingWriteOnce(db: MemoryStateDatabase, path: string, message: string): StateDatabase {
+  let armed = true;
+  const guard = (target: string): void => {
+    if (armed && target === path) { armed = false; throw new Error(message); }
+  };
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => db.transaction((tx) => body({
+      get: tx.get.bind(tx),
+      create: (target, value) => { guard(target); tx.create(target, value); },
+      set: (target, value) => { guard(target); tx.set(target, value); },
+      delete: (target) => { guard(target); tx.delete(target); },
+    })),
+  };
+}
+
+/** A database whose first transaction that writes `path` commits, then throws to its caller: the response is lost. */
+function lostResponseOnce(db: MemoryStateDatabase, path: string): StateDatabase {
+  let armed = true;
+  return {
+    get: db.get.bind(db),
+    listActions: db.listActions.bind(db),
+    transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+      let wrote = false;
+      const result = await db.transaction((tx) => body({
+        get: tx.get.bind(tx),
+        create: (target, value) => { wrote ||= target === path; tx.create(target, value); },
+        set: (target, value) => { wrote ||= target === path; tx.set(target, value); },
+        delete: (target) => { tx.delete(target); },
+      }));
+      if (armed && wrote) { armed = false; throw new Error("the response was lost"); }
+      return result;
+    },
+  };
 }
 
 describe("shared asset uploads", () => {
@@ -140,6 +184,22 @@ describe("shared asset uploads", () => {
     const file = await uploadPng(w);
     expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png", name: "Reference.png" });
     expect(await w.db.get(studioLibraryFilePath(ACCOUNT, file.artifactId))).toEqual(file);
+  });
+
+  test("the first upload creates the owner's library when none exists", async () => {
+    const db = new MemoryStateDatabase();
+    const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media: studioMediaOver(db, new MemoryArtifacts()) } as unknown as StudioRuntime;
+    const file = await storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: PNG });
+    expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png" });
+    expect(isStudioLibrary(await db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId)))).toBe(true);
+  });
+
+  test("two identical first uploads at once both succeed, with one artifact and one revision", async () => {
+    const w = await world();
+    const [first, second] = await Promise.all([uploadPng(w), uploadPng(w)]);
+    expect(second).toEqual(first);
+    expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: ADDRESS.productionId, artifactId: first.artifactId }))?.pointer.revision).toBe(1);
+    expect(await w.db.get(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, first.artifactId, 2))).toBeNull();
   });
 });
 
@@ -193,5 +253,39 @@ describe("making a shared asset", () => {
     const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind: "approve_asset_fee", actionId: made.actionId, revision: 1, maximumMicros: 100 } }, ownerOptions);
     await expect(recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "bad-passkey" }, { ...ownerOptions, verifier })).rejects.toThrow();
     expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "quote" });
+  });
+
+  test("a make record that fails to write leaves no request, no slot, no action and no record, and the next make proceeds", async () => {
+    const probe = await world();
+    const probeMade = await makeHost(probe, await uploadPng(probe));
+    const w = await world();
+    const file = await uploadPng(w);
+    const failing = { ...w.rt, db: failingWriteOnce(w.db, studioAssetMakePath(ACCOUNT, "own", "host"), "the make record did not write") } as unknown as StudioRuntime;
+    await expect(makeStudioFreeformAsset(failing, ACCOUNT, { token: "make-host-1", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence)).rejects.toThrow("the make record did not write");
+    expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, probeMade.requestId))).toBeNull();
+    expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, { kind: "project", projectId: "own" }, "cast"))).toBeNull();
+    expect(await w.db.get(hostedActionPath(ACCOUNT, probeMade.actionId))).toBeNull();
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, probeMade.asset)).toBeNull();
+    const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-2", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence);
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, second.asset)).toMatchObject({ status: "pricing", held: null });
+  });
+
+  test("after a make, the make record, the request, the slot and the action agree", async () => {
+    const w = await world();
+    const made = await makeHost(w, await uploadPng(w));
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "pricing", held: null, record: { requestId: made.requestId, actionId: made.actionId } });
+    expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toMatchObject({ status: "active", actionId: made.actionId });
+    expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, { kind: "project", projectId: "own" }, "cast"))).toMatchObject({ requestId: made.requestId });
+    expect(await w.db.get(hostedActionPath(ACCOUNT, made.actionId))).toMatchObject({ status: "pending" });
+  });
+
+  test("a lost response after the commit replays the same make: the same ids come back and the record still reads", async () => {
+    const w = await world();
+    const file = await uploadPng(w);
+    const lossy = { ...w.rt, db: lostResponseOnce(w.db, studioAssetMakePath(ACCOUNT, "own", "host")) } as unknown as StudioRuntime;
+    const first = await makeStudioFreeformAsset(lossy, ACCOUNT, { token: "make-host-1", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence);
+    const replayed = await makeHost(w, file);
+    expect(replayed).toEqual(first);
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, first.asset)).toMatchObject({ status: "pricing", record: { requestId: first.requestId, actionId: first.actionId } });
   });
 });

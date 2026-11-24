@@ -517,20 +517,23 @@ export function observeStudioSharedReads(db: StateDatabase): { readonly reader: 
  };
 }
 
-/** A shared accept's production recompiles are journaled under the asset's root, in the same transaction as its decision. */
+/** A shared asset's production recompiles are journaled under that asset, in the same transaction as its decision. One asset's failing entry never holds another asset's accept. */
 const SHARED_RECOMPILE_FORMAT = "studio-shared-recompile-v1" as const;
 const SHARED_RECOMPILE_LIMIT = 16;
-interface SharedRecompileEntry { readonly proposalId: string; readonly productionIds: readonly string[] }
+interface SharedRecompileEntry { readonly proposalId: string; readonly productionIds: readonly string[]; readonly failures?: number; readonly reason?: string }
 interface SharedRecompileJournal { readonly format: typeof SHARED_RECOMPILE_FORMAT; readonly entries: readonly SharedRecompileEntry[] }
 function recompileJournalOf(value: unknown): SharedRecompileJournal {
  if (value === null) return { format: SHARED_RECOMPILE_FORMAT, entries: [] };
  const journal = value as { readonly format?: unknown; readonly entries?: unknown };
  if (typeof value !== "object" || Array.isArray(value) || journal.format !== SHARED_RECOMPILE_FORMAT || !Array.isArray(journal.entries) || journal.entries.length > SHARED_RECOMPILE_LIMIT) throw new StateConflict("invalid shared recompile journal");
  for (const entry of journal.entries as readonly SharedRecompileEntry[]) {
-  if (typeof entry !== "object" || entry === null || typeof entry.proposalId !== "string" || !Array.isArray(entry.productionIds) || !entry.productionIds.every((id) => typeof id === "string")) throw new StateConflict("invalid shared recompile journal");
+  if (typeof entry !== "object" || entry === null || typeof entry.proposalId !== "string" || !Array.isArray(entry.productionIds) || !entry.productionIds.every((id) => typeof id === "string") || (entry.failures !== undefined && (!Number.isSafeInteger(entry.failures) || entry.failures < 0)) || (entry.reason !== undefined && typeof entry.reason !== "string")) throw new StateConflict("invalid shared recompile journal");
  }
  return value as SharedRecompileJournal;
 }
+
+/** The recompile journal of one asset: a document per asset in the asset's project layer, so one asset's failures never reach another's accept. */
+const recompileJournalPath = (root: string, asset: StudioAssetRef): string => `${root}/sharedRecompiles/${keyOf(asset)}`;
 /** The productions an accepted version reaches: the asset's project placements and each production layer it writes. */
 async function sharedRecompileUsers(db: Pick<StateDatabase, "get">, accountId: string, asset: StudioAssetRef, writes: readonly { readonly layer: { readonly kind: string; readonly productionId?: string } }[]): Promise<string[]> {
  const projects = await readStudioProjects(db, accountId);
@@ -559,15 +562,23 @@ async function recompileSharedUsers(rt: StudioRuntime, accountId: string, produc
  }
  if (failed !== null) throw failed.error;
 }
-/** Replays every journaled recompile of an asset. An entry leaves the journal only after its productions recompiled, so a crash between accept and recompile is recovered by the next read or accept. */
-export async function recoverStudioSharedRecompiles(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<void> {
- const path = `${await rootFor(rt.db, accountId, asset)}/recompiles`;
- let failed: { readonly error: unknown } | null = null;
+/**
+ * Replays the journaled recompiles of one asset, in order. An entry leaves the journal once its productions recompiled. A
+ * production that fails keeps its entry, with a count and the reason, and the entries after it still run: the failure is
+ * durable and counted, and it is never thrown at the accept that queued it. Returns how many entries still wait. An invalid
+ * journal, or an asset that does not exist, still throws.
+ */
+export async function recoverStudioSharedRecompiles(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<{ readonly waiting: number }> {
+ const path = recompileJournalPath(await rootFor(rt.db, accountId, asset), asset);
  for (const entry of recompileJournalOf(await rt.db.get(path)).entries) {
   try {
    await recompileSharedUsers(rt, accountId, entry.productionIds);
   } catch (error) {
-   failed ??= { error };
+   const reason = error instanceof Error ? error.message : String(error);
+   await rt.db.transaction(async (tx) => {
+    const journal = recompileJournalOf(await tx.get(path));
+    tx.set(path, { format: SHARED_RECOMPILE_FORMAT, entries: journal.entries.map((item) => item.proposalId === entry.proposalId ? { ...item, failures: (item.failures ?? 0) + 1, reason } : item) });
+   });
    continue;
   }
   await rt.db.transaction(async (tx) => {
@@ -575,19 +586,19 @@ export async function recoverStudioSharedRecompiles(rt: StudioRuntime, accountId
    tx.set(path, { format: SHARED_RECOMPILE_FORMAT, entries: journal.entries.filter((item) => item.proposalId !== entry.proposalId) });
   });
  }
- if (failed !== null) throw failed.error;
+ return { waiting: recompileJournalOf(await rt.db.get(path)).entries.length };
 }
 
 
-/** Accepts exactly the displayed proposal in the layer writer's atomic batch. */
-export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string; readonly acceptDigest: string }): Promise<{ readonly revisions: readonly ArtifactRef[] }> {
+/** Accepts exactly the displayed proposal in the layer writer's atomic batch. A production recompile that fails after the decision is counted in recompileWaiting, never thrown. */
+export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string; readonly acceptDigest: string }): Promise<{ readonly revisions: readonly ArtifactRef[]; readonly recompileWaiting: number }> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
  const existing = await decisionOf(rt.db, root, input.proposalId);
  if (existing !== null) {
   if (existing.outcome !== "accepted") throw new StudioSharedRefused("not_waiting", "This proposal was sent back.");
-  await recoverStudioSharedRecompiles(rt, accountId, input.asset);
-  return { revisions: existing.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
+  const { waiting } = await recoverStudioSharedRecompiles(rt, accountId, input.asset);
+  return { revisions: existing.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), recompileWaiting: waiting };
  }
  const observed = observeStudioSharedReads(rt.db);
  const state = await readStudioAssetState(observed.reader, accountId, input.asset);
@@ -612,19 +623,19 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
     for (const note of state.notes) {
      if (!same(await tx.get(notePath(root, note.note.id)), note.note) || !same(await tx.get(answerPath(root, note.note.id)), note.answer) || !same(await tx.get(withdrawalPath(root, note.note.id)), note.withdrawal)) throw new StudioSharedRefused("view_changed", "The notes changed. Reload and try again.");
     }
-    const path = `${root}/recompiles`, raw = await tx.get(path), journal = recompileJournalOf(raw);
+    const path = recompileJournalPath(root, input.asset), raw = await tx.get(path), journal = recompileJournalOf(raw);
     if (journal.entries.length >= SHARED_RECOMPILE_LIMIT) throw new StudioSharedRefused("blocked", "Too many shared changes are waiting to reach their productions.");
     const next: SharedRecompileJournal = { format: SHARED_RECOMPILE_FORMAT, entries: [...journal.entries, { proposalId: input.proposalId, productionIds: users }] };
     if (raw === null) tx.create(path, next); else tx.set(path, next);
    }
   });
-  await recoverStudioSharedRecompiles(rt, accountId, input.asset);
-  return { revisions: revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
+  const { waiting } = await recoverStudioSharedRecompiles(rt, accountId, input.asset);
+  return { revisions: revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), recompileWaiting: waiting };
  } catch (error) {
   const decided = await decisionOf(rt.db, root, input.proposalId);
   if (decided?.outcome === "accepted") {
-   await recoverStudioSharedRecompiles(rt, accountId, input.asset);
-   return { revisions: decided.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
+   const { waiting } = await recoverStudioSharedRecompiles(rt, accountId, input.asset);
+   return { revisions: decided.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), recompileWaiting: waiting };
   }
   if (error instanceof SharedProposalWriteRefused) throw new StudioSharedRefused(error.code, error.message);
   if (error instanceof StudioArtifactConflict || error instanceof StateConflict) throw new StudioSharedRefused("view_changed", "The document changed. Reload and try again.");

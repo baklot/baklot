@@ -2,8 +2,8 @@ import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { localIdSchema } from "../../../../core/src/studio/common.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
-import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
-import { readStudioAssetFee } from "./asset-fee-record.ts";
+import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
+import { readStudioAssetFee, type StudioAssetFee } from "./asset-fee-record.ts";
 import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput, type StudioCastGenerationContent } from "./asset-generation-request.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID, ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "./library.ts";
 import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
@@ -119,11 +119,16 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   // The id follows the content, so the same bytes uploaded twice name one artifact.
   const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
   if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
-    await writeStudioArtifact(rt.db, {
-      accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
-      author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
-      inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: input.declaredType }),
-    }, { clock: () => now });
+    try {
+      await writeStudioArtifact(rt.db, {
+        accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
+        author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
+        inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: input.declaredType }),
+      }, { clock: () => now });
+    } catch (error) {
+      // A concurrent upload of the same bytes wrote the artifact first. The same digest is the same artifact; any other conflict is real.
+      if (!(error instanceof StudioArtifactConflict) || (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }))?.revision.digest !== stored.digest) throw error;
+    }
   }
   const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: input.declaredType, bytes: input.bytes.length, name };
   const path = studioLibraryFilePath(accountId, artifactId);
@@ -162,8 +167,8 @@ function keyOfName(name: string): string {
 }
 
 /**
- * Make a freeform shared asset: the request, its exclusive slot and its library action in one owner transaction (the
- * enqueue), then the make record that the asset page reads. The quote comes later, from the work that runs the action.
+ * Make a freeform shared asset: the request, its exclusive slot, its library action and the make record that the asset page
+ * reads, all in one owner transaction (the enqueue). The quote comes later, from the work that runs the action.
  */
 export async function makeStudioFreeformAsset(rt: StudioRuntime, accountId: string, input: StudioAssetMakeInput, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): Promise<{ readonly asset: StudioAssetRef; readonly actionId: string; readonly requestId: string }> {
   if (input.kind !== STUDIO_ASSET_MAKE_KIND) throw new StudioAssetNewRefused("kind_not_made", "The studio makes characters from a reference image. It does not make this kind of shared asset yet.");
@@ -189,19 +194,21 @@ export async function makeStudioFreeformAsset(rt: StudioRuntime, accountId: stri
   const now = (rt.clock ?? Date.now)();
   let enqueued: { readonly actionId: string; readonly requestId: string };
   try {
-    enqueued = await enqueueStudioAssetGeneration(rt.db, accountId, request, { clock: () => now, ownerFence });
+    enqueued = await enqueueStudioAssetGeneration(rt.db, accountId, request, {
+      clock: () => now, ownerFence,
+      // The make record commits with the request, its slot and its action, so a make is never half-written.
+      alongside: (tx, created) => {
+        const record: StudioAssetMakeRecord = {
+          format: "studio-asset-make-v1", projectId: input.holderId, key, kind: STUDIO_ASSET_MAKE_KIND, name, words,
+          file: { artifactId: file.artifactId, digest: file.digest }, requestId: created.requestId, actionId: created.actionId, createdAtMs: now,
+        };
+        // A blind set creates the record when absent and replaces the record of an earlier make of this asset. A replay never runs this.
+        tx.set(studioAssetMakePath(accountId, input.holderId, key), record);
+      },
+    });
   } catch (error) {
     throw refusalOf(error);
   }
-  const record: StudioAssetMakeRecord = {
-    format: "studio-asset-make-v1", projectId: input.holderId, key, kind: STUDIO_ASSET_MAKE_KIND, name, words,
-    file: { artifactId: file.artifactId, digest: file.digest }, requestId: enqueued.requestId, actionId: enqueued.actionId, createdAtMs: now,
-  };
-  const path = studioAssetMakePath(accountId, input.holderId, key);
-  await rt.db.transaction(async (tx) => {
-    if (await tx.get(path) === null) tx.create(path, record);
-    else tx.set(path, record);
-  });
   return { asset: request.asset, actionId: enqueued.actionId, requestId: enqueued.requestId };
 }
 
@@ -218,17 +225,29 @@ export async function readStudioAssetMaking(db: StateDatabase, accountId: string
   const outcome = job.outcome;
   if (outcome !== null && outcome.outcome === "held") return { record, status: "held", held: outcome.detail, why, fee: quote };
   if (fee !== null && fee.declined !== null) return { record, status: "declined", held: null, why, fee: quote };
-  if (job.state === "failed") return { record, status: "held", held: failedMakeWords(outcome), why, fee: quote };
+  if (job.state === "failed") return { record, status: "held", held: failedMakeWords(outcome, fee), why, fee: quote };
   if (job.state === "waiting_approval" && fee !== null) return { record, status: "quote", held: null, why, fee: quote };
   if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, status: "approved", held: null, why, fee: quote };
   if (job.state === "queued" || job.state === "running") return { record, status: "pricing", held: null, why, fee: quote };
   return null;
 }
 
-/** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why; anything else is the plain failure. */
-function failedMakeWords(outcome: { readonly outcome: string; readonly code?: string } | null): string {
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return "The provider's result did not match the copy kept for it. Nothing was kept.";
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return "The cast changed while this was being kept. Nothing was kept. Make it again.";
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return "The make could not be kept after three tries. Nothing was kept. Make it again.";
-  return "The make failed before a result was kept. Nothing was kept.";
+/** The amount a make could have cost at most, as the page says it: rounded up to the hundredth of a cent, so it never reads below the bound. */
+function atMostAmount(micros: number): string {
+  return "$" + (Math.ceil(micros / 100) / 10000).toFixed(4);
+}
+
+/** The charge sentence of a make's page. An approved quote bounds the charge. A make with no approved quote was never sent. */
+function chargeSentence(fee: StudioAssetFee | null, plural: boolean): string {
+  if (fee === null || fee.approval === null) return "Nothing was sent, so nothing was charged.";
+  const amount = atMostAmount(fee.quote.maximumMicros);
+  return plural ? `If the provider charged for these attempts, each was at most ${amount}.` : `If the provider charged for this attempt, it was at most ${amount}.`;
+}
+
+/** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why, and the charge is shown. Anything else is the plain failure. */
+function failedMakeWords(outcome: { readonly outcome: string; readonly code?: string } | null, fee: StudioAssetFee | null): string {
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return `The provider's result did not match the copy kept for it, so nothing was kept as the asset. ${chargeSentence(fee, false)}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return `The cast changed while this was being kept, so nothing was kept as the asset. Make it again. ${chargeSentence(fee, false)}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return `The make could not be kept after three tries, so nothing was kept as the asset. Make it again. ${chargeSentence(fee, true)}`;
+  return `The make failed before a result was kept, so nothing was kept as the asset. ${chargeSentence(fee, false)}`;
 }
