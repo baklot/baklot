@@ -417,7 +417,7 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
     expect(await w.db.get(CAST_INDEX)).toBeNull();
     expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "failed", outcome: { outcome: "failed", code: "proposal_refused" } });
-    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. If the provider charged for these attempts, each was at most $0.0001." });
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. If the provider charged for this attempt, it was at most $0.0001." });
 
     // The owner makes again in the same project: the slot is free, and a second character is requested and quoted.
     const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });

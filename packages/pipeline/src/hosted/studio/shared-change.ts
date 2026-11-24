@@ -563,10 +563,27 @@ async function recompileSharedUsers(rt: StudioRuntime, accountId: string, produc
  if (failed !== null) throw failed.error;
 }
 /**
+ * A read of the journal that recompiles nothing and writes nothing. The asset page calls it, so a page read never counts a failure.
+ * An invalid journal is reported as waiting entries and a reason, not thrown, so the page still loads.
+ */
+export async function readStudioSharedRecompileState(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<{ readonly waiting: number; readonly reason: string | null }> {
+ const path = recompileJournalPath(await rootFor(rt.db, accountId, asset), asset);
+ const raw = await rt.db.get(path);
+ try {
+  const entries = recompileJournalOf(raw).entries;
+  const failed = entries.find((entry) => (entry.failures ?? 0) > 0);
+  return { waiting: entries.length, reason: failed?.reason ?? null };
+ } catch {
+  return { waiting: 1, reason: "The shared change's recompile record could not be read." };
+ }
+}
+
+/**
  * Replays the journaled recompiles of one asset, in order. An entry leaves the journal once its productions recompiled. A
  * production that fails keeps its entry, with a count and the reason, and the entries after it still run: the failure is
  * durable and counted, and it is never thrown at the accept that queued it. Returns how many entries still wait. An invalid
- * journal, or an asset that does not exist, still throws.
+ * journal, or an asset that does not exist, still throws. Each entry whose recompile fails counts one failure per attempt;
+ * the count is written here, in the accept's recovery, never on a page read.
  */
 export async function recoverStudioSharedRecompiles(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<{ readonly waiting: number }> {
  const path = recompileJournalPath(await rootFor(rt.db, accountId, asset), asset);

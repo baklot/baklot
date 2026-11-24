@@ -237,17 +237,16 @@ function atMostAmount(micros: number): string {
   return "$" + (Math.ceil(micros / 100) / 10000).toFixed(4);
 }
 
-/** The charge sentence of a make's page. An approved quote bounds the charge. A make with no approved quote was never sent. */
-function chargeSentence(fee: StudioAssetFee | null, plural: boolean): string {
+/** The charge sentence of a make's page. One approval sends once, so the charge is at most one amount. A make with no approved quote was never sent. */
+function chargeSentence(fee: StudioAssetFee | null): string {
   if (fee === null || fee.approval === null) return "Nothing was sent, so nothing was charged.";
-  const amount = atMostAmount(fee.quote.maximumMicros);
-  return plural ? `If the provider charged for these attempts, each was at most ${amount}.` : `If the provider charged for this attempt, it was at most ${amount}.`;
+  return `If the provider charged for this attempt, it was at most ${atMostAmount(fee.quote.maximumMicros)}.`;
 }
 
 /** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why, and the charge is shown. Anything else is the plain failure. */
 function failedMakeWords(outcome: { readonly outcome: string; readonly code?: string } | null, fee: StudioAssetFee | null): string {
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return `The provider's result did not match the copy kept for it, so nothing was kept as the asset. ${chargeSentence(fee, false)}`;
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return `The cast changed while this was being kept, so nothing was kept as the asset. Make it again. ${chargeSentence(fee, false)}`;
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return `The make could not be kept after three tries, so nothing was kept as the asset. Make it again. ${chargeSentence(fee, true)}`;
-  return `The make failed before a result was kept, so nothing was kept as the asset. ${chargeSentence(fee, false)}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return `The provider's result did not match the copy kept for it, so nothing was kept as the asset. ${chargeSentence(fee)}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return `The cast changed while this was being kept, so nothing was kept as the asset. Make it again. ${chargeSentence(fee)}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return `The make could not be kept after three tries, so nothing was kept as the asset. Make it again. ${chargeSentence(fee)}`;
+  return `The make failed before a result was kept, so nothing was kept as the asset. ${chargeSentence(fee)}`;
 }
