@@ -13,6 +13,18 @@ describe("deployed runner: a stalled step fails by name, and a request that does
     watch.stop();
   });
 
+  test("a failure the run sees at once fails the step by name with what went wrong and the last action, and ends the stall timer", async () => {
+    const watch = watchStep("l-test", 60_000);
+    watch.mark("brief: accept click");
+    watch.fail("the browser exited on its own (code 0, signal none)");
+    const hung = new Promise<never>(() => undefined);
+    await expect(Promise.race([hung, watch.stalled])).rejects.toThrow(
+      "step l-test failed: the browser exited on its own (code 0, signal none), after brief: accept click",
+    );
+    watch.mark("a later action");
+    watch.stop();
+  });
+
   test("marks keep a step alive: a step that marks inside its stall time is not stalled, even past that time in total", async () => {
     const watch = watchStep("l-test", 300);
     const finished = (async () => {
