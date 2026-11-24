@@ -4,7 +4,7 @@ import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { requestSuccessorAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
@@ -163,6 +163,8 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   let failure: { readonly error: unknown } | undefined;
   const refused = new Set<string>();
   const released = new Set<string>();
+  // A run recorded progress when one of its claims ended outside the queue: an outcome it wrote, which its successor may follow at once.
+  let progressed = false;
   let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
@@ -176,7 +178,9 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       if (claimed === null) break;
       failedWorkId = claimed.workId;
       refused.clear();
-      if (await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal) === "released") released.add(claimed.workId);
+      const outcome = await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal);
+      if (outcome === "released") released.add(claimed.workId);
+      else progressed = true;
       failedWorkId = undefined;
     }
   } catch (error) {
@@ -204,7 +208,7 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        const launch = await requestAgentWorkDispatch(rt, address, runner.workEpoch ?? null);
+        const launch = await requestSuccessorAgentWorkDispatch(rt, address, runner.workEpoch ?? null, progressed || terminalFailure);
         if (!launch.ok && !launch.deferred) throw launch.error;
       }
     }

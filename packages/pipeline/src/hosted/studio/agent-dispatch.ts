@@ -58,6 +58,20 @@ export function requestAgentWorkDispatch(rt: StudioRuntime, address: StudioAddre
 export async function requestAgentWorkDispatch(
   rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null, expectedExecutorRevision?: number, makeAgain?: StudioMakeAgainLaunch,
 ): Promise<AgentDispatchResult> {
+  return requestDispatch(rt, address, expectedEpoch, expectedExecutorRevision, makeAgain, false);
+}
+
+/**
+ * The runner's own successor, requested after its run. The run derives `runRecordedProgress` from the claims it ended
+ * (an outcome it wrote), never from a caller. Only that progress lets the successor skip the backoff its launch set.
+ */
+export function requestSuccessorAgentWorkDispatch(rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null, runRecordedProgress: boolean): Promise<AgentDispatchResult> {
+  return requestDispatch(rt, address, expectedEpoch, undefined, undefined, runRecordedProgress);
+}
+
+async function requestDispatch(
+  rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null | undefined, expectedExecutorRevision: number | undefined, makeAgain: StudioMakeAgainLaunch | undefined, successorAfterProgress: boolean,
+): Promise<AgentDispatchResult> {
   if (rt.workDispatcher === undefined) return { ok: false, error: new Error("agent work dispatcher is unavailable"), deferred: true };
   const now = () => (rt.clock ?? Date.now)();
   try {
@@ -77,10 +91,12 @@ export async function requestAgentWorkDispatch(
         || choice.choice !== "studio" || (expectedExecutorRevision !== undefined && choice.revision !== expectedExecutorRevision)
         || !production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed") return null;
       if (index.runner !== null && index.runner.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
-      if (index.launch?.sendPermit !== undefined && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
+      // Only a run that recorded progress lets its successor skip the permit and the launch backoff; a release with none keeps both.
+      const afterProgress = successorAfterProgress && index.launch?.consumed === true;
+      if (index.launch?.sendPermit !== undefined && !afterProgress && index.launch.sendPermit.expiresAtMs + rt.maxClockSkewMs > nowMs) return null;
       const previous = index.launch;
       const due = previous?.nextAttemptAtMs ?? (previous ? Date.parse(previous.at) + AGENT_LAUNCH_RETRY_MS : 0);
-      if (previous && nowMs < due && !await makeAgainSkipsRetryDelay(tx, address, index, previous, expectedEpoch, fence.epoch, makeAgain)) return null;
+      if (previous && !afterProgress && nowMs < due && !await makeAgainSkipsRetryDelay(tx, address, index, previous, expectedEpoch, fence.epoch, makeAgain)) return null;
       if (!await hasClaimableStudioWorkInTransaction(tx, address, index, taskFor, nowMs, rt.maxClockSkewMs)) return null;
       const sameTicket = previous !== undefined && previous.epoch === fence.epoch && previous.consumed !== true
         && (previous.executorRevision === undefined || previous.executorRevision === choice.revision);

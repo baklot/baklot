@@ -3,7 +3,7 @@ import workFixture from "../../../../contracts/studio/agent-work/valid-queued.js
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork } from "../../src/hosted/studio/agent-records.ts";
-import { agentDispatchBlocksArchive, requestAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
+import { agentDispatchBlocksArchive, requestAgentWorkDispatch, requestSuccessorAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, releaseAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
@@ -472,5 +472,120 @@ describe("agent work launch bookkeeping", () => {
     const before = await readAgentWorkIndex(db, ADDRESS);
     expect((await requestAgentWorkDispatch(rt, ADDRESS)).ok).toBe(false);
     expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(before);
+  });
+});
+
+describe("successor launch after a consumed launch", () => {
+  test("a successor after a run that recorded progress launches at once, inside the permit and retry windows", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    expect(runner).not.toBeNull();
+    await releaseAgentRunner(rt, ADDRESS, runner!);
+    now += 1_000;
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, true)).toEqual({ ok: true });
+    expect(dispatches).toBe(2);
+    const successor = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    expect(successor.attemptId).not.toBe(first.attemptId);
+    expect(successor.consumed).toBe(false);
+  });
+  // The retry window outlasts an unconsumed permit, so only make-again (which skips that delay) reaches the permit guard.
+  test("an unconsumed launch's live permit defers a make-again launch that skips the retry delay", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    now += 1_000;
+    const retry = await setFreshMakeAgain(db, now);
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null, undefined, { makeAgainWorkId: retry.workId })).toMatchObject({ ok: false, deferred: true });
+    expect(dispatches).toBe(1);
+  });
+  test("an unconsumed launch's retry window still defers after its permit has expired", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    now += 31_000;
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null)).toMatchObject({ ok: false, deferred: true });
+    expect(dispatches).toBe(1);
+  });
+  test("a consumed launch whose runner still holds the lease defers a second launch", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    expect(runner).not.toBeNull();
+    now += 1_000;
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null)).toMatchObject({ ok: false, deferred: true });
+    expect(dispatches).toBe(1);
+    await releaseAgentRunner(rt, ADDRESS, runner!);
+  });
+  test("while the first execution runs, neither a relaunch nor a second runner starts another", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    expect(runner).not.toBeNull();
+    now += 61_000;
+    expect(await requestAgentWorkDispatch(rt, ADDRESS, null)).toMatchObject({ ok: false, deferred: true });
+    expect(await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null })).toBeNull();
+    expect(dispatches).toBe(1);
+    await releaseAgentRunner(rt, ADDRESS, runner!);
+  });
+});
+
+describe("successor launch after a run without progress", () => {
+  test("a successor after a release that recorded no progress waits out the launch backoff", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: first.attemptId, epoch: null });
+    expect(runner).not.toBeNull();
+    await releaseAgentRunner(rt, ADDRESS, runner!);
+    now += 1_000;
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toMatchObject({ ok: false, deferred: true });
+    expect(dispatches).toBe(1);
+    now += 30_000;
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toMatchObject({ ok: false, deferred: true });
+    now += 30_000;
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toEqual({ ok: true });
+    expect(dispatches).toBe(2);
+  });
+  test("repeated releases without progress launch no faster than the backoff", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    const launchedAt: number[] = [];
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { launchedAt.push(now); } } };
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    for (let release = 0; release < 10; release += 1) {
+      const launch = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+      const runner = await claimAgentRunner(rt, ADDRESS, { attemptId: launch.attemptId, epoch: null });
+      expect(runner).not.toBeNull();
+      await releaseAgentRunner(rt, ADDRESS, runner!);
+      let launched = false;
+      // The sweep-style request is held until the backoff passes; a bounded number of one-second ticks reaches it.
+      for (let tick = 0; tick < 120 && !launched; tick += 1) {
+        now += 1_000;
+        launched = (await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).ok;
+      }
+      expect(launched).toBe(true);
+    }
+    expect(launchedAt).toHaveLength(11);
+    for (let i = 1; i < launchedAt.length; i += 1) expect(launchedAt[i]! - launchedAt[i - 1]!).toBeGreaterThanOrEqual(60_000);
   });
 });
