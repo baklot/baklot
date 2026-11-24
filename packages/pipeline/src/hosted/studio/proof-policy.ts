@@ -18,12 +18,16 @@
  * A provider key is spent on only when this account's proof saved it in the proof session that is still live: the key route
  * records each key an operator session saves, against that session, and admission refuses a credential revision with no such
  * record. A key already active on the account, saved in an earlier run or reached any other way, buys nothing.
+ *
+ * This module reads only the records the admission itself reads (budgets, the operation ledger, the production index), so
+ * it adds nothing to the import closure of the admission engine that gate instruments pin.
  */
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
-import { productionBudgetPath, type Budget } from "../budget-state.ts";
-import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { productionBudgetPath, reservationPath, type Budget, type Reservation } from "../budget-state.ts";
+import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
+import { StateConflict, type StateTransaction } from "../production-state.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
-import { studioAccountSpend } from "./spend.ts";
+import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 
 /** A request's ceiling by class, in micro-USD. A class with no entry is refused on a proof account. */
 export const STUDIO_PROOF_REQUEST_CEILING_MICROS: Readonly<Partial<Record<OperationClass, number>>> = {
@@ -73,6 +77,31 @@ interface SessionRead {
 }
 
 /**
+ * Everything the account has spent or holds reserved: each production's budget record, and the freeform-asset and checks
+ * ledgers, which hold no budget. These are the figures the Providers page totals, read here from the same records.
+ */
+async function accountCommittedMicros(tx: StateTransaction, accountId: string): Promise<number> {
+  const index = await tx.get<unknown>(studioIndexPath(accountId));
+  const productionIds = index === null ? [] : parseStudioIndex(index).map((entry) => entry.productionId);
+  let total = 0;
+  for (const productionId of new Set(productionIds)) {
+    if (productionId === STUDIO_LIBRARY_PRODUCTION_ID || productionId === STUDIO_CHECKS_PRODUCTION_ID) continue;
+    const budget = await tx.get<Budget>(productionBudgetPath(accountId, productionId));
+    if (budget !== null) total += budget.spentMicros + budget.reservedMicros;
+  }
+  for (const productionId of [STUDIO_LIBRARY_PRODUCTION_ID, STUDIO_CHECKS_PRODUCTION_ID]) {
+    for (const entry of await readOperationLedger(tx, accountId, productionId)) {
+      const reservation = await tx.get<Reservation>(reservationPath(accountId, entry.operationId));
+      if (reservation === null) continue;
+      const amounts = ledgerAmounts(reservation);
+      total += amounts.spentMicros + amounts.reservedMicros;
+    }
+  }
+  if (!Number.isSafeInteger(total)) throw new StateConflict("spend amount overflow");
+  return total;
+}
+
+/**
  * Refuses a paid operation outside the proof policy, and returns for every account that carries no proof marker. Call it
  * after every other read of the admission and before its first write: it only reads.
  */
@@ -90,15 +119,9 @@ export async function assertStudioProofAdmission(tx: StateTransaction, input: St
     if (used + input.maximumMicros > STUDIO_PROOF_RUN_CEILING_MICROS) throw new StateConflict(STUDIO_PROOF_REFUSALS.run);
   }
 
-  const snapshot: StateDatabase = {
-    get: <V>(path: string) => tx.get<V>(path),
-    transaction: (body) => body(tx),
-    listActions: async () => {
-      throw new StateConflict("actions are not listed inside a proof admission");
-    },
-  };
-  const spend = await studioAccountSpend(snapshot, input.accountId, input.now);
-  if (spend.spentMicros + spend.reservedMicros + input.maximumMicros > STUDIO_PROOF_ACCOUNT_CEILING_MICROS) throw new StateConflict(STUDIO_PROOF_REFUSALS.account);
+  if (await accountCommittedMicros(tx, input.accountId) + input.maximumMicros > STUDIO_PROOF_ACCOUNT_CEILING_MICROS) {
+    throw new StateConflict(STUDIO_PROOF_REFUSALS.account);
+  }
 
   const key = await tx.get<StudioProofKeyRecord>(studioProofKeyPath(input.accountId, input.provider));
   if (key === null || key.format !== "studio-proof-key-v1" || key.revision !== input.credentialRevision || typeof key.session !== "string") {
