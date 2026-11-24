@@ -13,11 +13,15 @@ export function parseEbur128(stderr: string): Ebur128 | null {
   return { integratedLufs: Number(integrated[1]), loudnessRangeLu: Number(range[1]), truePeakDbfs: Number(peak[1]) };
 }
 
-/** The darkest and brightest luma over every frame, from `signalstats` metadata printed on stderr. */
+/**
+ * The darkest and brightest luma over every frame, from `signalstats` metadata printed on stderr. The declared command
+ * prints each extreme through its own metadata filter, so every frame carries both: output with only one of them, or with
+ * the two counts unequal, is not a measurement.
+ */
 export function parseSignalstats(stderr: string): { readonly ymin: number; readonly ymax: number } | null {
   const lows = [...stderr.matchAll(/lavfi\.signalstats\.YMIN=(\d+(?:\.\d+)?)/g)].map((match) => Number(match[1]));
   const highs = [...stderr.matchAll(/lavfi\.signalstats\.YMAX=(\d+(?:\.\d+)?)/g)].map((match) => Number(match[1]));
-  if (lows.length === 0 || highs.length === 0) return null;
+  if (lows.length === 0 || lows.length !== highs.length) return null;
   return { ymin: Math.min(...lows), ymax: Math.max(...highs) };
 }
 

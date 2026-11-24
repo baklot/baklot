@@ -16,7 +16,7 @@ const ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 const WORKER_ROOTS = ["packages/bridge/inspection-worker", "packages/bridge/assembly-worker", "packages/bridge/render-worker"];
 // bundle-entry.ts is executed by the assembler's Bun child rather than imported directly.
 const WORKER_ENTRIES = ["packages/assembly/src/bundle-entry.ts"];
-const ROOTS = [...WORKER_ROOTS, "packages/bridge/src/inspection", "packages/bridge/src/tool-command.ts", "packages/assembly/src/program", "apps/studio/server", "packages/pipeline/src/hosted/studio"];
+const ROOTS = [...WORKER_ROOTS, "packages/bridge/src/inspection", "packages/bridge/src/tool-command.ts", "packages/bridge/src/program-client.ts", "packages/assembly/src/program", "apps/studio/server", "packages/pipeline/src/hosted/studio"];
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]);
 type Site = { file: string; functionName: string; node: ts.CallExpression | ts.TaggedTemplateExpression; source: ts.SourceFile };
 
@@ -258,6 +258,9 @@ const ALLOWED: Readonly<Record<string, number>> = {
   // CARRY 153: the bundle child is this runtime with a stdin payload, the parent's environment, its root as cwd and a stderr
   // file. The command runner carries none of those, so this start stays until it can. The other assembler starts are declared.
   "packages/assembly/src/bundle-subprocess.ts#runBundleChild": 1,
+  // The local program runner runs program.ts on this host, for tests and local runs; production refuses it. The scanner names
+  // a start by its nearest function, so this key is the runner's render method.
+  "packages/bridge/src/program-client.ts#render": 1,
 };
 function counts(sites: readonly Site[]): Record<string, number> {
   const counts: Record<string, number> = Object.create(null) as Record<string, number>;
@@ -677,15 +680,22 @@ describe("worker process source boundary", () => {
     expect(readFileSync(join(ROOT, "packages/bridge/src/sandbox-canary.ts"), "utf8")).toContain("export async function proveSandboxConfinement(");
     expect(readFileSync(join(ROOT, "packages/bridge/src/sandbox-launch.ts"), "utf8")).toContain("export function deployedLauncherRefusal(");
   });
-  test("the named exception list holds one assembly entry, runBundleChild, and a second start in any scanned path fails", () => {
+  test("the named exception list holds two starts, runBundleChild and the local program runner, and a third start in any scanned path fails", () => {
     // CARRY 153: the bundle child is this runtime, run with a stdin payload, the parent's environment, its root as cwd and a
     // stderr file. The command runner passes none of those, so the start stays direct. It is the one assembly exception.
-    const named = "packages/assembly/src/bundle-subprocess.ts#runBundleChild";
+    // The local program runner runs program.ts on this host for tests and local runs, and production refuses it. The scanner
+    // names a start by its nearest function, which for that runner is its render method.
+    const named = ["packages/assembly/src/bundle-subprocess.ts#runBundleChild", "packages/bridge/src/program-client.ts#render"] as const;
+    const [bundleKey, runnerKey] = named;
     const assemblyLibrary = (key: string) => key.startsWith("packages/assembly/src/");
-    expect(Object.keys(ALLOWED).filter(assemblyLibrary)).toEqual([named]);
+    const localRunner = (key: string) => key.startsWith("packages/bridge/src/program-client.ts#");
+    expect(Object.keys(ALLOWED).filter(assemblyLibrary)).toEqual([bundleKey]);
+    expect(Object.keys(ALLOWED).filter(localRunner)).toEqual([runnerKey]);
     const found = counts(allSites());
-    expect(Object.keys(found).filter(assemblyLibrary)).toEqual([named]);
-    expect(found[named]).toBe(1);
+    expect(Object.keys(found).filter(assemblyLibrary)).toEqual([bundleKey]);
+    expect(Object.keys(found).filter(localRunner)).toEqual([runnerKey]);
+    expect(found[bundleKey]).toBe(1);
+    expect(found[runnerKey]).toBe(1);
     expect(Object.keys(found).filter((key) => !Object.hasOwn(ALLOWED, key))).toEqual([]);
     const bundle = moduleSource("packages/assembly/src/bundle-subprocess.ts");
     const [site] = starts(join(ROOT, "packages/assembly/src/bundle-subprocess.ts"));

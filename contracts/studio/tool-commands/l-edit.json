@@ -529,7 +529,7 @@
           "param": "input"
         },
         "-vf",
-        "signalstats,metadata=print:key=lavfi.signalstats.YMIN:key=lavfi.signalstats.YMAX",
+        "signalstats,metadata=print:key=lavfi.signalstats.YMIN,metadata=print:key=lavfi.signalstats.YMAX",
         "-an",
         "-f",
         "null",

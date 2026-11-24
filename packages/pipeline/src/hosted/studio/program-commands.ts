@@ -92,7 +92,7 @@ const COMMANDS: readonly ProgramCommand[] = [
   },
   {
     tool: "ffmpeg", id: "l-edit-signalstats", does: "Measures the darkest and brightest pixels.",
-    argv: [...MEASURE, "-i", p("input"), "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YMIN:key=lavfi.signalstats.YMAX", "-an", "-f", "null", "-"],
+    argv: [...MEASURE, "-i", p("input"), "-vf", "signalstats,metadata=print:key=lavfi.signalstats.YMIN,metadata=print:key=lavfi.signalstats.YMAX", "-an", "-f", "null", "-"],
     params: { input }, media: ["input"], mediaTypes: VIDEO,
   },
   {

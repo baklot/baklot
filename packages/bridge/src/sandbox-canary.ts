@@ -766,12 +766,14 @@ export async function postHttp2(
   headers: Readonly<Record<string, string>>,
   body: Buffer,
   maxBody = 64 * 1024 * 1024,
-): Promise<{ status: number; body: Buffer }> {
+): Promise<{ status: number; body: Buffer; trailers: Readonly<Record<string, unknown>> }> {
   const session = connect(`http://127.0.0.1:${port}`);
   session.on("error", () => { });
   const stream = session.request({ ":method": "POST", ":path": path, ...headers });
   let status = 0;
   stream.on("response", response => { status = Number(response[":status"]); });
+  let trailers: Readonly<Record<string, unknown>> = {};
+  stream.on("trailers", received => { trailers = { ...received }; });
   const chunks: Buffer[] = [];
   let size = 0;
   const { promise, resolve, reject } = Promise.withResolvers<Buffer>();
@@ -789,7 +791,7 @@ export async function postHttp2(
   try {
     stream.end(body);
     const responseBody = await promise;
-    return { status, body: responseBody };
+    return { status, body: responseBody, trailers };
   } finally {
     session.close();
   }

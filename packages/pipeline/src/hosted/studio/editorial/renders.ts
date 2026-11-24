@@ -13,6 +13,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../artifact-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioEditorialRuntime, type StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
+import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { putMediaFacts, type StudioProbedMedia, type StudioSilenceReport } from "./facts.ts";
 
 /** A claimed record runs under this lease, and every step renews it. */
@@ -187,6 +188,8 @@ export async function requestEditorialRender(
   const now = (rt.clock ?? Date.now)();
   const stamp = iso(now);
   const path = editorialRenderPath(address, renderId);
+  // A held or archived production starts no render: its plan is not stored, and no record or job is made.
+  await assertStudioWorkActive(rt.db, address);
   if (await rt.db.get<unknown>(path) === null) {
     // A record is written only after its plan, so the job can always read the plan its record names.
     const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
@@ -196,6 +199,7 @@ export async function requestEditorialRender(
   }
 
   const result = await rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address);
     const existing = await readRecord(tx, address, renderId);
     const index = await readIndex(tx, address);
     const indexPath = editorialRenderIndexPath(address);
@@ -218,8 +222,11 @@ export async function requestEditorialRender(
     switch (existing.state) {
       case "failed":
         return retarget(existing, false, false);
-      case "running":
-        return retarget(existing, true, false);
+      case "running": {
+        // A claim whose lease has run out belongs to a task that died. A request starts the record again, and that run takes the claim over.
+        const expired = existing.lease === null || existing.lease.untilMs <= now;
+        return retarget(existing, true, expired);
+      }
       case "queued": {
         if (!sameInputs) {
           tx.set(path, checkedRecord({ ...existing, inputs: [...input.inputs], writes, timeline: input.timeline, updatedAt: stamp }));
@@ -533,6 +540,13 @@ async function recover(
         state: "failed", outcome, failure: { code: error.code, detail: error.message.slice(0, 500) },
       });
       return { disposition: "failed", record: failed };
+    }
+    if (error instanceof StudioWorkStopped) {
+      // The production was paused or archived while the render ran. The revision is refused, and a retry would render into the same hold.
+      const held = await settleClaim(rt, address, record.renderId, claim, now, {
+        state: "failed", outcome, failure: { code: "render_failed", detail: `held while rendering: ${error.message}`.slice(0, 500) },
+      });
+      return { disposition: "failed", record: held };
     }
     const queued = await releaseClaim(rt, address, record.renderId, claim, now);
     const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "unknown error";

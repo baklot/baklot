@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { renderProgram } from "../../assembly/src/program/index.ts";
 import { FPS, H, jobDirectory, registry, runner, signatureTake, stage, W } from "../../assembly/test/program-fixtures.ts";
 import { validateStudioProgramOutcome, type StudioProgramOutcome, type StudioProgramPlan } from "../../core/src/studio/program-render.ts";
-import { requireConfinedChild, type ChildRunner } from "../assembly-worker/assembly-canary.ts";
+import { requireConfinedChild, requireProgramCanary, type ChildRunner, type ProgramCanaryFixture, type ProgramCanaryPost } from "../assembly-worker/assembly-canary.ts";
 import { createAssemblyServer, type ProgramTiming } from "../assembly-worker/server.ts";
 import { localProgramRunner, ProgramWorkerClient, type ProgramInputSource } from "../src/program-client.ts";
 import { encodeProgramHeader, frameHead, programPlanBytes, sha256Digest } from "../src/program-framing.ts";
@@ -509,4 +509,65 @@ describe("the canary's confinement gate", () => {
     expect(result.status).toBe(2);
     expect(result.stderr).toContain("REFUSED");
   });
+});
+
+/** The canary's own POST, over cleartext HTTP/2 to the worker it started, as the deployed canary reaches its server. */
+function postTo(origin: string): ProgramCanaryPost {
+  const port = Number(new URL(origin).port);
+  return (headers, body) => postHttp2(port, "/program", headers, body);
+}
+
+describe("the deployed canary's POST /program check", () => {
+  /** Two one-second takes at the program's rate and size, each read back from its own file. */
+  function canaryFixture(dir: string): ProgramCanaryFixture {
+    const takes = ["canary-a.mp4", "canary-b.mp4"].map((name, index) => {
+      const path = join(dir, name);
+      signatureTake(path, 1, 16 + 60 * index, 3, 64);
+      return { path, digest: sha256Digest(readFileSync(path)), bytes: statSync(path).size, frames: FPS };
+    });
+    return { fps: FPS, width: W, height: H, takes };
+  }
+
+  test("a clean reply passes the check", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "l-edit-canary-program-"));
+    try {
+      const fixture = canaryFixture(dir);
+      await withWorker({}, async ({ origin }) => {
+        await requireProgramCanary(postTo(origin), fixture, join(dir, "out"));
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  test("a reply without its clean trailer is refused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "l-edit-canary-program-"));
+    try {
+      const fixture = canaryFixture(dir);
+      await withWorker({}, async ({ origin }) => {
+        const untrailed: ProgramCanaryPost = async (headers, body) => ({ ...(await postTo(origin)(headers, body)), trailers: {} });
+        await expect(requireProgramCanary(untrailed, fixture, join(dir, "out"))).rejects.toThrow("without its clean trailer");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 240_000);
+
+  test("an output whose bytes differ from its digest is refused", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "l-edit-canary-program-"));
+    try {
+      const fixture = canaryFixture(dir);
+      await withWorker({}, async ({ origin }) => {
+        const altered: ProgramCanaryPost = async (headers, body) => {
+          const reply = await postTo(origin)(headers, body);
+          const bytes = Buffer.from(reply.body);
+          bytes[bytes.length - 1] = (bytes[bytes.length - 1] ?? 0) ^ 0xff;
+          return { ...reply, body: bytes };
+        };
+        await expect(requireProgramCanary(altered, fixture, join(dir, "out"))).rejects.toThrow("do not match its digest");
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 240_000);
 });

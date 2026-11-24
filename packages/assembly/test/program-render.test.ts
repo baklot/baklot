@@ -222,6 +222,24 @@ describe("editorial renderer", () => {
     expect(Math.abs(measured(result.outcome, "loudness", "integratedLufs") + 23)).toBeLessThanOrEqual(0.1);
   }, 120_000);
 
+  test("a cut with levels measured reports the darkest and brightest luma of its frames", async () => {
+    const dir = jobDirectory();
+    const take = join(dir, "take.mp4");
+    signatureTake(take, 1, 16, 3, 64);
+    const inputs = [stage(dir, take, "video/mp4")];
+    const cut = plan({
+      kind: "cut", profile: "cut-v1", frames: FPS,
+      picture: { items: [{ id: "a", input: inputs[0]!.digest, inFrame: 0, outFrame: FPS, grade: null }], joins: [], titles: [] },
+      measure: { ...NO_MEASURE, levels: true },
+      inputs,
+    });
+    const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
+    expect(result.outcome.status).toBe("ok");
+    // The take's luma runs from 16 on its first frame to 16 + 3 * 29 on its last.
+    expect(measured(result.outcome, "levels", "ymin")).toBeLessThanOrEqual(20);
+    expect(measured(result.outcome, "levels", "ymax")).toBeGreaterThanOrEqual(98);
+  }, 120_000);
+
   test("a plan that asks for an archive this build does not pack is refused, not silently dropped", async () => {
     const dir = jobDirectory();
     const result = await renderProgram(plan({ kind: "finished", frames: 30, archive: { timeline: `sha256:${"0".repeat(64)}` }, inputs: [] }), {

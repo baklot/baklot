@@ -92,6 +92,16 @@ function safeFilter(command: string, name: string, value: string): boolean {
   return SAFE_FILTER.test(value);
 }
 const MAX_OUTPUT = 4 * 1024 * 1024;
+/** Commands that print one line per frame or per 100 milliseconds, so their output grows with the length of the cut. Measured
+ * with ffmpeg 8.1.2: levels (two metadata filters) print about 494 KB a minute at 30 fps, so about 988 KB at 60 fps; joins
+ * about 240 KB a minute at 30 fps; loudness about 97 KB a minute at any rate. At 256 MiB, levels cover about 4.5 hours of
+ * 60 fps video, joins about 9 hours of it and loudness about 46 hours. A longer cut fails with the output limit. */
+const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true };
+export function outputLimit(toolId: string, commandId: string): number {
+  if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
+  if (toolId === "ffmpeg" && PER_FRAME_OUTPUT[commandId] === true) return 256 * 1024 * 1024;
+  return MAX_OUTPUT;
+}
 
 async function verifiedFile(input: { readonly path: string; readonly digest: string }, directory: string): Promise<string> {
   if (!DIGEST.test(input.digest)) throw new Error("input is not authorized for this job");
@@ -307,7 +317,7 @@ export async function runToolCommand(registry: StudioToolRegistry, toolId: strin
   const timer = setTimeout(() => stop(new Error("tool command timed out")), Math.min(deadline, built.command.timeoutMs));
   const collect = (target: Buffer[]) => (chunk: Buffer) => {
     size += chunk.length;
-    if (size > (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets") ? 32 * 1024 * 1024 : MAX_OUTPUT)) stop(new Error("tool command output exceeded its limit"));
+    if (size > outputLimit(toolId, commandId)) stop(new Error("tool command output exceeded its limit"));
     else target.push(chunk);
   };
   child.stdout.on("data", collect(stdout));
