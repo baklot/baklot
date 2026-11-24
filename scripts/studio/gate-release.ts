@@ -62,6 +62,11 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "sound-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
  "audio-cohesion-rendered-mix": `${INSTRUMENTS_DIR}/media/sound.ts`,
  "loudness-measured": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ // W2-MEASURE delivery slice.
+ "claim-integrity": `${INSTRUMENTS_DIR}/claim-integrity.ts`,
+ "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity.ts`,
+ "archive-matches-request": `${INSTRUMENTS_DIR}/media/archive.ts`,
+ "package-inspection": `${INSTRUMENTS_DIR}/media/package.ts`,
 };
 
 /** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */

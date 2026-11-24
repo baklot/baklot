@@ -43,9 +43,10 @@ const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-inde
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
 const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS];
-/** Registered with no confirmed control set: the media sets are not read by the generator yet, so these carry no control digest. */
-const UNARMED = ["animatic-currency", "animatic-render-otio", ...PICTURE, ...SOUND_INSTRUMENTS];
+const DELIVERY = ["archive-matches-request", "claim-integrity", "edit-validity-buildtimeline", "package-inspection"];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
+// Worker-run (media) entries carry no controls until the generator reads manifests/studio-controls/media/ (the integration step).
+const UNARMED = [...PICTURE, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"];
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -125,7 +126,7 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(STUDIO_GATE_RELEASE.instruments).sort()).toEqual(expected);
  });
 
- test("implemented instruments have implementation digests and the two animatic entries have no controls", () => {
+ test("implemented instruments have implementation digests, and the media entries have no controls until the generator reads media manifests", () => {
   expect(Object.keys(STUDIO_INSTRUMENTS).sort()).toEqual([...IMPLEMENTED].sort());
   for (const id of IMPLEMENTED) {
    const entry = STUDIO_GATE_RELEASE.instruments[id];
@@ -138,11 +139,10 @@ describe("the committed release value (B5, L54)", () => {
   }
  });
 
- test("claim-integrity carries none, and every other non-human instrument is {implementationDigest: null, controls: {}}", () => {
+ test("every non-human instrument that is not implemented is {implementationDigest: null, controls: {}}", () => {
   for (const id of NON_HUMAN.filter((item) => !IMPLEMENTED.includes(item))) {
    expect(STUDIO_GATE_RELEASE.instruments[id]).toEqual({ implementationDigest: null, controls: {} });
   }
-  expect(STUDIO_GATE_RELEASE.instruments["claim-integrity"]).toEqual({ implementationDigest: null, controls: {} });
  });
 
  test("every implemented instrument has exactly one module, and the closure of board-index.ts reaches the graph it reads", () => {
@@ -399,7 +399,7 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
