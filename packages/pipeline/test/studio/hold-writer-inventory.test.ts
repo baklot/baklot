@@ -1,0 +1,354 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { STUDIO_WRITER_ATTESTATION_PATH } from "../../src/hosted/studio/hold-writer-cutover.ts";
+import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUDIO_STORE_READERS, type StudioHoldWriter, type StudioStoreReader } from "../../src/hosted/studio/hold-writers.ts";
+
+/**
+ * The hold writer inventory. Pause, Archive and Restore are safe only while every process that can write the studio store
+ * follows the hold protocol, so the processes that can are listed once, in hold-writers.ts, and this test keeps the list
+ * true:
+ *
+ * - a process that opens the store (constructs FirestoreStateDatabase, or calls openFirestoreState) under apps/studio or
+ *   scripts must be in the inventory, so a new writer cannot be added without saying how it is hold-aware;
+ * - a writer that says it follows the fence must reach a call of the work fence through its value imports;
+ * - a writer that says it touches no work state must give its reason and must not call the functions that start work;
+ * - the attestation is written by the operator script alone, and a readiness receipt by the create path and the operator;
+ * - the service accounts that can write in Terraform are the ones the inventory names, so a new identity with a datastore
+ *   grant has to be reviewed here, which is the IAM narrowing the activation depends on.
+ *
+ * This is a tripwire, not a proof. That every individual write passes the fence is the epoch structure test's rule.
+ */
+
+const REPOSITORY = fileURLToPath(new URL("../../../../", import.meta.url));
+const OPENER_ROOTS = ["apps/studio", "scripts"];
+const REFERENCE_ROOTS = ["apps", "packages", "scripts"];
+const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(["node_modules", "test", "tests", "proof", "dist", ".git"]);
+/** Calls that start, claim, send or settle work. A writer that says it touches no work state must not make them itself. */
+const WORK_STARTERS = [
+  "enqueueStudioGeneration", "enqueueStudioGateAction", "claimAgentWork", "claimAgentRunner", "startStudioIntent", "writeStudioArtifact", "recordStageCall",
+  "requestAgentWorkDispatch", "requestStudioReviewMedia", "runProductionWork", "armStudioSendPermit", "startStudioCloudRunJob", "sendStudioChange",
+] as const;
+const ATTESTATION_READER = "packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+const ATTESTATION_REFERENCES: readonly string[] = [ATTESTATION_READER, "packages/pipeline/src/hosted/studio/change-send-index.ts", "scripts/studio-migrations/hold-readiness.ts"];
+const ATTESTATION_WRITER = "scripts/studio-migrations/hold-readiness.ts";
+const RECEIPT_WRITERS: readonly string[] = ["packages/pipeline/src/hosted/studio/change-send-index.ts", "packages/pipeline/src/hosted/studio/commission.ts", "scripts/studio-migrations/hold-readiness.ts"];
+
+const posix = (path: string): string => path.split(sep).join("/");
+const sourceOf = (file: string, text: string): ts.SourceFile => ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+
+/** Production TypeScript under the roots, as repository-relative paths: no tests, no proof lanes, no declaration files. */
+export function sourceFiles(root: string, roots: readonly string[]): string[] {
+  const found: string[] = [];
+  const walk = (directory: string): void => {
+    if (!existsSync(directory)) return;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (SKIPPED_DIRECTORIES.has(entry.name)) continue;
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") && !entry.name.endsWith(".d.ts")) found.push(posix(relative(root, path)));
+    }
+  };
+  for (const base of roots) walk(join(root, base));
+  return found.sort();
+}
+
+/** Whether the file constructs the Firestore-backed state database, directly or through openFirestoreState. */
+export function opensStore(file: string, text: string): boolean {
+  let opens = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "FirestoreStateDatabase") opens = true;
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "openFirestoreState") opens = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceOf(file, text));
+  return opens;
+}
+
+/** The names a file calls, as a callee identifier or as the member of a property access. */
+export function callsOf(file: string, text: string): ReadonlySet<string> {
+  const names = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      if (ts.isIdentifier(node.expression)) names.add(node.expression.text);
+      else if (ts.isPropertyAccessExpression(node.expression)) names.add(node.expression.name.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceOf(file, text));
+  return names;
+}
+
+/** Repository files a file imports by value or re-exports. A type-only import is erased at runtime and reaches nothing. */
+export function importsOf(root: string, file: string, text: string): string[] {
+  const reached: string[] = [];
+  for (const statement of sourceOf(file, text).statements) {
+    let specifier: ts.Expression | undefined;
+    if (ts.isImportDeclaration(statement)) {
+      const clause = statement.importClause;
+      const bindings = clause?.namedBindings;
+      const typesOnly = clause !== undefined && (clause.isTypeOnly
+        || (clause.name === undefined && bindings !== undefined && ts.isNamedImports(bindings) && bindings.elements.length > 0 && bindings.elements.every((element) => element.isTypeOnly)));
+      if (!typesOnly) specifier = statement.moduleSpecifier;
+    } else if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) specifier = statement.moduleSpecifier;
+    if (specifier === undefined || !ts.isStringLiteral(specifier) || !specifier.text.startsWith(".")) continue;
+    const base = resolve(root, dirname(file), specifier.text);
+    for (const candidate of [base, `${base}.ts`]) {
+      if (candidate.endsWith(".ts") && existsSync(candidate)) { reached.push(posix(relative(root, candidate))); break; }
+    }
+  }
+  return reached;
+}
+
+/** The entry and everything it reaches by value imports. */
+export function closureOf(root: string, entry: string): string[] {
+  const seen = new Set<string>([entry]);
+  const queue = [entry];
+  while (queue.length > 0) {
+    const file = queue.pop()!;
+    for (const next of importsOf(root, file, readFileSync(join(root, file), "utf8"))) {
+      if (!seen.has(next)) { seen.add(next); queue.push(next); }
+    }
+  }
+  return [...seen];
+}
+
+/** What is wrong with the inventory against the source under `root`. An empty list is a true inventory. */
+export function inventoryProblems(root: string, writers: readonly StudioHoldWriter[], readers: readonly StudioStoreReader[]): string[] {
+  const problems: string[] = [];
+  const text = (file: string): string => readFileSync(join(root, file), "utf8");
+  const openers = sourceFiles(root, OPENER_ROOTS).filter((file) => opensStore(file, text(file)));
+  const known = new Map<string, string>();
+  for (const writer of writers) {
+    if (known.has(writer.entry)) problems.push(`${writer.id}: ${writer.entry} is listed twice`);
+    known.set(writer.entry, `writer ${writer.id}`);
+  }
+  for (const reader of readers) {
+    if (known.has(reader.entry)) problems.push(`reader ${reader.entry} is listed as a writer too`);
+    known.set(reader.entry, "reader");
+  }
+  if (new Set(writers.map((writer) => writer.id)).size !== writers.length) problems.push("a writer id is used twice");
+  for (const file of openers) if (!known.has(file)) problems.push(`${file} opens the studio store and is in no inventory entry`);
+  for (const [entry, who] of known) {
+    if (!existsSync(join(root, entry))) problems.push(`${who}: ${entry} does not exist`);
+    else if (!openers.includes(entry)) problems.push(`${who}: ${entry} no longer opens the studio store`);
+  }
+  for (const writer of writers) {
+    if (!existsSync(join(root, writer.entry))) continue;
+    if (writer.hold.kind === "fence") {
+      const reached = new Set<string>();
+      for (const file of closureOf(root, writer.entry)) for (const name of callsOf(file, text(file))) reached.add(name);
+      if (!writer.hold.reaches.some((name) => reached.has(name))) problems.push(`${writer.id}: nothing it imports calls ${writer.hold.reaches.join(", ")}`);
+    } else {
+      if (writer.hold.reason.trim().length < 40) problems.push(`${writer.id}: says it touches no work state and gives no reason`);
+      const own = callsOf(writer.entry, text(writer.entry));
+      for (const starter of WORK_STARTERS) if (own.has(starter)) problems.push(`${writer.id}: says it touches no work state but calls ${starter}`);
+    }
+  }
+  for (const reader of readers) {
+    if (existsSync(join(root, reader.entry)) && /\b(?:transaction|runTransaction|batch|bulkWriter)\(/.test(text(reader.entry))) problems.push(`reader ${reader.entry} opens a transaction`);
+  }
+  return problems;
+}
+
+/** Who may write the attestation and the receipts. */
+export function documentWriterProblems(root: string): string[] {
+  const problems: string[] = [];
+  for (const file of sourceFiles(root, REFERENCE_ROOTS)) {
+    const body = readFileSync(join(root, file), "utf8");
+    if (body.includes("studioHold/") && file !== ATTESTATION_READER) problems.push(`${file} names the attestation's collection; only ${ATTESTATION_READER} does`);
+    if (body.includes("STUDIO_WRITER_ATTESTATION_PATH") && !ATTESTATION_REFERENCES.includes(file)) problems.push(`${file} reaches the attestation document`);
+    if (!/STUDIO_WRITER_ATTESTATION_PATH|writeStudioChangeSendReadiness/.test(body)) continue;
+    const source = sourceOf(file, body);
+    const visit = (node: ts.Node): void => {
+      if (ts.isCallExpression(node)) {
+        const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : ts.isIdentifier(node.expression) ? node.expression.text : "";
+        const first = node.arguments[0];
+        if (["create", "set", "delete"].includes(callee) && first !== undefined && ts.isIdentifier(first) && first.text === "STUDIO_WRITER_ATTESTATION_PATH" && file !== ATTESTATION_WRITER) {
+          problems.push(`${file} writes the attestation; only ${ATTESTATION_WRITER} does`);
+        }
+        if (callee === "writeStudioChangeSendReadiness" && !RECEIPT_WRITERS.includes(file)) problems.push(`${file} writes a readiness receipt; only ${RECEIPT_WRITERS.join(" and ")} do`);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  return problems;
+}
+
+export interface DatastoreGrant { readonly resource: string; readonly role: string; readonly account: string }
+
+/** The project-level datastore roles Terraform grants to service accounts, by the account id each service account declares. */
+export function datastoreGrants(files: readonly { readonly text: string }[]): DatastoreGrant[] {
+  const accounts = new Map<string, string>();
+  for (const { text } of files) {
+    for (const match of text.matchAll(/resource\s+"google_service_account"\s+"(\w+)"\s*\{([\s\S]*?)\n\}/g)) {
+      const id = /account_id\s*=\s*"([^"]+)"/.exec(match[2]!)?.[1];
+      if (id !== undefined) accounts.set(match[1]!, id);
+    }
+  }
+  const grants: DatastoreGrant[] = [];
+  for (const { text } of files) {
+    for (const match of text.matchAll(/resource\s+"google_project_iam_member"\s+"(\w+)"\s*\{([\s\S]*?)\n\}/g)) {
+      const role = /role\s*=\s*"([^"]+)"/.exec(match[2]!)?.[1];
+      if (role === undefined || !role.startsWith("roles/datastore.")) continue;
+      const member = /member\s*=\s*"serviceAccount:\$\{google_service_account\.(\w+)\.email\}"/.exec(match[2]!)?.[1];
+      grants.push({ resource: match[1]!, role, account: member === undefined ? "(not a service account of this module)" : accounts.get(member) ?? member });
+    }
+  }
+  return grants;
+}
+
+const sandboxes: string[] = [];
+afterAll(() => { for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true }); });
+function repo(files: Record<string, string>): string {
+  const dir = mkdtempSync(join(tmpdir(), "hold-writer-inventory-"));
+  sandboxes.push(dir);
+  for (const [path, body] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), body);
+  }
+  return dir;
+}
+
+const OPENS = `import { FirestoreStateDatabase } from "../x.ts";\nconst db = new FirestoreStateDatabase(firestore);\n`;
+const FENCED = (extra = ""): string => `${OPENS}import { guard } from "./guard.ts";\nguard();\n${extra}`;
+const GUARD = `export function guard() { return assertStudioWorkActive(tx, address); }\n`;
+const writer = (over: Partial<StudioHoldWriter> & Pick<StudioHoldWriter, "id" | "entry">): StudioHoldWriter => ({
+  kind: "operator", identity: "studio-deployer", hold: { kind: "fence", reaches: ["assertStudioWorkActive"] }, ...over,
+});
+
+describe("the inventory analyzer", () => {
+  test("accepts a fence writer that reaches the fence through a value import, and a reader that only reads", () => {
+    const root = repo({
+      "scripts/migrate.ts": FENCED(), "scripts/guard.ts": GUARD,
+      "scripts/inspect.ts": `${OPENS}await db.get("x");\n`,
+    });
+    expect(inventoryProblems(root, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [{ entry: "scripts/inspect.ts", reason: "reads" }])).toEqual([]);
+  });
+
+  test("a new writer that opens the store without an inventory entry is reported by path", () => {
+    const root = repo({ "scripts/migrate.ts": FENCED(), "scripts/guard.ts": GUARD, "scripts/studio-migrations/new-backfill.ts": OPENS });
+    expect(inventoryProblems(root, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [])).toEqual(["scripts/studio-migrations/new-backfill.ts opens the studio store and is in no inventory entry"]);
+    const viaClient = repo({ "scripts/migrate.ts": FENCED(), "scripts/guard.ts": GUARD, "apps/studio/server/job.ts": `const { db } = openFirestoreState(project, database);\n` });
+    expect(inventoryProblems(viaClient, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [])).toEqual(["apps/studio/server/job.ts opens the studio store and is in no inventory entry"]);
+  });
+
+  test("an entry for a file that is gone, or that no longer opens the store, is reported", () => {
+    const root = repo({ "scripts/migrate.ts": `export const x = 1;\n` });
+    const quiet = (id: string, entry: string): StudioHoldWriter => writer({ id, entry, hold: { kind: "no_work_state", reason: "It writes one record that no work reads, and starts nothing of its own." } });
+    expect(inventoryProblems(root, [quiet("migrate", "scripts/migrate.ts"), quiet("gone", "scripts/gone.ts")], [])).toEqual([
+      "writer migrate: scripts/migrate.ts no longer opens the studio store", "writer gone: scripts/gone.ts does not exist",
+    ]);
+  });
+
+  test("a writer that says it follows the fence must reach a fence call, and a type-only import reaches nothing", () => {
+    const none = repo({ "scripts/migrate.ts": `${OPENS}import { other } from "./other.ts";\nother();\n`, "scripts/other.ts": `export function other() { return 1; }\n` });
+    expect(inventoryProblems(none, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [])).toEqual(["migrate: nothing it imports calls assertStudioWorkActive"]);
+    const typeOnly = repo({
+      "scripts/migrate.ts": `${OPENS}import type { guard } from "./guard.ts";\nimport { type Other } from "./guard.ts";\n`, "scripts/guard.ts": GUARD,
+    });
+    expect(inventoryProblems(typeOnly, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [])).toEqual(["migrate: nothing it imports calls assertStudioWorkActive"]);
+    const reexport = repo({ "scripts/migrate.ts": `${OPENS}export { guard } from "./guard.ts";\n`, "scripts/guard.ts": GUARD });
+    expect(inventoryProblems(reexport, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [])).toEqual([]);
+  });
+
+  test("a writer that says it touches no work state needs a reason and must not start work", () => {
+    const quiet = (reason: string): StudioHoldWriter => writer({ id: "ledger", entry: "scripts/ledger.ts", hold: { kind: "no_work_state", reason } });
+    const reasonable = "It appends an entry for work that already exists and starts nothing of its own.";
+    const clean = repo({ "scripts/ledger.ts": `${OPENS}await append(db);\n` });
+    expect(inventoryProblems(clean, [quiet(reasonable)], [])).toEqual([]);
+    expect(inventoryProblems(clean, [quiet("because")], [])).toEqual(["ledger: says it touches no work state and gives no reason"]);
+    const starting = repo({ "scripts/ledger.ts": `${OPENS}await enqueueStudioGeneration(db, address, input);\nawait rt.claimAgentWork(x);\n` });
+    expect(inventoryProblems(starting, [quiet(reasonable)], [])).toEqual([
+      "ledger: says it touches no work state but calls enqueueStudioGeneration", "ledger: says it touches no work state but calls claimAgentWork",
+    ]);
+  });
+
+  test("a reader that opens a transaction is reported, and an entry cannot be both a reader and a writer", () => {
+    const root = repo({ "scripts/inspect.ts": `${OPENS}await db.transaction(async (tx) => tx.get("x"));\n`, "scripts/migrate.ts": FENCED(), "scripts/guard.ts": GUARD });
+    expect(inventoryProblems(root, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [{ entry: "scripts/inspect.ts", reason: "reads" }])).toEqual(["reader scripts/inspect.ts opens a transaction"]);
+    expect(inventoryProblems(root, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [{ entry: "scripts/migrate.ts", reason: "reads" }])).toContain("reader scripts/migrate.ts is listed as a writer too");
+  });
+
+  test("the attestation is written by the operator script alone, and a receipt by the create path and the operator", () => {
+    const attestation = `export const STUDIO_WRITER_ATTESTATION_PATH = "studioHold/writerAttestation";\n`;
+    const files = (extra: Record<string, string>) => repo({
+      [ATTESTATION_READER]: `${attestation}export function read(tx) { return tx.get(STUDIO_WRITER_ATTESTATION_PATH); }\n`,
+      [ATTESTATION_WRITER]: `tx.create(STUDIO_WRITER_ATTESTATION_PATH, value);\n`, ...extra,
+    });
+    expect(documentWriterProblems(files({}))).toEqual([]);
+    expect(documentWriterProblems(files({ "apps/studio/server/routes/rogue.ts": `tx.set(STUDIO_WRITER_ATTESTATION_PATH, value);\n` }))).toEqual([
+      "apps/studio/server/routes/rogue.ts reaches the attestation document", "apps/studio/server/routes/rogue.ts writes the attestation; only scripts/studio-migrations/hold-readiness.ts does",
+    ]);
+    expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `await tx.delete("studioHold/writerAttestation");\n` }))).toEqual(["apps/studio/server/rogue.ts names the attestation's collection; only packages/pipeline/src/hosted/studio/hold-writer-cutover.ts does"]);
+    expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `writeStudioChangeSendReadiness(tx, address, receipt);\n` }))).toEqual([
+      "apps/studio/server/rogue.ts writes a readiness receipt; only packages/pipeline/src/hosted/studio/change-send-index.ts and packages/pipeline/src/hosted/studio/commission.ts and scripts/studio-migrations/hold-readiness.ts do",
+    ]);
+  });
+
+  test("reads the datastore grants of a Terraform module by the account each service account declares", () => {
+    const grants = datastoreGrants([{
+      text: [
+        `resource "google_service_account" "studio_runtime" {\n  account_id = "studio-runtime"\n}\n`,
+        `resource "google_service_account" "studio_media" {\n  project    = var.project_id\n  account_id = "studio-media"\n}\n`,
+        `resource "google_project_iam_member" "studio_runtime_datastore" {\n  role   = "roles/datastore.user"\n  member = "serviceAccount:\${google_service_account.studio_runtime.email}"\n}\n`,
+        `resource "google_project_iam_member" "studio_media_datastore" {\n  role   = "roles/datastore.owner"\n  member = "serviceAccount:\${google_service_account.studio_media.email}"\n}\n`,
+        `resource "google_project_iam_member" "other" {\n  role   = "roles/run.admin"\n  member = "serviceAccount:\${google_service_account.studio_media.email}"\n}\n`,
+        `resource "google_project_iam_member" "user" {\n  role   = "roles/datastore.user"\n  member = "user:someone@example.com"\n}\n`,
+      ].join("\n"),
+    }]);
+    expect(grants).toEqual([
+      { resource: "studio_runtime_datastore", role: "roles/datastore.user", account: "studio-runtime" },
+      { resource: "studio_media_datastore", role: "roles/datastore.owner", account: "studio-media" },
+      { resource: "user", role: "roles/datastore.user", account: "(not a service account of this module)" },
+    ]);
+  });
+});
+
+describe("the studio's own writers", () => {
+  test("every process that opens the studio store is in the inventory, and the inventory is true", () => {
+    expect(inventoryProblems(REPOSITORY, STUDIO_HOLD_WRITERS, STUDIO_STORE_READERS)).toEqual([]);
+  });
+
+  test("the scan sees the processes the plan names", () => {
+    const openers = sourceFiles(REPOSITORY, OPENER_ROOTS).filter((file) => opensStore(file, readFileSync(join(REPOSITORY, file), "utf8")));
+    for (const entry of ["apps/studio/server/main.ts", "apps/studio/server/work-main.ts", "apps/studio/server/media-job.ts", "scripts/studio-migrations/scopes.ts", "scripts/studio-migrations/operation-ledger.ts", "scripts/studio-migrations/hold-readiness.ts"]) {
+      expect(openers).toContain(entry);
+    }
+    expect(sourceFiles(REPOSITORY, OPENER_ROOTS).some((file) => /\.test\.ts$|\/proof\/|\/test\//.test(file))).toBe(false);
+  });
+
+  test("the attested writer ids are the inventory's, once each, and the protocol is named", () => {
+    expect([...STUDIO_HOLD_WRITER_IDS].sort()).toEqual(STUDIO_HOLD_WRITERS.map((entry) => entry.id).sort());
+    expect(new Set(STUDIO_HOLD_WRITER_IDS).size).toBe(STUDIO_HOLD_WRITER_IDS.length);
+    for (const id of STUDIO_HOLD_WRITER_IDS) expect(id).toMatch(/^[a-z][a-z0-9-]*[a-z0-9]$/);
+    expect(STUDIO_HOLD_PROTOCOL).toMatch(/^studio-hold-protocol-v[0-9]+$/);
+  });
+
+  test("only the operator script writes the attestation, and only the create path and the operator write a receipt", () => {
+    expect(documentWriterProblems(REPOSITORY)).toEqual([]);
+    expect(STUDIO_WRITER_ATTESTATION_PATH).toBe("studioHold/writerAttestation");
+  });
+
+  test("the service accounts with a datastore grant in Terraform are exactly the identities the inventory's services and jobs run as", () => {
+    const directory = join(REPOSITORY, "infra/studio");
+    const modules = readdirSync(directory).filter((name) => name.endsWith(".tf")).map((name) => ({ text: readFileSync(join(directory, name), "utf8") }));
+    const grants = datastoreGrants(modules);
+    expect(grants.map((grant) => grant.role)).toEqual(grants.map(() => "roles/datastore.user"));
+    const granted = [...new Set(grants.map((grant) => grant.account))].sort();
+    const named = [...new Set(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind !== "operator").map((entry) => entry.identity))].sort();
+    expect(granted).toEqual(named);
+    expect(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind === "operator").every((entry) => entry.identity === "studio-deployer")).toBe(true);
+  });
+
+  test("the earlier engine's Firestore processes never import the studio's source", () => {
+    const directory = join(REPOSITORY, "packages/cli/src");
+    const processes = readdirSync(directory).filter((name) => /^hosted-.*\.ts$/.test(name) && /new Firestore\(|FirestoreStateDatabase/.test(readFileSync(join(directory, name), "utf8")));
+    expect(processes.length).toBeGreaterThan(0);
+    for (const name of processes) expect({ name, studio: /hosted\/studio\//.test(readFileSync(join(directory, name), "utf8")) }).toEqual({ name, studio: false });
+  });
+});
