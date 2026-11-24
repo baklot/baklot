@@ -41,8 +41,10 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest"];
-const UNARMED = ["animatic-currency", "animatic-render-otio"];
+const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS];
+/** Registered with no confirmed control set: the media sets are not read by the generator yet, so these carry no control digest. */
+const UNARMED = ["animatic-currency", "animatic-render-otio", ...SOUND_INSTRUMENTS];
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -396,20 +398,20 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
 describe("registry 18 unimplemented instruments", () => {
- test("required checks hold their gates while unarmed optional checks do not decide", () => {
+ test("required checks hold their gates while unarmed optional checks do not decide", async () => {
   const state = starterState(STUDIO_GATE_RELEASE);
   for (const [kind, gate, instrument, holding] of [
-   ["intent", "animatic", "join-sound-timing", ["narration-overlap"]],
+   ["intent", "animatic", "join-sound-timing", []],
    ["shot", "technical", "technique-starts-on-still", ["container-facts-ffprobe"]],
    ["passage", "technical", "technique-starts-on-still", []],
-   ["audio", "technical", "score-duration-continuity", ["audio-duration-transcript-continuity"]],
+   ["audio", "technical", "voice-continuity", []],
   ] as const) {
-   const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   const outcome = await instrumentOutcome(state, { kind, id: kind, params: {} }, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
    expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
     instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
    });
