@@ -535,13 +535,13 @@ async function runOutstandingInstrumentActions(loop: Loop): Promise<boolean> {
  return changed;
 }
 
-/** Step: re-plan when the head binds an earlier plan revision and nothing is outstanding (L52, step 5). */
+/** Step: re-plan when the head binds an earlier plan revision and nothing that serializes work is outstanding: a held gate that never ran does not (L52, step 5; #283). */
 async function replanIfBehind(loop: Loop): Promise<boolean> {
  const pointer = await readStudioPlanPointer(loop.db, loop.address);
  const head = await readStudioHead(loop.db, loop.address);
  if (pointer === null || head === null) return false;
  if (head.planRevision === pointer.revision && head.planDigest === pointer.digest) return false;
- if ((await outstandingStudioActions(loop.db, loop.address)).length > 0) {
+ if ((await studioSerializingActions(loop.db, loop.address)).length > 0) {
   loop.waiting.push({ step: "replan", reasons: ["an action is outstanding for this production"] });
   return false;
  }

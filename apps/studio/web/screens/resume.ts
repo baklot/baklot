@@ -1,4 +1,4 @@
-import { api, ApiError, type SessionView, type StudioProductionFrameView, type StudioResumeItem, type StudioResumePage } from "../api.ts";
+import { api, ApiError, type SessionView, type StudioProductionFrameView, type StudioResumeDeferral, type StudioResumeItem, type StudioResumePage } from "../api.ts";
 import { followOnWords } from "../frame/pause.ts";
 import { h } from "../dom.ts";
 import { resumeRefusal } from "../refusals.ts";
@@ -9,8 +9,8 @@ import { ruleRow } from "./providers.ts";
 export interface StudioResumeHooks {
   /** Reads the page again from the server: Refresh. It never presses Resume. */
   readonly refresh: () => void;
-  /** Draws the production as resumed, from the server's answer. */
-  readonly resumed: () => void;
+  /** Draws the production as resumed, from the server's answer: `deferred` when the plan update was left for later. */
+  readonly resumed: (deferred: boolean) => void;
   /** A refusal that leaves the page: a session that has ended goes to sign-in. */
   readonly leave: (error: unknown) => void;
 }
@@ -29,6 +29,35 @@ const COST: Readonly<Record<StudioResumeItem["cost"], string>> = {
   external: "Outside Studio: your connected agent's own costs",
   priced_at_start: "Priced when work starts",
 };
+/** The row a deferral leaves for every piece of waiting work: none of it starts, and all of it is kept for a later Resume. */
+const HELD_BY_DEFERRAL: readonly ["held", string, string] = ["held", "Held", "Stays held. A later Resume, once the plan compiles, can start it."];
+
+/**
+ * The compiler's findings, each naming its document and its reason, and what resuming without the plan update does: none of the waiting work
+ * starts, the production is active again so its documents can be corrected, and a later Pause and Resume applies the corrected plan.
+ */
+function deferralSection(deferral: StudioResumeDeferral): HTMLElement {
+  const more = deferral.omitted === 1 ? "One more finding is" : `${deferral.omitted} more findings are`;
+  return h(
+    "section",
+    { class: "glass-pane page-list resume-defer", "aria-labelledby": "resume-defer-title" },
+    h("h2", { id: "resume-defer-title" }, "The plan does not compile"),
+    h("p", null, "Studio could not build the production's plan from its documents, so none of the waiting work can start. This is what it found:"),
+    h("ul", { class: "plan-failures" }, deferral.failures.map((failure) => h(
+      "li",
+      { "data-document": failure.artifactId },
+      failure.artifactId === null ? `${failure.field}: ${failure.reason}` : `${failure.artifactId}: ${failure.reason} (${failure.field})`,
+    ))),
+    deferral.omitted > 0 ? h("p", { class: "meta" }, `${more} not listed.`) : null,
+    h(
+      "p",
+      null,
+      "You can resume without the plan update. None of the waiting work starts and none of it is lost: it stays held and appears here again at your next Resume. "
+        + `Once the production is resumed, correct the documents named above${deferral.sharedEditable ? "; the documents it shares with its projects can be corrected now, too" : ""}. `
+        + "Then pause the production and resume it again, and the corrected plan is reviewed before anything starts.",
+    ),
+  );
+}
 
 /**
  * Review waiting work, the owner's page for a paused production: how many follow-on steps from approved work its hold
@@ -40,13 +69,19 @@ const COST: Readonly<Record<StudioResumeItem["cost"], string>> = {
  */
 export function resumeScreen(frame: StudioProductionFrameView, view: StudioResumePage, session: SessionView, hooks: StudioResumeHooks, alreadyPaused = false): HTMLElement {
   const productionId = view.productionId;
+  // A plan that does not compile can be resumed past without its update: the page offers that beside Refresh, never instead of the refusal.
+  const deferral = view.refusal === null ? null : view.deferral;
   const limits = `/account/limits?${new URLSearchParams({ productionId })}`;
   const toolbar = h("div", { class: "toolbar" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   // What Resume lets continue, then what can still wait after it; neither promises that held work goes on by itself.
   const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
-    h("p", { class: "meta" }, "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included."),
-    h("p", { class: "meta" }, "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own."));
+    deferral === null
+      ? [
+        h("p", { class: "meta" }, "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included."),
+        h("p", { class: "meta" }, "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own."),
+      ]
+      : h("p", { class: "meta" }, "Resuming without the plan update makes the production active again so its documents can be corrected. None of the waiting work listed here starts, and all of it stays held for a later Resume."));
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
@@ -61,35 +96,43 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
     toolbar.replaceChildren(refresh, back);
     refresh.focus({ preventScroll: true });
   };
+  // One press of Resume, or of Resume without the plan update: held while it is sent, with aria-disabled, so a second press sends nothing
+  // and the keyboard stays on it.
+  const press = (button: HTMLElement, deferPlanUpdate: boolean): void => {
+    if (button.getAttribute("aria-disabled") === "true") return;
+    button.setAttribute("aria-disabled", "true");
+    say(null);
+    const read = { holdId: view.holdId, previewDigest: view.previewDigest };
+    api.resumeProduction(session.csrfToken, productionId, deferPlanUpdate ? { ...read, deferPlanUpdate: true } : read).then(
+      (reply) => {
+        if (reply.productionId === productionId && reply.holdId === view.holdId && (reply.deferred === true) === deferPlanUpdate) return hooks.resumed(deferPlanUpdate);
+        button.removeAttribute("aria-disabled");
+        say(resumeRefusal(null));
+      },
+      (error: unknown) => {
+        button.removeAttribute("aria-disabled");
+        if (error instanceof ApiError && error.status === 401) return hooks.leave(error);
+        // A production no longer paused is read again, and the page says where it stands.
+        if (error instanceof ApiError && error.status === 409 && error.code === "not_paused") return hooks.refresh();
+        say(resumeRefusal(error), error instanceof ApiError && error.code === "budget_unavailable");
+        // The studio moved under the page: what it read is no longer what Resume would release.
+        if (error instanceof ApiError && error.status === 409) showRefresh();
+      },
+    );
+  };
   if (view.refusal !== null) {
     say(view.refusal.message.trim() || "Resume is not available yet. Refresh to see where this production stands.", view.refusal.code === "budget_unavailable");
-    const refresh = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "resume-refresh" }, "Refresh");
+    const refresh = h("button", { type: "button", class: deferral === null ? "lit" : "quiet", "data-primary": deferral === null, "data-action": "resume-refresh" }, "Refresh");
     refresh.addEventListener("click", () => hooks.refresh());
-    toolbar.append(refresh, back);
+    if (deferral === null) toolbar.append(refresh, back);
+    else {
+      const defer = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "resume-defer" }, "Resume without the plan update");
+      defer.addEventListener("click", () => press(defer, true));
+      toolbar.append(defer, refresh, back);
+    }
   } else {
     const resume = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "resume" }, "Resume production");
-    resume.addEventListener("click", () => {
-      // Held while it is sent, with aria-disabled, so a second press sends nothing and the keyboard stays on it.
-      if (resume.getAttribute("aria-disabled") === "true") return;
-      resume.setAttribute("aria-disabled", "true");
-      say(null);
-      api.resumeProduction(session.csrfToken, productionId, { holdId: view.holdId, previewDigest: view.previewDigest }).then(
-        (reply) => {
-          if (reply.productionId === productionId && reply.holdId === view.holdId) return hooks.resumed();
-          resume.removeAttribute("aria-disabled");
-          say(resumeRefusal(null));
-        },
-        (error: unknown) => {
-          resume.removeAttribute("aria-disabled");
-          if (error instanceof ApiError && error.status === 401) return hooks.leave(error);
-          // A production no longer paused is read again, and the page says where it stands.
-          if (error instanceof ApiError && error.status === 409 && error.code === "not_paused") return hooks.refresh();
-          say(resumeRefusal(error), error instanceof ApiError && error.code === "budget_unavailable");
-          // The studio moved under the page: what it read is no longer what Resume would release.
-          if (error instanceof ApiError && error.status === 409) showRefresh();
-        },
-      );
-    });
+    resume.addEventListener("click", () => press(resume, false));
     toolbar.append(resume, back);
   }
   return h(
@@ -112,7 +155,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
           { class: "ledger held-table", "aria-labelledby": "resume-work-title" },
           h("thead", null, h("tr", null, ["Work", "What it is", "When you resume", "Cost"].map((column) => h("th", { scope: "col" }, column)))),
           h("tbody", null, view.items.map((item) => {
-            const [status, word, line] = WHEN[item.availability];
+            const [status, word, line] = deferral === null ? WHEN[item.availability] : HELD_BY_DEFERRAL;
             return h(
               "tr",
               { "data-item": item.id },
@@ -138,6 +181,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
       h("p", null, "The remaining budget is shared across the production. When a paid request starts, Studio quotes it and checks the job cap and any stage budget."),
       h("p", null, h("a", { href: limits }, "Spending limits")),
     ),
+    deferral === null ? null : deferralSection(deferral),
     act,
   );
 }
@@ -157,16 +201,21 @@ export function resumeNotPausedScreen(frame: StudioProductionFrameView): HTMLEle
   );
 }
 
-/** Review waiting work once Resume was answered: what it did, and the way back to the production. */
-export function resumeDoneScreen(frame: StudioProductionFrameView): HTMLElement {
+/**
+ * Review waiting work once Resume was answered: what it did, and the way back to the production. A deferred Resume says that nothing
+ * waiting started and what to do next.
+ */
+export function resumeDoneScreen(frame: StudioProductionFrameView, deferred = false): HTMLElement {
   return h(
     "div",
     { class: "frame-content resume-page" },
     workspaceHead(frame, HEADING, null),
     h(
       "p",
-      { class: "glass-pane page-notice", role: "status", "data-resumed": true },
-      `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. `,
+      { class: "glass-pane page-notice", role: "status", "data-resumed": true, "data-deferred": deferred },
+      deferred
+        ? `${frame.title} is resumed without the plan update. None of its waiting work has started, and all of it stays held for a later Resume. Correct the documents the plan failure named, then pause the production and resume it again so the corrected plan is reviewed before anything starts. `
+        : `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. `,
       h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}` }, "Open it"),
     ),
   );

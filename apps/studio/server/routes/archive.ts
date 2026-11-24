@@ -28,19 +28,23 @@ function requireEmptyBody(ctx: StudioContext): void {
   }
 }
 
-/** Resume takes exactly the hold and the preview the owner read: no account, price or anything else from the request. */
-function resumeBody(ctx: StudioContext): { readonly holdId: string; readonly previewDigest: string } {
+/**
+ * Resume takes exactly the hold and the preview the owner read: no account, price or anything else from the request. The one addition is
+ * `deferPlanUpdate: true`, sent only when the owner chose to resume without updating a plan that does not compile.
+ */
+function resumeBody(ctx: StudioContext): { readonly holdId: string; readonly previewDigest: string; readonly deferPlanUpdate?: true } {
   const body = ctx.readJson();
   if (body === null || typeof body !== "object" || Array.isArray(body)) throw new HttpError(400, "invalid_body");
   const fields = body as Readonly<Record<string, unknown>>;
   const keys = Object.keys(fields).sort();
   const holdId = fields["holdId"];
   const previewDigest = fields["previewDigest"];
-  if (keys.length !== 2 || keys[0] !== "holdId" || keys[1] !== "previewDigest"
-    || typeof holdId !== "string" || !HOLD_ID.test(holdId) || typeof previewDigest !== "string" || !PREVIEW_DIGEST.test(previewDigest)) {
+  const deferring = keys.length === 3 && keys[0] === "deferPlanUpdate" && keys[1] === "holdId" && keys[2] === "previewDigest" && fields["deferPlanUpdate"] === true;
+  const plain = keys.length === 2 && keys[0] === "holdId" && keys[1] === "previewDigest";
+  if ((!deferring && !plain) || typeof holdId !== "string" || !HOLD_ID.test(holdId) || typeof previewDigest !== "string" || !PREVIEW_DIGEST.test(previewDigest)) {
     throw new HttpError(400, "invalid_body");
   }
-  return { holdId, previewDigest };
+  return deferring ? { holdId, previewDigest, deferPlanUpdate: true } : { holdId, previewDigest };
 }
 
 /** A refused Resume read or press: a production that is not the owner's is not found; the rest answer 409 with words and links. */
@@ -149,7 +153,7 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         try {
           const resumed = await resumeStudioProduction(rt, { accountId: session.accountId, productionId }, person, input,
             (tx: StateTransaction) => ownerFence(tx, session.accountId, person));
-          const reply: StudioResumeReply = { productionId: resumed.productionId, holdId: resumed.holdId, changed: resumed.changed };
+          const reply: StudioResumeReply = { productionId: resumed.productionId, holdId: resumed.holdId, changed: resumed.changed, ...(resumed.deferred === true ? { deferred: true as const } : {}) };
           ctx.json(200, reply);
         } catch (error) {
           resumeRefusal(ctx, error);
