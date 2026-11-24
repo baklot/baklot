@@ -7,7 +7,7 @@ import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueInte
 import { agentDispatchBlocksArchive } from "./agent-dispatch.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
+import { isStudioSendingMarker, readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendClaimLive } from "./change-quote.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -129,13 +129,6 @@ async function agentWorkEntryObligation(tx: StateTransaction, address: StudioAdd
 /** Active work or an unverifiable reference: busy only for a validated outstanding obligation. */
 type Obligation = "clear" | "busy" | "not_ready";
 
-function sendingMarker(value: unknown): value is Extract<StudioChangeSendMarker, { readonly state: "sending" }> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && "format" in value && value.format === STUDIO_CHANGE_REQUEST_SENT_FORMAT
-    && "state" in value && value.state === "sending"
-    && "claimId" in value && typeof value.claimId === "string" && value.claimId.length > 0
-    && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
-}
 
 /** Expired claims can be cleared only after every submitted answer is recovered or resolved as unanswerable. */
 async function changeSendObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<{ state: Obligation; clear: readonly string[]; recover: readonly string[]; lost: readonly { requestId: string; stageId: string }[] }> {
@@ -143,7 +136,7 @@ async function changeSendObligation(tx: StateTransaction, address: StudioAddress
     const requestIds = await readStudioChangeSendIndex(tx, address);
     const markers = await Promise.all(requestIds.map((requestId) =>
       tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
-    if (!markers.every(sendingMarker)) return { state: "not_ready", clear: [], recover: [], lost: [] };
+    if (!markers.every(isStudioSendingMarker)) return { state: "not_ready", clear: [], recover: [], lost: [] };
     const clear: string[] = [], recover: string[] = [], lost: { requestId: string; stageId: string }[] = [];
     let busy = false;
     for (let i = 0; i < requestIds.length; i += 1) {
@@ -175,7 +168,7 @@ async function abandonedPendingChange(tx: StateTransaction, address: StudioAddre
   if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker) return null;
   const indexed = (await readStudioChangeSendIndex(tx, address)).includes(requestId);
   if (marker.state === "sending") {
-    if (!sendingMarker(marker) || !indexed || studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return null;
+    if (!isStudioSendingMarker(marker) || !indexed || studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return null;
   } else if (marker.state !== "idle" || indexed) return null;
   const claimId = typeof payload.sendClaimId === "string" ? payload.sendClaimId : marker.state === "sending" ? marker.claimId : null;
   if (!claimId || (marker.state === "sending" && marker.claimId !== claimId)

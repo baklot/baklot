@@ -448,6 +448,40 @@ export async function inspectStudioReviewArchive(tx: StateTransaction, address: 
   return { state: busy ? "busy" : "clear", ids, stale, ...(launchUnresolved ? { launchUnresolved } : {}) };
 }
 
+/**
+ * What a hold would not see in one production's review media. Archive and Pause read the review work index and the launch
+ * permit index, never the records themselves, so a review that is queued or running, or a launch whose permit is live, that
+ * the indexes do not list is work they cannot wait for. `ids` are the review records that exist, found by listing the store.
+ * Reads only; every issue is a reason not to grant coverage.
+ */
+export async function inventoryStudioReviewWork(reader: Pick<StateTransaction, "get">, address: StudioAddress, ids: readonly string[], now: number, skew: number): Promise<readonly string[]> {
+  let indexed: readonly string[], permits: ReviewLaunchPermitIndex;
+  try {
+    [indexed, permits] = await Promise.all([readStudioReviewWorkIndex(reader, address), readLaunchPermits(reader, address)]);
+  } catch (error) {
+    if (error instanceof StateValueIntegrityError || error instanceof StateConflict) return ["review work or launch permit index is invalid"];
+    throw error;
+  }
+  const listed = new Set(indexed);
+  const issues: string[] = [];
+  for (const id of ids) {
+    try {
+      const [rawRecord, rawState, rawLaunch] = await Promise.all([reader.get<unknown>(recordPath(address, id)), reader.get<unknown>(statePath(address, id)), reader.get<unknown>(launchPath(address, id))]);
+      checkedRecord(rawRecord, address, id);
+      const state = checkedState(rawState), launch = checkedLaunch(rawLaunch);
+      if ((state.state === "queued" || state.state === "running") && !listed.has(id)) issues.push(`review ${id} is ${state.state} and not in the review work index`);
+      if (launch?.format === "studio-review-launch-v2" && launch.deadlineMs + skew > now &&
+        !permits.entries.some((entry) => entry.id === id && entry.attemptId === launch.attemptId && entry.deadlineMs === launch.deadlineMs)) {
+        issues.push(`review ${id} has a live launch permit that the permit index does not list`);
+      }
+    } catch (error) {
+      if (!(error instanceof StateConflict) && !(error instanceof StudioReviewMediaRefused)) throw error;
+      issues.push(`review ${id} has an invalid record, state or launch`);
+    }
+  }
+  return issues;
+}
+
 /** Called with an inspection from this transaction, after all other reads and refusals. */
 export function abandonStudioStaleReviewWork(tx: StateTransaction, address: StudioAddress, check: StudioReviewArchiveInspection, now: number, limit: number): number {
   const indexed = new Set(check.ids), staleIds = new Set(check.stale.map((entry) => entry.id));
