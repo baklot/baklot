@@ -33,6 +33,25 @@ export function parseScdet(stderr: string): readonly { readonly frame: number; r
   return scores;
 }
 
+/** A join measurement keeps this many of the highest scores, in frame order. */
+const JOIN_PEAKS = 200;
+/** The threshold `l-edit-scdet` reports against: a frame at or above it is a scene change. */
+const JOIN_THRESHOLD = 10;
+
+/**
+ * The join measurement a render records: the frame count, how many frames change the picture past the threshold, and the
+ * highest scores in frame order. The record grows with the peaks, not with the length of the cut.
+ */
+export function summarizeJoins(scores: readonly { readonly frame: number; readonly score: number }[]): {
+  readonly frames: number;
+  readonly threshold: number;
+  readonly changes: number;
+  readonly peaks: readonly { readonly frame: number; readonly score: number }[];
+} {
+  const peaks = [...scores].sort((a, b) => b.score - a.score || a.frame - b.frame).slice(0, JOIN_PEAKS).sort((a, b) => a.frame - b.frame);
+  return { frames: scores.length, threshold: JOIN_THRESHOLD, changes: scores.filter((item) => item.score >= JOIN_THRESHOLD).length, peaks };
+}
+
 /** The loudest sample level in dB over a span, from `astats` metadata printed on stderr. Silence reads `-inf`. */
 export function parseAstatsPeak(stderr: string): number | null {
   const levels = [...stderr.matchAll(/lavfi\.astats\.Overall\.Peak_level=(-?\d+(?:\.\d+)?|-inf)/g)]

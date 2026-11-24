@@ -92,10 +92,11 @@ function safeFilter(command: string, name: string, value: string): boolean {
   return SAFE_FILTER.test(value);
 }
 const MAX_OUTPUT = 4 * 1024 * 1024;
-/** Commands that print one line per frame or per 100 milliseconds, so their output grows with the length of the cut. Measured
- * with ffmpeg 8.1.2: levels (two metadata filters) print about 494 KB a minute at 30 fps, so about 988 KB at 60 fps; joins
- * about 240 KB a minute at 30 fps; loudness about 97 KB a minute at any rate. At 256 MiB, levels cover about 4.5 hours of
- * 60 fps video, joins about 9 hours of it and loudness about 46 hours. A longer cut fails with the output limit. */
+/** Commands that print one line per frame or per 100 milliseconds, so their raw output grows with the length of the cut. Measured
+ * with ffmpeg 8.1.2: levels (two metadata filters) print about 494 KB a minute at 30 fps, so about 988 KB at 60 fps; scene
+ * scores about 240 KB a minute at 30 fps; loudness about 97 KB a minute at any rate. At 256 MiB the runner reads about 4.5 hours
+ * of 60 fps levels, 9 hours of 60 fps scene scores and 46 hours of loudness. The render keeps a summary of the scene scores, so
+ * its outcome does not grow with the cut. A longer cut fails with the output limit. */
 const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true };
 export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;

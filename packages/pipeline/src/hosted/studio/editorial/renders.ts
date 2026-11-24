@@ -28,6 +28,8 @@ const WORKER = { service: "studio-assembly", vcpu: 8, memoryGib: 16 } as const;
 /** The kinds whose probe and silence measurements are written as media facts. */
 const FACT_KINDS: Readonly<Record<string, true>> = { probe: true, pauses: true };
 const REVISION_SUMMARY = { "cut-proxy": "Cut proxy", "program-mix": "Program mix", "finished-cut": "Finished cut" } as const;
+/** A Firestore document holds one megabyte, and an outcome shares it with the rest of the record. */
+const RECORD_OUTCOME_BYTES = 256 * 1024;
 
 type ArtifactRef = StudioEditorialRender["inputs"][number];
 type PlanInput = StudioProgramPlan["inputs"][number];
@@ -37,7 +39,7 @@ type Claim = { readonly runner: string; readonly attempt: number };
 
 export type StudioEditorialRenderState = StudioEditorialRender["state"];
 /** What a run did with its record. `retry` means the record is queued again for a later attempt. */
-export type StudioEditorialRenderDisposition = "finished" | "failed" | "settled" | "busy" | "lost" | "retry" | "missing";
+export type StudioEditorialRenderDisposition = "finished" | "failed" | "settled" | "busy" | "held" | "lost" | "retry" | "missing";
 export interface StudioEditorialRenderRun {
   readonly disposition: StudioEditorialRenderDisposition;
   readonly record: StudioEditorialRender | null;
@@ -74,6 +76,12 @@ export class StudioEditorialRenderRefused extends Error {
     super(message);
     this.name = "StudioEditorialRenderRefused";
   }
+}
+
+/** The outcome when it fits in its record, else null. A record that cannot be written would fail and retry without end. */
+function recordable(outcome: StudioProgramOutcome | null): StudioProgramOutcome | null {
+  if (outcome === null) return null;
+  return Buffer.byteLength(JSON.stringify(outcome), "utf8") <= RECORD_OUTCOME_BYTES ? outcome : null;
 }
 
 /** A render that cannot finish, with the failure code its record carries. */
@@ -273,7 +281,7 @@ export async function editorialRenderFor(
 
 type ClaimResult =
   | { readonly kind: "claimed"; readonly record: StudioEditorialRender; readonly claim: Claim }
-  | { readonly kind: "failed" | "settled" | "busy" | "missing"; readonly record: StudioEditorialRender | null };
+  | { readonly kind: "failed" | "settled" | "busy" | "missing" | "held"; readonly record: StudioEditorialRender | null };
 
 /** Claims a queued record, or a running record whose lease has expired. The fourth claim fails the record instead. */
 async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, runner: string, now: number): Promise<ClaimResult> {
@@ -282,6 +290,13 @@ async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddr
     if (record === null) return { kind: "missing", record: null };
     if (record.state === "finished" || record.state === "failed") return { kind: "settled", record };
     if (record.state === "running" && record.lease !== null && record.lease.untilMs > now) return { kind: "busy", record };
+    // A held or archived production claims nothing. The record waits in the queue, untouched, until a Resume.
+    try {
+      await assertStudioWorkActive(tx, address);
+    } catch (error) {
+      if (error instanceof StudioWorkStopped) return { kind: "held", record };
+      throw error;
+    }
     const attempt = record.attempt + 1;
     if (attempt > MAX_ATTEMPTS) {
       const index = await readIndex(tx, address);
@@ -335,11 +350,12 @@ async function renderUnderLease(
   }
 }
 
-async function releaseClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number): Promise<StudioEditorialRender> {
+/** Puts the claim back on the queue. A refunded claim did not run, so its attempt is given back to the record. */
+async function releaseClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number, refund = false): Promise<StudioEditorialRender> {
   const stamp = iso(now());
   return rt.db.transaction(async (tx) => {
     const record = await readClaimed(tx, address, renderId, claim);
-    const queued = checkedRecord({ ...record, state: "queued", lease: null, updatedAt: stamp });
+    const queued = checkedRecord({ ...record, state: "queued", attempt: refund ? claim.attempt - 1 : record.attempt, lease: null, updatedAt: stamp });
     tx.set(editorialRenderPath(address, renderId), queued);
     return queued;
   });
@@ -504,10 +520,12 @@ async function conclude(
   const outcome = work.outcome;
   if (outcome.status !== "ok") {
     const failed = await settleClaim(rt, address, record.renderId, claim, now, {
-      state: "failed", outcome, failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
+      state: "failed", outcome: recordable(outcome), failure: { code: outcome.reason ?? "render_failed", detail: outcome.detail.slice(0, 500) },
     });
     return { disposition: "failed", record: failed };
   }
+  // An outcome too large for its record is refused before any output or revision is written, so nothing is left half-finished.
+  if (recordable(outcome) === null) throw new EditorialFailure("render_failed", "the render outcome is larger than its record allows");
   const stored = new Map<string, StudioStoredMedia>();
   for (const output of work.outputs) stored.set(output.name, await storeOutput(rt, address, record.renderId, claim, output));
   if (record.writes !== null) {
@@ -537,16 +555,15 @@ async function recover(
   try {
     if (error instanceof EditorialFailure) {
       const failed = await settleClaim(rt, address, record.renderId, claim, now, {
-        state: "failed", outcome, failure: { code: error.code, detail: error.message.slice(0, 500) },
+        state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
       });
       return { disposition: "failed", record: failed };
     }
     if (error instanceof StudioWorkStopped) {
-      // The production was paused or archived while the render ran. The revision is refused, and a retry would render into the same hold.
-      const held = await settleClaim(rt, address, record.renderId, claim, now, {
-        state: "failed", outcome, failure: { code: "render_failed", detail: `held while rendering: ${error.message}`.slice(0, 500) },
-      });
-      return { disposition: "failed", record: held };
+      // The production was paused or archived while the render ran. The attempt does not count: the claim goes back to the
+      // queue, and the first request after a Resume starts the render again.
+      const held = await releaseClaim(rt, address, record.renderId, claim, now, true);
+      return { disposition: "held", record: held, detail: error.message.slice(0, 500) };
     }
     const queued = await releaseClaim(rt, address, record.renderId, claim, now);
     const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "unknown error";
