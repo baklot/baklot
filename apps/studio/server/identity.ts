@@ -12,10 +12,47 @@ export interface StudioIdentityRecord {
   readonly createdAt: number;
 }
 
+/** The operator proof marker (SR-1): only the operator route writes it, and only for the configured proof account. */
+export const OPERATOR_PROOF_KIND = "operator-proof" as const;
+
+export interface StudioProofMarker {
+  readonly kind: typeof OPERATOR_PROOF_KIND;
+  readonly email: string;
+}
+
 export interface StudioAccountRecord {
   readonly format: "studio-account-v1";
   readonly email: string;
   readonly createdAt: number;
+  readonly proof?: StudioProofMarker;
+}
+
+/**
+ * True when the account carries any proof marker, valid for the configured address or not. A marked account belongs to the
+ * operator proof alone: the operator route is the only door that signs it in, and every other door refuses it, whether or
+ * not the proof switch is on (SR1-PROOF-HUMAN-LOGIN, SR1-PROOF-MEMBERSHIP).
+ */
+export function isProofMarked(account: { readonly proof?: unknown } | null): boolean {
+  return account !== null && account.proof !== undefined;
+}
+
+/**
+ * True when the account carries the marker for the configured proof account: the marker names that address and the account
+ * still holds it. Reads only. Without a proof configuration nothing verifies.
+ */
+export function operatorProofVerified(proof: { readonly accountEmail: string } | undefined, account: StudioAccountRecord): boolean {
+  if (proof === undefined || account.proof === undefined) return false;
+  const configured = normalizeEmail(proof.accountEmail);
+  return account.format === "studio-account-v1" && account.proof.kind === OPERATOR_PROOF_KIND && account.proof.email === configured && normalizeEmail(account.email) === configured;
+}
+
+/**
+ * True when the address's identity names an account that carries a proof marker. Reads only; call it before any write in
+ * the transaction. It does not depend on the proof configuration: a marked account stays reserved while the switch is off.
+ */
+export async function proofIdentityReserved(reader: Pick<StateTransaction, "get">, email: string): Promise<boolean> {
+  const accountId = await readIdentity(reader, email);
+  return accountId !== null && isProofMarked(await reader.get<StudioAccountRecord>(accountPath(accountId)));
 }
 
 export function normalizeEmail(raw: string): string {
@@ -56,16 +93,16 @@ function base32(bytes: Uint8Array, length: number): string {
 }
 
 /** The account already named for this address, or null. Reads only; call it before any write in the transaction. */
-export async function readIdentity(tx: StateTransaction, email: string): Promise<string | null> {
+export async function readIdentity(tx: Pick<StateTransaction, "get">, email: string): Promise<string | null> {
   const record = await tx.get<StudioIdentityRecord>(identityPath(email));
   return record === null ? null : record.accountId;
 }
 
 /** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
-export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0): void {
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
-  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now });
+  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now, ...(proof === undefined ? {} : { proof }) });
   tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 

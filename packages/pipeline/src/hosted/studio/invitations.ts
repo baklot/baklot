@@ -16,7 +16,7 @@ import { amendStudioMemberships } from "./production.ts";
 
 export type { StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 export type StudioInvitationRefusalCode = "not_found" | "invalid_email" | "own_address" | "invalid_role"
-  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy";
+  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy" | "reserved_address";
 
 export class StudioInvitationRefused extends Error {
   constructor(readonly code: StudioInvitationRefusalCode) {
@@ -191,6 +191,8 @@ interface InvitationSnapshot {
   readonly invitees: readonly StudioInviteeEntry[];
   readonly members: readonly StudioMemberEntry[];
   readonly accountId: string | null;
+  /** True when the invitee's account holds a proof marker: that identity is reserved for the operator proof and takes no grant (SR1-PROOF-MEMBERSHIP). */
+  readonly reserved: boolean;
   readonly values: InvitationValues;
 }
 
@@ -235,7 +237,9 @@ function invitationSnapshot(values: InvitationValues, address: StudioAddress, em
   });
   const invitees = requiredInvitees(values.get(studioInviteeIndexPath(email)) ?? null);
   const members = accountId === null ? [] : requiredMembers(values.get(studioMemberIndexPath(accountId)) ?? null);
-  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, values };
+  const invitee = accountId === null ? null : values.get(`studioAccounts/${accountId}`);
+  const reserved = invitee !== null && invitee !== undefined && typeof invitee === "object" && !Array.isArray(invitee) && invitee.proof !== undefined;
+  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, reserved, values };
 }
 
 /** Collect all dynamic paths before the membership primitive enters its write transaction. */
@@ -287,6 +291,7 @@ function assertSnapshotUnchanged(before: InvitationValues, current: InvitationVa
 
 function checkSnapshot(snapshot: InvitationSnapshot, address: StudioAddress, owner: StudioPerson,
   email: string, role: StudioInvitedRole): void {
+  if (snapshot.reserved) throw new StudioInvitationRefused("reserved_address");
   checkInvitation({
     address, owner, ownerEmail: snapshot.ownerEmail, email, role, policy: snapshot.policy,
     invitations: snapshot.invitations, accountId: snapshot.accountId

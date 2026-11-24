@@ -2,7 +2,7 @@ import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
-import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
+import { accountPath, digestOf, isProofMarked, mintAccountId, normalizeEmail, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
 import { openSession } from "./session.ts";
 import { signInMail } from "./sign-in-mail.ts";
 
@@ -104,12 +104,16 @@ function sameHash(stored: string, candidate: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
+/** True for the configured proof account's address. While the switch is on it never receives a code and no code redeems for it. */
+function proofAddress(deps: StudioServerDeps, email: string): boolean {
+  return deps.proof !== undefined && normalizeEmail(deps.proof.accountEmail) === email;
+}
+
 /** Mail is off without its configuration, and the proof account never receives a code. */
 function deliveryFor(deps: StudioServerDeps, email: string): StudioMail | null {
   const mail = deps.mail;
   if (mail === undefined) return null;
-  const proof = deps.proof;
-  if (proof !== undefined && normalizeEmail(proof.accountEmail) === email) return null;
+  if (proofAddress(deps, email)) return null;
   return mail;
 }
 
@@ -149,6 +153,9 @@ async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string
   const salt = randomBytes(16).toString("hex");
   const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
   const issued = await deps.db.transaction(async (tx) => {
+    // SR1-PROOF-HUMAN-LOGIN: an identity that names a marked account is reserved whether or not the switch is on, so no code
+    // is issued for it after the switch is turned off. The caller answers as it does for every address that gets no code.
+    if (await proofIdentityReserved(tx, email)) return false;
     if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     tx.set<StudioEmailCodeRecord>(codePath(email), record);
     return true;
@@ -215,6 +222,8 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
   return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
     const existing = await readIdentity(tx, email);
+    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
+    const reserved = isProofMarked(account) || proofAddress(deps, email);
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
       // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
@@ -224,6 +233,12 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       return { kind: "refused" };
     }
     if (!sameHash(record.hash, codeHash(record.salt, email, code))) {
+      tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
+      return { kind: "refused" };
+    }
+    // SR1-PROOF-HUMAN-LOGIN: the proof identity is reserved whether or not the switch is on. A right code for a marked account,
+    // or for the configured proof address, opens no session, however early it was issued.
+    if (reserved) {
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }

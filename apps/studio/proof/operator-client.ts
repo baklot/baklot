@@ -45,19 +45,22 @@ export function operatorPasskeyOf(input: { readonly credentialId: string; readon
 }
 
 /**
- * Signs one proof-session request. The timestamp is decimal epoch milliseconds, the nonce is 32 random bytes in base64url,
- * and the signature is Ed25519 over the canonical message, in base64url.
+ * Signs one proof-session request for the studio at `origin`. The timestamp is decimal epoch milliseconds, the nonce is 32
+ * random bytes in base64url, and the signature is Ed25519 over the canonical message, in base64url. The message names the
+ * studio's public origin as its audience, so the request is good for that deployment alone.
  */
 export function operatorProofRequest(input: {
   readonly privateKey: KeyObject;
   readonly passkey: OperatorPasskey;
   readonly timestamp: number;
+  /** The studio's public origin, for example https://studio.baklot.ai: the audience the signature names. */
+  readonly origin: string;
   readonly nonce?: string;
 }): OperatorProofRequest {
   const timestamp = String(input.timestamp);
   const nonce = input.nonce ?? randomBytes(32).toString("base64url");
   const body = JSON.stringify({ passkey: { credentialId: input.passkey.credentialId, publicKey: input.passkey.publicKey, algorithm: input.passkey.algorithm } });
-  const message = operatorSigningMessage({ method: "POST", path: OPERATOR_PROOF_PATH, timestamp, nonce, body: Buffer.from(body, "utf8") });
+  const message = operatorSigningMessage({ audience: input.origin, method: "POST", path: OPERATOR_PROOF_PATH, timestamp, nonce, body: Buffer.from(body, "utf8") });
   const signature = sign(null, Buffer.from(message, "utf8"), input.privateKey).toString("base64url");
   return {
     method: "POST",
@@ -80,7 +83,7 @@ export async function requestOperatorProofSession(input: {
   readonly now?: number;
   readonly fetch?: VendorFetch;
 }): Promise<OperatorProofReply> {
-  const request = operatorProofRequest({ privateKey: input.privateKey, passkey: input.passkey, timestamp: input.now ?? Date.now() });
+  const request = operatorProofRequest({ privateKey: input.privateKey, passkey: input.passkey, timestamp: input.now ?? Date.now(), origin: new URL(input.baseUrl).origin });
   const send = input.fetch ?? ((url, init) => fetch(url, init));
   const response = await send(new URL(request.path, input.baseUrl), { method: request.method, headers: request.headers, body: request.body });
   const text = await response.text();

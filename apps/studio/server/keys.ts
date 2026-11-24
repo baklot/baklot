@@ -15,6 +15,8 @@ import type { ProviderProbeRecord } from "../../../packages/pipeline/src/hosted/
 import type { StudioServerDeps } from "./deps.ts";
 import { FormRefused, objectOf, stringOf } from "./forms.ts";
 import { prepareStudioPasskeyStep, PasskeyRefused, recordStudioPasskeyStep, type PasskeyRelyingParty, type PreparedPasskeyStep } from "./passkeys.ts";
+import { digestOf } from "./identity.ts";
+import { studioProofKeyPath, type StudioProofKeyRecord } from "../../../packages/pipeline/src/hosted/studio/proof-policy.ts";
 import { revokeStudioCredentialAt, studioVault } from "./vault.ts";
 
 /** The longest key the form accepts. Provider keys are far shorter; the bound stops an oversized body reaching the vault. */
@@ -92,6 +94,23 @@ export async function recordKeySave(deps: StudioServerDeps, rp: PasskeyRelyingPa
  const saved = await studioVault(deps).save({ accountId: person.accountId }, provider, key);
  const run = probeDestinationOf(provider) === null ? null : await probeKey(deps, person.accountId, provider, saved.revision);
  return { provider, revision: saved.revision, probe: run?.status === "recorded" ? run.record : null };
+}
+
+/**
+ * Records a provider key an operator (proof) session saved, against that session (SR1-PROOF-KEY-PROVENANCE). Paid work on a
+ * proof account is admitted only for a credential revision recorded here by a session that is still live, so a key that was
+ * already active, or that an earlier run saved, is never spent on. The record names the session by its digest, never its token.
+ */
+export async function recordProofKey(deps: StudioServerDeps, accountId: string, sessionToken: string, saved: { readonly provider: string; readonly revision: number }): Promise<void> {
+ await deps.db.transaction(async (tx) => {
+  tx.set<StudioProofKeyRecord>(studioProofKeyPath(accountId, saved.provider), {
+   format: "studio-proof-key-v1",
+   provider: saved.provider,
+   revision: saved.revision,
+   session: digestOf(sessionToken),
+   savedAt: deps.clock.now(),
+  });
+ });
 }
 
 /** Prepares the remove step, bound to the digest of the saved key. */
