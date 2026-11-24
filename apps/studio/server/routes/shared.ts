@@ -1,6 +1,6 @@
 import { artifactIdSchema, creativeStationSchema, digestSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAssetRefSchema, studioProjectIdSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
-import { studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
+import { studioProjectChain, studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioArtifactRevisionPath, type StudioPerson, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
@@ -19,6 +19,7 @@ import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipe
 import { prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { recoverStudioMadeAsset } from "../../../../packages/pipeline/src/hosted/studio/asset-result.ts";
 import type { AssetScreenView, SharedProject } from "../../web/api-shared.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
@@ -32,7 +33,7 @@ import { loadSession, requireBrowserSession, requireSignedInWrite, sessionCookie
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
 const PROPOSAL_ID = /^prop_[a-f0-9]{32}$/;
-const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const CHALLENGE_ID = /^[A-Za-z0-9_:-]{1,200}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 const MEDIA_HEX = /^[a-f0-9]{64}$/;
 const WHOLE_BODY_LIMIT = 16 * 1024 * 1024;
@@ -137,6 +138,12 @@ function delegateLibraryScope(rt: StudioRuntime, ctx: StudioContext, access: Stu
  };
 }
 
+/** The holder a make's page names: the last node of the project's chain, read the way the make reads it. The owner's own work is implicit and has no stored record. */
+async function holderNodeOf(db: StateDatabase, accountId: string, projectId: string) {
+  try { return studioProjectChain(await readStudioProjects(db, accountId), projectId).at(-1) ?? null; }
+  catch { return null; }
+}
+
 /** All project addresses belong to the session account. A member never gets an owner's project records. */
 export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
  const routes: StudioRouteModule = [
@@ -198,6 +205,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const asset = assetOf(ctx), person = owner(session.accountId);
      // A journaled recompile that an accept did not finish is replayed before the page reads the asset.
      await recoverStudioSharedRecompiles(rt, session.accountId, asset).catch(() => undefined);
+     await recoverStudioMadeAsset(rt.db, session.accountId, asset, rt.clock ?? Date.now).catch(() => null);
      const hasPasskey = (await hasStudioPasskey(rt.db, session.accountId)) !== false;
      const making = await readStudioAssetMaking(rt.db, session.accountId, asset);
      let reply: AssetScreenView;
@@ -208,9 +216,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      } catch (error) {
       if (making === null || !(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
       // The asset has no version yet, so its page is its make; the holder is read from the project list.
-      const holder = (await readStudioProjects(rt.db, session.accountId)).projects.find((project) => project.projectId === asset.projectId);
-      if (holder === undefined) throw error;
-      const holderRow: SharedProject = { projectId: holder.projectId, kind: holder.kind, title: holder.title, kindWord: `${holder.kind.charAt(0).toUpperCase()}${holder.kind.slice(1)}`, placeName: holder.title };
+      const node = await holderNodeOf(rt.db, session.accountId, asset.projectId);
+      if (node === null) throw error;
+      const holderRow: SharedProject = { projectId: node.projectId, kind: node.kind, title: node.title, kindWord: `${node.kind.charAt(0).toUpperCase()}${node.kind.slice(1)}`, placeName: node.title };
       const fileRecord = await rt.db.get<StudioLibraryFileRecord>(studioLibraryFilePath(session.accountId, making.record.file.artifactId));
       reply = makingScreenView(session.accountId, asset, holderRow, making, fileRecord?.name ?? null, hasPasskey);
      }
