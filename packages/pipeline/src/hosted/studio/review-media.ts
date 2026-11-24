@@ -20,7 +20,7 @@ import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
 import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, StudioMediaRefused, studioGrantedMediaFrom, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
 import type { StudioReviewSourceStagingName } from "./media-store.ts";
-import type { StudioMediaLaunch, StudioMediaOwner, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioReviewSend, StudioStagedReviewFile, StudioStagedReviewSource, StudioStoredMedia } from "./media-ports.ts";
+import type { StudioMediaLaunch, StudioMediaLaunchResult, StudioMediaJobs, StudioMediaOwner, StudioMediaReconciled, StudioMediaRuntime, StudioMediaStore, StudioReviewMediaTool, StudioReviewPromotionProof, StudioReviewSend, StudioStagedReviewFile, StudioStagedReviewSource, StudioStoredMedia } from "./media-ports.ts";
 import { readStudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_FORMAT, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, syncStudioReviewWork, writeStudioReviewWorkIndex } from "./review-media-index.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
@@ -116,6 +116,7 @@ function launchPath(address: StudioAddress, id: string): string {
   return `${recordPath(address, id)}/launch/current`;
 }
 interface LegacyReviewLaunch { readonly format: "studio-review-launch-v1"; readonly atMs: number; readonly attempts: number }
+type TerminalLaunchOutcome = "succeeded" | "failed" | "cancelled";
 interface PermittedReviewLaunch {
   readonly format: "studio-review-launch-v2";
   readonly atMs: number;
@@ -125,8 +126,14 @@ interface PermittedReviewLaunch {
   readonly deadlineMs: number;
   readonly wireNonce?: string;
   readonly consumed?: boolean;
-  readonly delivery?: "unconfirmed" | "accepted";
+  /** What the send established: refused means no request reached the execution platform, so no execution exists. */
+  readonly delivery?: "unconfirmed" | "accepted" | "refused";
   readonly nextAttemptAtMs?: number;
+  /** The execution the accepted launch's Operation named, or the reconciliation found. Its name keys the outcome. */
+  readonly execution?: string;
+  /** What the execution platform showed once that execution ended. Only a terminal outcome is ever stored. */
+  readonly outcome?: TerminalLaunchOutcome;
+  readonly outcomeAtMs?: number;
 }
 type ReviewLaunch = LegacyReviewLaunch | PermittedReviewLaunch;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -146,11 +153,22 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
   if (value.format === "studio-review-launch-v2" &&
     (("wireNonce" in value && (typeof value.wireNonce !== "string" || !UUID.test(value.wireNonce))) ||
       ("consumed" in value && typeof value.consumed !== "boolean") ||
-      ("delivery" in value && value.delivery !== "unconfirmed" && value.delivery !== "accepted") ||
+      ("delivery" in value && value.delivery !== "unconfirmed" && value.delivery !== "accepted" && value.delivery !== "refused") ||
       ("nextAttemptAtMs" in value && (!Number.isSafeInteger(value.nextAttemptAtMs) || (value.nextAttemptAtMs as number) < 0)))) {
     throw new StateConflict("invalid review launch retry");
   }
+  if (value.format === "studio-review-launch-v2" &&
+    (("execution" in value && (typeof value.execution !== "string" || value.execution.length === 0 || Buffer.byteLength(value.execution, "utf8") > 500)) ||
+      ("outcome" in value && value.outcome !== "succeeded" && value.outcome !== "failed" && value.outcome !== "cancelled") ||
+      ("outcomeAtMs" in value && (!Number.isSafeInteger(value.outcomeAtMs) || (value.outcomeAtMs as number) < 0)) ||
+      ("outcome" in value) !== ("outcomeAtMs" in value))) {
+    throw new StateConflict("invalid review launch outcome");
+  }
   return value as ReviewLaunch;
+}
+/** The launch's execution is over, or never existed: nothing it started can still claim the review. */
+function launchResolved(launch: ReviewLaunch | null): boolean {
+  return launch?.format === "studio-review-launch-v2" && launch.consumed !== true && (launch.delivery === "refused" || launch.outcome !== undefined);
 }
 interface ReviewLaunchPermitIndex {
   readonly format: "studio-review-launch-permits-v1";
@@ -358,6 +376,8 @@ export interface StudioReviewArchiveInspection {
   readonly state: "clear" | "busy" | "not_ready";
   readonly ids: readonly string[];
   readonly stale: readonly { readonly id: string; readonly state: StudioReviewMediaState }[];
+  /** A launch whose execution may still exist: it was sent, and nothing shows it ended or that none was created. */
+  readonly launchUnresolved?: boolean;
 }
 
 /** Inspect every indexed job and its claim in the archive transaction, before any writes. */
@@ -388,6 +408,7 @@ export async function inspectStudioReviewArchive(tx: StateTransaction, address: 
   })));
   const stale: { id: string; state: StudioReviewMediaState }[] = [];
   let busy = livePermits.length > 0;
+  let launchUnresolved = false;
   for (const document of documents) {
     const validated = validateReviewMediaState(document.state);
     if (!validated.valid || (validated.value.state !== "queued" && validated.value.state !== "running")) return notReady();
@@ -408,8 +429,11 @@ export async function inspectStudioReviewArchive(tx: StateTransaction, address: 
     if (state.state === "queued" && (state.attempt !== 0 || state.runner !== null || state.leaseUntil !== null)) return notReady();
     // A launch permit remains an in-flight external effect even before a claim.
     const permitLive = launch?.format === "studio-review-launch-v2" && launch.deadlineMs + skew > now;
-    // Legacy launch markers remain busy: their send status is unknown.
-    if (permitLive || state.state === "running" || claim?.committed !== undefined || launch !== null || !explicitlyUnlaunched(document.attempt)) {
+    // A launch the platform refused, or whose execution ended without claiming, left nothing that can still start. Legacy
+    // markers and sends with no such evidence remain busy: their execution may exist.
+    const launched = launch !== null && !launchResolved(launch);
+    if (launch?.format === "studio-review-launch-v2" && launched && launch.consumed !== true) launchUnresolved = true;
+    if (permitLive || state.state === "running" || claim?.committed !== undefined || launched || !explicitlyUnlaunched(document.attempt)) {
       busy = true;
     } else if (now - updated <= RESTART_MS + 2 * skew) {
       busy = true;
@@ -417,7 +441,7 @@ export async function inspectStudioReviewArchive(tx: StateTransaction, address: 
       stale.push({ id: document.id, state });
     }
   }
-  return { state: busy ? "busy" : "clear", ids, stale };
+  return { state: busy ? "busy" : "clear", ids, stale, ...(launchUnresolved ? { launchUnresolved } : {}) };
 }
 
 /** Called with an inspection from this transaction, after all other reads and refusals. */
@@ -444,12 +468,15 @@ export function abandonStudioStaleReviewWork(tx: StateTransaction, address: Stud
   return selected.length;
 }
 
-/** The marker and a bounded send permit commit before jobs.start. */
+/**
+ * The marker and a bounded send permit commit before the launch is sent. A send that may have started an execution is
+ * relaunched only once that execution is known to be over (`requireResolvedPrior`), because a second one would run beside it.
+ */
 async function prepareReviewLaunch(
   rt: Pick<StudioReviewReclaimRuntime, "db" | "clock" | "maxClockSkewMs">,
   address: StudioAddress,
   id: string,
-  options: { readonly epoch: string | null; readonly force?: boolean; readonly expectedLaunch?: ReviewLaunch | null; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly waitForPending?: boolean },
+  options: { readonly epoch: string | null; readonly force?: boolean; readonly expectedLaunch?: ReviewLaunch | null; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly waitForPending?: boolean; readonly requireResolvedPrior?: boolean },
 ): Promise<StudioMediaLaunch | null> {
   const permit = await rt.db.transaction(async (tx) => {
     const [rawRecord, rawState, rawLaunch, rawClaim, fence, permits] = await Promise.all([
@@ -468,6 +495,7 @@ async function prepareReviewLaunch(
     const skew = rt.maxClockSkewMs ?? 0;
     if (!Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid review clock skew");
     if (prior?.format === "studio-review-launch-v2" && prior.deadlineMs + skew > now) return null;
+    if (options.requireResolvedPrior && prior?.format === "studio-review-launch-v2" && prior.consumed !== true && !launchResolved(prior)) return null;
     const livePermits = permits.entries.filter((entry) => entry.deadlineMs + skew > now);
     if (livePermits.some((entry) => entry.id === id)) return null;
     if (livePermits.length >= STUDIO_REVIEW_WORK_MAX) throw new StateConflict("review launch permits full");
@@ -477,7 +505,7 @@ async function prepareReviewLaunch(
     if (clock(rt) + skew >= now + LAUNCH_PERMIT_MS) throw new StateConflict("review launch permit expired");
     const attempts = prior === null ? 1 : Math.min(prior.attempts + 1, Number.MAX_SAFE_INTEGER);
     const stable = prior?.format === "studio-review-launch-v2" && prior.epoch === fence.epoch &&
-      prior.consumed !== true && state.state === "queued";
+      prior.consumed !== true && state.state === "queued" && !launchResolved(prior);
     const next: PermittedReviewLaunch = {
       format: "studio-review-launch-v2", atMs: now, attempts, attemptId: stable ? prior.attemptId : randomUUID(),
       epoch: fence.epoch, deadlineMs: now + LAUNCH_PERMIT_MS, wireNonce: randomUUID(), consumed: false,
@@ -502,23 +530,30 @@ async function prepareReviewLaunch(
           clock(rt) + (rt.maxClockSkewMs ?? 0) >= permit.deadlineMs) throw new StateConflict("review launch permit lost");
       });
     },
-    async complete(accepted) {
+    async complete(result) {
+      const sent: StudioMediaLaunchResult = typeof result === "boolean" ? (result ? { delivery: "accepted", execution: null } : { delivery: "unconfirmed" }) : result;
       await rt.db.transaction(async (tx) => {
         const [raw, fence] = await Promise.all([tx.get<unknown>(launchPath(address, id)), readStudioWorkFence(tx, address)]);
         const current = checkedLaunch(raw);
         if (fence.state !== "active" || fence.epoch !== permit.epoch || current?.format !== "studio-review-launch-v2" ||
           current.wireNonce !== permit.wireNonce || current.attemptId !== permit.attemptId) return;
-        tx.set(launchPath(address, id), { ...current, delivery: accepted ? "accepted" : "unconfirmed" });
+        const named = sent.delivery === "accepted" && sent.execution !== null ? { execution: sent.execution } : {};
+        tx.set(launchPath(address, id), { ...current, delivery: sent.delivery, ...named });
       });
     },
   };
 }
 
+/** One launch through the jobs port. A port that reports what the request established says so; one that does not says accepted or not. */
+async function sendReviewLaunch(jobs: StudioMediaJobs, launch: StudioMediaLaunch): Promise<boolean | StudioMediaLaunchResult> {
+  return jobs.launch === undefined ? jobs.start(launch) : jobs.launch(launch);
+}
+
 function dispatchReviewRecovery(rt: StudioReviewReclaimRuntime, launch: StudioMediaLaunch): void {
   try {
-    void rt.media.jobs.start(launch).then(async (accepted) => {
-      await launch.complete?.(accepted);
-      if (!accepted) rt.log?.("Review recovery launch was not confirmed.");
+    void sendReviewLaunch(rt.media.jobs, launch).then(async (result) => {
+      await launch.complete?.(result);
+      if (typeof result === "boolean" ? !result : result.delivery !== "accepted") rt.log?.("Review recovery launch was not confirmed.");
     }).catch(() => { rt.log?.("Review recovery launch was not confirmed."); });
   } catch {
     rt.log?.("Review recovery launch was not confirmed.");
@@ -569,6 +604,57 @@ async function failMissingLegacyReview(rt: StudioReviewReclaimRuntime, address: 
   });
 }
 
+export type StudioReviewLaunchReconciliation =
+  /** There is no launch to reconcile: none was sent, a worker claimed it, or the port cannot reconcile. */
+  | "none"
+  /** The launch already carries its evidence: the platform refused it, or its execution ended. */
+  | "resolved"
+  /** The execution just recorded as ended. The review may be launched again. */
+  | "terminal"
+  /** The execution may still run, or the platform did not answer: nothing is relaunched or released. */
+  | "running"
+  | "unknown";
+
+/**
+ * Asks the execution platform what became of the review's latest launch, and records the outcome only when it is terminal.
+ * A launch is released only by evidence: elapsed time, a lapsed lease or a failed read never says an execution ended.
+ * It sends and starts nothing, and it writes only while the production is still in the epoch the caller read.
+ */
+export async function reconcileStudioReviewLaunch(rt: StudioReviewReclaimRuntime, address: StudioAddress, id: string, expectedEpoch: string | null): Promise<StudioReviewLaunchReconciliation> {
+  const jobs = rt.media.jobs;
+  if (jobs.reconcile === undefined) return "none";
+  const [rawLaunch, fence] = await Promise.all([rt.db.get<unknown>(launchPath(address, id)), readStudioWorkFence(rt.db, address)]);
+  if (fence.state !== "active" || fence.epoch !== expectedEpoch) return "unknown";
+  const prior = checkedLaunch(rawLaunch);
+  if (prior?.format !== "studio-review-launch-v2" || prior.consumed === true) return "none";
+  if (launchResolved(prior)) return "resolved";
+  const skew = rt.maxClockSkewMs ?? 0;
+  // The request may still be in flight until its permit has lapsed; nothing is asked before then.
+  if (prior.deadlineMs + skew > clock(rt)) return "unknown";
+  let reconciled: StudioMediaReconciled;
+  try {
+    reconciled = await jobs.reconcile({ attemptId: prior.attemptId, execution: prior.execution ?? null, launchedAtMs: prior.atMs });
+  } catch {
+    return "unknown";
+  }
+  if (reconciled.outcome !== "succeeded" && reconciled.outcome !== "failed" && reconciled.outcome !== "cancelled") return reconciled.outcome === "running" ? "running" : "unknown";
+  const outcome = reconciled.outcome;
+  const recorded = await rt.db.transaction(async (tx) => {
+    const [raw, current] = await Promise.all([tx.get<unknown>(launchPath(address, id)), readStudioWorkFence(tx, address)]);
+    const latest = checkedLaunch(raw);
+    if (current.state !== "active" || current.epoch !== expectedEpoch || latest?.format !== "studio-review-launch-v2" ||
+      latest.attemptId !== prior.attemptId || latest.wireNonce !== prior.wireNonce || latest.consumed === true || launchResolved(latest)) return false;
+    // The execution is named once, and an outcome never changes: a record that names another execution is not this one's.
+    if (latest.execution !== undefined && reconciled.execution !== null && latest.execution !== reconciled.execution) return false;
+    const named = reconciled.execution === null || latest.execution !== undefined ? {} : { execution: reconciled.execution };
+    const next = { ...latest, ...named, outcome, outcomeAtMs: clock(rt) } satisfies PermittedReviewLaunch;
+    assertStateMutationBudget([next]);
+    tx.set(launchPath(address, id), next);
+    return true;
+  });
+  return recorded ? "terminal" : "unknown";
+}
+
 /** Recover indexed work, including legacy reviews whose sources predate staging. */
 export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, address: StudioAddress, expectedEpoch?: string | null): Promise<number> {
   const fence = await readStudioWorkFence(rt.db, address);
@@ -595,7 +681,12 @@ export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, ad
       const staged = await rt.media.store.staging?.sourceSlot?.(ownerOf(address, record.stageId, id), file);
       if (!staged && (await rt.media.store.readRange(address, record.sourceDigest, { start: 0, end: 0 }))?.byteLength !== 1) continue;
     }
-    const launch = await prepareReviewLaunch(rt, address, id, { epoch: fence.epoch, waitForPending: true });
+    const reconcilable = rt.media.jobs.reconcile !== undefined;
+    if (reconcilable) {
+      const reconciled = await reconcileStudioReviewLaunch(rt, address, id, fence.epoch);
+      if (reconciled === "running" || reconciled === "unknown") continue;
+    }
+    const launch = await prepareReviewLaunch(rt, address, id, { epoch: fence.epoch, waitForPending: true, requireResolvedPrior: reconcilable });
     if (launch === null) continue;
     dispatchReviewRecovery(rt, launch);
     launched++;
@@ -739,12 +830,16 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     }).catch(() => { /* A later archive or retry can recover an unrecorded failure. */ });
     throw error;
   }
-  const launch = await prepareReviewLaunch(rt, address, id, { epoch: result.epoch, force: result.forceLaunch, expectedLaunch: result.previousLaunch, guard: sourceGuard });
+  const launch = await prepareReviewLaunch(rt, address, id, {
+    epoch: result.epoch, force: result.forceLaunch, expectedLaunch: result.previousLaunch, guard: sourceGuard,
+    requireResolvedPrior: rt.media.jobs.reconcile !== undefined,
+  });
   if (launch === null) return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started: false };
-  let started = false;
-  try { started = await rt.media.jobs.start(launch); }
+  let sent: boolean | StudioMediaLaunchResult = false;
+  try { sent = await sendReviewLaunch(rt.media.jobs, launch); }
   catch { /* The remote service may have accepted the request. Recovery uses the same record. */ }
-  await launch.complete?.(started).catch(() => { /* A later retry retains the same ticket. */ });
+  await launch.complete?.(sent).catch(() => { /* A later retry retains the same ticket. */ });
+  const started = typeof sent === "boolean" ? sent : sent.delivery === "accepted";
   return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started };
 }
 

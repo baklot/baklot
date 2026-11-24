@@ -28,16 +28,21 @@ import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } 
 import { readStudioTitle } from "./views.ts";
 
 export const STUDIO_ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+export const STUDIO_ARCHIVE_LAUNCH_UNCONFIRMED = "Studio has not yet confirmed that this production's review media job ended. Archive it after that is confirmed.";
 export const STUDIO_ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
+/** Restore says its own thing: an archived production's work is not checked again, and Archive's sentence would say the wrong action. */
+export const STUDIO_RESTORE_NOT_READY = "Restore is unavailable until this production's existing work has been checked.";
 
 export class StudioArchiveRefused extends Error {
   readonly links?: readonly StudioLineLink[];
-  constructor(readonly code: "not_found" | "busy" | "not_ready", details?: { readonly message: string; readonly links: readonly StudioLineLink[] }) {
+  constructor(readonly code: "not_found" | "busy" | "not_ready", details?: { readonly message: string; readonly links?: readonly StudioLineLink[] }) {
     super(details?.message ?? (code === "busy" ? STUDIO_ARCHIVE_BUSY : code === "not_ready" ? STUDIO_ARCHIVE_NOT_READY : "studio production not found"));
-    if (details !== undefined) this.links = details.links;
+    if (details?.links !== undefined) this.links = details.links;
     this.name = "StudioArchiveRefused";
   }
 }
+
+const restoreNotReady = (): StudioArchiveRefused => new StudioArchiveRefused("not_ready", { message: STUDIO_RESTORE_NOT_READY });
 
 export interface StudioArchivedItem {
   readonly productionId: string;
@@ -220,7 +225,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null } | { recover: readonly string[]; epoch: string | null }> => {
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean } | { recover: readonly string[]; epoch: string | null }> => {
       if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
       const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
@@ -340,7 +345,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         tx.create(eventPath, event);
         return "changed";
       }
-      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch };
+      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch, launchUnresolved: reviewMedia.launchUnresolved === true };
       if (retired.length > 0) {
         const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);
         assertStateMutationBudget(batch);
@@ -399,7 +404,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
           throw refusal;
         }
       }
-      throw new StudioArchiveRefused("busy");
+      throw result.launchUnresolved ? new StudioArchiveRefused("busy", { message: STUDIO_ARCHIVE_LAUNCH_UNCONFIRMED }) : new StudioArchiveRefused("busy");
     }
     if (typeof result === "object") {
       for (const requestId of result.recover) {
@@ -437,12 +442,12 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
     if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const entry = archived.get(address.productionId);
     if (entry === undefined) return false;
-    if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
-    if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw new StudioArchiveRefused("not_ready");
+    if (!await hasStudioHoldWriterCutover(rt, tx)) throw restoreNotReady();
+    if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw restoreNotReady();
     try {
       await readStudioWorkFence(tx, address);
     } catch (error) {
-      if (error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
+      if (error instanceof StateConflict) throw restoreNotReady();
       throw error;
     }
     const now = nowOf(rt);

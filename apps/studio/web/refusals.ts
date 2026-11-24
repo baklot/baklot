@@ -209,6 +209,16 @@ export function archiveRefusal(error: unknown): string {
   return UNREACHABLE;
 }
 
+/** Why a restore is refused (409 `not_ready`), said when the answer has no words. Archive's sentence names the wrong action. */
+export const RESTORE_NOT_READY = "Restore is unavailable until this production's existing work has been checked.";
+
+/** What a refused restore says: the server's sentence, else its own. Every other refusal reads as an archive's does. */
+export function restoreRefusal(error: unknown): string {
+  if (error instanceof ApiError && error.status === 409 && error.code === "not_ready"
+    && !(typeof error.body["message"] === "string" && error.body["message"].trim() !== "")) return RESTORE_NOT_READY;
+  return archiveRefusal(error);
+}
+
 /**
  * The links a busy archive's answer carries (a request whose answer was not saved), each to a page of this studio. Only a
  * link with words and a path under /studio/ that leaves no room for another host, query or fragment is drawn; anything

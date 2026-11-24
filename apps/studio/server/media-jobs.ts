@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
-import { startStudioCloudRunJob } from "../../../packages/bridge/src/cloud-run-job.ts";
-import type { StudioMediaJobs } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
+import { launchStudioCloudRunJob, reconcileStudioCloudRunLaunch } from "../../../packages/bridge/src/cloud-run-job.ts";
+import type { StudioMediaJobs, StudioMediaLaunch, StudioMediaLaunchResult } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob } from "./media-job.ts";
 import type { VendorFetch } from "./deps.ts";
 
 const MEDIA_JOB_TIMEOUT_SECONDS = 3600;
 
-/** One Run Admin request per start; the review engine owns retries. */
+/**
+ * One Run Admin request per start; the review engine owns retries. A launch records what the request established: the
+ * execution an accepted reply named, a refusal that proves no execution exists, or a send that may have started one.
+ * Reconcile asks the executions API what became of an earlier launch; it sends nothing and starts nothing.
+ */
 export function cloudRunMediaJobs(input: {
   readonly project: string;
   readonly region: string;
@@ -18,19 +22,39 @@ export function cloudRunMediaJobs(input: {
   readonly apiOrigin?: string;
 }): StudioMediaJobs {
   const job = `projects/${input.project}/locations/${input.region}/jobs/${input.job}`;
+  const access = {
+    fetch: input.fetch,
+    ...(input.token === undefined ? {} : { getAccessToken: input.token }),
+    ...(input.apiOrigin === undefined ? {} : { apiOrigin: input.apiOrigin }),
+  };
+  const launch = async (target: StudioMediaLaunch): Promise<StudioMediaLaunchResult> => {
+    const sent = await launchStudioCloudRunJob({
+      taskTimeoutSeconds: MEDIA_JOB_TIMEOUT_SECONDS, ...access,
+      sendPermit: { deadlineMs: target.deadlineMs, authorize: target.authorize, now: target.now },
+    }, job, ["--account", target.accountId, "--production", target.productionId, "--record", target.id, "--epoch", target.epoch ?? "none", "--launch", target.attemptId]);
+    if (sent.kind === "accepted") return { delivery: "accepted", execution: sent.execution };
+    return { delivery: sent.kind === "unconfirmed" ? "unconfirmed" : "refused" };
+  };
   return {
     async start(target) {
       try {
-        await startStudioCloudRunJob({
-          taskTimeoutSeconds: MEDIA_JOB_TIMEOUT_SECONDS,
-          fetch: input.fetch,
-          ...(input.token === undefined ? {} : { getAccessToken: input.token }),
-          ...(input.apiOrigin === undefined ? {} : { apiOrigin: input.apiOrigin }),
-          sendPermit: { deadlineMs: target.deadlineMs, authorize: target.authorize, now: target.now },
-        }, job, ["--account", target.accountId, "--production", target.productionId, "--record", target.id, "--epoch", target.epoch ?? "none", "--launch", target.attemptId]);
-        return true;
+        return (await launch(target)).delivery === "accepted";
       } catch {
         return false;
+      }
+    },
+    launch: async (target) => {
+      try {
+        return await launch(target);
+      } catch {
+        return { delivery: "unconfirmed" };
+      }
+    },
+    async reconcile(request) {
+      try {
+        return await reconcileStudioCloudRunLaunch(access, job, { attemptId: request.attemptId, execution: request.execution });
+      } catch {
+        return { outcome: "unknown", execution: request.execution };
       }
     },
   };

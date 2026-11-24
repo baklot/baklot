@@ -16,7 +16,7 @@ import { studioLayerSchema, type StudioLayer } from "../../../../core/src/studio
 import { MEDIA_PROBE_TIMEOUT_MS } from "../../../../bridge/src/review-profile.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
-import { armStudioSendPermit } from "./send-permit.ts";
+import { armStudioSendPermit, type StudioSendCapacity } from "./send-permit.ts";
 import { readStudioPlacement, readStudioProjects } from "./projects.ts";
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { StageId, StudioMediaRef } from "./stage-view.ts";
@@ -362,8 +362,8 @@ export function createStudioMediaStore(input: {
 }): StudioMediaStore {
   const { db, bucket, driver } = input;
   const permitRuntime = { db, ...(input.clock === undefined ? {} : { clock: input.clock }), maxClockSkewMs: input.maxClockSkewMs ?? 1_000 };
-  const permit = (owner: StudioAddress & { readonly workEpoch?: string | null }, subject: unknown, guard: StudioMediaWriteGuard) =>
-    armStudioSendPermit(permitRuntime, owner, { kind: "gcs", subject, expectedEpoch: owner.workEpoch ?? null, ttlMs: 900_000 + 2 * permitRuntime.maxClockSkewMs, guard });
+  const permit = (owner: StudioAddress & { readonly workEpoch?: string | null }, subject: unknown, guard: StudioMediaWriteGuard, capacity: StudioSendCapacity = "send") =>
+    armStudioSendPermit(permitRuntime, owner, { kind: "gcs", subject, expectedEpoch: owner.workEpoch ?? null, ttlMs: 900_000 + 2 * permitRuntime.maxClockSkewMs, guard, capacity });
   const base = new GcsArtifactStore({
     bucket, storageDriver: driver, localCacheDir: input.cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true,
     ...(input.cache === undefined ? {} : { cache: input.cache }), ...(input.privateCacheRoot === undefined ? {} : { privateCacheRoot: input.privateCacheRoot })
@@ -929,7 +929,7 @@ export function createStudioMediaStore(input: {
     const name = objectPath(digest);
     if (await storageCall(() => driver.stat(bucket, name)) !== null) return;
     if (!driver.guardedUpload) throw new StudioMediaRefused("storage_unavailable");
-    const send = await permit({ ...owner, workEpoch: epoch }, { operation: "object", digest, bytes: bytes.byteLength, mediaType }, guard);
+    const send = await permit({ ...owner, workEpoch: epoch }, { operation: "object", digest, bytes: bytes.byteLength, mediaType }, guard, "board");
     try {
       await driver.guardedUpload(bucket, name, bytes, {
         contentType: mediaType, metadata: { digest, mediaType, bytes: String(bytes.byteLength) }, precondition: { ifGenerationMatch: 0 },
