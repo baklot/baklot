@@ -4,7 +4,8 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import { studioDayMonth } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
-import { digestOf } from "./identity.ts";
+import { accountPath, digestOf, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
+import type { StudioSessionRecord } from "./session.ts";
 
 /** The only scope newly granted to an agent. Older grants keep their recorded scope. */
 export const AGENT_SCOPE = "studio:work";
@@ -100,6 +101,8 @@ interface CodeRecord {
   readonly scope: string;
   readonly expiresAt: number;
   readonly consumedAt: number | null;
+  /** The digest of the operator session that approved this code, when one did. The code is spent with that session (SR1-PROOF-OAUTH). */
+  readonly proofSession?: string;
 }
 
 export interface AgentGrantRecord {
@@ -111,6 +114,8 @@ export interface AgentGrantRecord {
   readonly scope: string;
   readonly createdAt: number;
   readonly revokedAt: number | null;
+  /** The digest of the operator session whose consent created this grant. The grant is honoured only while that session is live (SR1-PROOF-OAUTH). */
+  readonly proofSession?: string;
 }
 
 interface TokenRecord {
@@ -126,6 +131,24 @@ interface TokenRecord {
 interface GrantIndexRecord {
   readonly format: "studio-agent-grant-index-v1";
   readonly grantIds: readonly string[];
+}
+
+/** The proof configuration a grant is checked under: absent when the proof is off, so a proof-derived grant is refused. */
+export type AgentProofGate = { readonly accountEmail: string } | undefined;
+
+/**
+ * Whether the session a code or grant was approved from is still live (SR1-PROOF-OAUTH). A code or grant approved by an
+ * operator (proof) session carries that session's digest and is honoured only while the session is unexpired, was not
+ * signed out or replaced by a newer mint, belongs to the grant's account, and the account still holds the verified proof
+ * marker for the configured proof account. Turning the proof off makes the marker unverifiable, so every derived grant ends
+ * with it. A grant approved by an ordinary session names no parent and is unaffected.
+ */
+async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: string | undefined, accountId: string, now: number, proof: AgentProofGate): Promise<boolean> {
+  if (parent === undefined) return true;
+  const session = await reader.get<StudioSessionRecord | { readonly revokedAt: number }>(`studioSessions/${parent}`);
+  if (session === null || !("accountId" in session) || session.origin !== "operator" || session.accountId !== accountId || now >= session.expiresAt) return false;
+  const account = await reader.get<StudioAccountRecord>(accountPath(accountId));
+  return account !== null && operatorProofVerified(proof, account);
 }
 
 function clientPath(clientId: string): string {
@@ -453,9 +476,10 @@ export async function consentView(deps: StudioServerDeps, requestId: string, acc
 
 /**
  * The person's decision on the consent screen. The request is consumed whatever the decision. An allow issues a single-use
- * code bound to the challenge; a deny returns access_denied to the registered redirect URI.
+ * code bound to the challenge; a deny returns access_denied to the registered redirect URI. `proofSession` is the digest of
+ * the operator session that decided, when one did: the code, and the grant it becomes, are then bound to that session.
  */
-export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny"): Promise<string> {
+export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny", proofSession?: string): Promise<string> {
   const now = deps.clock.now();
   return deps.db.transaction(async (tx) => {
     const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now);
@@ -471,6 +495,7 @@ export async function decideConsent(deps: StudioServerDeps, requestId: string, a
       scope: record.scope,
       expiresAt: now + CODE_TTL_MS,
       consumedAt: null,
+      ...(proofSession === undefined ? {} : { proofSession }),
     });
     return redirectWith(record.redirectUri, { code }, record.state);
   });
@@ -524,8 +549,10 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       return refused("invalid_grant");
     }
     const index = await tx.get<GrantIndexRecord>(grantIndexPath(record.accountId));
+    const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, now, deps.proof);
     // The presentation spends the code whatever its verifier says, so a guessed verifier gets one try per code.
     tx.set<CodeRecord>(codePath(code), { ...record, consumedAt: now });
+    if (!parentLive) return refused("invalid_grant");
     if (!sameText(pkceChallengeOf(verifier), record.codeChallenge)) return refused("invalid_grant");
     const grantId = identifier("studio-grant");
     tx.create<AgentGrantRecord>(grantPath(grantId), {
@@ -536,6 +563,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       accountId: record.accountId,
       scope: record.scope,
       createdAt: now,
+      ...(record.proofSession === undefined ? {} : { proofSession: record.proofSession }),
       revokedAt: null,
     });
     tx.set<GrantIndexRecord>(grantIndexPath(record.accountId), {
@@ -569,6 +597,7 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
     if (grant === null || grant.revokedAt !== null) return refused("invalid_grant");
     if (scope !== null && scope !== "" && scope !== grant.scope) return refused("invalid_scope");
+    if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, now, deps.proof))) return refused("invalid_grant");
     // Rotation: the presented refresh token is spent, and the new pair replaces it.
     tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
     return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now }), scope: grant.scope };
@@ -619,23 +648,24 @@ export class AgentAccessLost extends Error {
   }
 }
 
-async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number): Promise<AgentAccess | null> {
+async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate): Promise<AgentAccess | null> {
   const record = await reader.get<TokenRecord>(tokenPath(token));
   if (record === null || record.kind !== "access" || now >= record.expiresAt) return null;
   const grant = await reader.get<AgentGrantRecord>(grantPath(record.grantId));
   if (grant === null || grant.revokedAt !== null || grant.grantId !== record.grantId ||
       grant.accountId !== record.accountId || grant.clientId !== record.clientId) return null;
+  if (!(await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof))) return null;
   return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt };
 }
 
-/** The access token's grant when the token is live: unexpired, an access token, and its grant not revoked. Otherwise null. */
+/** The access token's grant when the token is live: unexpired, an access token, its grant not revoked and, for a proof grant, its parent session live. Otherwise null. */
 export async function verifyAccessToken(deps: StudioServerDeps, token: string): Promise<AgentAccess | null> {
-  return agentAccessFrom(deps.db, token, deps.clock.now());
+  return agentAccessFrom(deps.db, token, deps.clock.now(), deps.proof);
 }
 
-/** Recheck the authenticated token through the transaction that protects its operation. */
-export async function assertAgentAccessCurrent(reader: Pick<StateTransaction, "get">, agent: AgentAccess, now: number): Promise<void> {
-  const current = await agentAccessFrom(reader, agent.token, now);
+/** Recheck the authenticated token through the transaction that protects its operation. `proof` is the studio's proof configuration; without it a proof-derived grant fails closed. */
+export async function assertAgentAccessCurrent(reader: Pick<StateTransaction, "get">, agent: AgentAccess, now: number, proof?: AgentProofGate): Promise<void> {
+  const current = await agentAccessFrom(reader, agent.token, now, proof);
   if (current === null || current.accountId !== agent.accountId || current.clientId !== agent.clientId ||
       current.grantId !== agent.grantId || current.scope !== agent.scope || current.expiresAt !== agent.expiresAt) {
     throw new AgentAccessLost();

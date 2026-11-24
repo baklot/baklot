@@ -4,20 +4,23 @@
  * operator passkey, and returns a 30-minute operator session. The route exists only when the proof environment is
  * configured: production passes operatorProofRoutes(deps.proof), and an unconfigured deployment has no such route, so
  * the path answers exactly like an unknown path (404). The route is also the only writer of the account's proof marker
- * (SR-1): it marks the configured proof account and no other, and refuses an account that carries any other marker.
+ * (SR-1), and it writes the marker only as it creates the account: the first mint makes a dedicated identity and never
+ * adopts one, and every later mint is accepted only for an account that already carries this address's valid marker
+ * (SR1-ACCOUNT-ADOPTION). The signed message names the deployment's public origin, so a request signed for one deployment
+ * is refused by every other that trusts the same key (SR-1 audience).
  */
 import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
 import { cose, decodeCredentialPublicKey } from "@simplewebauthn/server/helpers";
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioProofEnvironment } from "./config.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "./http.ts";
-import { accountPath, digestOf, mintAccountId, normalizeEmail, OPERATOR_PROOF_KIND, readIdentity, type StudioAccountRecord, type StudioProofMarker, writeIdentity } from "./identity.ts";
+import { accountPath, digestOf, identityPath, mintAccountId, normalizeEmail, OPERATOR_PROOF_KIND, operatorProofVerified, type StudioAccountRecord, type StudioIdentityRecord, type StudioProofMarker, writeIdentity } from "./identity.ts";
 import { passkeyCredentialPath, passkeySummaryPath, readPasskeySummary, type StoredPasskeyCredential, type StoredPasskeySummary } from "./passkeys.ts";
 import { sessionCookieName, sessionPath, type StudioSessionRecord } from "./session.ts";
 
 export const OPERATOR_PROOF_PATH = "/__operator/proof-session";
-/** The first line of the signed message. A version label, so a future format cannot be confused with this one. */
-export const OPERATOR_SIGNING_LABEL = "backlot-studio-operator-v1";
+/** The first line of the signed message. A version label, so a future format cannot be confused with this one. v2 signs the deployment's origin on the line after it. */
+export const OPERATOR_SIGNING_LABEL = "backlot-studio-operator-v2";
 /** A request's timestamp is accepted within this distance of the server clock, in either direction (L75). */
 export const OPERATOR_TIMESTAMP_WINDOW_MS = 120_000;
 /** A nonce is remembered this long. A signed timestamp is only accepted inside the window, so this covers replay. */
@@ -116,11 +119,13 @@ export function operatorProofRoutes(proof: StudioProofEnvironment | undefined): 
 }
 
 /**
- * The exact bytes the operator signs: the label, method, path, timestamp, nonce and SHA-256 of the raw body, one per line
- * and with no trailing newline. The runner and the route both build it here. A route signs under its own label; the proof
- * session keeps the default.
+ * The exact bytes the operator signs: the label, the audience when the route binds one, the method, path, timestamp, nonce
+ * and SHA-256 of the raw body, one per line and with no trailing newline. The runner and the route both build it here. A
+ * route signs under its own label; the proof session keeps the default and always names its audience, the studio's public
+ * origin, so a request signed for one deployment cannot be replayed to another that trusts the same key.
  */
 export function operatorSigningMessage(input: {
+  readonly audience?: string;
   readonly method: string;
   readonly path: string;
   readonly timestamp: string;
@@ -128,7 +133,8 @@ export function operatorSigningMessage(input: {
   readonly body: Uint8Array;
 }, label = OPERATOR_SIGNING_LABEL): string {
   const bodyDigest = createHash("sha256").update(input.body).digest("hex");
-  return [label, input.method, input.path, input.timestamp, input.nonce, bodyDigest].join("\n");
+  const head = input.audience === undefined ? [label] : [label, input.audience];
+  return [...head, input.method, input.path, input.timestamp, input.nonce, bodyDigest].join("\n");
 }
 
 /**
@@ -138,7 +144,7 @@ export function operatorSigningMessage(input: {
  */
 export function verifyOperatorRequest(
   ctx: Pick<StudioContext, "method" | "headers" | "body">,
-  input: { readonly publicKey: KeyObject; readonly path: string; readonly label: string; readonly now: number },
+  input: { readonly publicKey: KeyObject; readonly path: string; readonly label: string; readonly now: number; readonly audience?: string },
 ): { readonly timestamp: string; readonly nonce: string } {
   const timestamp = headerText(ctx.headers["x-operator-timestamp"]);
   const nonce = headerText(ctx.headers["x-operator-nonce"]);
@@ -149,7 +155,7 @@ export function verifyOperatorRequest(
   if (signature === undefined || !BASE64URL.test(signature)) throw new HttpError(401, "invalid_signature");
   const signatureBytes = Buffer.from(signature, "base64url");
   if (signatureBytes.length !== SIGNATURE_BYTES) throw new HttpError(401, "invalid_signature");
-  const message = operatorSigningMessage({ method: ctx.method, path: input.path, timestamp, nonce, body: ctx.body }, input.label);
+  const message = operatorSigningMessage({ ...(input.audience === undefined ? {} : { audience: input.audience }), method: ctx.method, path: input.path, timestamp, nonce, body: ctx.body }, input.label);
   if (!verify(null, Buffer.from(message, "utf8"), input.publicKey, signatureBytes)) throw new HttpError(401, "invalid_signature");
   return { timestamp, nonce };
 }
@@ -185,7 +191,7 @@ async function proofSession(ctx: StudioContext, armed: ArmedProof): Promise<void
 }
 
 async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promise<Issued> {
-  const { nonce } = verifyOperatorRequest(ctx, { publicKey: armed.publicKey, path: OPERATOR_PROOF_PATH, label: OPERATOR_SIGNING_LABEL, now });
+  const { nonce } = verifyOperatorRequest(ctx, { publicKey: armed.publicKey, path: OPERATOR_PROOF_PATH, label: OPERATOR_SIGNING_LABEL, now, audience: ctx.deps.config.publicOrigin });
 
   const passkey = parseBody(ctx.body);
   const sessionToken = randomBytes(32).toString("hex");
@@ -200,15 +206,21 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     const window = (rate?.successes ?? []).filter((at) => now - at < OPERATOR_SUCCESS_WINDOW_MS);
     if (window.length >= OPERATOR_SUCCESS_LIMIT) throw new HttpError(429, "rate_limited");
 
-    const existing = await readIdentity(tx, armed.email);
-    const accountId = existing ?? mintAccountId();
-    const summary = existing === null ? null : await readPasskeySummary(tx, accountId);
-    const index = existing === null ? null : await tx.get<OperatorPasskeyIndex>(operatorIndexPath(accountId));
-    const priorSessions = existing === null ? null : await tx.get<OperatorSessionsIndex>(operatorSessionsPath(accountId));
-    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(accountId));
+    // SR1-ACCOUNT-ADOPTION: the first mint creates a dedicated identity and never adopts one. An identity that already exists
+    // for the configured address is accepted only while its account holds this address's valid marker, which this route wrote
+    // when it created the account. An unmarked account, a marker or address that is another's, and an identity with no account
+    // record (a dangling mapping) are all refused before any write, so no human credential, session or data becomes the proof's.
+    const identity = await tx.get<StudioIdentityRecord>(identityPath(armed.email));
+    if (identity !== null && (identity.format !== "studio-identity-v1" || identity.email !== armed.email || typeof identity.accountId !== "string")) {
+      throw new HttpError(409, "proof_marker_conflict");
+    }
+    const accountId = identity === null ? mintAccountId() : identity.accountId;
+    const summary = identity === null ? null : await readPasskeySummary(tx, accountId);
+    const index = identity === null ? null : await tx.get<OperatorPasskeyIndex>(operatorIndexPath(accountId));
+    const priorSessions = identity === null ? null : await tx.get<OperatorSessionsIndex>(operatorSessionsPath(accountId));
+    const account = identity === null ? null : await tx.get<StudioAccountRecord>(accountPath(accountId));
     const marker: StudioProofMarker = { kind: OPERATOR_PROOF_KIND, email: armed.email };
-    // SR-1: the marker is checked on every request. An account that names any other address or marker is refused, never re-marked.
-    if (account !== null && (account.email !== marker.email || (account.proof !== undefined && (account.proof.kind !== marker.kind || account.proof.email !== marker.email)))) {
+    if (identity !== null && (account === null || !operatorProofVerified({ accountEmail: armed.email }, account))) {
       throw new HttpError(409, "proof_marker_conflict");
     }
     const previous: { readonly path: string; readonly record: StoredPasskeyCredential }[] = [];
@@ -224,8 +236,7 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     const active = Math.max(0, (summary?.active ?? 0) - previous.length) + 1;
     if (!Number.isSafeInteger(active)) throw new StateValueIntegrityError("studio passkey summary count overflow");
 
-    if (existing === null) writeIdentity(tx, armed.email, accountId, now, 1, marker);
-    else if (account !== null && account.proof === undefined) tx.set<StudioAccountRecord>(accountPath(accountId), { ...account, proof: marker });
+    if (identity === null) writeIdentity(tx, armed.email, accountId, now, 1, marker);
     const revokedAt = new Date(now).toISOString();
     for (const { path, record } of previous) tx.set<StoredPasskeyCredential>(path, { ...record, revokedAt });
     // A new proof session replaces every operator session the account holds (SR1-SERVER-003). The digest is session.ts's
@@ -243,7 +254,7 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
       createdAt: revokedAt,
     };
     tx.create<StoredPasskeyCredential>(credentialPath, stored);
-    if (existing !== null) tx.set<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false });
+    if (identity !== null) tx.set<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false });
     tx.set<OperatorPasskeyIndex>(operatorIndexPath(accountId), { format: INDEX_FORMAT, credentialIds: [passkey.credentialId] });
     const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt };
     tx.create<StudioSessionRecord>(sessionPath(sessionToken), session);

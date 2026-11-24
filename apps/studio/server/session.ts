@@ -4,7 +4,7 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
-import { accountPath, digestOf, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
+import { accountPath, digestOf, isProofMarked, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
 import { studioStandingOf } from "./standing.ts";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -100,7 +100,10 @@ export function openSession(
 /**
  * The session for a token, or null when it is unknown, signed out, expired or its account no longer exists. An operator
  * session is honoured only while its account holds the proof marker for the configured proof account (SR-1). The marker
- * is read on every request, so a session cannot outlive the marker or the configuration that named its account.
+ * is read on every request, so a session cannot outlive the marker or the configuration that named its account. An
+ * ordinary session (an email-code one, however it was opened) is never honoured on a marked account: a marked account
+ * belongs to the operator proof alone, so a code redeemed before the switch was turned on or after it was turned off
+ * opens nothing (SR1-PROOF-HUMAN-LOGIN).
  */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
   const record = await deps.db.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
@@ -110,6 +113,7 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
   const operator = record.origin === "operator";
   const proofAccount = operator && operatorProofVerified(deps.proof, account);
   if (operator && !proofAccount) return null;
+  if (!operator && isProofMarked(account)) return null;
   return {
     token,
     accountId: record.accountId,

@@ -15,6 +15,7 @@ import { atlasPollRoute } from "../../../core/src/atlas-poll-route.ts";
 import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operation-ledger.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import { prepareStudioFeeReservationInTransaction, verifyStudioFeeDispatchInTransaction } from "./studio/asset-fees.ts";
+import { assertStudioProofAdmission } from "./studio/proof-policy.ts";
 export { hostedOperationPath } from "./operation-paths.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
@@ -493,6 +494,12 @@ export class OperationRepository {
     if (isStudioLibrary(context.production) && (operationClass === undefined || !OPERATION_CLASSES[operationClass].sharedLibrary || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the shared library");
     if (isStudioChecks(context.production) && (operationClass !== "gate-instrument" || quote.stationId !== undefined)) throw new StateConflict("operation is not permitted at the checks address");
     quoteValid(quote);
+    // SR1-PROOF-SPEND-CAPS and SR1-PROOF-KEY-PROVENANCE: every studio provider operation is admitted here, so a proof-marked
+    // account's request, run and account ceilings and its key provenance are checked in the transaction that reserves it. They
+    // only read, and every other read of the admission has happened.
+    if (studio) {
+     await assertStudioProofAdmission(tx, { accountId: this.accountId, productionId: request.productionId, operationClass, provider: quote.provider, credentialRevision: quote.credentialRevision, maximumMicros: quote.maximumMicros, now: this.now() });
+    }
     const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
     if (operation.estimateConsent) {
      if (operation.quoteKind !== "estimate") throw new StateConflict("estimate consent requires estimate quoteKind");

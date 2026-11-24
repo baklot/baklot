@@ -266,6 +266,28 @@ export async function openProofMcp(agent: ConnectedProofAgent): Promise<Client> 
   return client;
 }
 
+/**
+ * Ends the agent's grant (SR1-PROOF-OAUTH): the access token is revoked at the token endpoint (RFC 7009), which revokes the
+ * grant it belongs to and so every token of that grant, and the revoked token is then shown refused at /mcp. A 200 from the
+ * revocation endpoint proves nothing, since it answers 200 for any token, so the refusal is read from /mcp itself.
+ */
+export async function revokeProofAgent(agent: ConnectedProofAgent): Promise<void> {
+  const revoked = await agent.fetch(`${agent.origin}/oauth/revoke`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+    body: new URLSearchParams({ token: agent.accessToken, client_id: agent.clientId }).toString(),
+  });
+  await revoked.arrayBuffer();
+  if (revoked.status !== 200) throw new Error(`the grant revocation answered ${revoked.status}, not 200`);
+  const probe = await agent.fetch(`${agent.origin}/mcp`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${agent.accessToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  await probe.arrayBuffer();
+  if (probe.status !== 401) throw new Error(`the revoked token was not refused: /mcp answered ${probe.status}, not 401`);
+}
+
 /** Lists the production's Script review work and reads its subject over MCP. */
 export async function readBoundPlan(client: Client, productionId: string): Promise<BoundPlanRead> {
   const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId } }));
