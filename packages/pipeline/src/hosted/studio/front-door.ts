@@ -15,10 +15,11 @@ import { createStudioCommission, type CreateStudioCommissionInput } from "./comm
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { readStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
-import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { acceptStudioProposal, loadStudioProposal, rejectStudioProposal, requestStudioChange, studioProposalPreview, type DecideStudioProposalInput, type RequestStudioChangeInput, type RequestStudioChangeResult } from "./change.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
+import { memberFencedDatabase } from "./member-fence.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
@@ -301,18 +302,12 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
-export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]> }
+export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
 export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision & { readonly candidate?: { readonly candidateId: string; readonly viewDigest: string } }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
- const workFence = await assertStudioWorkActive(rt.db, address);
- const fencedDb: StateDatabase = {
-  get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
-  transaction: (body) => rt.db.transaction(async (tx) => {
-   await assertStudioWorkActive(tx, address, workFence.epoch);
-   return body(tx);
-  }),
- };
+ const fenced = await fenceStudioWorkDatabase(rt.db, address, input.expectedEpoch);
+ const fencedDb: StateDatabase = member === undefined ? fenced.db : memberFencedDatabase(fenced.db, member);
  const fencedRuntime = { ...rt, db: fencedDb };
  const definition = loadStudioStageRegistry().byId[input.stageId];
  const handler = decisionHandler(input.stageId);
@@ -352,7 +347,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   return prepareStudioGreenlight(fencedDb, address, {
    actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE, viewingDigest: shownDigest,
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
-  }, rt.clock === undefined ? {} : { clock: rt.clock });
+  }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch });
  }
  let prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
  if (candidateBinding !== undefined) {

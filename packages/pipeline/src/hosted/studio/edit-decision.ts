@@ -12,6 +12,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest } from "./contract.ts";
 import { loadStudioBindingState, StudioControllerRefused, type StudioAddress, type StudioClockOptions } from "./controller.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 
 export const EDIT_DECISION_ARTIFACT = "edit-decision";
@@ -160,6 +161,7 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
  * the controller head or an action (L18).
  */
 export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioEditDecisionRederive> {
+ const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
  const soundEdit = state.artifacts.get(SOUND_EDIT_ARTIFACT);
@@ -194,7 +196,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
    ],
    inputDigest: inputs.digest,
   },
-  options.clock ? { clock: options.clock } : {},
+  { ...(options.clock ? { clock: options.clock } : {}), expectedEpoch: fence.epoch },
  );
  return { changed: true, pointer: { revision: written.revision, digest: written.digest } };
 }

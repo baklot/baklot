@@ -1,3 +1,4 @@
+import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -67,8 +68,6 @@ const RESERVED_PER_STUDY_MICROS = 100;
 /** A fixed clock, so write paths and digests are the same on every run and on every checkout. */
 const NOW = Date.parse("2026-11-16T12:00:00.000Z");
 const INJECTED = "injected crash after the study's board derive";
-/** The digest of the normalized write set of the owner's accept, captured on 77b7954. Stage call and study ids are normalized. */
-const ACCEPT_WRITE_SET_DIGEST = "sha256:e36541924d589f911fadf7f93507539b434a0a24a400158e5bd9f4796ddfeb6c";
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
@@ -340,12 +339,11 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect(await w.db.get(studioBoardIndexPath(address, 2))).toBeNull();
 
     // The stage call id, and the study unit and action ids derived from it, are random per run: they are normalized to placeholders.
-    const writeSet = {
-      transactions: recorded.transactions.map((commit) => commit.map((path) => path.replace(/call_[0-9a-f]+/g, "call_<id>").replace(/actions\/[A-Za-z0-9_-]+/g, "actions/<id>"))),
-      uploads: w.uploads.slice(uploadsBefore),
-    };
-    const digest = studioDigest(writeSet);
-    expect(digest).toBe(ACCEPT_WRITE_SET_DIGEST);
+    const normalized = recorded.transactions.map((commit) => commit.map((path) => path.replace(/call_[0-9a-f]+/g, "call_<id>").replace(/actions\/[A-Za-z0-9_-]+/g, "actions/<id>")));
+    // Read-only transactions are not pinned. Before the act-journal write, the #281 claim gate adds four empty transactions (105
+    // against origin/main's 101) and two environment preparations (4 against 2), one per pin that finds a queued read.
+    expect(normalized.filter((commit) => commit.length > 0)).toEqual(ACCEPT_WRITING_COMMITS);
+    expect(w.uploads.slice(uploadsBefore)).toEqual(ACCEPT_UPLOADS);
   });
 
   test("(d) crash after the board derive: the retry leaves one revision and one index, completes once, and reports no board change", async () => {

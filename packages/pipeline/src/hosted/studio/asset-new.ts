@@ -124,7 +124,7 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
         accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
         author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
         inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: input.declaredType }),
-      }, { clock: () => now });
+      }, { clock: () => now, expectedEpoch: null });
     } catch (error) {
       // A concurrent upload of the same bytes wrote the artifact first. The same digest is the same artifact; any other conflict is real.
       if (!(error instanceof StudioArtifactConflict) || (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }))?.revision.digest !== stored.digest) throw error;
