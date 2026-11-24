@@ -7,7 +7,7 @@ import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type St
 import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryChanged, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, recoverStudioSharedRecompiles, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, readStudioSharedRecompileState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -204,7 +204,12 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     await guarded(async () => {
      const asset = assetOf(ctx), person = owner(session.accountId);
      // A journaled recompile that an accept did not finish is replayed before the page reads the asset.
-     const recovered = await recoverStudioSharedRecompiles(rt, session.accountId, asset);
+     // The page reads the journal without writing it: a failed or unreadable entry is reported as waiting, never thrown, and never counted here.
+     const recompile = await readStudioSharedRecompileState(rt, session.accountId, asset).catch((error: unknown) => {
+      console.error("studio: shared recompile state unreadable", error instanceof Error ? error.message : String(error));
+      return { waiting: 1, reason: "The shared change's recompile record could not be read." };
+     });
+     if (recompile.reason !== null) console.error("studio: shared recompile waiting", recompile.reason);
      await recoverStudioMadeAsset(rt.db, session.accountId, asset, rt.clock ?? Date.now).catch(() => null);
      const hasPasskey = (await hasStudioPasskey(rt.db, session.accountId)) !== false;
      const making = await readStudioAssetMaking(rt.db, session.accountId, asset);
@@ -212,7 +217,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      try {
       const view = await readStudioAssetView(rt, session.accountId, person, asset);
       const image = await sharedAssetImage(rt, session.accountId, view);
-      reply = assetScreenView(view, hasPasskey, image, session.accountId, recovered.waiting);
+      reply = assetScreenView(view, hasPasskey, image, session.accountId, recompile.waiting);
      } catch (error) {
       if (making === null || !(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
       // The asset has no version yet, so its page is its make; the holder is read from the project list.
