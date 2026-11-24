@@ -16,10 +16,10 @@ describe("agent scenario fake", () => {
       { kind: "note", id: "note-1", digest: "sha256:c", value: { noteId: "note-1", body: "Plainer.", anchor: { kind: "lines", fromLineId: "L2", toLineId: "L2" }, author: "you" } },
     ];
     const answer = agentWorkAnswer(message("revise", "pages", items)) as {
-      documents: { artifactId: string; operations: { op: string; path: string; before: string; value: string }[] }[];
+      documents: { artifactId: string; operations: { op: string; path: string; from: null; before: string; value: string }[] }[];
       answers: { noteId: string; body: string }[];
     };
-    expect(answer.documents).toEqual([{ artifactId: "script-1", operations: [{ op: "set", path: "/lines/1/text", before: "Two.", value: "Two. (revised)" }] }]);
+    expect(answer.documents).toEqual([{ artifactId: "script-1", operations: [{ op: "set", path: "/lines/1/text", from: null, before: "Two.", value: "Two. (revised)" }] }]);
     expect(answer.answers).toEqual([{ noteId: "note-1", body: AGENT_SCENARIO_ANSWER_TEXT }]);
   });
 

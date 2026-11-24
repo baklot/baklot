@@ -107,7 +107,7 @@ export function agentWorkAnswer(text: string | null): unknown | null {
       if (!isRecord(base.value)) return [];
       const pointer = textPointerOf(base.value["content"], lineId);
       if (pointer === null) return [];
-      return [{ artifactId: base.id, operations: [{ op: "set", path: pointer.path, before: pointer.value, value: `${pointer.value} (revised)` }] }];
+      return [{ artifactId: base.id, operations: [{ op: "set", path: pointer.path, from: null, before: pointer.value, value: `${pointer.value} (revised)` }] }];
     });
     return {
       documents,
