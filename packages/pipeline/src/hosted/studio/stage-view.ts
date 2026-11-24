@@ -30,7 +30,7 @@ import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
-import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_HELD_CHECK, STUDIO_UNCONFIRMED_CHECK, STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
 import { studioContinuationCounts } from "./follow-on.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -341,13 +341,13 @@ export interface StudioStageVersion { readonly version: number; readonly date: s
 export interface StudioStageCost { readonly provider: string; readonly model: string; readonly providerName: string; readonly modelName: string; readonly link: boolean; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
-const UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
+const UNCONFIRMED_CHECK = STUDIO_UNCONFIRMED_CHECK;
 
 export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Waiting for the edit lock", "Cancelled"] as const;
 export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   evidence_missing: "A check ran but its result was not recorded.",
   instrument_unavailable: "A check could not run, so nothing was judged.",
-  unarmed: UNCONFIRMED_CHECK,
+  unarmed: STUDIO_HELD_CHECK,
   inconclusive: "A read came back without an answer.",
   policy_invalid: "Who decides this is not set for this production.",
   binding_unavailable: "What this was checked against could not be worked out.",
@@ -1438,7 +1438,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         const doesNotDecide = raw.decides === false || outcome.decides === false || evidence.decides === false || inapplicable
           || standing === null || ("decides" in standing && standing.decides === false);
         const heldUnarmed = !doesNotDecide && standing !== null && "holds" in standing;
-        const note = heldUnarmed ? UNCONFIRMED_CHECK : doesNotDecide
+        const note = heldUnarmed ? STUDIO_HELD_CHECK : doesNotDecide
           ? (confirmations.length > 0 || (standing !== null && "decides" in standing && standing.decides === true)
             ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
@@ -1550,7 +1550,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         && item.gate === node.gate && item.authority === "instrument" && (item.cost === "judged" || item.cost === undefined));
       const unconfirmed = instrument !== undefined && node.media.length === 1
         && reads.release.instruments[node.instrument]?.controls[node.media[0]!] === undefined;
-      const waiting = unconfirmed ? `Waiting to run. ${UNCONFIRMED_CHECK}` : "Waiting to run.";
+      const waiting = unconfirmed ? `Waiting to run. ${node.decides === "required" ? STUDIO_HELD_CHECK : UNCONFIRMED_CHECK}` : "Waiting to run.";
       if (stationOf(node.station) !== stage.definition.id && !selectedNode(stage.definition, node, scope) && instrument !== undefined) {
         for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {})) {
           if (!stages.some((id) => stationOf(id) === stage.definition.id)) continue;
@@ -1606,7 +1606,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
       const advisory = nodes.length > 0 && !studioAuthorityDecides(standing);
       agents.push({
         role: STUDIO_AGENT_ROLES[stage.definition.readers[0]!].label,
-        read: unarmed ? UNCONFIRMED_CHECK : advisory ? `${text} ${UNCONFIRMED_CHECK}` : text,
+        read: unarmed ? STUDIO_HELD_CHECK : advisory ? `${text} ${UNCONFIRMED_CHECK}` : text,
         status: advisory ? "pending" : "held", answered: null,
         detail: {
           watched: stage.definition.label, source: null, executor: "connected", model: null, client: connected?.clientName ?? null,

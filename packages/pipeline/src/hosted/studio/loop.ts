@@ -35,7 +35,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -860,8 +860,8 @@ export interface StudioInstrumentOutcomeOptions {
  readonly measure?: StudioMeasurePort;
  readonly registry?: StudioInstrumentRegistry;
  readonly nodes?: readonly StudioEvidenceNode[];
- /** Where the measurement runs: the production whose grants the files are read through, and the gate action's claim a paid read is metered under (#279). */
- readonly scope?: { readonly address: StudioAddress; readonly claim?: StudioGenerationClaim | undefined };
+ /** Where the measurement runs: the production whose grants the files are read through, the gate action's claim a paid read is metered under, and the state fence the gate's binding was read from (#279). */
+ readonly scope?: { readonly address: StudioAddress; readonly claim?: StudioGenerationClaim | undefined; readonly fence?: StudioCommitFence | undefined };
 }
 
 /** A unit-kind-only call is synchronous for the document-only legacy callers. */
@@ -954,7 +954,7 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
    const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
-    : { ...options.scope, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
+    : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
    parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) return [{
      instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
@@ -1045,7 +1045,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
    if (rt.clock() >= wake.untilMs) throw new StudioWakeDeferred();
   }
   outcome = await instrumentOutcome(state, unit, payload.gate, lease.actionId, rt.release, rt.deps,
-   { confirmed, scope: { address, claim: { lease, expectedRevision } }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
+   { confirmed, scope: { address, claim: { lease, expectedRevision }, fence }, ...(selected === undefined ? {} : { nodes: selected }), ...(rt.measure === undefined ? {} : { measure: rt.measure }) });
  }
  return finishStudioGateAction(db, address, { lease, expectedRevision, outcome }, {
   clock: rt.clock, maxClockSkewMs: rt.maxClockSkewMs, fence, expectedEpoch,

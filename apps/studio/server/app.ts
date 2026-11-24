@@ -64,6 +64,7 @@ export function studioRenderOutputStore(store: StudioMediaStore, address: Studio
 export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   let predicate: IsProvenPredicate | undefined;
   const media = deps.media;
+  const measure = deps.measure ?? media?.measure;
   const renderUrl = deps.renderUrl;
   const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
     async run(address, job, owner, expectedEpoch) {
@@ -80,7 +81,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     leaseMs: LEASE_MS,
     maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
     ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
-    ...(deps.measure === undefined ? {} : { measure: deps.measure }),
+    ...(measure === undefined ? {} : { measure }),
     isProven: (gate, kind, medium) => {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);

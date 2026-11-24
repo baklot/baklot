@@ -18,6 +18,7 @@ import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, T
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
+import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
@@ -142,6 +143,31 @@ export interface IsolatedMediaPort {
   readonly height: number;
   readonly aspectRatio: string;
  }): Promise<PackageInspectionResult>;
+}
+
+/** One studio measure request: the operation, the files it reads by digest and what the instrument measures them against. */
+export interface IsolatedMeasureRequest {
+ readonly operation: string;
+ readonly files: readonly MeasureFile[];
+ /** The documents the expectation was read from, shown behind Details. */
+ readonly documents: readonly string[];
+ readonly input: unknown;
+ readonly checks: readonly string[];
+}
+
+/** What a process that measures studio media needs of its inspection client. */
+export interface IsolatedMeasurePort {
+ measure(req: IsolatedMeasureRequest, boundary?: GcsSendBoundary): Promise<MeasureOutcome>;
+}
+
+export type IsolatedMeasureErrorCode = "invalid_request" | "source_missing" | "source_unreadable" | "invalid_outcome";
+
+/** A measure request this client refused, or an answer it could not accept. A decoder that did not answer throws as the other operations do. */
+export class IsolatedMeasureError extends Error {
+ constructor(readonly code: IsolatedMeasureErrorCode, message: string) {
+  super(message);
+  this.name = "IsolatedMeasureError";
+ }
 }
 
 function parseTechnicalReport(
@@ -414,7 +440,7 @@ async function closeDecoderWire(session: ClientHttp2Session, stream: ClientHttp2
 }
 
 
-export class IsolatedMediaClient implements IsolatedMediaPort {
+export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePort {
  private readonly audience?: string;
  private readonly tokenProvider: (audience: string) => Promise<string>;
  private readonly dial: (origin: string) => ClientHttp2Session;
@@ -568,6 +594,50 @@ export class IsolatedMediaClient implements IsolatedMediaPort {
   if (!measurementRecord(raw) || raw.kind !== "media-probe" || raw.sourceDigest !== sourceDigest ||
    typeof raw.durationSeconds !== "number" || !Number.isFinite(raw.durationSeconds) || raw.durationSeconds <= 0) throw new Error("Invalid isolated media duration");
   return { durationSeconds: raw.durationSeconds };
+ }
+
+ /**
+  * Measures digest-bound files with one registered worker operation (studio measure, wire.ts). Every file is read from this
+  * client's store by its digest and verified before the request is framed, and the worker verifies each again against the
+  * envelope. The production's grant over each digest is the caller's to check first, as it is for every other read here.
+  * The answer must name only checks that were asked for, and never a model read: a worker runs none.
+  */
+ async measure(request: IsolatedMeasureRequest, boundary?: GcsSendBoundary): Promise<MeasureOutcome> {
+  const envelope = measureEnvelopeSchema.safeParse({ format: MEASURE_FORMAT, operation: request.operation, files: request.files, documents: request.documents, input: request.input, checks: request.checks });
+  if (!envelope.success) throw new IsolatedMeasureError("invalid_request", `Invalid measure request: ${envelope.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ")}`);
+  const json = Buffer.from(JSON.stringify(envelope.data), "utf8");
+  if (json.length < 2 || json.length > MEASURE_MAX_ENVELOPE_BYTES) throw new IsolatedMeasureError("invalid_request", "The measure envelope exceeds its limit");
+  const staged: { readonly path: string }[] = [];
+  let total = 0;
+  for (const file of envelope.data.files) {
+   const item = await this.store.get(file.digest as ArtifactDigest).catch(() => { throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} could not be read`); });
+   if (!item) throw new IsolatedMeasureError("source_missing", `The file for ${file.role} is missing`);
+   const info = await stat(item.path).catch(() => null);
+   if (!info?.isFile() || info.size !== file.bytes || item.bytes !== file.bytes || item.digest !== file.digest) throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} is not the declared size and digest`);
+   if (!await this.store.verify(file.digest as ArtifactDigest).catch(() => false)) throw new IsolatedMeasureError("source_unreadable", `The file for ${file.role} does not match its digest`);
+   total += file.bytes;
+   staged.push({ path: item.path });
+  }
+  if (total > MAX_SOURCE_BYTES) throw new IsolatedMeasureError("invalid_request", "The measured files exceed the media limit");
+  const prefix = Buffer.alloc(4);
+  prefix.writeUInt32BE(json.length);
+  const stream = Readable.from((async function* () {
+   yield prefix;
+   yield json;
+   for (const file of staged) yield* createReadStream(file.path);
+  })());
+  const raw = await this.callDecoderStream("measure", { operation: "measure" }, stream, 4 + json.length + total, DECODER_TIMEOUT_MS, boundary);
+  const outcome = measureOutcomeSchema.safeParse(raw);
+  if (!outcome.success) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a measure request with an invalid outcome");
+  if (outcome.data.operation !== request.operation) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered another operation");
+  if (outcome.data.kind === "measure") {
+   const asked = new Set(request.checks), seen = new Set<string>();
+   for (const check of outcome.data.checks) {
+    if (!asked.has(check.check) || seen.has(check.check)) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a check that was not asked for, or one twice");
+    seen.add(check.check);
+   }
+  }
+  return outcome.data;
  }
 
  async reviewMedia(request: ReviewMediaRequest & { readonly sourceDigest: ArtifactDigest }, out: ArtifactStore, boundary?: GcsSendBoundary): Promise<ReviewMediaOutcome> {
