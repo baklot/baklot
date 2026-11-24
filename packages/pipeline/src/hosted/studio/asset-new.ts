@@ -5,7 +5,7 @@ import { hostedProductionPath, StateConflict, type Production, type StateDatabas
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
 import { readStudioAssetFee } from "./asset-fee-record.ts";
 import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput, type StudioCastGenerationContent } from "./asset-generation-request.ts";
-import { STUDIO_LIBRARY_PRODUCTION_ID, isStudioLibrary, studioLibraryAddress } from "./library.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID, ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "./library.ts";
 import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
@@ -109,6 +109,8 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   if (sniffStudioLibraryUpload(input.bytes) !== input.declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
+  // The owner's library is created on first use; ensureStudioLibrary is idempotent and writes nothing when it exists.
+  await ensureStudioLibrary(rt.db, accountId);
   await requireActiveLibrary(rt.db, accountId);
   const { productionId } = studioLibraryAddress(accountId);
   const now = (rt.clock ?? Date.now)();
@@ -216,9 +218,17 @@ export async function readStudioAssetMaking(db: StateDatabase, accountId: string
   const outcome = job.outcome;
   if (outcome !== null && outcome.outcome === "held") return { record, status: "held", held: outcome.detail, why, fee: quote };
   if (fee !== null && fee.declined !== null) return { record, status: "declined", held: null, why, fee: quote };
-  if (job.state === "failed") return { record, status: "held", held: "The make failed before a result was kept. Nothing was kept.", why, fee: quote };
+  if (job.state === "failed") return { record, status: "held", held: failedMakeWords(outcome), why, fee: quote };
   if (job.state === "waiting_approval" && fee !== null) return { record, status: "quote", held: null, why, fee: quote };
   if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, status: "approved", held: null, why, fee: quote };
   if (job.state === "queued" || job.state === "running") return { record, status: "pricing", held: null, why, fee: quote };
   return null;
+}
+
+/** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why; anything else is the plain failure. */
+function failedMakeWords(outcome: { readonly outcome: string; readonly code?: string } | null): string {
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return "The provider's result did not match the copy kept for it. Nothing was kept.";
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return "The cast changed while this was being kept. Nothing was kept. Make it again.";
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return "The make could not be kept after three tries. Nothing was kept. Make it again.";
+  return "The make failed before a result was kept. Nothing was kept.";
 }

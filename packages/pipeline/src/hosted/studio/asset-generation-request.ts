@@ -6,6 +6,7 @@ import { validateCast, type Cast } from "../../../../core/src/studio/documents/c
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
+import { sharedProposalIdSchema } from "../../../../core/src/studio/shared-proposal.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { hostedActionId } from "../controller.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
@@ -61,8 +62,10 @@ const requestSchema = z.object({
  resultArtifactId: artifactIdSchema,
  attempt: positiveIntegerSchema,
  createdAtMs: z.number().int().nonnegative().safe(),
- status: z.enum(["active", "declined", "abandoned"]),
+ status: z.enum(["active", "declined", "abandoned", "made"]),
  endedAtMs: z.number().int().nonnegative().safe().nullable(),
+ proposalId: sharedProposalIdSchema.optional(),
+ proposalRefusals: z.number().int().nonnegative().safe().optional(),
 }).strict();
 
 type Character = Extract<Cast["members"][number], { role: "character" }>;
@@ -117,6 +120,7 @@ function checkedRequest(value: unknown, accountId: string, requestId: string): S
  const actionId = hostedActionId(STUDIO_LIBRARY_PRODUCTION_ID, logicalStepId, studioDigest(logicalStepId));
  const resultArtifactId = `project/${request.assetRef.projectId}/shot-still/${request.requestId}/${request.attempt}`;
  if ((request.status === "active") !== (request.endedAtMs === null) || (request.endedAtMs !== null && request.endedAtMs < request.createdAtMs) || request.assetRef.version !== (request.base?.revision ?? 0) + 1 || !Number.isSafeInteger(request.assetRef.version) || request.logicalStepId !== logicalStepId || request.actionId !== actionId || request.resultArtifactId !== resultArtifactId || request.inputDigest !== inputDigestOf(request)) throw new StateConflict("invalid asset generation request binding");
+ if ((request.status === "made") !== (request.proposalId !== undefined)) throw new StateConflict("invalid asset generation request binding");
  return request;
 }
 function inputDigestOf(request: Pick<StudioAssetGenerationRequest, "requestId" | "assetRef" | "mode" | "base" | "content" | "logicalStepId" | "resultArtifactId" | "attempt">): string {
@@ -317,4 +321,76 @@ export async function recoverDeclinedStudioAssetGeneration(db: StateDatabase, ac
   if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
   close.commit();
  });
+}
+
+/** A make's proposal may be refused this many times in a row. The refusal that reaches the limit ends the make. */
+export const STUDIO_PROPOSAL_REFUSAL_LIMIT = 3;
+
+/** An active make, read inside a transaction: its request, bound to its slot and its action. */
+interface ActiveStudioMake {
+  readonly raw: Record<string, unknown>;
+  readonly request: StudioAssetGenerationRequest;
+  readonly action: Action;
+}
+
+async function activeMakeInTransaction(tx: StateTransaction, accountId: string, requestId: string, nowMs: number): Promise<ActiveStudioMake> {
+  const raw = await tx.get<Record<string, unknown>>(studioAssetGenerationRequestPath(accountId, requestId));
+  const request = checkedRequest(raw, accountId, requestId);
+  if (request.status !== "active") throw new StateConflict("asset generation request is not active");
+  if (!Number.isSafeInteger(nowMs) || nowMs < request.createdAtMs) throw new StateConflict("invalid asset generation close time");
+  await checkedSlot(tx, accountId, request);
+  const action = await tx.get<Action>(hostedActionPath(accountId, request.actionId));
+  boundAction(action, request);
+  return { raw: raw as Record<string, unknown>, request, action: action! };
+}
+
+/**
+ * The made marker, written in the proposal's own transaction: the request ends as made with the proposal it produced, its
+ * refusal count is cleared, and its document slot is released. It reads before it writes, and the proposal calls it after
+ * its own reads.
+ */
+export async function markStudioAssetGenerationMadeInTransaction(tx: StateTransaction, accountId: string, requestId: string, nowMs: number, proposalId: string): Promise<void> {
+  const made = await activeMakeInTransaction(tx, accountId, requestId, nowMs);
+  if (made.action.status !== "succeeded") throw new StateConflict("asset generation action is not finished");
+  const settled: Record<string, unknown> = { ...made.raw, status: "made", endedAtMs: nowMs, proposalId };
+  delete settled.proposalRefusals;
+  tx.set(studioAssetGenerationRequestPath(accountId, requestId), settled);
+  tx.delete(studioAssetGenerationSlotPath(accountId, { kind: "project", projectId: made.request.assetRef.projectId }, made.request.layerArtifactId));
+}
+
+/** Ends an active make as abandoned: its action settles as failed with the failure, and its slot is released. Call after the reads. */
+function abandonInTransaction(tx: StateTransaction, accountId: string, made: ActiveStudioMake, failure: { readonly code: string; readonly message: string }, nowMs: number, patch: Record<string, unknown> = {}): void {
+  const { raw, request, action } = made;
+  const result = action.result as unknown as { readonly outcome?: string; readonly operationId?: string } | null;
+  if (action.status !== "succeeded" || result?.outcome !== "result") throw new StateConflict("asset generation result is not recorded");
+  tx.set(hostedActionPath(accountId, request.actionId), { ...action, status: "failed", result: { outcome: "failed", reason: failure.message, code: failure.code, operationId: result.operationId ?? null }, owner: null, claimId: null, expiresAtMs: null, updatedAtMs: nowMs });
+  tx.set(studioAssetGenerationRequestPath(accountId, request.requestId), { ...raw, status: "abandoned", endedAtMs: nowMs, ...patch });
+  tx.delete(studioAssetGenerationSlotPath(accountId, { kind: "project", projectId: request.assetRef.projectId }, request.layerArtifactId));
+}
+
+/**
+ * A make whose result or cast a refusal names ends as abandoned. The request, its document slot and its action's outcome
+ * change in one transaction: the cast is free for another make, and the action settles as failed, with the refusal's code
+ * and message.
+ */
+export async function abandonStudioAssetGenerationMake(db: StateDatabase, accountId: string, requestId: string, failure: { readonly code: string; readonly message: string }, nowMs: number): Promise<void> {
+  await db.transaction(async (tx) => abandonInTransaction(tx, accountId, await activeMakeInTransaction(tx, accountId, requestId, nowMs), failure, nowMs));
+}
+
+/**
+ * Counts a proposal the writer refused, in one transaction. The count is stored with the request and cleared when the make
+ * is proposed. The refusal that reaches the limit ends the make as abandoned, with the code "proposal_refused", and frees its
+ * slot. Returns true when the make ended.
+ */
+export async function recordStudioAssetProposalRefusal(db: StateDatabase, accountId: string, requestId: string, message: string, nowMs: number): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const made = await activeMakeInTransaction(tx, accountId, requestId, nowMs);
+    const refusals = (made.request.proposalRefusals ?? 0) + 1;
+    if (refusals < STUDIO_PROPOSAL_REFUSAL_LIMIT) {
+      tx.set(studioAssetGenerationRequestPath(accountId, requestId), { ...made.raw, proposalRefusals: refusals });
+      return false;
+    }
+    abandonInTransaction(tx, accountId, made, { code: "proposal_refused", message }, nowMs, { proposalRefusals: refusals });
+    return true;
+  });
 }

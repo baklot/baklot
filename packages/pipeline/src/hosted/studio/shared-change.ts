@@ -147,12 +147,14 @@ export type SharedProposalInput = {
  readonly asset: StudioAssetRef; readonly maker: SharedProposal["maker"]; readonly summary: string;
  readonly writes: readonly SharedWriteInput[]; readonly request: SharedProposal["request"];
  readonly answers?: readonly { readonly noteId: string; readonly body: string }[];
+/** Runs in the proposal's transaction after its reads and before its first write. A throw rolls the whole proposal back. */
+readonly within?: (tx: StateTransaction, proposalId: string) => Promise<void>;
 };
 
 export type StudioSharedChangeFence = (tx: Pick<StateTransaction, "get">) => Promise<void>;
 
 /** Stores a proposed batch and its immutable published values. A conflict is retained for the preview. */
-async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, guard?: (tx: StateTransaction) => Promise<void>): Promise<{ readonly proposalId: string }> {
+async function proposeSharedChange(rt: Pick<StudioRuntime, "db" | "clock">, accountId: string, input: SharedProposalInput, guard?: (tx: StateTransaction) => Promise<void>): Promise<{ readonly proposalId: string }> {
  const root = await rootFor(rt.db, accountId, input.asset);
  if (input.writes.length === 0) throw new StudioSharedRefused("invalid_document", "A proposal needs a change.");
  if (input.writes.length > 20) throw new StudioSharedRefused("too_many_productions", "This would change more than 20 productions in one step, which the studio cannot do yet.");
@@ -222,6 +224,7 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
   const assetIndex = await prepareStudioSharedAssetIndex(tx, accountId, input.asset);
   const next = { proposalIds: [...ids, proposalId] };
   assertStateMutationBudget([proposal.value, next, ...(assetIndex.value === null ? [] : [assetIndex.value]), ...answerRecords.map((item) => item.answer)]);
+  await input.within?.(tx, proposalId);
   tx.create(proposalPath(root, proposalId), proposal.value);
   if (old === null) tx.create(indexPath, next); else tx.set(indexPath, next);
   assetIndex.commit();
@@ -230,7 +233,7 @@ async function proposeSharedChange(rt: StudioRuntime, accountId: string, input: 
  return { proposalId };
 }
 
-export async function proposeStudioSharedChange(rt: StudioRuntime, accountId: string, input: SharedProposalInput, fence?: StudioSharedChangeFence): Promise<{ readonly proposalId: string }> {
+export async function proposeStudioSharedChange(rt: Pick<StudioRuntime, "db" | "clock">, accountId: string, input: SharedProposalInput, fence?: StudioSharedChangeFence): Promise<{ readonly proposalId: string }> {
  if (input.maker.kind === "agent" && input.maker.executor === "connected" && fence === undefined) throw new Error("A connected agent proposal requires an access fence.");
  if (input.maker.kind === "system") throw new StudioSharedRefused("invalid_document", "The proposal does not validate.");
  return proposeSharedChange(rt, accountId, input, fence);

@@ -25,7 +25,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
-import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
+import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
+import { isRecordedMadeAssetRefusal, proposeStudioMadeAsset } from "./asset-result.ts";
 import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
 import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInTransaction } from "./asset-fees.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
@@ -938,6 +939,30 @@ async function closeDeclinedAsset(db: StateDatabase, address: StudioAddress, pay
  await recoverDeclinedStudioAssetGeneration(db, address.accountId, actionId, (runtime.clock ?? Date.now)());
 }
 
+/**
+ * A finished freeform make becomes its pending proposal in the advance that finishes it. The result is recorded first, so
+ * a crash between the two leaves the action finished with its request active, and the next advance comes back here. A made
+ * request answers with the proposal it made. A refused result or cast ends the make as abandoned, and the advance settles.
+ * A proposal the writer refuses throws; the third refusal in a row ends the make the same way. Any other failure throws and
+ * leaves the make active: the next advance or asset read proposes it.
+ */
+async function proposeFinishedMake(db: StateDatabase, address: StudioAddress, actionId: string, payload: StudioMediaActionPayload, runtime: StudioMediaRuntime): Promise<void> {
+ const requestId = payload.assetGenerationRequestId;
+ if (address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID || requestId === undefined) return;
+ const action = await db.get<Action>(hostedActionPath(address.accountId, actionId));
+ const outcome = action?.result as unknown as StudioMediaOutcome | null | undefined;
+ if (action?.status !== "succeeded" || outcome?.outcome !== "result") return;
+ const request = await readStudioAssetGenerationRequest(db, address.accountId, requestId);
+ if (request === null || (request.status !== "active" && request.status !== "made")) return;
+ const owner = { accountId: address.accountId, productionId: address.productionId, unitId: payload.logicalStepId, operation: payload.operationClass };
+ const artifacts = runtime.resultStore?.(owner, async () => undefined) ?? runtime.artifacts;
+ try {
+  await proposeStudioMadeAsset({ db, ...(runtime.clock === undefined ? {} : { clock: runtime.clock }) }, address.accountId, { requestId, actionId, artifacts });
+ } catch (error) {
+  if (!isRecordedMadeAssetRefusal(error)) throw error; // the refusal is recorded: the make is abandoned and its action failed
+ }
+}
+
 /** A safe re-admission updates the action's ordinal before another operation can reserve. */
 async function advanceAssetOrdinal(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload): Promise<StudioMediaActionPayload> {
  const id = await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId);
@@ -1055,6 +1080,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
  const payload = payloadOf(action, address);
  if (action!.status === "succeeded" || action!.status === "failed") {
   if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID && payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, actionId))?.declined != null) await closeDeclinedAsset(db, address, payload, actionId, runtime);
+  await proposeFinishedMake(db, address, actionId, payload, runtime);
   return { kind: "nothing", nextAtMs: null };
  }
  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID && payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, actionId))?.declined != null) {
@@ -1135,7 +1161,9 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
   }
  };
  const heldLease = lease;
- return runtime.withClaimScope === undefined ? work(heldLease) : runtime.withClaimScope(heldLease, () => work(heldLease));
+const step = runtime.withClaimScope === undefined ? await work(heldLease) : await runtime.withClaimScope(heldLease, () => work(heldLease));
+if (step.kind === "finished") await proposeFinishedMake(db, address, actionId, payload, runtime);
+return step;
 }
 
 /** Cancel only when the request is known not to have been sent. */
