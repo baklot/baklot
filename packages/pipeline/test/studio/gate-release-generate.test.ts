@@ -41,8 +41,9 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest"];
-const UNARMED = ["animatic-currency", "animatic-render-otio"];
+const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest"];
+const UNARMED = ["animatic-currency", "animatic-render-otio", ...PICTURE];
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -396,7 +397,7 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+ expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
@@ -405,18 +406,17 @@ describe("registry 18 unimplemented instruments", () => {
   const state = starterState(STUDIO_GATE_RELEASE);
   for (const [kind, gate, instrument, holding] of [
    ["intent", "animatic", "join-sound-timing", ["narration-overlap"]],
-   ["shot", "technical", "technique-starts-on-still", ["container-facts-ffprobe"]],
-   ["passage", "technical", "technique-starts-on-still", []],
    ["audio", "technical", "score-duration-continuity", ["audio-duration-transcript-continuity"]],
   ] as const) {
    const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
    expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
     instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
    });
-   expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
-   expect(outcome.result).toBe(holding.length > 0 ? "env_blocked" : "pass");
-   expect(outcome.instrumentAvailable).toBe(holding.length === 0);
-   expect(outcome.decides).toBe(holding.length > 0 ? undefined : false);
+  const count: number = holding.length;
+  expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
+  expect(outcome.result).toBe(count > 0 ? "env_blocked" : "pass");
+  expect(outcome.instrumentAvailable).toBe(count === 0);
+  expect(outcome.decides).toBe(count > 0 ? undefined : false);
   }
   const audioPlan = studioEvidenceNodes(state, "audio").filter((node) => node.instrument === "audio-plan-preflight");
   expect(audioPlan.map((node) => [node.unitKind, node.gate, node.decides])).toEqual([["intent", "plan", "required"]]);

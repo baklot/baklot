@@ -1266,11 +1266,16 @@ function measurementReason(reason: string, values: Readonly<Record<string, strin
     handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
     sound_missing: "The take has no sound, but the plan requires it.",
     measurement_unavailable: "The measurement is not available.",
+    not_moving: "The picture barely moves; it reads as a still.", camera_shake: "The camera shakes.", // W2-MEASURE picture slice
   };
   if (words[reason] !== undefined) return words[reason];
   if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
   if (reason === "wrong_rate" && values.f !== undefined && values.F !== undefined) return `It runs at ${values.f} frames a second; the plan asks for ${values.F}.`;
   if (reason === "too_few_frames" && values.n !== undefined && values.N !== undefined) return `It has ${values.n} frames; the shot needs ${values.N}.`;
+  // W2-MEASURE picture slice.
+  if (reason === "jump_cut") return values.peakAtFrame !== undefined ? `The picture jumps at frame ${values.peakAtFrame}.` : "The picture jumps partway through.";
+  if (reason === "start_moved" && values.ssim !== undefined && values.min !== undefined) return `The take does not start on its still: they match at ${values.ssim}, below ${values.min}.`;
+  if (reason === "wrong_state" && values.subject !== undefined && values.found !== undefined && values.expected !== undefined) return `The still shows ${values.subject} as ${values.found}, not ${values.expected}.`;
   if (reason === "words_missing" && values.words !== undefined) return `Speech recognition did not hear: ${values.words}.`;
   if ((reason === "too_loud" || reason === "too_quiet") && values.x !== undefined && values.t !== undefined) return `It plays at ${values.x} LUFS; the target is ${values.t}.`;
   return null;
