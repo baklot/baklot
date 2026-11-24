@@ -91,6 +91,12 @@ export function studioAssetGenerationRequestPath(accountId: string, requestId: s
  return requestPath(accountId, requestId);
 }
 
+/** The stored request, verified against its own binding, or null when no request exists under this id. */
+export async function readStudioAssetGenerationRequest(reader: Pick<StateTransaction, "get">, accountId: string, requestId: string): Promise<StudioAssetGenerationRequest | null> {
+ const raw = await reader.get<unknown>(studioAssetGenerationRequestPath(accountId, requestId));
+ return raw === null ? null : checkedRequest(raw, accountId, requestId);
+}
+
 function characterOf(value: unknown, key: string): Character {
  const cast = validateCast({ schemaVersion: 1, members: [value] });
  const member = cast.valid ? cast.value.members[0] : undefined;

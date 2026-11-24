@@ -1,0 +1,224 @@
+import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
+import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
+import { localIdSchema } from "../../../../core/src/studio/common.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
+import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
+import { readStudioAssetFee } from "./asset-fee-record.ts";
+import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput, type StudioCastGenerationContent } from "./asset-generation-request.ts";
+import { STUDIO_LIBRARY_PRODUCTION_ID, isStudioLibrary, studioLibraryAddress } from "./library.ts";
+import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
+import { studioDigest, type StudioRuntime } from "./contract.ts";
+import { readStudioLayerArtifact } from "./scope-store.ts";
+
+/**
+ * Freeform shared assets: the client's own files in, a bounded quote, the owner's passkey, then a generation on the
+ * provider route that has a fetch row. Nothing here serves a file back out; SVG, PDF and 3D are refused at upload.
+ */
+export const STUDIO_LIBRARY_UPLOAD_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
+export type StudioLibraryUploadType = (typeof STUDIO_LIBRARY_UPLOAD_TYPES)[number];
+export const STUDIO_LIBRARY_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
+/** The only kind the studio makes from words and a reference image today: a character in a cast. */
+export const STUDIO_ASSET_MAKE_KIND = "characters-voices" as const;
+
+export type StudioAssetNewRefusalCode = "unsupported_type" | "too_large" | "invalid_file" | "invalid_name" | "invalid_body"
+  | "library_unavailable" | "kind_not_made" | "file_required" | "name_taken" | "busy" | "holder_unavailable" | "view_changed" | "not_found";
+
+export class StudioAssetNewRefused extends Error {
+  constructor(readonly code: StudioAssetNewRefusalCode, message: string) {
+    super(message);
+    this.name = "StudioAssetNewRefused";
+  }
+}
+
+export interface StudioLibraryFileRecord {
+  readonly format: "studio-library-file-v1";
+  readonly artifactId: string;
+  readonly digest: string;
+  readonly mediaType: StudioLibraryUploadType;
+  readonly bytes: number;
+  readonly name: string;
+}
+
+export interface StudioAssetMakeRecord {
+  readonly format: "studio-asset-make-v1";
+  readonly projectId: string;
+  readonly key: string;
+  readonly kind: typeof STUDIO_ASSET_MAKE_KIND;
+  readonly name: string;
+  readonly words: string;
+  readonly file: { readonly artifactId: string; readonly digest: string };
+  readonly requestId: string;
+  readonly actionId: string;
+  readonly createdAtMs: number;
+}
+
+export interface StudioAssetMakeInput {
+  readonly token: string;
+  readonly holderId: string;
+  readonly kind: string;
+  readonly name: string;
+  readonly words: string;
+  readonly file: { readonly artifactId: string; readonly digest: string };
+}
+
+/** A make as the asset page reads it: where it stands, and the quote when there is one. */
+export interface StudioAssetMaking {
+  readonly record: StudioAssetMakeRecord;
+  readonly status: "pricing" | "quote" | "approved" | "held" | "declined";
+  readonly held: string | null;
+  readonly why: string;
+  readonly fee: null | { readonly revision: number; readonly maximumMicros: number; readonly provider: string; readonly model: string; readonly catalogRevision: string; readonly quotedAtMs: number };
+}
+
+const TEXT_LINE = /^[^\u0000-\u001f\u007f\\/]+$/;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+export function isStudioLibraryUploadType(value: string): value is StudioLibraryUploadType {
+  return (STUDIO_LIBRARY_UPLOAD_TYPES as readonly string[]).includes(value);
+}
+
+/** The type the leading bytes prove, or null. A declared type that disagrees with them is refused, so a renamed file cannot pass. */
+export function sniffStudioLibraryUpload(bytes: Uint8Array): StudioLibraryUploadType | null {
+  const head = Buffer.from(bytes.subarray(0, 12));
+  if (head.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return "image/jpeg";
+  if (head.length >= 12 && head.subarray(0, 4).toString("latin1") === "RIFF" && head.subarray(8, 12).toString("latin1") === "WEBP") return "image/webp";
+  return null;
+}
+
+export function studioLibraryFilePath(accountId: string, artifactId: string): string {
+  return `${hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)}/libraryFiles/${Buffer.from(artifactId, "utf8").toString("base64url")}`;
+}
+
+export function studioAssetMakePath(accountId: string, projectId: string, key: string): string {
+  return `${hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)}/assetMakes/${Buffer.from(`${projectId}/${key}`, "utf8").toString("base64url")}`;
+}
+
+async function requireActiveLibrary(db: StateDatabase, accountId: string): Promise<void> {
+  const library = await db.get<Production>(hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID));
+  if (!isStudioLibrary(library) || library?.status !== "active") throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
+}
+
+/** Keep one client file in the owner's library. The bytes are verified against the declared type before anything is stored. */
+export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }): Promise<StudioLibraryFileRecord> {
+  const name = input.name.trim();
+  if (name.length < 1 || Buffer.byteLength(name, "utf8") > 200 || !TEXT_LINE.test(name)) throw new StudioAssetNewRefused("invalid_name", "The file name is not valid.");
+  if (!isStudioLibraryUploadType(input.declaredType)) throw new StudioAssetNewRefused("unsupported_type", "The studio takes PNG, JPEG or WebP files.");
+  if (input.bytes.length < 1) throw new StudioAssetNewRefused("invalid_file", "The file is empty.");
+  if (input.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "A file can be at most 20 MB.");
+  if (sniffStudioLibraryUpload(input.bytes) !== input.declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
+  const media = rt.media;
+  if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
+  await requireActiveLibrary(rt.db, accountId);
+  const { productionId } = studioLibraryAddress(accountId);
+  const now = (rt.clock ?? Date.now)();
+  const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
+  const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, input.bytes, input.declaredType));
+  // The id follows the content, so the same bytes uploaded twice name one artifact.
+  const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
+  if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
+    await writeStudioArtifact(rt.db, {
+      accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
+      author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
+      inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: input.declaredType }),
+    }, { clock: () => now });
+  }
+  const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: input.declaredType, bytes: input.bytes.length, name };
+  const path = studioLibraryFilePath(accountId, artifactId);
+  await rt.db.transaction(async (tx) => {
+    if (await tx.get(path) === null) tx.create(path, record);
+    else tx.set(path, record);
+  });
+  return record;
+}
+
+async function libraryFileOf(db: StateDatabase, accountId: string, ref: { readonly artifactId: string; readonly digest: string }): Promise<{ readonly artifactId: string; readonly digest: string; readonly mediaType: StudioLibraryUploadType; readonly revision: number; readonly name: string }> {
+  const { productionId } = studioLibraryAddress(accountId);
+  const record = await db.get<StudioLibraryFileRecord>(studioLibraryFilePath(accountId, ref.artifactId));
+  const artifact = await readStudioArtifact(db, { accountId, productionId, artifactId: ref.artifactId });
+  if (record === null || artifact === null || record.format !== "studio-library-file-v1" || record.digest !== ref.digest
+    || artifact.revision.digest !== ref.digest || !isStudioLibraryUploadType(record.mediaType)) {
+    throw new StudioAssetNewRefused("file_required", "Add the client's files first.");
+  }
+  return { artifactId: ref.artifactId, digest: ref.digest, mediaType: record.mediaType, revision: artifact.revision.revision, name: record.name };
+}
+
+/** The sentence a make's enqueue refusal becomes. Any conflict the make does not name reloads the page rather than guessing. */
+function refusalOf(error: unknown): unknown {
+  if (!(error instanceof StateConflict)) return error;
+  const text = error.message;
+  if (text.includes("cannot be generated in this project") || text.includes("does not exist in this account")) return new StudioAssetNewRefused("holder_unavailable", "This project cannot hold a character.");
+  if (text.includes("owns this document slot") || text.includes("is outstanding for this production")) return new StudioAssetNewRefused("busy", "Another shared asset is being made in this project. Wait for it to finish.");
+  if (text.includes("create or revise target")) return new StudioAssetNewRefused("name_taken", "A character with this name is already in this cast.");
+  if (text.includes("library is unavailable")) return new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
+  if (text.includes("requires the account owner")) return new StudioAssetNewRefused("not_found", "Asset not found.");
+  return new StudioAssetNewRefused("view_changed", "This changed. Reload and try again.");
+}
+
+function keyOfName(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+}
+
+/**
+ * Make a freeform shared asset: the request, its exclusive slot and its library action in one owner transaction (the
+ * enqueue), then the make record that the asset page reads. The quote comes later, from the work that runs the action.
+ */
+export async function makeStudioFreeformAsset(rt: StudioRuntime, accountId: string, input: StudioAssetMakeInput, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): Promise<{ readonly asset: StudioAssetRef; readonly actionId: string; readonly requestId: string }> {
+  if (input.kind !== STUDIO_ASSET_MAKE_KIND) throw new StudioAssetNewRefused("kind_not_made", "The studio makes characters from a reference image. It does not make this kind of shared asset yet.");
+  const name = input.name.trim(), words = input.words.trim();
+  if (name.length < 1 || name.length > 100 || !TEXT_LINE.test(name)) throw new StudioAssetNewRefused("invalid_name", "Give it a name.");
+  const key = keyOfName(name);
+  if (!localIdSchema.safeParse(key).success) throw new StudioAssetNewRefused("invalid_name", "Use letters or numbers in the name.");
+  if (words.length < 1 || words.length > 1000) throw new StudioAssetNewRefused("invalid_body", "Describe it in your own words.");
+  if (input.token.trim().length < 1 || input.token.length > 200) throw new StudioAssetNewRefused("invalid_body", "This request is not valid.");
+  const file = await libraryFileOf(rt.db, accountId, input.file);
+  const base = await readStudioLayerArtifact(rt.db, accountId, { kind: "project", projectId: input.holderId }, "cast");
+  const content: StudioCastGenerationContent = {
+    character: { role: "character", id: key, name, visualIdentity: words },
+    view: "front",
+    draft: { kind: "image_edit", base: { artifactId: file.artifactId, revision: file.revision, digest: file.digest, mediaType: file.mediaType, durationSeconds: null }, instruction: words, area: null },
+    pin: null, requiredCapabilities: [], result: { summary: name, inputs: [] },
+  };
+  const request: Omit<StudioAssetGenerationRequestInput, "nowMs"> = {
+    actor: person, createToken: input.token, asset: { projectId: input.holderId, type: "cast", key }, mode: "create",
+    expectedBase: base === null ? null : { revision: base.pointer.revision, digest: base.pointer.digest },
+    baseContent: base === null ? null : base.content, content, attempt: 1,
+  };
+  const now = (rt.clock ?? Date.now)();
+  let enqueued: { readonly actionId: string; readonly requestId: string };
+  try {
+    enqueued = await enqueueStudioAssetGeneration(rt.db, accountId, request, { clock: () => now, ownerFence });
+  } catch (error) {
+    throw refusalOf(error);
+  }
+  const record: StudioAssetMakeRecord = {
+    format: "studio-asset-make-v1", projectId: input.holderId, key, kind: STUDIO_ASSET_MAKE_KIND, name, words,
+    file: { artifactId: file.artifactId, digest: file.digest }, requestId: enqueued.requestId, actionId: enqueued.actionId, createdAtMs: now,
+  };
+  const path = studioAssetMakePath(accountId, input.holderId, key);
+  await rt.db.transaction(async (tx) => {
+    if (await tx.get(path) === null) tx.create(path, record);
+    else tx.set(path, record);
+  });
+  return { asset: request.asset, actionId: enqueued.actionId, requestId: enqueued.requestId };
+}
+
+/** Where a make stands on its page. Null once the asset has its own version, or when no make is recorded for it. */
+export async function readStudioAssetMaking(db: StateDatabase, accountId: string, asset: StudioAssetRef): Promise<StudioAssetMaking | null> {
+  if (!studioAssetRefSchema.safeParse(asset).success || asset.type !== "cast") return null;
+  const record = await db.get<StudioAssetMakeRecord>(studioAssetMakePath(accountId, asset.projectId, asset.key));
+  if (record === null || record.format !== "studio-asset-make-v1") return null;
+  const job = await readStudioMediaJob(db, studioLibraryAddress(accountId), record.actionId);
+  const fee = await readStudioAssetFee(db, accountId, record.actionId);
+  const request = await readStudioAssetGenerationRequest(db, accountId, record.requestId);
+  const why = request?.content.pin ? "You pinned this model." : "The studio chose it from the models that can take this request.";
+  const quote = fee === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, catalogRevision: fee.quote.catalogRevision, quotedAtMs: fee.quote.quotedAtMs };
+  const outcome = job.outcome;
+  if (outcome !== null && outcome.outcome === "held") return { record, status: "held", held: outcome.detail, why, fee: quote };
+  if (fee !== null && fee.declined !== null) return { record, status: "declined", held: null, why, fee: quote };
+  if (job.state === "failed") return { record, status: "held", held: "The make failed before a result was kept. Nothing was kept.", why, fee: quote };
+  if (job.state === "waiting_approval" && fee !== null) return { record, status: "quote", held: null, why, fee: quote };
+  if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, status: "approved", held: null, why, fee: quote };
+  if (job.state === "queued" || job.state === "running") return { record, status: "pricing", held: null, why, fee: quote };
+  return null;
+}

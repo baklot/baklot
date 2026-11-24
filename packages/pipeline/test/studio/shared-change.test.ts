@@ -13,7 +13,7 @@ import { readStudioLayerArtifact, studioLayerRoot, studioLayerStateScope, writeS
 import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioSharedAssetIndex, studioSharedAssetIndexPath } from "../../src/hosted/studio/shared-asset-index.ts";
-import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall, sendBackStudioSharedProposal, studioSharedPreview, studioSharedStageLinks, withdrawStudioAssetNote, type StudioAssetState } from "../../src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall, recoverStudioSharedRecompiles, sendBackStudioSharedProposal, studioSharedPreview, studioSharedStageLinks, withdrawStudioAssetNote, type StudioAssetState } from "../../src/hosted/studio/shared-change.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "../../src/hosted/studio/shared-proposal-write.ts";
 import { readStudioSharedLibrary } from "../../src/hosted/studio/shared-views.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -488,6 +488,51 @@ test("a note pinned on a later key after the preflight holds the batch", async (
  expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
  await answerStudioAssetNote(db, accountId, { asset: later, noteId: note.noteId, author: person, body: "Reviewed.", proposalId: proposal.proposalId });
  await acceptStudioSharedProposal(rt, accountId, person, { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: await acceptDigestOf(rt, filed, state) });
+});
+
+/** A database that fails every transaction once an accept has committed its decision, as a crash between accept and recompile would. */
+function crashingAfterDecision(db: StateDatabase): { readonly db: StateDatabase; readonly state: { armed: boolean } } {
+ const state = { armed: false };
+ const wrapped: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+   if (state.armed) throw new Error("crash after the accept committed");
+   let decided = false;
+   const result = await db.transaction((tx) => body({
+    get: tx.get.bind(tx),
+    create: (path, value) => {
+     decided ||= path.includes("/sharedProposalDecisions/");
+     tx.create(path, value);
+    },
+    set: tx.set.bind(tx),
+    delete: tx.delete.bind(tx),
+   }));
+   if (decided) state.armed = true;
+   return result;
+  },
+ };
+ return { db: wrapped, state };
+}
+
+test("a crash between an accept and its production recompiles is replayed by the next read", async () => {
+ const { db, rt } = await setup();
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
+ const filed: StudioAssetRef = { projectId: seriesId, type: "cast", key: "narrator" };
+ const state = await readStudioAssetState(db, accountId, filed);
+ const input = { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: await acceptDigestOf(rt, filed, state) };
+ const crashing = crashingAfterDecision(db);
+ await expect(acceptStudioSharedProposal({ ...rt, db: crashing.db }, accountId, person, input)).rejects.toThrow("crash after the accept committed");
+ // The decision is durable, so nothing is pending; the production recompile it owes is journaled, not lost.
+ expect((await readStudioAssetState(db, accountId, filed)).pending).toBeNull();
+ const root = studioLayerRoot(accountId, layer);
+ expect(await db.get(`${root}/recompiles`)).toMatchObject({ format: "studio-shared-recompile-v1", entries: [{ proposalId: proposal.proposalId, productionIds: expect.arrayContaining([ids[0]]) }] });
+ crashing.state.armed = false;
+ await recoverStudioSharedRecompiles(rt, accountId, filed);
+ expect(await db.get(`${root}/recompiles`)).toEqual({ format: "studio-shared-recompile-v1", entries: [] });
 });
 
 test("changed identities come from compared entries", () => {
