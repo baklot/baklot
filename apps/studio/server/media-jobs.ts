@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
-import { launchStudioCloudRunJob, reconcileStudioCloudRunLaunch } from "../../../packages/bridge/src/cloud-run-job.ts";
+import { launchStudioCloudRunJob, reconcileStudioCloudRunLaunch, studioCloudRunJobIdle } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { StudioMediaJobs, StudioMediaLaunch, StudioMediaLaunchResult } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { StudioReviewJobRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { executeStudioMediaJob } from "./media-job.ts";
@@ -51,12 +51,16 @@ export function cloudRunMediaJobs(input: {
       }
     },
     async reconcile(request) {
+      // A claim recorded the execution it ran in: it is read by name, and it must be the one the launch named when it named one.
+      const claimed = request.runner === undefined ? null : `${job}/executions/${request.runner}`;
+      if (claimed !== null && request.execution !== null && request.execution.split("/").pop() !== request.runner) return { outcome: "unknown", execution: request.execution };
       try {
-        return await reconcileStudioCloudRunLaunch(access, job, { attemptId: request.attemptId, execution: request.execution });
+        return await reconcileStudioCloudRunLaunch(access, job, { attemptId: request.attemptId, execution: request.execution ?? claimed });
       } catch {
         return { outcome: "unknown", execution: request.execution };
       }
     },
+    idle: () => studioCloudRunJobIdle(access, job),
   };
 }
 

@@ -110,6 +110,8 @@ export interface StudioMediaReconcileInput {
   readonly attemptId: string;
   /** The execution the launch's Operation named, or null when the reply was lost. */
   readonly execution: string | null;
+  /** The execution a worker that claimed the launch ran in, as it recorded it. Absent until a worker claims the launch. */
+  readonly runner?: string;
   readonly launchedAtMs: number;
 }
 export interface StudioMediaReconciled {
@@ -122,6 +124,11 @@ export interface StudioMediaJobs {
   launch?(target: StudioMediaLaunch): Promise<StudioMediaLaunchResult>;
   /** What the execution platform shows for one earlier launch. A jobs port without it cannot prove a launch ended. */
   reconcile?(input: StudioMediaReconcileInput): Promise<StudioMediaReconciled>;
+  /**
+   * Whether no execution of the job is running, shown by a complete listing. It is the one evidence a legacy launch can
+   * have: its marker names no attempt and no execution, so only an idle job shows that nothing it started still runs.
+   */
+  idle?(): Promise<boolean>;
 }
 export interface StudioReviewOpened {
   readonly address: StudioAddress;

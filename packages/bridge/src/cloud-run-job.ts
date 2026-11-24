@@ -344,6 +344,17 @@ export async function reconcileStudioCloudRunLaunch(config: StudioCloudRunReadCo
   return { outcome: newest.outcome, execution: newest.execution };
 }
 
+/**
+ * Whether the job has no execution running: a complete listing in which every execution ended. It is the evidence a legacy
+ * launch can have, since its marker names no attempt and no execution to read. An execution that cannot be read as ended,
+ * or a listing that stopped early, is not idle.
+ */
+export async function studioCloudRunJobIdle(config: StudioCloudRunReadConfig, job: string): Promise<boolean> {
+  if (!JOB.test(job)) return false;
+  const listing = await listStudioCloudRunExecutions(config, job);
+  return listing.complete && listing.executions.every((state) => STUDIO_LAUNCH_TERMINAL_OUTCOMES.includes(state.outcome));
+}
+
 /** Dispatches only the work already queued by an act or an executor switch. */
 export function createCloudRunJobDispatcher(
   options: Omit<StudioCloudRunJobConfig, "taskTimeoutSeconds"> & { readonly job: string },

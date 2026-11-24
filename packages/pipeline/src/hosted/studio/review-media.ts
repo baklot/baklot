@@ -166,9 +166,13 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
   }
   return value as ReviewLaunch;
 }
-/** The launch's execution is over, or never existed: nothing it started can still claim the review. */
+/** The platform showed that the launch never started an execution (it refused the request) or that its execution ended. A legacy marker never shows it. */
+function launchEnded(launch: ReviewLaunch | null): boolean {
+  return launch?.format === "studio-review-launch-v2" && (launch.delivery === "refused" || launch.outcome !== undefined);
+}
+/** The launch's execution is over, or never existed, and no worker claimed it: nothing it started can still claim the review. */
 function launchResolved(launch: ReviewLaunch | null): boolean {
-  return launch?.format === "studio-review-launch-v2" && launch.consumed !== true && (launch.delivery === "refused" || launch.outcome !== undefined);
+  return launch?.format === "studio-review-launch-v2" && launch.consumed !== true && launchEnded(launch);
 }
 interface ReviewLaunchPermitIndex {
   readonly format: "studio-review-launch-permits-v1";
@@ -469,14 +473,17 @@ export function abandonStudioStaleReviewWork(tx: StateTransaction, address: Stud
 }
 
 /**
- * The marker and a bounded send permit commit before the launch is sent. A send that may have started an execution is
- * relaunched only once that execution is known to be over (`requireResolvedPrior`), because a second one would run beside it.
+ * The marker and a bounded send permit commit before the launch is sent. A launch that may have started an execution is
+ * never sent again until the platform has shown that execution ended, whether or not a worker claimed it: a second
+ * execution would run beside the first. A legacy marker names no execution, so only a caller that has just seen the job
+ * idle (`legacyDrained`) may replace it. A jobs port that cannot reconcile is the local one, which has no execution to
+ * start beside, and keeps the lease and backoff rules.
  */
 async function prepareReviewLaunch(
-  rt: Pick<StudioReviewReclaimRuntime, "db" | "clock" | "maxClockSkewMs">,
+  rt: Pick<StudioReviewReclaimRuntime, "db" | "clock" | "maxClockSkewMs" | "media">,
   address: StudioAddress,
   id: string,
-  options: { readonly epoch: string | null; readonly force?: boolean; readonly expectedLaunch?: ReviewLaunch | null; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly waitForPending?: boolean; readonly requireResolvedPrior?: boolean },
+  options: { readonly epoch: string | null; readonly force?: boolean; readonly expectedLaunch?: ReviewLaunch | null; readonly guard?: (tx: StateTransaction) => Promise<void>; readonly waitForPending?: boolean; readonly legacyDrained?: boolean },
 ): Promise<StudioMediaLaunch | null> {
   const permit = await rt.db.transaction(async (tx) => {
     const [rawRecord, rawState, rawLaunch, rawClaim, fence, permits] = await Promise.all([
@@ -495,7 +502,8 @@ async function prepareReviewLaunch(
     const skew = rt.maxClockSkewMs ?? 0;
     if (!Number.isSafeInteger(skew) || skew < 0) throw new StateConflict("invalid review clock skew");
     if (prior?.format === "studio-review-launch-v2" && prior.deadlineMs + skew > now) return null;
-    if (options.requireResolvedPrior && prior?.format === "studio-review-launch-v2" && prior.consumed !== true && !launchResolved(prior)) return null;
+    if (rt.media.jobs.reconcile !== undefined && prior !== null && !launchEnded(prior) &&
+      !(prior.format === "studio-review-launch-v1" && options.legacyDrained === true)) return null;
     const livePermits = permits.entries.filter((entry) => entry.deadlineMs + skew > now);
     if (livePermits.some((entry) => entry.id === id)) return null;
     if (livePermits.length >= STUDIO_REVIEW_WORK_MAX) throw new StateConflict("review launch permits full");
@@ -605,35 +613,44 @@ async function failMissingLegacyReview(rt: StudioReviewReclaimRuntime, address: 
 }
 
 export type StudioReviewLaunchReconciliation =
-  /** There is no launch to reconcile: none was sent, a worker claimed it, or the port cannot reconcile. */
+  /** There is no launch to reconcile: none was sent, or the jobs port cannot reconcile. */
   | "none"
   /** The launch already carries its evidence: the platform refused it, or its execution ended. */
   | "resolved"
-  /** The execution just recorded as ended. The review may be launched again. */
+  /** The execution just recorded as ended, whether or not a worker had claimed it. The review may be launched again. */
   | "terminal"
+  /** A legacy launch, and the job runs nothing: nothing it started can still run. Nothing is recorded, and the review may be launched again. */
+  | "drained"
   /** The execution may still run, or the platform did not answer: nothing is relaunched or released. */
   | "running"
   | "unknown";
 
 /**
  * Asks the execution platform what became of the review's latest launch, and records the outcome only when it is terminal.
- * A launch is released only by evidence: elapsed time, a lapsed lease or a failed read never says an execution ended.
+ * A launch is released only by evidence: elapsed time, a lapsed lease or a failed read never says an execution ended, and
+ * neither does a worker's claim. A claimed launch is read by the execution its worker recorded as its runner. A legacy
+ * launch has no execution to read, so it is released only while the job runs nothing.
  * It sends and starts nothing, and it writes only while the production is still in the epoch the caller read.
  */
 export async function reconcileStudioReviewLaunch(rt: StudioReviewReclaimRuntime, address: StudioAddress, id: string, expectedEpoch: string | null): Promise<StudioReviewLaunchReconciliation> {
   const jobs = rt.media.jobs;
   if (jobs.reconcile === undefined) return "none";
-  const [rawLaunch, fence] = await Promise.all([rt.db.get<unknown>(launchPath(address, id)), readStudioWorkFence(rt.db, address)]);
+  const [rawLaunch, rawState, fence] = await Promise.all([rt.db.get<unknown>(launchPath(address, id)), rt.db.get<unknown>(statePath(address, id)), readStudioWorkFence(rt.db, address)]);
   if (fence.state !== "active" || fence.epoch !== expectedEpoch) return "unknown";
   const prior = checkedLaunch(rawLaunch);
-  if (prior?.format !== "studio-review-launch-v2" || prior.consumed === true) return "none";
-  if (launchResolved(prior)) return "resolved";
+  if (prior === null) return "none";
+  if (prior.format === "studio-review-launch-v1") {
+    if (jobs.idle === undefined) return "unknown";
+    try { return await jobs.idle() ? "drained" : "running"; } catch { return "unknown"; }
+  }
+  if (launchEnded(prior)) return "resolved";
   const skew = rt.maxClockSkewMs ?? 0;
   // The request may still be in flight until its permit has lapsed; nothing is asked before then.
   if (prior.deadlineMs + skew > clock(rt)) return "unknown";
+  const runner = prior.consumed === true && rawState !== null ? checkedState(rawState).runner : null;
   let reconciled: StudioMediaReconciled;
   try {
-    reconciled = await jobs.reconcile({ attemptId: prior.attemptId, execution: prior.execution ?? null, launchedAtMs: prior.atMs });
+    reconciled = await jobs.reconcile({ attemptId: prior.attemptId, execution: prior.execution ?? null, ...(runner === null ? {} : { runner }), launchedAtMs: prior.atMs });
   } catch {
     return "unknown";
   }
@@ -643,7 +660,7 @@ export async function reconcileStudioReviewLaunch(rt: StudioReviewReclaimRuntime
     const [raw, current] = await Promise.all([tx.get<unknown>(launchPath(address, id)), readStudioWorkFence(tx, address)]);
     const latest = checkedLaunch(raw);
     if (current.state !== "active" || current.epoch !== expectedEpoch || latest?.format !== "studio-review-launch-v2" ||
-      latest.attemptId !== prior.attemptId || latest.wireNonce !== prior.wireNonce || latest.consumed === true || launchResolved(latest)) return false;
+      latest.attemptId !== prior.attemptId || latest.wireNonce !== prior.wireNonce || launchEnded(latest)) return false;
     // The execution is named once, and an outcome never changes: a record that names another execution is not this one's.
     if (latest.execution !== undefined && reconciled.execution !== null && latest.execution !== reconciled.execution) return false;
     const named = reconciled.execution === null || latest.execution !== undefined ? {} : { execution: reconciled.execution };
@@ -653,6 +670,17 @@ export async function reconcileStudioReviewLaunch(rt: StudioReviewReclaimRuntime
     return true;
   });
   return recorded ? "terminal" : "unknown";
+}
+
+/**
+ * The one way a review is launched again. The platform is asked what became of its latest launch first, and the review is
+ * launched only once that launch ended, or, for a legacy marker, once the job runs nothing. Archive's recovery and the
+ * staging sweep both come through here, so neither starts an execution beside one that may still run.
+ */
+async function relaunchReview(rt: StudioReviewReclaimRuntime, address: StudioAddress, id: string, epoch: string | null): Promise<StudioMediaLaunch | null> {
+  const reconciled = await reconcileStudioReviewLaunch(rt, address, id, epoch);
+  if (reconciled === "running" || reconciled === "unknown") return null;
+  return prepareReviewLaunch(rt, address, id, { epoch, waitForPending: true, ...(reconciled === "drained" ? { legacyDrained: true } : {}) });
 }
 
 /** Recover indexed work, including legacy reviews whose sources predate staging. */
@@ -681,12 +709,7 @@ export async function recoverStudioReviewWork(rt: StudioReviewReclaimRuntime, ad
       const staged = await rt.media.store.staging?.sourceSlot?.(ownerOf(address, record.stageId, id), file);
       if (!staged && (await rt.media.store.readRange(address, record.sourceDigest, { start: 0, end: 0 }))?.byteLength !== 1) continue;
     }
-    const reconcilable = rt.media.jobs.reconcile !== undefined;
-    if (reconcilable) {
-      const reconciled = await reconcileStudioReviewLaunch(rt, address, id, fence.epoch);
-      if (reconciled === "running" || reconciled === "unknown") continue;
-    }
-    const launch = await prepareReviewLaunch(rt, address, id, { epoch: fence.epoch, waitForPending: true, requireResolvedPrior: reconcilable });
+    const launch = await relaunchReview(rt, address, id, fence.epoch);
     if (launch === null) continue;
     dispatchReviewRecovery(rt, launch);
     launched++;
@@ -832,7 +855,6 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
   }
   const launch = await prepareReviewLaunch(rt, address, id, {
     epoch: result.epoch, force: result.forceLaunch, expectedLaunch: result.previousLaunch, guard: sourceGuard,
-    requireResolvedPrior: rt.media.jobs.reconcile !== undefined,
   });
   if (launch === null) return { id, state: checkedState(await rt.db.get<unknown>(stateDoc)), started: false };
   let sent: boolean | StudioMediaLaunchResult = false;
@@ -1751,7 +1773,7 @@ export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime,
   const restart = async (address: StudioAddress, id: string, epoch: string | null): Promise<void> => {
     const key = `${address.accountId}:${address.productionId}:${id}`;
     if (started.has(key) || started.size >= REVIEW_RECOVERY_LIMIT) return;
-    const launch = await prepareReviewLaunch(rt, address, id, { epoch, waitForPending: true });
+    const launch = await relaunchReview(rt, address, id, epoch);
     if (launch === null) return;
     started.add(key);
     dispatchReviewRecovery(rt, launch);
