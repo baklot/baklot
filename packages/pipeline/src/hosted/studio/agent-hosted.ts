@@ -7,7 +7,7 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
-import { studioAgentWorkCeiling } from "./agent-availability.ts";
+import { studioHostedWorkCeiling } from "./agent-availability.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
@@ -163,6 +163,9 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
       const output = await context.withWorkLease(async (lease): Promise<StudioAgentOutput | null> => {
         await assertStudioWorkActive(rt.db, address, lease.workEpoch ?? null);
         if (work.startedBy.person.kind !== "person") throw new StateConflict("agent work was not started by a person");
+        // The most this work may cost, set when the studio claims it and held across both attempts. It is the studio's own bound, not the account's
+        // executor choice at the time of the call: the owner can switch to the assistant after the claim, and the claimed work still sends.
+        const approved = await studioHostedWorkCeiling(rt, address, { stageId: work.stageId, kind: work.kind });
         const transition: Transition = { workId: work.workId, lease, runner: context.runner };
         const gate = work.kind === "read" && work.subject?.kind === "gate";
         const gateId = gate && work.subject?.kind === "gate" ? work.subject.actionId : null;
@@ -377,8 +380,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
           };
-          // The most this work may cost, read once before its first send and held across both attempts: a cap raised afterwards cannot lift it.
-          const approved = await studioAgentWorkCeiling(rt, address, { stageId: work.stageId, kind: work.kind });
+          // A ceiling that could not be set is a refusal before any paid attempt, never a call with no bound.
+          if (approved.kind === "held") return hold(approved.reason, `no spending ceiling could be set for this work (${approved.reason}), so nothing was sent`);
           const outcome = await runHostedTextCall<CheckedAnswer>({
             operationClass,
             stationId: work.stageId,

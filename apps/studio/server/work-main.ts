@@ -163,8 +163,13 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
   let failure: { readonly error: unknown } | undefined;
   const refused = new Set<string>();
   const released = new Set<string>();
-  // A run recorded progress when one of its claims ended outside the queue: an outcome it wrote, which its successor may follow at once.
-  let progressed = false;
+  // Progress is what this run itself wrote: a completion that returned, one fenced transaction under this runner's lease. A terminal
+  // state the run only reads back is no proof of that, because another act can supersede an open make while the run is active.
+  let completions = 0;
+  const recordCompletion: StudioWorkCompletion = async (...args) => {
+    await complete(...args);
+    completions += 1;
+  };
   let failedWorkId: string | undefined;
   try {
     while (nowOf(rt) - started < budget) {
@@ -178,9 +183,8 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       if (claimed === null) break;
       failedWorkId = claimed.workId;
       refused.clear();
-      const outcome = await executeClaim(rt, address, claimed, runner, taskFor, complete, options.scheduleRenewal);
+      const outcome = await executeClaim(rt, address, claimed, runner, taskFor, recordCompletion, options.scheduleRenewal);
       if (outcome === "released") released.add(claimed.workId);
-      else progressed = true;
       failedWorkId = undefined;
     }
   } catch (error) {
@@ -208,9 +212,9 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        // Progress is the run's own, recorded under the ticket its own claim consumed (claimAgentRunner consumed exactly options.launch).
-        // A run with no ticket, a legacy job, has none to name and waits out the backoff.
-        const progress = options.launch !== undefined && (progressed || terminalFailure) ? { consumedAttemptId: options.launch.attemptId } : undefined;
+        // The skip is the run's own: a completion it wrote, under the ticket its own claim consumed (claimAgentRunner consumed exactly
+        // options.launch). A run with no ticket, a legacy job, or whose terminal states were written by others, waits out the backoff.
+        const progress = options.launch !== undefined && completions > 0 ? { consumedAttemptId: options.launch.attemptId } : undefined;
         const launch = await requestSuccessorAgentWorkDispatch(rt, address, runner.workEpoch ?? null, progress);
         if (!launch.ok && !launch.deferred) throw launch.error;
       }
