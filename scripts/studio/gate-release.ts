@@ -48,6 +48,13 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "authoring-checks": `${INSTRUMENTS_DIR}/authoring-checks.ts`,
  "animatic-render-otio": `${INSTRUMENTS_DIR}/animatic-render-otio.ts`,
  "animatic-currency": `${INSTRUMENTS_DIR}/animatic-currency.ts`,
+ // W2-MEASURE picture slice: the media instruments of media/picture.ts.
+ "still-decode-dimensions": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "still-forbidden-text": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "still-plate-state": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "container-facts-ffprobe": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "shot-inspection": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ "technique-starts-on-still": `${INSTRUMENTS_DIR}/media/picture.ts`,
 };
 
 /** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */
