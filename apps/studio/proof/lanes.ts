@@ -22,7 +22,7 @@ interface Lane {
   run(stack: LaneStack): Promise<readonly string[]>;
 }
 
-// study-hold is not proven: its before step is refused because the shot list still waits on Look & direction (issue #288). The default run leaves it out; --lane study-hold still selects it.
+// study-hold is not proven: its acceptance expects one storyboard study, but a direct request runs every study its plan names within one sweep. Opt-in: --lane study-hold selects it.
 const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
 
 /** Select by discovered lane filename; no selector runs every proven lane in filename order. */

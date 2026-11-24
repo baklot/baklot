@@ -16,7 +16,7 @@ import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeS
 import { studioDigest, studioPolicyPath } from "./contract.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
 
@@ -106,7 +106,7 @@ function checkClassRouting(records: readonly unknown[], allowNonCheapest: boolea
 }
 
 /** Writes one class record as revision 1. A concurrent writer that stored the same content first is accepted. */
-async function writeClassRoute(db: StateDatabase, address: StudioProductionAddress, route: ClassRouteWrite, inputDigest: string, options: StudioProductionOptions): Promise<void> {
+async function writeClassRoute(db: StateDatabase, address: StudioProductionAddress, route: ClassRouteWrite, inputDigest: string, options: StudioProductionOptions, expectedEpoch: string | null): Promise<void> {
   try {
     await writeStudioArtifact(
       db,
@@ -123,7 +123,7 @@ async function writeClassRoute(db: StateDatabase, address: StudioProductionAddre
         inputs: [],
         inputDigest,
       },
-      options,
+      { ...options, expectedEpoch },
     );
   } catch (error) {
     if (!(error instanceof StudioArtifactConflict)) throw error;
@@ -138,6 +138,7 @@ async function writeClassRoute(db: StateDatabase, address: StudioProductionAddre
  * digest, throws StateConflict. A replay that completes a commission whose routing write failed writes only what is missing.
  */
 async function commissionClassRouting(db: StateDatabase, address: StudioProductionAddress, writes: readonly ClassRouteWrite[], options: StudioProductionOptions): Promise<void> {
+  const fence = await readStudioWorkFence(db, address);
   const stored = new Map<string, string>();
   for (const snapshot of await loadStudioArtifacts(db, address)) {
     if (snapshot.type === "routing" && snapshot.artifactId.startsWith("routing/class/")) stored.set(snapshot.artifactId, snapshot.digest);
@@ -150,7 +151,7 @@ async function commissionClassRouting(db: StateDatabase, address: StudioProducti
     const digest = stored.get(write.artifactId);
     if (digest === write.digest) continue;
     if (digest !== undefined) throw new StateConflict(DIFFERENT_ROUTING);
-    await writeClassRoute(db, address, write, inputDigest, options);
+    await writeClassRoute(db, address, write, inputDigest, options, fence.epoch);
   }
 }
 

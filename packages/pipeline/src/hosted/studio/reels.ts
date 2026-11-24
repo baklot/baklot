@@ -477,7 +477,7 @@ export async function renderStudioReel(
     ...address, artifactId, type: REEL_ARTIFACT_TYPE[stage], baseRevision: current?.revision.revision ?? null,
     content: null, digest: output.digest, inputs: plan.inputs, inputDigest: plan.inputDigest,
     author: { kind: "system", component: "studio-reel" }, origin: "transform", summary: `${stage} reel`,
-  }, rt.clock ? { clock: rt.clock } : {}, async (tx) => {
+  }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch }, async (tx) => {
     if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) {
       throw new StudioReelUnavailable("the artifacts or reviews moved while the reel was rendered");
     }

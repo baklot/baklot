@@ -27,6 +27,7 @@ import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 import { studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { studioUnitPolicies } from "./evaluation.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
@@ -274,7 +275,7 @@ async function greenlightVersion(
  db: StateDatabase,
  address: StudioAddress,
  input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding; readonly access: StudioAccess | null },
- options: StudioClockOptions,
+ options: StudioClockOptions & { readonly expectedEpoch: string | null },
 ): Promise<StudioReviewVersion> {
  const fence = await studioArtifactFence(db, address);
  const documents = studioShownDocuments("board", await loadStudioArtifacts(db, address));
@@ -295,7 +296,7 @@ async function greenlightVersion(
   address,
   "board",
   { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
-  options,
+  { ...options, expectedEpoch: options.expectedEpoch },
  );
 }
 
@@ -347,6 +348,7 @@ function greenlightMemberAccess(address: StudioAddress, actor: Principal, access
  * with no reason. Otherwise it opens or reuses the board version and prepares the challenge through the review engine.
  */
 export async function prepareStudioGreenlight(db: StateDatabase, address: StudioAddress, input: PrepareStudioGreenlightInput, options: StudioClockOptions = {}): Promise<PreparedStudioGreenlight> {
+ const workEpoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(db, address)).epoch;
  const decision = input.decision ?? { value: "approve" as const };
  if (decision.value === "reject" && (decision.reason ?? "").trim() === "") throw new StudioGreenlightRefused("invalid_payload", "a reject carries its reason");
  const access = greenlightMemberAccess(address, input.actor, input.access);
@@ -362,9 +364,9 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
  if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
  await assertGreenlightNotes(db, address, decision, input.candidateBinding);
 
- const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, options);
+ const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, { ...options, expectedEpoch: workEpoch });
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
- const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access, input.candidateBinding), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest, ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }) }, options);
+ const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access, input.candidateBinding), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest, ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }) }, { ...options, expectedEpoch: workEpoch });
  return {
   challengeId: prepared.challengeId,
   challenge: prepared.challenge,
