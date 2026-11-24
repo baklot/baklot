@@ -7,7 +7,7 @@
 import { ApiError } from "../api.ts";
 import { assetPath, type LibraryFileReply, type SharedAssetMakeBody, type SharedAssetMakeReply, type SharedLibraryView, type SharedPlace } from "../api-shared.ts";
 import { h, replaceChildren } from "../dom.ts";
-import { FILES_FIRST, KIND_NOT_MADE, PICTURE_TYPES, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
+import { FILE_TOO_LARGE, FILES_FIRST, KIND_NOT_MADE, PICTURE_TYPES, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
 
 export interface NewSharedAssetActions {
   /** Add one client file to the library. Rejects with the server's refusal. */
@@ -29,6 +29,8 @@ const HOLDS: Readonly<Record<string, readonly string[]>> = {
   "intros-idents": ["client", "brand", "campaign", "series"],
 };
 const PICTURES: readonly string[] = ["image/png", "image/jpeg", "image/webp"];
+/** The largest client file the library takes (packages/pipeline STUDIO_LIBRARY_UPLOAD_MAX_BYTES). */
+const MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 /** Opens the dialog. `where` is the place to start on, null for the client; `placeLabel` names a place in the list. */
 export function openNewSharedAsset(view: SharedLibraryView, where: string | null, placeLabel: (place: SharedPlace) => string, actions: NewSharedAssetActions): void {
@@ -58,7 +60,7 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     h("p", { class: "hint", id: "asset-words-hint" }, "The agents make it, check it and bring it back for your call."),
     words,
     h("label", { for: "asset-files" }, "The client's files"),
-    h("p", { class: "hint", id: "asset-files-hint" }, "Marks, guides, photos or 3D files. The studio never draws a client's mark or product from words."),
+    h("p", { class: "hint", id: "asset-files-hint" }, "Marks, guides or photos, as PNG, JPEG or WebP. The studio never draws a client's mark or product from words."),
     files,
     h("div", { class: "toolbar dialog-actions" }, make, cancel),
     alert,
@@ -89,9 +91,10 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     const text = name.value.trim();
     const file = files.files?.[0] ?? null;
     if (text === "") return refuse("Give it a name.", name);
-    if (NEEDS_FILES.includes(kind.value) && file === null) return refuse(FILES_FIRST, files);
+    if ((NEEDS_FILES.includes(kind.value) || kind.value === MADE_KIND) && file === null) return refuse(FILES_FIRST, files);
     if (kind.value !== MADE_KIND) return refuse(KIND_NOT_MADE, kind);
     if (file !== null && !PICTURES.includes(file.type)) return refuse(PICTURE_TYPES, files);
+    if (file !== null && file.size > MAX_FILE_BYTES) return refuse(FILE_TOO_LARGE, files);
     sending = true;
     make.disabled = true;
     alert.hidden = true;

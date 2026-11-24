@@ -98,6 +98,10 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
     h("p", { class: "stage-purpose" }, view.purpose),
     h("p", { class: "stage-status" }, h("span", { class: "stamp", "data-status": stamp }, sharedWord(view.state)), h("span", { class: "stage-line" }, sharedStatusLine(view.state))),
   );
+  // Accepted versions a production has not taken yet: the studio retries them whenever this page is opened.
+  const recompile = view.recompileWaiting > 0
+    ? h("p", { class: "call-alert call-notice", role: "status" }, "Some productions have not taken this version yet. The studio tries again each time this page opens.")
+    : null;
   // What accepting does sits right under the call, so it is read before the call is made.
   const ifYouAccept = view.call.kind === "decide" && view.ifYouAccept.length > 0
     ? h("section", { class: "glass-pane page-list", "aria-labelledby": "accept-h" }, h("h2", { id: "accept-h" }, "If you accept"), h("ul", { class: "ruled text-rows" }, view.ifYouAccept.map((line) => h("li", null, line))))
@@ -130,6 +134,7 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
     "div",
     { class: "studio stage-page asset-page", "data-asset": assetPath(view.asset) },
     head,
+    recompile,
     callRegion(view, actions, notice, openComposer),
     notes,
     ifYouAccept,
@@ -218,10 +223,10 @@ function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedN
   }
 }
 
-/** An amount in millionths of a US dollar, in the mock's words: cents when whole, four places otherwise. */
-function dollars(micros: number): string {
+/** An amount in millionths of a US dollar, in the mock's words: cents when whole, four places otherwise. Four places round up, so a bound is never shown below its amount. */
+export function dollars(micros: number): string {
   if (micros > 0 && micros < 100) return "under $0.0001";
-  return micros % 10_000 === 0 ? `$${(micros / 1_000_000).toFixed(2)}` : `$${(Math.round(micros / 100) / 10_000).toFixed(4)}`;
+  return micros % 10_000 === 0 ? `$${(micros / 1_000_000).toFixed(2)}` : `$${(Math.ceil(micros / 100) / 10_000).toFixed(4)}`;
 }
 
 /**
