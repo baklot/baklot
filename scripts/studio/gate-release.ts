@@ -55,6 +55,13 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "container-facts-ffprobe": `${INSTRUMENTS_DIR}/media/picture.ts`,
  "shot-inspection": `${INSTRUMENTS_DIR}/media/picture.ts`,
  "technique-starts-on-still": `${INSTRUMENTS_DIR}/media/picture.ts`,
+ // W2-MEASURE sound slice: the six sound instruments share one host module.
+ "narration-overlap": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ "audio-duration-transcript-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ "score-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ "sound-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ "audio-cohesion-rendered-mix": `${INSTRUMENTS_DIR}/media/sound.ts`,
+ "loudness-measured": `${INSTRUMENTS_DIR}/media/sound.ts`,
 };
 
 /** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */
