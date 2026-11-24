@@ -560,7 +560,7 @@
           "param": "input"
         },
         "-vf",
-        "scdet=threshold=10,metadata=print:key=lavfi.scd.score",
+        "scdet=threshold=10,metadata=print:file=-:key=lavfi.scd.score",
         "-an",
         "-f",
         "null",

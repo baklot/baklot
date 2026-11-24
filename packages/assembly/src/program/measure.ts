@@ -25,13 +25,30 @@ export function parseSignalstats(stderr: string): { readonly ymin: number; reado
   return { ymin: Math.min(...lows), ymax: Math.max(...highs) };
 }
 
-/** The scene-change score of each frame, from the `lavfi.scd.score` lines scdet prints: one line per frame, in frame order. */
-export function parseScdet(stderr: string): readonly { readonly frame: number; readonly score: number }[] {
-  const scores: { frame: number; score: number }[] = [];
-  for (const match of stderr.matchAll(/lavfi\.scd\.score=(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)/g)) {
-    scores.push({ frame: scores.length, score: Number(match[1]) });
+/** One frame's scene-change score: its number in the picture and the score scdet gave it. */
+export interface SceneScore { readonly frame: number; readonly score: number }
+
+/**
+ * The scene-change score of each frame, from the metadata print that `l-edit-scdet` writes to stdout (`file=-`). A frame
+ * prints its `frame:N` header, then its `lavfi.scd.score=V` line. A score takes the number of the header before it; a score
+ * with no header takes its place in the output. The scores must be one per frame, numbered 0 to `frames - 1` in order.
+ * Any other count or numbering is not a measurement of this picture, so the result is null.
+ */
+export function parseScdet(output: string, frames: number): readonly SceneScore[] | null {
+  const scores: SceneScore[] = [];
+  let header: number | null = null;
+  for (const line of output.split("\n")) {
+    const tagged = /^frame:\s*(\d+)\s+pts:/.exec(line);
+    if (tagged) {
+      header = Number(tagged[1]);
+      continue;
+    }
+    const score = /^lavfi\.scd\.score=(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)$/.exec(line);
+    if (score === null) continue;
+    scores.push({ frame: header ?? scores.length, score: Number(score[1]) });
+    header = null;
   }
-  return scores;
+  return scores.length === frames && scores.every((item, index) => item.frame === index) ? scores : null;
 }
 
 /** A join measurement keeps this many of the highest scores, in frame order. */
@@ -136,8 +153,10 @@ function fraction(text: string | undefined): number | null {
 /** Reads the first video and audio streams of an ffprobe `-of json` document. */
 export function parseProbe(json: string): ProbeFacts {
   const document = JSON.parse(json) as {
-    streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; r_frame_rate?: string;
-      nb_read_frames?: string; nb_frames?: string; sample_rate?: string; channels?: number }[];
+    streams?: {
+      codec_type?: string; codec_name?: string; width?: number; height?: number; r_frame_rate?: string;
+      nb_read_frames?: string; nb_frames?: string; sample_rate?: string; channels?: number
+    }[];
     format?: { duration?: string };
   };
   const streams = document.streams ?? [];

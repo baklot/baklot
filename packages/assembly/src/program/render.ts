@@ -155,7 +155,7 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
       const result = await run("ffmpeg", "l-edit-silencedetect", { input: nameOf(digest) });
       silences.push({ digest, spans: parseSilences(result.stderr.toString("utf8")).map((span) => ({ start: span.start, end: span.end })) });
     }
-    let picture: { readonly joined: string; readonly titled: string | null } | null = null;
+    let picture: { readonly joined: string; readonly titled: string | null; readonly frames: number } | null = null;
     if (plan.picture !== null) {
       if (plan.width === null || plan.height === null) throw new Refusal("invalid_plan", "a picture needs its frame size");
       const encode = PROGRAM_PICTURE_PROFILES[plan.profile === "finished-v1" ? "finished-v1" : "cut-v1"];
@@ -216,7 +216,9 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
     }
     if (plan.measure.joins && picture !== null) {
       const result = await run("ffmpeg", "l-edit-scdet", { input: picture.joined });
-      const summary = summarizeJoins(parseScdet(result.stderr.toString("utf8")), joinFrames(plan.picture ?? { items: [], joins: [] }));
+      const scores = parseScdet(result.stdout.toString("utf8"), picture.frames);
+      if (scores === null) throw new Refusal("render_failed", `the scene scores do not hold one score per frame of the joined picture, ${picture.frames} frames`);
+      const summary = summarizeJoins(scores, joinFrames(plan.picture ?? { items: [], joins: [] }));
       if (summary === null) throw new Refusal("render_failed", "the scene scores do not cover every join");
       measurements.push({ id: "joins", command: "l-edit-scdet", argv: [...result.argv], input: (await hashFile(join(directory, picture.joined))).digest, values: summary });
     }
@@ -275,7 +277,7 @@ async function buildPicture(
   plan: StudioProgramPlan,
   frame: { readonly width: number; readonly height: number; readonly encode: PictureEncode },
   context: PictureContext,
-): Promise<{ readonly joined: string; readonly titled: string | null }> {
+): Promise<{ readonly joined: string; readonly titled: string | null; readonly frames: number }> {
   const { run, register, writeText, nameOf, fonts } = context;
   const picture = plan.picture!;
   const fps = plan.fps;
@@ -316,7 +318,7 @@ async function buildPicture(
     picture.joins.reduce((sum, between) => sum + dissolvedFrames(between), 0);
   const joinedFrames = (await probeOf(run, "picture-joined.mp4")).frames ?? 0;
   if (joinedFrames !== expected) throw new Refusal("render_failed", `the joined picture holds ${joinedFrames} frames, not ${expected}`);
-  if (picture.titles.length === 0) return { joined: "picture-joined.mp4", titled: null };
+  if (picture.titles.length === 0) return { joined: "picture-joined.mp4", titled: null, frames: joinedFrames };
   const specs: readonly TitleSpec[] = picture.titles;
   const textfiles = specs.map((_, index) => `title-${index}.txt`);
   for (const [index, title] of specs.entries()) await writeText(textfiles[index]!, title.text);
@@ -326,7 +328,7 @@ async function buildPicture(
     preset: encode.preset, crf: encode.crf, gop: encode.gop,
   });
   await register("picture-titled.mp4", "video/mp4");
-  return { joined: "picture-joined.mp4", titled: "picture-titled.mp4" };
+  return { joined: "picture-joined.mp4", titled: "picture-titled.mp4", frames: joinedFrames };
 }
 
 async function probeOf(run: Run, name: string): Promise<ProbeFacts> {

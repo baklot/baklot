@@ -94,9 +94,10 @@ function safeFilter(command: string, name: string, value: string): boolean {
 const MAX_OUTPUT = 4 * 1024 * 1024;
 /** Commands that print one line per frame or per 100 milliseconds, so their raw output grows with the length of the cut. Measured
  * with ffmpeg 8.1.2: levels (two metadata filters) print about 494 KB a minute at 30 fps, so about 988 KB at 60 fps; scene
- * scores about 240 KB a minute at 30 fps; loudness about 97 KB a minute at any rate. At 256 MiB the runner reads about 4.5 hours
- * of 60 fps levels, 9 hours of 60 fps scene scores and 46 hours of loudness. The render keeps a summary of the scene scores, so
- * its outcome does not grow with the cut. A longer cut fails with the output limit. */
+ * scores, printed on stdout, about 118 KB a minute at 30 fps and 237 KB at 60 fps (ffmpeg 7.1.5 prints the same bytes); loudness
+ * about 97 KB a minute at any rate. At 256 MiB the runner reads about 4.5 hours of 60 fps levels, 19 hours of 60 fps scene scores
+ * and 46 hours of loudness. The render keeps a summary of the scene scores, so its outcome does not grow with the cut. A longer cut
+ * fails with the output limit. */
 const PER_FRAME_OUTPUT: Readonly<Record<string, true>> = { "l-edit-ebur128": true, "l-edit-scdet": true, "l-edit-signalstats": true };
 export function outputLimit(toolId: string, commandId: string): number {
   if (toolId === "ffprobe" && (commandId === "review-keyframes" || commandId === "assembly-timing-packets")) return 32 * 1024 * 1024;
@@ -151,8 +152,8 @@ async function verifiedInput(name: string, directory: string, workspace: StudioC
         const header = Buffer.alloc(24);
         const { bytesRead } = await file.read(header, 0, header.length, 0);
         if (bytesRead !== 24 || !header.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ||
-            header.subarray(12, 16).toString("ascii") !== "IHDR" || header.readUInt32BE(16) !== 768 ||
-            header.readUInt32BE(20) !== 768) throw new Error("invalid turntable frame");
+          header.subarray(12, 16).toString("ascii") !== "IHDR" || header.readUInt32BE(16) !== 768 ||
+          header.readUInt32BE(20) !== 768) throw new Error("invalid turntable frame");
       } finally { await file.close(); }
     } else {
       await validateMediaContent(path, mediaType);

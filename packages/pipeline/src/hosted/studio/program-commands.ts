@@ -97,7 +97,7 @@ const COMMANDS: readonly ProgramCommand[] = [
   },
   {
     tool: "ffmpeg", id: "l-edit-scdet", does: "Scores how much the picture changes at each frame.",
-    argv: [...MEASURE, "-i", p("input"), "-vf", "scdet=threshold=10,metadata=print:key=lavfi.scd.score", "-an", "-f", "null", "-"],
+    argv: [...MEASURE, "-i", p("input"), "-vf", "scdet=threshold=10,metadata=print:file=-:key=lavfi.scd.score", "-an", "-f", "null", "-"],
     params: { input }, media: ["input"], mediaTypes: VIDEO,
   },
   {

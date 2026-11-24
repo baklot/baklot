@@ -82,18 +82,18 @@ describe("the runner's output cap", () => {
     }
   }, LONG);
 
-  test("the joins of a twenty-minute cut, more than 4 MiB of scene scores, are accepted", async () => {
+  test("the joins of a forty-five-minute cut, more than 4 MiB of scene scores on stdout, are accepted", async () => {
     const sources = mkdtempSync(join(tmpdir(), "tool-output-source-"));
     try {
-      // Twenty minutes at 30 fps: 36,000 frames, one score each.
+      // Forty-five minutes at 30 fps: 81,000 frames, one score each, about 5.3 MB on stdout.
       const source = join(sources, "cut.mp4");
-      runFfmpeg(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=30", "-t", "1200", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", source]);
+      runFfmpeg(["-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=30", "-t", "2700", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", source]);
       const job = jobWith(source, "video/mp4");
       try {
         const joins = await runToolCommand(loadStudioToolRegistry(), "ffmpeg", "l-edit-scdet", { input: "input" }, job.workspace);
         expect(joins.exitCode).toBe(0);
-        expect(joins.stderr.length).toBeGreaterThan(4 * MiB);
-        expect(joins.stderr.toString("utf8")).toContain("lavfi.scd.score=");
+        expect(joins.stdout.length).toBeGreaterThan(4 * MiB);
+        expect(joins.stdout.toString("utf8")).toContain("lavfi.scd.score=");
       } finally {
         rmSync(job.directory, { recursive: true, force: true });
       }

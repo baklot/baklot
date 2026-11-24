@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { copyFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StudioProgramOutcome, StudioProgramPlan } from "../../core/src/studio/program-render.ts";
-import { localInputName, renderProgram } from "../src/program/index.ts";
+import { localInputName, renderProgram, type ProgramRunner } from "../src/program/index.ts";
 import { centreLuma, flatTake, FPS, H, jobDirectory, runner, sha256File, signatureTake, silenceWav, stage, toneWav, W } from "./program-fixtures.ts";
 
 const NO_MEASURE = { frames: true, loudness: false, stems: false, levels: false, joins: false, spans: [], pauses: [], probe: [] };
@@ -266,6 +266,40 @@ describe("editorial renderer", () => {
     // The second take starts at frame FPS of the joined picture, and its join keeps the score scdet reports there.
     expect(joins?.[0]).toMatchObject({ after: 0, frame: FPS, frames: 0 });
     expect(joins?.[0]?.score).toBeGreaterThan(0);
+  }, 120_000);
+
+  test("a joins measurement whose scores do not hold one per frame refuses the render, as a named failure", async () => {
+    const dir = jobDirectory();
+    const first = join(dir, "first.mp4");
+    const second = join(dir, "second.mp4");
+    signatureTake(first, 1, 16, 3, 64);
+    signatureTake(second, 1, 120, 3, 64);
+    const inputs = [stage(dir, first, "video/mp4"), stage(dir, second, "video/mp4")];
+    const cut = plan({
+      kind: "cut", profile: "cut-v1", frames: 2 * FPS,
+      picture: {
+        items: [
+          { id: "a", input: inputs[0]!.digest, inFrame: 0, outFrame: FPS, grade: null },
+          { id: "b", input: inputs[1]!.digest, inFrame: 0, outFrame: FPS, grade: null },
+        ],
+        joins: [{ after: 0, method: "cut", frames: 0 }],
+        titles: [],
+      },
+      measure: { ...NO_MEASURE, joins: true },
+      inputs,
+    });
+    // scdet loses one frame's score, so the scores no longer line up with the joined picture's frames.
+    const losesAFrame: ProgramRunner = async (tool, id, params, workspace) => {
+      const result = await runner(tool, id, params, workspace);
+      if (id !== "l-edit-scdet") return result;
+      const lines = result.stdout.toString("utf8").split("\n");
+      const score = lines.findIndex((line) => line.startsWith("lavfi.scd.score="));
+      return { ...result, stdout: Buffer.from(lines.filter((_, index) => index !== score).join("\n"), "utf8") };
+    };
+    const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: losesAFrame, ffmpegVersion });
+    expect(result.outcome.status).toBe("refused");
+    expect(result.outcome.reason).toBe("render_failed");
+    expect(result.outcome.detail).toContain("one score per frame of the joined picture, 60 frames");
   }, 120_000);
 
   test("a plan that asks for an archive this build does not pack is refused, not silently dropped", async () => {
