@@ -373,7 +373,7 @@ describe("tools screens in the browser", () => {
         const remotion = (await show(session.page, "tool", "/api/studio/tools/remotion")) as StudioToolView;
         const shown = await readTool(session.page);
         expect(shown).toEqual(expectedTool(remotion));
-        expect(shown.facts).toContainEqual(["Commercial work", "Not confirmed. Jason has not yet confirmed that Baklot qualifies for Remotion's free licence as a for-profit organization with up to three employees. Until he does, commercial productions render without Remotion."]);
+        expect(shown.facts).toContainEqual(["Commercial work", "Allowed"]);
         // The same record with every part empty: its facts, and no heading over nothing.
         const bare: StudioToolView = { ...remotion, usedFor: [], neverFor: [], howItRuns: null, commands: [], stages: [], techniques: [], detail: { licence: null } };
         await show(session.page, "tool", { view: bare });
