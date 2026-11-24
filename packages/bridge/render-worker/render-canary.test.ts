@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "bun:test";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { validateRenderRequest } from "./execute.ts";
+import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER } from "./framing.ts";
 import { canaryJob, renderOrigin, runRenderCanary } from "./render-canary.ts";
 
 const SERVICE_URL = "https://studio-render.example.run.app";
@@ -19,14 +20,16 @@ interface Sent {
 }
 
 /**
- * A render worker that answers the way server.ts does: a framed outcome after a 4-byte length, status 200,
- * and the digest of the job header. The probe is the stream size it reports, or "refused" for a refused outcome.
+ * A render worker that answers the way server.ts does: it reads the job from the one header the server reads (RENDER_JOB_HEADER, the
+ * name server.ts, the client and the canary all import) and answers 400 without it, then replies with a framed outcome after a
+ * 4-byte length, status 200, and the digest of the job header. The probe is the stream size it reports, or "refused" for a refused outcome.
  */
 function worker(probe: { width: number; height: number } | "refused" = { width: 64, height: 64 }) {
   const sent: Sent[] = [];
   const fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const headers = init?.headers as Record<string, string>;
-    const header = headers["x-backlot-render"]!;
+    const header = headers[RENDER_JOB_HEADER];
+    if (typeof header !== "string" || header.length < 1 || !/^[A-Za-z0-9_-]+$/.test(header)) return new Response("Invalid render job", { status: 400 });
     const { jobId } = JSON.parse(Buffer.from(header, "base64url").toString("utf8")) as { jobId: string };
     sent.push({ url: String(url), method: String(init?.method), headers, body: Buffer.from(init?.body as Uint8Array) });
     const outcome = probe === "refused"
@@ -47,7 +50,7 @@ function worker(probe: { width: number; height: number } | "refused" = { width: 
     length.writeUInt32BE(json.length);
     return new Response(Buffer.concat([length, json]), {
       status: 200,
-      headers: { "content-type": "application/octet-stream", "x-backlot-render-request-digest": digest(header) },
+      headers: { "content-type": "application/octet-stream", [RENDER_DIGEST_HEADER]: digest(header) },
     });
   }) as unknown as typeof fetch;
   return { fetch, sent };
@@ -64,7 +67,7 @@ describe("render canary", () => {
     expect(request.method).toBe("POST");
     expect(request.headers.authorization).toBe(`Bearer ${TOKEN}`);
     expect(request.headers["content-type"]).toBe("application/octet-stream");
-    const job = JSON.parse(Buffer.from(request.headers["x-backlot-render"]!, "base64url").toString("utf8"));
+    const job = JSON.parse(Buffer.from(request.headers[RENDER_JOB_HEADER]!, "base64url").toString("utf8"));
     expect(job.command).toBe("ffprobe/streams");
     expect(job.params).toEqual({ input: "canary.mp4" });
     expect(job.inputs).toEqual([{ name: "canary.mp4", digest: digest(input), bytes: input.byteLength, mediaType: "video/mp4" }]);

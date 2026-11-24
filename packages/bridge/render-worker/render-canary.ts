@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { GoogleAuth } from "google-auth-library";
 import { validateStudioRenderOutcome } from "../../core/src/studio/render-job.ts";
-import { RENDER_OUTCOME_LIMIT } from "./framing.ts";
+import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER, RENDER_OUTCOME_LIMIT } from "./framing.ts";
 
 // The studio-render-canary job. It sends one fixed ffprobe/streams job, over fixtures/canary.mp4,
 // to the render worker, and passes only when the worker probes a 64 by 64 video stream. It writes
@@ -128,7 +128,7 @@ export async function runRenderCanary(options: RenderCanaryOptions): Promise<Ren
       headers: {
         authorization: `Bearer ${options.idToken}`,
         "content-type": "application/octet-stream",
-        "x-backlot-render": header,
+        [RENDER_JOB_HEADER]: header,
       },
       body: frameInput(options.input),
     });
@@ -141,7 +141,7 @@ export async function runRenderCanary(options: RenderCanaryOptions): Promise<Ren
       void response.body?.cancel().catch(() => undefined);
       return fail(`render worker answered ${response.status}`);
     }
-    if (response.headers.get("x-backlot-render-request-digest") !== sha256(header)) {
+    if (response.headers.get(RENDER_DIGEST_HEADER) !== sha256(header)) {
       return fail("render response does not answer the canary request");
     }
     const outcome = validateStudioRenderOutcome(parseOutcome(await readBody(response, 4 + RENDER_OUTCOME_LIMIT)));
