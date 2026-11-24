@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { defaultClassRoutingRecords } from "../../../../core/src/default-class-routing.ts";
 import { routingArtifactId } from "../../../../core/src/routing-record.ts";
 import { validateStudioCommission, type StudioCommission } from "../../../../core/src/studio/commission.ts";
-import { briefSchema } from "../../../../core/src/studio/documents/brief.ts";
-import { studioPlacementFormAllowed, studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import { briefSchema, type Brief } from "../../../../core/src/studio/documents/brief.ts";
+import { studioPlacementFormAllowed, studioProjectChain, type StudioProjects } from "../../../../core/src/studio/projects.ts";
+import { studioMediumSchema, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import type { StudioCheckConfirmationRef, StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -25,6 +26,7 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioStarterPolicy } from "./starter.ts";
 import { parseStudioTitle, STUDIO_TITLE_FORMAT, studioTitlePath } from "./title.ts";
 import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "./production-index.ts";
+import { readStudioListedProductions } from "./production-listing.ts";
 import { StudioViewRefused } from "./views.ts";
 
 export interface CreateStudioCommissionInput {
@@ -99,9 +101,19 @@ export async function studioProduceConfirmations(db: StateDatabase, release: Stu
  return confirmed;
 }
 
-/** The real account hierarchy and form choices for the New production page. */
-export async function studioNewProductionChoices(rt: StudioRuntime, person: StudioPerson) {
- const choices = readStudioProjectChoices(await readStudioProjects(rt.db, person.accountId));
+/** The medium and story a new production starts from, read from its nearest sibling (see siblingDefaultsOf). */
+export interface StudioSiblingDefaults {
+ readonly picture: StudioMedium;
+ readonly story: Brief["story"];
+}
+
+/**
+ * The real account hierarchy and form choices for the New production page. With the place it opens in, it also gives that
+ * place's sibling defaults; the place must be one of the person's own projects.
+ */
+export async function studioNewProductionChoices(rt: StudioRuntime, person: StudioPerson, part: string | null = null) {
+ const projects = await readStudioProjects(rt.db, person.accountId);
+ const choices = readStudioProjectChoices(projects);
  const forms = briefSchema.shape.form.options;
  return {
   ...choices,
@@ -110,7 +122,30 @@ export async function studioNewProductionChoices(rt: StudioRuntime, person: Stud
    campaign: forms.filter((form) => studioPlacementFormAllowed(form, "campaign") === null),
    none: forms.filter((form) => studioPlacementFormAllowed(form, null) === null),
   },
+  siblingDefaults: part === null ? null : await siblingDefaultsOf(rt.db, person.accountId, projects, part),
  };
+}
+
+/**
+ * The earliest listed production that New production made in the place's nearest series (an episode) or campaign (a piece).
+ * Only this account's projects, placements and commissions are read. A place outside the account, or one with no series or
+ * campaign above it, has no sibling, so nothing from another account can reach the form.
+ */
+async function siblingDefaultsOf(db: StateDatabase, accountId: string, projects: StudioProjects, projectId: string): Promise<StudioSiblingDefaults | null> {
+ if (!projects.projects.some((project) => project.projectId === projectId)) return null;
+ const continuity = studioNearestContinuity(studioProjectChain(projects, projectId));
+ if (continuity === null) return null;
+ const placedIn = new Map(projects.placements.map((entry) => [entry.productionId, entry.projectId]));
+ for (const entry of [...await readStudioListedProductions(db, accountId)].reverse()) {
+  const place = placedIn.get(entry.productionId);
+  if (place === undefined || studioNearestContinuity(studioProjectChain(projects, place))?.projectId !== continuity.projectId) continue;
+  const commission = await readStudioCommission(db, { accountId, productionId: entry.productionId });
+  if (commission === null || (continuity.kind === "series" && commission.form !== "episodic" && commission.form !== "podcast")) continue;
+  const picture = studioMediumSchema.safeParse(commission.medium);
+  const story = briefSchema.shape.story.safeParse(commission.story);
+  if (picture.success && story.success) return { picture: picture.data, story: story.data };
+ }
+ return null;
 }
 
 /** Writes the title once; a different title under the same production is a conflict. */

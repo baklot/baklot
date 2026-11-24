@@ -3,7 +3,7 @@ import { studioProjectIdSchema } from "./asset-ref.ts";
 import { principalSchema, productionIdSchema, timestampSchema } from "./common.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_PROJECTS_SCHEMA_SHA256 = "7323665e338b1bae838e844908fdc7aa304834dcb88f6b67b9bb40b881efd833";
+export const STUDIO_PROJECTS_SCHEMA_SHA256 = "27b84a661606bad99a18210e7cc2aaa77ff93d6e41861d630ad1aaf51a700774";
 export const STUDIO_OWN_PROJECT_ID = "own";
 export const STUDIO_PROJECT_MAX_DEPTH = 8;
 export const STUDIO_PROJECT_MAX_COUNT = 700;
@@ -22,12 +22,14 @@ const projectSchema = z.object({
   plannedEpisodes: z.number().int().min(1).max(999).nullable(),
   createdAt: timestampSchema,
   createdBy: principalSchema,
+  podcast: z.literal(true).optional(),
 }).strict().superRefine((project, ctx) => {
   if (project.projectId === STUDIO_OWN_PROJECT_ID) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["projectId"], message: "The own client is implicit" });
   else if (project.kind !== "series" && !/^p_[a-z2-7]{26}$/.test(project.projectId)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["projectId"], message: "Only a series may use a legacy slug" });
   if (!studioProjectKindAllows(project.parentId === null ? null : "client", project.kind)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["parentId"], message: "Clients are roots; every other project has a parent" });
   if ((project.kind === "other") !== (project.label !== null)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["label"], message: "Only another kind of group has a label" });
   if (project.kind !== "series" && project.plannedEpisodes !== null) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["plannedEpisodes"], message: "Only a series has planned episodes" });
+  if (project.podcast !== undefined && project.kind !== "series") ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["podcast"], message: "Only a series is a podcast" });
 });
 
 const placementSchema = z.object({

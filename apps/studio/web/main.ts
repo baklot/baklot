@@ -438,8 +438,8 @@ async function showArchivedProduction(frame: StudioArchivedFrame, signedIn: Sess
 async function renderNew(context: RouteContext, signedIn: SessionView): Promise<void> {
   drawChrome({ place: null });
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
-  const choices = await api.newProductionChoices();
   const preset = { client: context.query.get("client"), part: context.query.get("part"), form: context.query.get("form"), title: context.query.get("title") };
+  const choices = await api.newProductionChoices(preset.part);
   show("new", "New production", [newProductionScreen(choices, preset, createProduction)]);
 }
 
