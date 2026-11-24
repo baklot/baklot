@@ -70,9 +70,11 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "sound-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
  "audio-cohesion-rendered-mix": `${INSTRUMENTS_DIR}/media/sound.ts`,
  "loudness-measured": `${INSTRUMENTS_DIR}/media/sound.ts`,
- // W2-MEASURE delivery slice.
+ // W2-MEASURE delivery slice and its finish.
  "claim-integrity": `${INSTRUMENTS_DIR}/claim-integrity.ts`,
  "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity.ts`,
+ "caption-timing-vs-narration-cues": `${INSTRUMENTS_DIR}/caption-timing.ts`,
+ "conformance-to-locked-edit": `${INSTRUMENTS_DIR}/conformance.ts`,
  "archive-matches-request": `${INSTRUMENTS_DIR}/media/archive.ts`,
  "package-inspection": `${INSTRUMENTS_DIR}/media/package.ts`,
 };
@@ -110,7 +112,7 @@ export const INSTRUMENT_WORKERS: Readonly<Record<string, InstrumentWorker>> = {
  "audio-cohesion-rendered-mix": SOUND_WORKER,
  "loudness-measured": SOUND_WORKER,
  "archive-matches-request": { modules: [`${WORKER_DIR}/delivery-archive.ts`], tools: [] },
- "package-inspection": { modules: [`${WORKER_DIR}/delivery-package.ts`], tools: [] },
+ "package-inspection": { modules: [`${WORKER_DIR}/delivery-package.ts`], tools: ["ffmpeg", "ffprobe"] },
 };
 
 /** The worker's own bytes every worker-run instrument's digest covers: the request reader, the file digest checks and the operation dispatch. */

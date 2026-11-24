@@ -51,7 +51,7 @@ const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-inde
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
 const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
-const DELIVERY = ["archive-matches-request", "claim-integrity", "edit-validity-buildtimeline", "package-inspection"];
+const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
 const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
 /** The control sets each media instrument carries: one per medium its graph nodes list that has a whole manifest. An instrument whose checks only a model reads has none. */
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {

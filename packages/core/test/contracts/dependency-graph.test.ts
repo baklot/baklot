@@ -604,6 +604,7 @@ describe("the committed graph and its contract checks", () => {
     expect(evidence("loudness-measured").inputs).toStrictEqual([["program-mix", "binds"], ["mix", "binds"]]);
     expect(evidence("text-integrity-titled-windows").inputs).toStrictEqual([["titles", "binds"], ["finished-cut", "binds"]]);
     expect(evidence("conformance-to-locked-edit").inputs).toStrictEqual([["finished-cut", "binds"], ["edit-decision", "binds"]]);
+    expect(evidence("caption-timing-vs-narration-cues").inputs).toStrictEqual([["captions", "binds"], ["sound-edit", "binds"], ["timeline", "binds"]]);
     expect(evidence("archive-matches-request").inputs).toStrictEqual([["finished-cut", "binds"]]);
     expect(graph.evidence.some((entry) => entry.instrument === "final-evaluation-report")).toBe(false);
   });
