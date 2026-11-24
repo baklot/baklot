@@ -51,7 +51,7 @@
         {
           "param": "frames"
         },
-        "-filter_complex_script",
+        "-/filter_complex",
         {
           "param": "graph"
         },
@@ -161,7 +161,7 @@
         {
           "param": "b"
         },
-        "-filter_complex_script",
+        "-/filter_complex",
         {
           "param": "graph"
         },
@@ -302,7 +302,7 @@
         {
           "param": "input"
         },
-        "-filter_complex_script",
+        "-/filter_complex",
         {
           "param": "graph"
         },
@@ -382,7 +382,7 @@
         "-v",
         "error",
         "-xerror",
-        "-filter_complex_script",
+        "-/filter_complex",
         {
           "param": "graph"
         },

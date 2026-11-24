@@ -55,13 +55,13 @@ const COMMANDS: readonly ProgramCommand[] = [
   },
   {
     tool: "ffmpeg", id: "l-edit-picture-piece", does: "Cuts one shot from its take and sets its size, rate and grade.",
-    argv: [...BASE, "-ss", p("start"), "-i", p("input"), "-frames:v", p("frames"), "-filter_complex_script", p("graph"), "-map", "[v]", ...ENCODE, "-video_track_timescale", p("timescale"), p("output")],
+    argv: [...BASE, "-ss", p("start"), "-i", p("input"), "-frames:v", p("frames"), "-/filter_complex", p("graph"), "-map", "[v]", ...ENCODE, "-video_track_timescale", p("timescale"), p("output")],
     params: { ...PICTURE_PARAMS, start: time, input, frames: number(1, 216000), timescale: number(1, 120000) },
     media: ["input"], mediaTypes: VIDEO,
   },
   {
     tool: "ffmpeg", id: "l-edit-picture-dissolve", does: "Dissolves one shot into the next.",
-    argv: [...BASE, "-i", p("a"), "-i", p("b"), "-filter_complex_script", p("graph"), "-map", "[v]", ...ENCODE, "-video_track_timescale", p("timescale"), p("output")],
+    argv: [...BASE, "-i", p("a"), "-i", p("b"), "-/filter_complex", p("graph"), "-map", "[v]", ...ENCODE, "-video_track_timescale", p("timescale"), p("output")],
     params: { ...PICTURE_PARAMS, a: input, b: input, timescale: number(1, 120000) },
     media: ["a", "b"], mediaTypes: VIDEO,
   },
@@ -72,12 +72,12 @@ const COMMANDS: readonly ProgramCommand[] = [
   },
   {
     tool: "ffmpeg", id: "l-edit-picture-titles", does: "Sets the titles on the picture.",
-    argv: [...BASE, "-i", p("input"), "-filter_complex_script", p("graph"), "-map", "[v]", ...ENCODE, p("output")],
+    argv: [...BASE, "-i", p("input"), "-/filter_complex", p("graph"), "-map", "[v]", ...ENCODE, p("output")],
     params: { ...PICTURE_PARAMS, input }, media: ["input"], mediaTypes: VIDEO,
   },
   {
     tool: "ffmpeg", id: "l-edit-sound-mix", does: "Places every line, cue and effect and mixes them.",
-    argv: [...BASE, "-filter_complex_script", p("graph"), "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", p("output")],
+    argv: [...BASE, "-/filter_complex", p("graph"), "-map", "[a]", "-c:a", "pcm_s24le", "-ar", "48000", "-ac", "2", p("output")],
     params: { graph: input, output }, media: [], mediaTypes: [],
   },
   {
