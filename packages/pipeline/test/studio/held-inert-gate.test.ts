@@ -48,7 +48,7 @@ function authorizedWork(over: Partial<Action> = {}): Action {
   };
 }
 
-async function world(options: { actions: readonly Action[]; hold?: "released" | "held" | "none"; act?: object | "none" }): Promise<MemoryStateDatabase> {
+async function world(options: { actions: readonly Action[]; hold?: "released" | "held" | "none"; act?: Json | object | "none" }): Promise<MemoryStateDatabase> {
   const db = new MemoryStateDatabase();
   await db.transaction(async (tx) => {
     for (const action of options.actions) tx.set(hostedActionPath(ACCOUNT, action.id), action as unknown as Json);
