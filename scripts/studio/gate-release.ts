@@ -48,6 +48,11 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "authoring-checks": `${INSTRUMENTS_DIR}/authoring-checks.ts`,
  "animatic-render-otio": `${INSTRUMENTS_DIR}/animatic-render-otio.ts`,
  "animatic-currency": `${INSTRUMENTS_DIR}/animatic-currency.ts`,
+ // W2-MEASURE delivery slice.
+ "claim-integrity": `${INSTRUMENTS_DIR}/claim-integrity.ts`,
+ "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity.ts`,
+ "archive-matches-request": `${INSTRUMENTS_DIR}/media/archive.ts`,
+ "package-inspection": `${INSTRUMENTS_DIR}/media/package.ts`,
 };
 
 /** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */
