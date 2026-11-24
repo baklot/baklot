@@ -91,26 +91,27 @@ describe("review proof fixtures", () => {
     }
   });
 
-  test("sources bind the actual program digests and carry both tracks' items and markers", async () => {
+  test("sources bind the actual program digests and carry two shots, their lines and one join at the cut", async () => {
     expect(fixture.versions[0].digest).not.toBe(fixture.versions[1].digest);
     for (const version of fixture.versions) {
       expect(version.bytes).toEqual(await readFile(version.path));
       expect(version.digest).toBe(`sha256:${createHash("sha256").update(version.bytes).digest("hex")}`);
       const source = version.source("studio-example");
       expect(validateReviewSource(source).valid).toBe(true);
+      const spans = [{ start: 0, duration: 60 }, { start: 60, duration: 120 }];
       expect(source).toEqual({
         schemaVersion: 1, productionId: "studio-example", stageId: "animatic", version: version.version,
         label: `Version ${version.version}`, title: "The cut", rate: 30, frames: 180,
         programs: [{ key: "DEFAULT_MEDIA", digest: version.digest, mediaType: "video/mp4" }],
         tracks: [
-          { id: "V1", kind: "Video", label: "Picture", items: ["SH001", "SH002", "SH003"].map((label, index) => ({ id: label, label, description: null, start: index * 60, duration: 60, source: null })) },
-          { id: "A1", kind: "Audio", label: "Narration", items: [1, 2, 3].map((number, index) => ({ id: `line-${number}`, label: `Line ${number}`, description: null, start: index * 60, duration: 60, source: null })) },
+          { id: "V1", kind: "Video", label: "Picture", items: ["SH001", "SH002"].map((label, index) => ({ id: label, label, description: null, ...spans[index]!, source: null })) },
+          { id: "A1", kind: "Audio", label: "Narration", items: [1, 2].map((number, index) => ({ id: `line-${number}`, label: `Line ${number}`, description: null, ...spans[index]!, source: null })) },
         ],
-        markers: ["First line", "Second line", "Third line"].flatMap((text, index) => [
-          { kind: "line", id: `line-${index + 1}`, label: `Line ${index + 1}`, text, start: index * 60, duration: 60 },
-          { kind: "caption", id: `caption-${index + 1}`, label: `Caption ${index + 1}`, text, start: index * 60, duration: 60 },
+        markers: ["First line", "Second line"].flatMap((text, index) => [
+          { kind: "line", id: `line-${index + 1}`, label: `Line ${index + 1}`, text, ...spans[index]! },
+          { kind: "caption", id: `caption-${index + 1}`, label: `Caption ${index + 1}`, text, ...spans[index]! },
         ]),
-        joins: null,
+        joins: [{ at: 60, before: "SH001", after: "SH002", label: "SH001 to SH002" }],
       });
       expect(version.source("studio-other").productionId).toBe("studio-other");
     }

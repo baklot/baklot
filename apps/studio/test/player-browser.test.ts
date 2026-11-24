@@ -404,7 +404,7 @@ beforeAll(async () => {
 
   await seedAnimatic(whole, [fixture.versions[0].bytes]);
   const runtime = studioRuntimeOf(stack.deps) as StudioReviewRuntime;
-  const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [] };
+  const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [], joins: null };
   const requested = await inRequestScope(() => requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null));
   expect(await settled(whole, "animatic", requested.id)).toBe("finished");
 
