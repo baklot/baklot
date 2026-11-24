@@ -14,6 +14,9 @@ import { readAgentWork, readAgentWorkIndex, agentCandidateHeadPath, agentCandida
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentRunnerLease } from "./agent-ports.ts";
 import type { StudioAgentWorkPorts } from "./agent-work.ts";
+import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
+import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
+import type { StudioProductionView } from "./controller.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
@@ -26,7 +29,7 @@ import type { StudioMediaStore } from "./media-ports.ts";
 import type { StudioModelPart, StudioReviewRenditionRef } from "./model-call.ts";
 import { HUMAN_CURRENCY_KEYS } from "./review.ts";
 import { loadStudioReviewItems, readStudioReviewSound, studioReviewMediaFor } from "./review-media.ts";
-import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
+import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallState, readStageNotes, readStageSourceFence, type StudioStageBinding, type StudioStageBindingSource, type StudioStageSourceFence } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
@@ -231,6 +234,30 @@ export function studioAgentStageScope(source: StudioStageBindingSource, state: S
   return { medium, form, story, seriesId };
 }
 
+/**
+ * The input stages a read must wait for. A wildcard names none: context assembly skips its unaccepted stages, so the
+ * claim never refuses them either.
+ */
+export function studioAgentRequiredInputs(stage: StudioStageDefinition): readonly CreativeStation[] {
+  return stage.inputs[0] === "*" ? [] : stage.inputs.filter((id): id is CreativeStation => id !== "*");
+}
+
+/** Whether one input stage is accepted under its current binding. Context assembly and the read claim both apply it. */
+export function studioAgentInputAccepted(input: StudioStageDefinition, binding: StudioStageBinding, calls: readonly StageCall[], view: StudioProductionView): boolean {
+  if (input.decision === null) return stageCallState(calls, binding.digest)?.call === "accept";
+  const latest = new Map<string, (typeof view.review.versions)[number]["decisions"][number]>();
+  for (const decision of view.review.versions.flatMap((entry) => entry.decisions)) {
+    if (decision.stage !== input.decision?.humanStage || decision.actor.kind !== "person") continue;
+    const key = studioSubjectKey(decision.stage, decision.subject);
+    if (view.review.head?.current[key] !== decision.version) continue;
+    const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
+    if (!live.ok || !HUMAN_CURRENCY_KEYS.every((slot) => live.binding[slot] === decision.digests[slot])) continue;
+    const prior = latest.get(key);
+    if (!prior || prior.committedSequence < decision.committedSequence) latest.set(key, decision);
+  }
+  return latest.size > 0 && [...latest.values()].every((decision) => decision.decision === "approve");
+}
+
 /** Material is assembled separately from the immutable rules, charter and task. */
 export async function assembleAgentContext(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, ports: StudioAgentWorkPorts = {}, fence?: {
   readonly expectedEpoch: string | null;
@@ -348,27 +375,13 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   const selected: typeof source.snapshots[number][] = [];
   const inputMedia: { readonly stageId: CreativeStation; readonly ref: StudioAgentWorkRecord["bases"][number] }[] = [];
   const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id) : stage.inputs;
+  const required = new Set<string>(studioAgentRequiredInputs(stage));
   for (const inputId of inputIds) {
     if (inputId === "*") continue;
     const input = definition(inputId);
     const binding = await stageBindingFrom(rt.db, address, source, input, scope);
-    let accepted = false;
-    if (input.decision === null) accepted = stageCallState(await readStageCalls(rt.db, address, inputId), binding.digest)?.call === "accept";
-    else {
-      const latest = new Map<string, (typeof view.review.versions)[number]["decisions"][number]>();
-      for (const decision of view.review.versions.flatMap((entry) => entry.decisions)) {
-        if (decision.stage !== input.decision?.humanStage || decision.actor.kind !== "person") continue;
-        const key = studioSubjectKey(decision.stage, decision.subject);
-        if (view.review.head?.current[key] !== decision.version) continue;
-        const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
-        if (!live.ok || !HUMAN_CURRENCY_KEYS.every((slot) => live.binding[slot] === decision.digests[slot])) continue;
-        const prior = latest.get(key);
-        if (!prior || prior.committedSequence < decision.committedSequence) latest.set(key, decision);
-      }
-      accepted = latest.size > 0 && [...latest.values()].every((decision) => decision.decision === "approve");
-    }
-    if (!accepted) {
-      if (stage.inputs[0] !== "*") fail(`required input stage ${inputId} is not accepted`);
+    if (!studioAgentInputAccepted(input, binding, await readStageCalls(rt.db, address, inputId), view)) {
+      if (required.has(inputId)) fail(`required input stage ${inputId} is not accepted`);
       continue;
     }
     if (input.artifacts.primary !== null) {

@@ -104,6 +104,8 @@ export interface StudioArtifactWrite {
 export interface StudioStoreOptions {
   readonly clock?: () => number;
   readonly guard?: (tx: StateTransaction) => Promise<void>;
+  /** The work epoch the caller began under. The write is refused unless it is still current. Omitted: the epoch current at the first read. */
+  readonly expectedEpoch?: string | null;
 }
 
 export interface StudioArtifactAddress {
@@ -421,7 +423,7 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
 export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioRevision> {
   const address = { accountId: write.accountId, productionId: write.productionId };
   const production = await db.get<Production>(hostedProductionPath(write.accountId, write.productionId));
-  const workFence = production !== null && isStudioState(production.state) ? await assertStudioWorkActive(db, address) : null;
+  const workFence = production !== null && isStudioState(production.state) ? await assertStudioWorkActive(db, address, options.expectedEpoch) : null;
   const guarded: StateDatabase = workFence === null ? db : {
     get: db.get.bind(db), listActions: db.listActions.bind(db),
     transaction: (body) => db.transaction(async (tx) => {

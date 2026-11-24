@@ -579,7 +579,7 @@ async function writeRevision(
    ...(input.generator === undefined ? {} : { generator: input.generator }),
    ...(input.inputs === undefined ? {} : { inputs: input.inputs }),
   },
-  { clock },
+  { clock, expectedEpoch: claim.lease.workEpoch ?? null },
   async (tx) => { await generationPublicationGuard(address, claim, runtime, input.operationId ?? null)(tx); return null; },
  );
 }

@@ -1,4 +1,5 @@
 import { hostedActionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
+import { StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
@@ -6,9 +7,9 @@ import { advanceStudioStageReads, StudioFollowOnHeld, type StudioReplayScope } f
 import type { StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
-import { planStudioStudies, type StudioStudyStage } from "./intent-generation.ts";
+import { planStudioStudies, type StudioStudyPlan, type StudioStudyStage } from "./intent-generation.ts";
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
-import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
+import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT, type StudioStudyResume } from "./work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
 import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 
@@ -25,14 +26,14 @@ interface NamedPass { readonly release: StudioReviewedResumeAct; readonly named:
  * Advance one request by at most one job. A direct request (pass is null) enqueues the next job of this epoch; a released
  * request enqueues only a job its release names. Every write is fenced by the request's own trigger and stamp.
  */
-async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, pass: NamedPass | null): Promise<{ readonly outcome: Advance; readonly boardChanged: boolean; readonly heldReads?: boolean }> {
+async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, epoch: string | null, pass: NamedPass | null): Promise<{ readonly outcome: Advance; readonly boardChanged: boolean; readonly heldReads?: boolean; readonly reason?: string }> {
   const current = await readStudioStudyRequest(rt.db, address, request.stageId);
   if (current === null || current.state !== "active" || current.trigger !== request.trigger || current.authorizedEpoch !== request.authorizedEpoch || current.releaseHoldId !== request.releaseHoldId) {
     return { outcome: "done", boardChanged: false };
   }
   if (current.lastActionId !== undefined) {
     const last = await rt.db.get<Action>(hostedActionPath(address.accountId, current.lastActionId));
-    if (last === null || last.status === "pending" || last.status === "running") return { outcome: "waiting", boardChanged: false };
+    if (last === null || last.status === "pending" || last.status === "running") return { outcome: "waiting", boardChanged: false, reason: last === null ? "the last study job is missing" : "the last study job is still running" };
     const result = last.result;
     if (result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome !== "result") {
       const lastActionId = current.lastActionId;
@@ -59,7 +60,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     }
   }
   const plan = await planStudioStudies(rt, address, current.stageId);
-  if (plan.kind === "waiting") return { outcome: "waiting", boardChanged };
+  if (plan.kind === "waiting") return { outcome: "waiting", boardChanged, reason: plan.reason };
   if (plan.kind === "complete") {
     if (deferred) {
       const board = await deriveStudioBoard(rt, address, epoch);
@@ -75,7 +76,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     return { outcome: "complete", boardChanged, heldReads };
   }
   const job = plan.jobs[0]!;
-  if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "done", boardChanged };
+  if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
   const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     expectedWorkEpoch: epoch,
@@ -134,10 +135,27 @@ export async function advanceStudioStudyRequests(rt: StudioRuntime, address: Stu
 }
 
 /**
- * The sweep: advance one request only when the current Resume release names it. Defers without writing while fewer than
- * the journal's owner reserve of after-work slots are free.
+ * Why a request that no Resume names starts no job. Read-only: the planner's wait reason stands as it is. A plan that names jobs,
+ * or none, is said in words, because a pass never starts a request that no release names.
  */
-export async function resumeStudioStudyRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<"done" | "waiting" | "deferred" | "stopped"> {
+async function unmetStudy(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<string> {
+  let plan: StudioStudyPlan;
+  try { plan = await planStudioStudies(rt, address, request.stageId); }
+  catch (error) {
+    if (error instanceof StateValueIntegrityError) return `the study plan is unreadable: ${error.message}`;
+    throw error;
+  }
+  if (plan.kind === "waiting") return plan.reason;
+  if (plan.kind === "jobs") return `the plan names ${plan.jobs.length} study job(s) and no pass starts them`;
+  return "the plan names no study job and no pass completes the request";
+}
+
+/**
+ * The sweep: advance one request only when the current Resume release names it. Defers without writing while fewer than
+ * the journal's owner reserve of after-work slots are free. A request that starts no job says why, so a production the sweep
+ * parks can name what it waits for.
+ */
+export async function resumeStudioStudyRequest(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number): Promise<StudioStudyResume> {
   try {
     await assertStudioWorkActive(rt.db, address, expectedEpoch);
   } catch (error) {
@@ -148,14 +166,20 @@ export async function resumeStudioStudyRequest(rt: StudioRuntime, address: Studi
   const epoch = fenced.epoch;
   const release = await readStudioReviewedRelease(fenced.db, address, epoch);
   const entry = release?.studies?.find((item) => item.stageId === request.stageId && item.trigger === request.trigger);
-  if (release === null || entry === undefined || request.releaseHoldId !== epoch) return "done";
-  if ((rt.clock ?? Date.now)() >= untilMs) return "waiting";
+  if (release === null || entry === undefined || request.releaseHoldId !== epoch) {
+    // No Resume names this request, so the sweep starts nothing. The request is read only to say why no job is named.
+    if ((rt.clock ?? Date.now)() >= untilMs) return { outcome: "waiting", reason: "the pass reached its deadline" };
+    return { outcome: "waiting", reason: await unmetStudy({ ...rt, db: fenced.db }, address, request) };
+  }
+  if ((rt.clock ?? Date.now)() >= untilMs) return { outcome: "waiting", reason: "the pass reached its deadline" };
   const obligations = Object.keys((await readStudioAfterWork(fenced.db, address))?.obligations ?? {}).length;
   if (STUDIO_AFTER_WORK_LIMIT - obligations < STUDIO_ACT_JOURNAL_OWNER_RESERVE) return "deferred";
   const named = new Set(entry.jobs.map((job) => `${job.logicalStepId}\n${job.inputDigest}`));
   const fencedRt: StudioRuntime = { ...rt, db: fenced.db };
   const step = await advanceRequest(fencedRt, address, request, epoch, { release, named });
-  return step.outcome === "queued" || step.outcome === "waiting" ? "waiting" : "done";
+  if (step.outcome !== "waiting") return "done";
+  if (step.reason === undefined) throw new StateConflict("study wait has no reason");
+  return { outcome: "waiting", reason: step.reason };
 }
 
 /** What a Resume may name for one request. Read-only: it enqueues nothing and writes nothing. */

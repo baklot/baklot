@@ -6,6 +6,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { assertStudioAccessCurrent, studioAccessFrom, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { studioAnchorShot } from "./anchors.ts";
 import { CUT_UNIT, DELIVER_UNIT, INTENT_UNIT, shotUnit, studioDigest, studioReviewConsumedPath, studioSubjectKey, studioUnitOf, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime, type StudioSubject, type StudioUnitRef } from "./contract.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
 import { readStudioLiveReviewBindings, type StudioOpeningInput, type StudioProductionView } from "./controller.ts";
 import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
 import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
@@ -349,9 +350,10 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ou
 }
 
 export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
-  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome;
+  readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null;
 }): Promise<PreparedStudioDecision> {
   const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const workEpoch = input.expectedEpoch !== undefined ? input.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   let snapshot = await roundSnapshot(rt, address, input.person, round, reads);
   if (!snapshot.eligible) throw new StudioDecisionRefused("not_found", "the actor is not eligible to decide this stage");
   if (snapshot.view.viewDigest !== input.viewDigest) throw new StudioRoundRefused("view_changed", "The review changed since it was shown.");
@@ -385,7 +387,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
   };
   const version = snapshot.view.version;
   if (version === null) throw new StudioRoundRefused("not_ready", "Nothing is open for your call here yet.");
-  return prepareStudioDecision(guarded, address, { actor: input.person, version: version.version, ...parts, viewDigest: expected }, rt.clock === undefined ? {} : { clock: rt.clock });
+  return prepareStudioDecision(guarded, address, { actor: input.person, version: version.version, ...parts, viewDigest: expected }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: workEpoch });
 }
 
 export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {

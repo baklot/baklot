@@ -23,7 +23,7 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
-import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentMediaOwner, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
+import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
@@ -96,6 +96,7 @@ async function activeProduction(tx: StateTransaction, address: StudioAddress): P
 /** Only one execution owns a production's runner; a new nonce fences the old execution. */
 export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress, launch?: { readonly attemptId: string; readonly epoch: string | null }, taskFor?: StudioAgentTaskLookup): Promise<AgentRunnerLease | null> {
   const nonce = randomBytes(16).toString("hex");
+  const env = launch === undefined ? null : await prepareAgentInputEnvironment(rt, address);
   return rt.db.transaction(async (tx) => {
     const fence = await readStudioWorkFence(tx, address);
     if (fence.state !== "active" || (launch === undefined && fence.epoch !== null)) return null;
@@ -109,7 +110,7 @@ export async function claimAgentRunner(rt: StudioRuntime, address: StudioAddress
       if (choice.choice !== "studio" || (index.launch?.executorRevision !== undefined && choice.revision !== index.launch.executorRevision)) return null;
       if (fence.epoch !== null || index.launch?.executorRevision !== undefined) {
         const tasks = taskFor ?? ((stageId: CreativeStation) => loadStudioAgentTasks()[stageId]);
-        if (!await hasClaimableStudioWorkInTransaction(tx, address, index, tasks, now, rt.maxClockSkewMs)) return null;
+        if (!await hasClaimableStudioWorkInTransaction(tx, address, index, tasks, now, rt.maxClockSkewMs, env)) return null;
       }
     }
     const runner = { executionNonce: nonce, expiresAtMs: now + AGENT_RUNNER_LEASE_MS, workEpoch: fence.epoch };
@@ -152,7 +153,7 @@ interface InputAcceptance {
   readonly at: string;
   readonly person: StudioPerson;
 }
-interface PreparedEnvironment {
+export interface PreparedEnvironment {
   readonly source: StudioStageBindingSource;
   readonly scope: StudioStageScope;
   readonly stages: ReadonlyMap<CreativeStation, StudioStageDefinition>;
@@ -203,6 +204,12 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
   const notApplicable = new Set(rows.filter((row) => row.notApplicable !== null).map((row) => row.stage.id));
   return { source, scope, stages: new Map(rows.map((row) => [row.stage.id, row.stage])), bindings: new Map(rows.map((row) => [row.stage.id, row.binding])), heads: new Map(rows.map((row) => [row.stage.id, row.head])), calls: new Map(rows.map((row) => [row.stage.id, row.calls])), inputs, notApplicable };
 }
+/** The environment that launch and claim checks read input acceptance from. Prepared outside any transaction, checked inside one. */
+export async function prepareAgentInputEnvironment(rt: StudioRuntime, address: StudioAddress): Promise<PreparedEnvironment | null> {
+  const index = await readAgentWorkIndex(rt.db, address);
+  if (!index.open.some((entry) => entry.kind === "read" && (entry.state === "queued" || entry.state === "running"))) return null;
+  return prepareEnvironment(rt, address);
+}
 function inputDigest(stageId: CreativeStation, env: PreparedEnvironment, commission: { readonly at: string; readonly person: StudioPerson } | null, productionId: string): { digest: string; startedBy: StudioAgentWorkRecord["startedBy"] } | null {
   const stage = env.stages.get(stageId)!;
   if (stage.inputs.length === 0) {
@@ -232,6 +239,25 @@ async function assertEnvironment(tx: StateTransaction, address: StudioAddress, e
     Promise.all([...env.heads.keys()].map((id) => readStageCallsHead(tx, address, id))),
   ]);
   if (studioDigest(source) !== studioDigest(env.source.source) || studioDigest(heads) !== studioDigest([...env.heads.values()])) throw new StateConflict("view_changed");
+}
+/** The launch and claim gates ask whether a prepared environment still matches the store. They take the verdict, not a throw. */
+async function gateEnvironmentCurrent(tx: StateTransaction, address: StudioAddress, env: PreparedEnvironment): Promise<boolean> {
+  const [source, heads] = await Promise.all([
+    readStageSourceFence(tx, address, env.source.source.series?.id ?? null),
+    Promise.all([...env.heads.keys()].map((id) => readStageCallsHead(tx, address, id))),
+  ]);
+  return studioDigest(source) === studioDigest(env.source.source) && studioDigest(heads) === studioDigest([...env.heads.values()]);
+}
+/** A non-gate read is claimable only once every input it requires is accepted on the environment it was prepared against. */
+async function readInputsAccepted(env: PreparedEnvironment, stageId: CreativeStation): Promise<boolean> {
+  const stage = env.stages.get(stageId);
+  if (stage === undefined) return false;
+  const view = await env.source.productionView();
+  return studioAgentRequiredInputs(stage).every((id) => {
+    const input = env.stages.get(id);
+    const binding = env.bindings.get(id);
+    return input !== undefined && binding !== undefined && studioAgentInputAccepted(input, binding, env.calls.get(id) ?? [], view);
+  });
 }
 
 /** The state a work send must recheck in its admission transaction. */
@@ -1241,13 +1267,14 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
 /** The launch transaction and the producer use the same task and source eligibility. */
 export async function hasClaimableStudioWorkInTransaction(
   tx: StateTransaction, address: StudioAddress, index: StudioAgentWorkIndex,
-  taskFor: StudioAgentTaskLookup, now: number, skew: number,
+  taskFor: StudioAgentTaskLookup, now: number, skew: number, env: PreparedEnvironment | null,
 ): Promise<boolean> {
   const [open, fence] = await Promise.all([readAgentWorkOpen(tx, address.accountId), readStudioWorkFence(tx, address)]);
   if (fence.state !== "active") return false;
   const release = fence.epoch === null ? null : await readStudioReviewedRelease(tx, address, fence.epoch);
   const entries = index.open.filter((entry) => entry.state === "queued" || entry.state === "running");
   const records = await Promise.all(entries.map((entry) => readAgentWork(tx, address, entry.workId)));
+  let current: boolean | null = null;
   let eligible = false;
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
@@ -1277,12 +1304,18 @@ export async function hasClaimableStudioWorkInTransaction(
       if ((work.startedBy.kind === "make_again" || action.studioWorkHandoff !== undefined) && studioReleaseScope(work, fence.epoch) === null
         && !await studioGateRetryAuthorizes(tx, address, action, work, fence.epoch, "studio")) continue;
     }
+    if (work.kind === "read" && work.subject?.kind !== "gate") {
+      if (env === null) continue;
+      current ??= await gateEnvironmentCurrent(tx, address, env);
+      if (!current || !await readInputsAccepted(env, work.stageId)) continue;
+    }
     eligible = true;
   }
   return eligible;
 }
 
 async function pinClaimableStudioWork(rt: StudioRuntime, address: StudioAddress, taskFor: StudioAgentTaskLookup, expectedEpoch: string | null): Promise<boolean> {
+  const env = await prepareAgentInputEnvironment(rt, address);
   return rt.db.transaction(async (tx) => {
     const [production, index, choice] = await Promise.all([
       tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
@@ -1291,7 +1324,7 @@ async function pinClaimableStudioWork(rt: StudioRuntime, address: StudioAddress,
     ]);
     if (!production || !isStudioState(production.state) || production.status === "cancelled" || production.status === "completed" || choice.choice !== "studio") return false;
     const now = nowOf(rt);
-    if (!await hasClaimableStudioWorkInTransaction(tx, address, index, taskFor, now, rt.maxClockSkewMs)) return false;
+    if (!await hasClaimableStudioWorkInTransaction(tx, address, index, taskFor, now, rt.maxClockSkewMs, env)) return false;
     const { prepareStudioOpenWork } = await import("./open-work-index.ts");
     const markOpen = await prepareStudioOpenWork(tx, address, now);
     assertStateMutationBudget(markOpen.documents);
@@ -1926,7 +1959,9 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch });
     return null;
   }
-  const env = before.kind === "make" || (before.kind === "read" && before.subject?.kind === "gate") ? await prepareEnvironment(rt, address) : null;
+  // A malformed revision pointer fails the claim before its inputs are read, as it did before inputs were checked.
+  if (before.kind === "read" && before.subject?.kind === "revision") await currentRevisionMakers(rt.db, address, before);
+  const env = before.kind === "make" || before.kind === "read" ? await prepareEnvironment(rt, address) : null;
   const commission = before.kind === "make" ? await commissionOf(rt, address) : null;
   const gateView = env !== null && before.subject?.kind === "gate" ? await env.source.productionView() : null;
   let gateRows: readonly StudioMakerRow[] | null = null;
@@ -2013,6 +2048,8 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
       tx.set(agentWorkPath(address, work.workId), superseded); tx.set(agentWorkIndexPath(address), nextIndex); tx.set(agentWorkOpenPath(address.accountId), nextOpen);
       return null;
     }
+    // A renewal keeps a read its claimant already holds. Its inputs were gated when it was claimed, and a later write to the production must not drop the lease.
+    if (!renewing && work.kind === "read" && work.subject?.kind !== "gate" && (env === null || !await gateEnvironmentCurrent(tx, address, env) || !await readInputsAccepted(env, work.stageId))) return null;
     if (env !== null && work.kind === "make") {
       await assertEnvironment(tx, address, env);
       const current = inputDigest(work.stageId, env, commission, address.productionId);

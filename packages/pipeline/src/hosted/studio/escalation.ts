@@ -361,7 +361,7 @@ export async function applyStudioEscalationOutcome(input: StudioRuntime, address
   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
   await selection.guard(tx);
   await options.assertApprovedChoice!(tx, decision, selection.choice);
-  const revision = await prepareStudioArtifactRevision(tx, prepared, at);
+  const revision = await prepareStudioArtifactRevision(tx, prepared, at, expectedEpoch);
   const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, routing: { artifactId, revision: revision.record.revision, digest: revision.record.digest }, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
