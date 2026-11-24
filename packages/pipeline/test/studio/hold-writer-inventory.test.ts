@@ -365,9 +365,10 @@ describe("the studio's own writers", () => {
     const grants = datastoreGrants(modules);
     expect(grants.map((grant) => grant.role)).toEqual(grants.map(() => "roles/datastore.user"));
     const granted = [...new Set(grants.map((grant) => grant.account))].sort();
-    const named = [...new Set(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind !== "operator").map((entry) => entry.identity))].sort();
+    const named = [...new Set(STUDIO_HOLD_WRITERS.filter((entry) => entry.identity !== "studio-deployer").map((entry) => entry.identity))].sort();
     expect(granted).toEqual(named);
-    expect(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind === "operator").every((entry) => entry.identity === "studio-deployer")).toBe(true);
+    expect(STUDIO_HOLD_WRITERS.filter((entry) => entry.kind === "operator").every((entry) => entry.identity === "studio-deployer" || entry.identity === "studio-hold-readiness")).toBe(true);
+    expect(STUDIO_HOLD_WRITERS.find((entry) => entry.id === "operator-hold-readiness")?.identity).toBe("studio-hold-readiness");
   });
 
   test("the earlier engine's Firestore processes never import the studio's source", () => {
