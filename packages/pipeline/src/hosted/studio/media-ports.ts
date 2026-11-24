@@ -10,6 +10,7 @@ import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
 import type { PreparedJsonValues } from "../state-prepared-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import type { StudioMeasurePort } from "./instruments/media/port.ts";
 
 export interface StudioMediaOwner {
   readonly accountId: string;
@@ -107,6 +108,8 @@ export interface StudioReviewOpened {
 export interface StudioMediaRuntime {
   readonly store: StudioMediaStore;
   readonly tool: StudioReviewMediaTool | null;
+  /** The measurement port a gate's media instruments run through, built over this runtime's store and inspection worker. */
+  readonly measure?: StudioMeasurePort;
   readonly jobs: StudioMediaJobs;
   readonly notify: (event: StudioReviewOpened) => Promise<void>;
 }
