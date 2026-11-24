@@ -204,7 +204,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     await guarded(async () => {
      const asset = assetOf(ctx), person = owner(session.accountId);
      // A journaled recompile that an accept did not finish is replayed before the page reads the asset.
-     await recoverStudioSharedRecompiles(rt, session.accountId, asset).catch(() => undefined);
+     const recovered = await recoverStudioSharedRecompiles(rt, session.accountId, asset);
      await recoverStudioMadeAsset(rt.db, session.accountId, asset, rt.clock ?? Date.now).catch(() => null);
      const hasPasskey = (await hasStudioPasskey(rt.db, session.accountId)) !== false;
      const making = await readStudioAssetMaking(rt.db, session.accountId, asset);
@@ -212,7 +212,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      try {
       const view = await readStudioAssetView(rt, session.accountId, person, asset);
       const image = await sharedAssetImage(rt, session.accountId, view);
-      reply = assetScreenView(view, hasPasskey, image, session.accountId);
+      reply = assetScreenView(view, hasPasskey, image, session.accountId, recovered.waiting);
      } catch (error) {
       if (making === null || !(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
       // The asset has no version yet, so its page is its make; the holder is read from the project list.
@@ -423,6 +423,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
    handle: async (ctx) => {
     const session = await requireSignedInWrite(ctx), body = bodyOf(ctx, ["token", "holderId", "kind", "name", "words", "file"]);
     const file = body.file as Record<string, unknown> | null | undefined;
+    if (body.file === null) throw new HttpError(409, "file_required");
     if (typeof body.token !== "string" || typeof body.holderId !== "string" || !studioProjectIdSchema.safeParse(body.holderId).success
      || typeof body.kind !== "string" || typeof body.name !== "string" || typeof body.words !== "string"
      || typeof file !== "object" || file === null || typeof file.artifactId !== "string" || typeof file.digest !== "string"
