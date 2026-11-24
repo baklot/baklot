@@ -321,8 +321,10 @@ function carriesAttempt(state: StudioCloudRunExecutionState, attemptId: string):
 /**
  * What the executions API shows for one launch. With the execution's name (kept from the Operation, or recorded by the
  * worker that claimed it) the answer is that execution's own. Without one, the job's executions are listed and the
- * launch's attempt id picks it out. A missing, unmatched or partly read answer is `unknown`, and a listing that matches
- * more than one execution is `running` if any of them is, and unknown if any of them is.
+ * launch's attempt id picks it out. A missing, unmatched or partly read answer is `unknown`. A listing that matches more
+ * than one execution is `running` if any of them is, and unknown if any of them is. A listing that stopped early can show
+ * that an execution runs but never that none does: another execution with this attempt id may be on a page that was not
+ * read, so a terminal match from it is `unknown`.
  */
 export async function reconcileStudioCloudRunLaunch(config: StudioCloudRunReadConfig, job: string, input: { readonly attemptId: string; readonly execution: string | null }): Promise<StudioLaunchReconciliation> {
   if (!JOB.test(job)) return { outcome: "unknown", execution: input.execution };
@@ -335,6 +337,7 @@ export async function reconcileStudioCloudRunLaunch(config: StudioCloudRunReadCo
   if (matches.length === 0) return { outcome: "unknown", execution: null };
   const open = matches.find((state) => state.outcome === "running");
   if (open !== undefined) return { outcome: "running", execution: open.execution };
+  if (!listing.complete) return { outcome: "unknown", execution: null };
   const unclear = matches.find((state) => state.outcome === "unknown");
   if (unclear !== undefined) return { outcome: "unknown", execution: unclear.execution };
   const newest = [...matches].sort((a, b) => (b.createdAtMs ?? 0) - (a.createdAtMs ?? 0))[0]!;
