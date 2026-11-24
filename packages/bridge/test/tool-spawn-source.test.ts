@@ -319,6 +319,7 @@ describe("worker process source boundary", () => {
     const classified: Readonly<Record<string, string>> = {
       "@remotion/renderer": "Chromium and Remotion compositor",
       "@remotion/bundler": "esbuild native service through webpack",
+      "google-auth-library": "gcloud config-helper while a client resolves its project id, and the executable source of external-account credentials",
       react: "none known", remotion: "none known", yauzl: "none known", yazl: "none known", zod: "none known",
     };
     const imported = new Set<string>();
@@ -339,13 +340,21 @@ describe("worker process source boundary", () => {
       visit(source);
     }
     expect([...imported].sort()).toEqual(Object.keys(classified).sort());
-    expect(Object.entries(classified).filter(([, process]) => process !== "none known").map(([name]) => name).sort()).toEqual(["@remotion/bundler", "@remotion/renderer"]);
+    expect(Object.entries(classified).filter(([, process]) => process !== "none known").map(([name]) => name).sort()).toEqual(["@remotion/bundler", "@remotion/renderer", "google-auth-library"]);
     const renderer = dirname(import.meta.resolveSync("@remotion/renderer/package.json"));
     expect(readFileSync(join(renderer, "dist/browser/BrowserRunner.js"), "utf8")).toContain("childProcess.spawn(launch.executablePath");
     expect(readFileSync(join(renderer, "dist/compositor/compositor.js"), "utf8")).toContain("node_child_process_1.spawn)(launch.executablePath");
     const bundler = import.meta.resolveSync("@remotion/bundler");
     expect(readFileSync(join(dirname(bundler), "esbuild-loader/index.js"), "utf8")).toContain("await transform(source, transformOptions)");
     expect(readFileSync(import.meta.resolveSync("esbuild", bundler), "utf8")).toContain("child_process.spawn(command, args.concat");
+    // google-auth-library mints the render canary job's identity token (render-canary.ts). Preparing a client resolves a project id, which tries
+    // `gcloud config config-helper` before it asks the metadata server (the render image has no gcloud, so that start fails and the lookup moves on),
+    // and an external-account credential with an executable source starts that executable. The job configures no such credential.
+    const googleAuth = dirname(import.meta.resolveSync("google-auth-library/package.json"));
+    const googleAuthClient = readFileSync(join(googleAuth, "build/src/auth/googleauth.js"), "utf8");
+    expect(googleAuthClient).toContain("(0, child_process_1.exec)('gcloud config config-helper --format json'");
+    expect(googleAuthClient).toContain("const projectId = await this.getProjectIdOptional();");
+    expect(readFileSync(join(googleAuth, "build/src/auth/pluggable-auth-handler.js"), "utf8")).toContain("childProcess.spawn(this.commandComponents[0]");
   });
   test("a newly planted Bun.spawn fails the inventory", () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-spawn-scan-"));
