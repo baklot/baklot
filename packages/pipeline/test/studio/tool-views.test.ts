@@ -146,8 +146,13 @@ describe("tools and techniques views", () => {
     const implemented = { ...compose, implementation: registry.byId.turntable!.implementation };
     const withImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: implemented } };
     expect(studioTechniqueView(compose.id, { registry: withImplementation, stages })?.availability).toBeNull();
-    expect(studioTechniqueView("place-the-mark", { registry, stages })?.availability).toBe("The studio cannot use this technique yet.");
-    expect(registry.byId["place-the-mark"]?.implementation).toBeNull();
+    // place-the-mark is built by the agents lane: its record names its implementation, so its view holds nothing back.
+    const mark = registry.byId["place-the-mark"]!;
+    expect(mark.implementation).toEqual({ module: "techniques/place-the-mark.ts", export: "run", asks: ["mark-place"] });
+    expect(studioTechniqueView(mark.id, { registry, stages })?.availability).toBeNull();
+    // A technique with no implementation says so in the generic words, whichever one it is: the same record, built without one.
+    const unbuilt: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [mark.id]: { ...mark, implementation: null } } };
+    expect(studioTechniqueView(mark.id, { registry: unbuilt, stages })?.availability).toBe("The studio cannot use this technique yet.");
     expect(studioTechniqueView("place-the-mark", { registry, stages })?.stages).toContain("the shared library");
     expect(studioTechniqueView("turntable", { registry, stages })?.stages).toContain("the shared library");
   });
