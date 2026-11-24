@@ -85,6 +85,11 @@ export interface StudioModelCallOptions {
  readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioModelInput) => Promise<Uint8Array>;
  /** Reads only through tx and throws if the caller's state moved before free work, admission or dispatch. */
  readonly callerGuard?: (tx: StateTransaction) => Promise<void>;
+ /**
+  * The most this action may spend across all its attempts, as approved before the first send. Each attempt is admitted against what the
+  * earlier attempts left of it, and the cap read at dispatch is held to the same remainder, so a cap raised after the approval cannot lift it.
+  */
+ readonly ceilingMicros?: number;
  readonly commercial?: boolean;
  readonly catalog?: () => ProviderCatalog;
  readonly clock?: () => number;
@@ -367,7 +372,14 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const modalities: InterpretationMediaKind[] = [...new Set(media.flatMap((part) => part.kind === "video" ? ["video", "image", "audio"] as InterpretationMediaKind[] : [part.kind]))];
  const required = [...new Set(media.map((part) => part.kind === "image" ? "readsImages" as const : part.kind === "video" ? "readsVideo" as const : "readsAudio" as const))];
  const fence = await fenceOf(db, address);
- const facts = await loadStudioAdmissionFacts(db, address, request.operationClass, clock, catalog(), request.stationId);
+ const loaded = await loadStudioAdmissionFacts(db, address, request.operationClass, clock, catalog(), request.stationId);
+ const approved = options.ceilingMicros;
+ if (approved !== undefined && (!Number.isSafeInteger(approved) || approved < 0)) throw new StateConflict("invalid request ceiling");
+ const earlier = approved === undefined ? [] : (await prepareActionOperationMembership(db, address.accountId, address.productionId, actionId)).operationIds;
+ const approvedRemaining = (reader: Pick<StateTransaction, "get">): Promise<number | null> => approved === undefined ? Promise.resolve(null) : studioReadmissionRemaining(reader, address, actionId, { ceilingMicros: approved, operationIds: earlier });
+ const remainingNow = await approvedRemaining(db);
+ if (remainingNow === 0) throw new StudioAdmissionHeld("spend_refused", "the approved ceiling has no room remaining");
+ const facts = remainingNow === null || loaded.cap.kind !== "set" ? loaded : { ...loaded, cap: { kind: "set" as const, maxOperationMicroUsd: Math.min(loaded.cap.maxOperationMicroUsd, remainingNow) } };
  const requirements: UnitRequirements = { generatorProhibited: false, capabilities: required, limits: {}, commercialUse: options.commercial !== false };
  let plan: StudioSelectionPlan;
  if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID || address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
@@ -509,6 +521,8 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (!credential || credential.schema !== 1 || credential.state !== "active" || credential.revision !== prepared.quote.credentialRevision) throw new StateConflict("provider credential unavailable or changed");
    const cap = await capIn(tx, address.accountId, request.operationClass);
    if (cap.kind !== "set" || cap.maxOperationMicroUsd < prepared.quote.maximumMicros) throw new StateConflict("operation cap unavailable or changed");
+   const approvedLeft = await approvedRemaining(tx);
+   if (approvedLeft !== null && approvedLeft < prepared.quote.maximumMicros) throw new StateConflict("the approved request ceiling is exceeded");
    if (catalog().revision !== facts.catalog.revision) throw new StudioCatalogChanged();
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, address, actionId, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    const current = await fenceOf(tx, address);

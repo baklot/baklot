@@ -62,7 +62,7 @@ async function harness(answers: readonly unknown[]) {
     }
     return found;
   };
-  const run = (maxOutputTokens = 4096, validate: (answer: Json) => HostedTextValidation<Json> = (answer) => ({ valid: true, value: answer })) => runHostedTextCall<Json>({
+  const run = (maxOutputTokens = 4096, validate: (answer: Json) => HostedTextValidation<Json> = (answer) => ({ valid: true, value: answer }), ceilingMicros?: number) => runHostedTextCall<Json>({
     operationClass: "agent-authoring",
     stationId: "brief",
     stepOf: (attempt) => `test/brief/make/attempt-${attempt}`,
@@ -73,7 +73,7 @@ async function harness(answers: readonly unknown[]) {
     recordOperations: operations,
     readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(ADDRESS.accountId, operationId)),
     callModel: (request, logicalStepId) => callStudioModel(rt.db, ADDRESS, { lease, expectedRevision }, request, port, {
-      logicalStepId, keys: async () => OPENAI_FAKE_API_KEY, readInput: async () => { throw new Error("unexpected media read"); }, commercial: true, clock, maxClockSkewMs: 1_000,
+      logicalStepId, keys: async () => OPENAI_FAKE_API_KEY, readInput: async () => { throw new Error("unexpected media read"); }, commercial: true, clock, maxClockSkewMs: 1_000, ...(ceilingMicros === undefined ? {} : { ceilingMicros }),
     }),
   });
   return { fake, operations, run };
@@ -123,5 +123,27 @@ describe("runHostedTextCall", () => {
     expect(outcome).toMatchObject({ kind: "answered", paidAttempts: 2 });
     expect(h.fake.generations).toHaveLength(2);
     expect(JSON.stringify(h.fake.generations[1]?.body)).toContain("status: must be proposed");
+  });
+
+  test("a call is held to the ceiling approved before it: a cap raised afterwards admits nothing above it, and nothing is sent or reserved", async () => {
+    // The harness's cap is one dollar. The ceiling is 2 micro-dollars, what E6 read while the cap was 1 micro-dollar (one for each attempt).
+    const h = await harness([VALID]);
+    expect(await h.run(4096, undefined, 2)).toMatchObject({ kind: "refused" });
+    expect(h.fake.generations).toHaveLength(0);
+    expect(await h.operations()).toHaveLength(0);
+  });
+
+  test("a retry is held to what the first attempt left of the approved ceiling", async () => {
+    const measuring = await harness([VALID]);
+    const measured = await measuring.run();
+    if (measured.kind !== "answered") throw new Error("the measuring call should be answered");
+    const maximum = measured.operation.maximumMicros;
+    // A ceiling of one attempt at its maximum: the first is admitted, and the second finds less than a maximum left.
+    const narrow = await harness([{ status: 7 }, VALID]);
+    expect(await narrow.run(4096, undefined, maximum)).toMatchObject({ kind: "refused" });
+    expect(narrow.fake.generations).toHaveLength(1);
+    // A ceiling of two maximums admits both.
+    const wide = await harness([{ status: 7 }, VALID]);
+    expect(await wide.run(4096, undefined, maximum * 2)).toMatchObject({ kind: "answered", paidAttempts: 2 });
   });
 });

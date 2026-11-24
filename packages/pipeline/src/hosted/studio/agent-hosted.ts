@@ -7,6 +7,7 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
+import { studioAgentWorkCeiling } from "./agent-availability.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";
@@ -376,6 +377,8 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
               throw new AgentMediaUnavailable(STUDIO_AGENT_REVIEW_NOT_READY);
             }
           };
+          // The most this work may cost, read once before its first send and held across both attempts: a cap raised afterwards cannot lift it.
+          const approved = await studioAgentWorkCeiling(rt, address, { stageId: work.stageId, kind: work.kind });
           const outcome = await runHostedTextCall<CheckedAnswer>({
             operationClass,
             stationId: work.stageId,
@@ -395,7 +398,7 @@ export function createHostedAgentExecutor(options: StudioHostedAgentExecutorOpti
             },
             readOperation: (operationId) => rt.db.get<ProviderOperation>(hostedOperationPath(address.accountId, operationId)),
             callModel: (request, logicalStepId) => callStudioModel(rt.db, address, { lease: activeLease(), expectedRevision: production.revision }, request, options.port, {
-              logicalStepId, keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}),
+              logicalStepId, keys: options.keys, readInput, ...(options.catalog ? { catalog: options.catalog } : {}), ...(approved.kind === "priced" ? { ceilingMicros: approved.maximumMicros } : {}),
               commercial: policy.nonCommercial !== true, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs,
               callerGuard: async (tx) => { await assertIgnoredHeld(tx); await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease, context.runner); await subjectMaker(tx, address, work); },
             }),
