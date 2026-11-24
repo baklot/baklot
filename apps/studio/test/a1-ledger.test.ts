@@ -310,7 +310,7 @@ describe("A1 money formatting and the preflight rule", () => {
 });
 
 describe("the settlement a run hands the ledger", () => {
-  const good = { format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-1-1", spentMicros: 10, heldMicros: 5, evidence: DIGEST };
+  const good = { format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-1-1", spentMicros: 10, heldMicros: 5, evidence: DIGEST } as const;
   test("it names the reservation being settled and carries whole amounts and a digest, and nothing else", () => {
     expect(parseA1Settlement(good, "paid-routes-1-1")).toEqual(good);
     for (const bad of [
@@ -332,7 +332,7 @@ describe("the workflow's ledger steps", () => {
   test("modes are named, and a bare run only reads", () => {
     expect(a1ModeFrom(undefined)).toBe("standing");
     expect(a1ModeFrom("")).toBe("standing");
-    for (const mode of ["standing", "open", "reserve", "settle"]) expect(a1ModeFrom(mode)).toBe(mode);
+    for (const mode of ["standing", "open", "reserve", "settle"] as const) expect(a1ModeFrom(mode)).toBe(mode);
     expect(() => a1ModeFrom("write")).toThrow(A1Refused);
   });
 
