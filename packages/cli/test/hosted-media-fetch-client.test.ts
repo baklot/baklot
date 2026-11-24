@@ -80,16 +80,25 @@ describe("hosted media fetch client", () => {
  test("accepts exactly the explicitly allowed GLB type and calls only the configured broker", async () => {
   const bytes = Buffer.from("bounded-glb");
   const { downloader, calls } = harness({ bytes, chunks: [bytes.subarray(0, 3), bytes.subarray(3)], type: "model/gltf-binary" });
-  const result = await downloader("studio.fal.mesh", "https://v3.fal.media/result.glb", ["model/gltf-binary"]);
+  const result = await downloader("studio.fal", "https://v3.fal.media/result.glb", ["model/gltf-binary"]);
   expect(Buffer.from(result.bytes)).toEqual(bytes); expect(result.mediaType).toBe("model/gltf-binary");
   expect(calls.audience).toBe("https://broker.example.com");
   expect(calls.headers?.[":path"]).toBe("/fetch"); expect(calls.headers?.authorization).toBe("Bearer test-token");
-  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal.mesh", url: "https://v3.fal.media/result.glb" });
+  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal", types: ["model/gltf-binary"], url: "https://v3.fal.media/result.glb" });
   expect(calls.closed).toBe(true);
  });
 
+ test("sends exactly the allowed types it was given, and the legacy body without them", async () => {
+  const { downloader, calls } = harness({ type: "image/webp" });
+  await downloader("studio.fal", "https://v3.fal.media/a", ["image/png", "image/webp"]);
+  expect(JSON.parse(calls.body!)).toEqual({ provider: "studio.fal", types: ["image/png", "image/webp"], url: "https://v3.fal.media/a" });
+  const legacy = harness({ type: "image/png" });
+  await legacy.downloader("fal.flux", "https://v3.fal.media/a");
+  expect(JSON.parse(legacy.calls.body!)).toEqual({ provider: "fal.flux", url: "https://v3.fal.media/a" });
+ });
+
  test("rejects a returned type outside the exact route list and leaves the legacy default unchanged", async () => {
-  await expect(harness({ type: "model/gltf-binary" }).downloader("studio.fal.image", "https://v3.fal.media/a", ["image/png"])).rejects.toThrow("response invalid");
+  await expect(harness({ type: "model/gltf-binary" }).downloader("studio.fal", "https://v3.fal.media/a", ["image/png"])).rejects.toThrow("response invalid");
   await expect(harness({ type: "model/gltf-binary" }).downloader("fal.flux", "https://v3.fal.media/a")).rejects.toThrow("response invalid");
   for (const type of ["image/png", "audio/mpeg", "video/mp4", "application/octet-stream"]) {
    const result = await harness({ type }).downloader("fal.flux", "https://v3.fal.media/a");
@@ -133,14 +142,14 @@ describe("hosted media fetch client", () => {
   });
   expect(tokens).toBe(0); expect(calls).toHaveLength(0);
   expect(() => createHostedMediaDownloader({ serviceUrl: "https://broker.example.com/", maxBytes: 8, timeoutMs: 1000, assertLeaseActive: () => { } }, { getIdToken: async () => "fake-token" } as never)).toThrow("Invalid media fetch transport");
-  const result = await download("studio.fal.mesh", "https://v3.fal.media/file", ["model/gltf-binary"]);
+  const result = await download("studio.fal", "https://v3.fal.media/file", ["model/gltf-binary"]);
   expect(Buffer.from(result.bytes).toString()).toBe("bytes");
   expect(calls).toHaveLength(1); expect(calls[0]?.url).toBe("https://broker.example.com/fetch");
   expect(calls[0]?.init?.redirect).toBe("error"); expect(new Headers(calls[0]?.init?.headers).get("authorization")).toBe("Bearer fake-token");
   const refused = createHostedMediaDownloader({ serviceUrl: "https://broker.example.com/", maxBytes: 8, timeoutMs: 1000, assertLeaseActive: () => { } }, {
    getIdToken: async () => "fake-token", fetch: async () => { throw new Error("guard refused"); },
   });
-  await expect(refused("studio.fal.mesh", "https://v3.fal.media/file", ["model/gltf-binary"])).rejects.toThrow("guard refused");
+  await expect(refused("studio.fal", "https://v3.fal.media/file", ["model/gltf-binary"])).rejects.toThrow("guard refused");
  });
 
  test("enforces digest, response limit and exact type through guarded fetch", async () => {
@@ -153,7 +162,7 @@ describe("hosted media fetch client", () => {
     getIdToken: async () => "fake-token",
     fetch: async () => new Response("bytes", { headers: { "content-type": type, "content-length": "5", "x-backlot-digest": digest } }),
    });
-   await expect(download("studio.fal.mesh", "https://v3.fal.media/file", ["model/gltf-binary"])).rejects.toThrow(error);
+   await expect(download("studio.fal", "https://v3.fal.media/file", ["model/gltf-binary"])).rejects.toThrow(error);
   }
  });
 
