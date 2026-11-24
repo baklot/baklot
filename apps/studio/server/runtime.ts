@@ -280,7 +280,7 @@ export function studioProviderInputPolicy(
  return {
   minValidityMs,
   maxValidityMs: ttlMs + skew + 60_000,
-  allowedHosts: PROVIDER_INPUT_HOSTS,
+  allowedHosts: deps.providerInputHosts ?? PROVIDER_INPUT_HOSTS,
   async sign(artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">) {
    const claim = await db.transaction((tx) => actionClaim(tx, address, actionId, owner, clock, skew));
    const assertLeaseActive = () => {
