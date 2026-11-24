@@ -25,11 +25,12 @@ export function parseSignalstats(stderr: string): { readonly ymin: number; reado
   return { ymin: Math.min(...lows), ymax: Math.max(...highs) };
 }
 
-/** The scene-change score of each frame, from `scdet` metadata: `frame:N ... pts_time:T` then `lavfi.scd.score=S`. */
+/** The scene-change score of each frame, from the `lavfi.scd.score` lines scdet prints: one line per frame, in frame order. */
 export function parseScdet(stderr: string): readonly { readonly frame: number; readonly score: number }[] {
   const scores: { frame: number; score: number }[] = [];
-  const pattern = /frame:(\d+)\s+pts:\S+\s+pts_time:\S+\s*\n\s*lavfi\.scd\.score=(-?\d+(?:\.\d+)?)/g;
-  for (const match of stderr.matchAll(pattern)) scores.push({ frame: Number(match[1]), score: Number(match[2]) });
+  for (const match of stderr.matchAll(/lavfi\.scd\.score=(-?\d+(?:\.\d+)?(?:e[-+]?\d+)?)/g)) {
+    scores.push({ frame: scores.length, score: Number(match[1]) });
+  }
   return scores;
 }
 
@@ -39,17 +40,54 @@ const JOIN_PEAKS = 200;
 const JOIN_THRESHOLD = 10;
 
 /**
- * The join measurement a render records: the frame count, how many frames change the picture past the threshold, and the
- * highest scores in frame order. The record grows with the peaks, not with the length of the cut.
+ * Where each join starts in the joined picture. A dissolve is a blend clip of its own, and each shot is trimmed by the
+ * dissolve after it, so the next join starts `shot - dissolve` frames after the last one. A cut has no dissolve, so its
+ * join is the first frame of the next shot.
  */
-export function summarizeJoins(scores: readonly { readonly frame: number; readonly score: number }[]): {
+export function joinFrames(picture: {
+  readonly items: readonly { readonly inFrame: number; readonly outFrame: number }[];
+  readonly joins: readonly { readonly method: string; readonly frames: number }[];
+}): readonly { readonly after: number; readonly frame: number; readonly frames: number }[] {
+  const starts: { after: number; frame: number; frames: number }[] = [];
+  let frame = 0;
+  picture.items.forEach((item, index) => {
+    const join = picture.joins[index];
+    if (join === undefined) return;
+    frame += item.outFrame - item.inFrame - join.frames;
+    starts.push({ after: index, frame, frames: join.frames });
+  });
+  return starts;
+}
+
+/**
+ * The join measurement a render records. Each join keeps the highest scene score across its frames (its first frame for a
+ * cut, the whole dissolve for a dissolve), because the continuity check classifies every join. The summary also keeps the
+ * frame count, the changes past the threshold, and the highest scores in frame order. Null when the scores do not cover a
+ * join. The record grows with the joins, which the cut's shots bound, not with its frames.
+ */
+export function summarizeJoins(
+  scores: readonly { readonly frame: number; readonly score: number }[],
+  joins: readonly { readonly after: number; readonly frame: number; readonly frames: number }[],
+): {
   readonly frames: number;
   readonly threshold: number;
   readonly changes: number;
+  readonly joins: readonly { readonly after: number; readonly frame: number; readonly frames: number; readonly score: number }[];
   readonly peaks: readonly { readonly frame: number; readonly score: number }[];
-} {
+} | null {
+  const byFrame = new Map(scores.map((item) => [item.frame, item.score] as const));
+  const measured: { after: number; frame: number; frames: number; score: number }[] = [];
+  for (const join of joins) {
+    let score: number | undefined;
+    for (let frame = join.frame; frame < join.frame + Math.max(1, join.frames); frame++) {
+      const value = byFrame.get(frame);
+      if (value !== undefined && (score === undefined || value > score)) score = value;
+    }
+    if (score === undefined) return null;
+    measured.push({ after: join.after, frame: join.frame, frames: join.frames, score });
+  }
   const peaks = [...scores].sort((a, b) => b.score - a.score || a.frame - b.frame).slice(0, JOIN_PEAKS).sort((a, b) => a.frame - b.frame);
-  return { frames: scores.length, threshold: JOIN_THRESHOLD, changes: scores.filter((item) => item.score >= JOIN_THRESHOLD).length, peaks };
+  return { frames: scores.length, threshold: JOIN_THRESHOLD, changes: scores.filter((item) => item.score >= JOIN_THRESHOLD).length, joins: measured, peaks };
 }
 
 /** The loudest sample level in dB over a span, from `astats` metadata printed on stderr. Silence reads `-inf`. */

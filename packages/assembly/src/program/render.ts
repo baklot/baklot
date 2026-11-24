@@ -6,7 +6,7 @@ import { deliveryConformFilter } from "../assemble.ts";
 import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../../core/src/studio/program-render.ts";
 import { dissolveGraph, pieceGraph, titlesGraph, type PictureFilter, type TitleSpec } from "./picture.ts";
 import { linearGainGraph, soundMixGraph, type SoundKind, type SoundPlacement } from "./sound.ts";
-import { parseAstatsPeak, parseEbur128, parseProbe, parseScdet, parseSignalstats, parseSilences, summarizeJoins, type ProbeFacts } from "./measure.ts";
+import { joinFrames, parseAstatsPeak, parseEbur128, parseProbe, parseScdet, parseSignalstats, parseSilences, summarizeJoins, type ProbeFacts } from "./measure.ts";
 import { gopFor, PROGRAM_PICTURE_PROFILES, timescaleFor, type PictureEncode } from "./profiles.ts";
 
 /**
@@ -216,8 +216,9 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
     }
     if (plan.measure.joins && picture !== null) {
       const result = await run("ffmpeg", "l-edit-scdet", { input: picture.joined });
-      const scores = parseScdet(result.stderr.toString("utf8"));
-      measurements.push({ id: "joins", command: "l-edit-scdet", argv: [...result.argv], input: (await hashFile(join(directory, picture.joined))).digest, values: summarizeJoins(scores) });
+      const summary = summarizeJoins(parseScdet(result.stderr.toString("utf8")), joinFrames(plan.picture ?? { items: [], joins: [] }));
+      if (summary === null) throw new Refusal("render_failed", "the scene scores do not cover every join");
+      measurements.push({ id: "joins", command: "l-edit-scdet", argv: [...result.argv], input: (await hashFile(join(directory, picture.joined))).digest, values: summary });
     }
     for (const span of plan.measure.spans) {
       const source = span.of === "program" ? soundFile ?? program?.file ?? null : nameOf(span.of);

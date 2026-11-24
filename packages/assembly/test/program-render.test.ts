@@ -240,6 +240,34 @@ describe("editorial renderer", () => {
     expect(measured(result.outcome, "levels", "ymax")).toBeGreaterThanOrEqual(98);
   }, 120_000);
 
+  test("a cut's joins measurement reports the scene score where its second take starts", async () => {
+    const dir = jobDirectory();
+    const first = join(dir, "first.mp4");
+    const second = join(dir, "second.mp4");
+    signatureTake(first, 1, 16, 3, 64);
+    signatureTake(second, 1, 120, 3, 64);
+    const inputs = [stage(dir, first, "video/mp4"), stage(dir, second, "video/mp4")];
+    const cut = plan({
+      kind: "cut", profile: "cut-v1", frames: 2 * FPS,
+      picture: {
+        items: [
+          { id: "a", input: inputs[0]!.digest, inFrame: 0, outFrame: FPS, grade: null },
+          { id: "b", input: inputs[1]!.digest, inFrame: 0, outFrame: FPS, grade: null },
+        ],
+        joins: [{ after: 0, method: "cut", frames: 0 }],
+        titles: [],
+      },
+      measure: { ...NO_MEASURE, joins: true },
+      inputs,
+    });
+    const result = await renderProgram(cut, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
+    expect(result.outcome.status).toBe("ok");
+    const joins = result.outcome.measurements.find((item) => item.id === "joins")?.values["joins"] as { after: number; frame: number; frames: number; score: number }[] | undefined;
+    // The second take starts at frame FPS of the joined picture, and its join keeps the score scdet reports there.
+    expect(joins?.[0]).toMatchObject({ after: 0, frame: FPS, frames: 0 });
+    expect(joins?.[0]?.score).toBeGreaterThan(0);
+  }, 120_000);
+
   test("a plan that asks for an archive this build does not pack is refused, not silently dropped", async () => {
     const dir = jobDirectory();
     const result = await renderProgram(plan({ kind: "finished", frames: 30, archive: { timeline: `sha256:${"0".repeat(64)}` }, inputs: [] }), {
