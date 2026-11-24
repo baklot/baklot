@@ -3,7 +3,9 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type {
-  AssetScreenView, NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedLibraryView,
+  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply,
+  NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedAssetMakeBody,
+  SharedAssetMakeReply, SharedLibraryView,
 } from "./api-shared.ts";
 import type { OwnerActStep } from "./providers-api.ts";
 import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -257,6 +259,19 @@ export const api = {
     postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
   withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, csrfToken),
+  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers. */
+  uploadLibraryFile: async (csrfToken: string, file: File): Promise<LibraryFileReply> => {
+    const headers = { accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name) };
+    const response = await fetch("/api/studio/library/files", { method: "POST", credentials: "same-origin", headers, body: file });
+    return answer<LibraryFileReply>(response);
+  },
+  /** A freeform shared asset: the studio quotes it, and nothing is made until the owner approves the quote. */
+  makeSharedAsset: (csrfToken: string, body: SharedAssetMakeBody) => postJson<SharedAssetMakeReply>("/api/studio/shared/make", body, csrfToken),
+  /** A quote's approval or decline is an owner act: prepared here, then recorded with the passkey's answer. */
+  prepareFeeDecision: (csrfToken: string, actionId: string, body: FeeDecisionPrepareBody) =>
+    postJson<FeeDecisionPrepareReply>(`/api/studio/shared/fee/${encodeURIComponent(actionId)}/prepare`, body, csrfToken),
+  recordFeeDecision: (csrfToken: string, actionId: string, body: FeeDecisionRecordBody) =>
+    postJson<FeeDecisionRecordReply>(`/api/studio/shared/fee/${encodeURIComponent(actionId)}/record`, body, csrfToken),
   /** A rights grant's withdrawal is an owner act: prepared here, then recorded with the passkey's answer. */
   grantWithdrawalOptions: (csrfToken: string, asset: SharedAssetAddress) => postJson<OwnerActStep>(`${sharedAssetPath(asset)}/withdraw/options`, {}, csrfToken),
   withdrawGrant: (csrfToken: string, asset: SharedAssetAddress, challengeId: string, response: unknown) =>

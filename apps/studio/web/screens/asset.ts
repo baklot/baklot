@@ -9,10 +9,10 @@
 import { ApiError, type StudioBlock } from "../api.ts";
 import {
   assetPath, capitalised, countOf, localPath, sharedStamp, sharedStatusLine, sharedWord,
-  type AssetScreenView, type SharedAssetNote, type SharedAssetPicture, type SharedAssetValue, type SharedNotice,
+  type AssetMakingView, type AssetScreenView, type SharedAssetNote, type SharedAssetPicture, type SharedAssetValue, type SharedNotice, type StudioAssetRef,
 } from "../api-shared.ts";
 import { h, type Child } from "../dom.ts";
-import { NOTE_REQUIRED, passkeyRefusal } from "../refusals.ts";
+import { NOTE_REQUIRED, assetMakeRefusal, feeRefusal, passkeyRefusal } from "../refusals.ts";
 import { sharedRefusal } from "../shared-refusals.ts";
 import { genericBlock, markFigure, ruleRow } from "../stage/blocks.ts";
 import { stageEvidence } from "../stage/evidence.ts";
@@ -26,6 +26,12 @@ export interface AssetScreenActions {
   readonly withdrawNote: (noteId: string) => Promise<void>;
   /** Withdraw the rights grant: the owner act prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
   readonly withdrawGrant: () => Promise<void>;
+  /** Approve or decline the quote the page shows: prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
+  readonly decideFee: (making: AssetMakingView, decision: "approve" | "decline") => Promise<void>;
+  /** A declined quote made again with its own inputs, as a new attempt. Resolves with the asset it will be. */
+  readonly makeAgain: (again: NonNullable<AssetMakingView["again"]>) => Promise<StudioAssetRef>;
+  /** Open a client path: the asset a new attempt will be. */
+  readonly go: (path: string) => void;
   /**
    * Read the asset again and draw it. `kept` is what the open composer holds. It rides one redraw of this page
    * in the same browser session and is discarded on a failed read, navigation or a session change.
@@ -148,6 +154,7 @@ function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedN
   };
   const noticeLine = notice === null ? null : h("p", { class: "call-alert call-notice", role: "status" }, linkedLine(notice.line, notice.links));
   const region = (...children: Child[]): HTMLElement => h("div", { class: "stage-call glass-pane asset-call" }, children, alert);
+  if (view.making !== null) return makingCall(view, view.making, actions, region, show);
   const call = view.call;
   switch (call.kind) {
     case "decide": {
@@ -208,6 +215,76 @@ function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedN
     }
     case "sent_back":
       return region(h("p", { class: "call-question" }, call.line), noticeLine);
+  }
+}
+
+/** An amount in millionths of a US dollar, in the mock's words: cents when whole, four places otherwise. */
+function dollars(micros: number): string {
+  if (micros > 0 && micros < 100) return "under $0.0001";
+  return micros % 10_000 === 0 ? `$${(micros / 1_000_000).toFixed(2)}` : `$${(Math.round(micros / 100) / 10_000).toFixed(4)}`;
+}
+
+/**
+ * A freeform make's call (decision 0019 items 9 and 10, the mock's fee call): the studio getting its quote; the bounded
+ * quote with Approve and Decline, each confirmed with the passkey; the approved make; a held make in the server's words;
+ * a declined quote, which Get a new quote makes again as a new attempt.
+ */
+function makingCall(view: AssetScreenView, making: AssetMakingView, actions: PageActions, region: (...children: Child[]) => HTMLElement, show: (words: string) => void): HTMLElement {
+  const quote = making.quote;
+  switch (making.status) {
+    case "pricing":
+      return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."));
+    case "held":
+      return region(h("p", { class: "call-question" }, making.held ?? "This is held. Nothing was sent and nothing was reserved."));
+    case "approved":
+      return region(
+        h("p", { class: "call-question" }, "When it is ready, you will be asked whether it should be used."),
+        quote === null ? null : h("p", { class: "call-then" }, `You approved the quote with your passkey: at most ${dollars(quote.maximumMicros)} on your ${quote.provider} key.`),
+      );
+    case "declined": {
+      const again = making.again;
+      const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "fee-requote", disabled: again === null }, "Get a new quote");
+      if (again !== null) {
+        button.addEventListener("click", () => {
+          button.disabled = true;
+          actions.makeAgain(again).then((asset) => actions.go(assetPath(asset))).catch((error: unknown) => {
+            show(assetMakeRefusal(error));
+            button.disabled = false;
+          });
+        });
+      }
+      return region(h("p", { class: "call-question" }, "You declined the quote. Nothing was made and nothing was spent."), h("div", { class: "toolbar" }, button));
+    }
+    case "quote": {
+      if (quote === null) return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."));
+      const most = dollars(quote.maximumMicros);
+      const approve = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "fee-approve", "data-change-control": true, disabled: !making.hasPasskey }, "Approve with your passkey");
+      const decline = h("button", { type: "button", "data-action": "fee-decline", disabled: !making.hasPasskey }, "Decline");
+      const decide = (decision: "approve" | "decline"): void => {
+        approve.disabled = true;
+        decline.disabled = true;
+        actions.decideFee(making, decision).then(() => actions.reload()).catch((error: unknown) => {
+          show(feeRefusal(error));
+          approve.disabled = false;
+          decline.disabled = false;
+        });
+      };
+      approve.addEventListener("click", () => decide("approve"));
+      decline.addEventListener("click", () => decide("decline"));
+      return region(
+        h("p", { class: "call-question" }, `Approving starts ${view.name}, version 1: at most ${most} on your ${quote.provider} key.`),
+        h("div", { class: "toolbar" }, approve, decline, making.hasPasskey ? null : h("a", { class: "button", href: `/account/passkey?next=${encodeURIComponent(assetPath(view.asset))}` }, "Add a passkey")),
+        h(
+          "div",
+          { class: "rules quote-rules" },
+          ruleRow("Quote", `At most ${most}`),
+          ruleRow("Model", `${quote.model} on ${quote.provider}`),
+          ruleRow("Why this model", quote.why),
+          ruleRow("Priced", `One still, quoted ${quote.quotedOn}, from catalog revision ${quote.catalogRevision.replace(/^sha256:/, "").slice(0, 12)}.`),
+          ruleRow("Key", `On your ${quote.provider} key`),
+        ),
+      );
+    }
   }
 }
 

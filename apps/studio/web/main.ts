@@ -501,6 +501,11 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
   drawChrome({ place: null });
   show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
     filter: (kind, where) => router.navigate(screens.sharedLibraryPath(projectId, { kind, where })),
+    newAsset: {
+      upload: (file) => sent(api.uploadLibraryFile(signedIn.csrfToken, file)),
+      make: (body) => sent(api.makeSharedAsset(signedIn.csrfToken, body)),
+      go: (path) => router.navigate(path),
+    },
   })]);
 }
 
@@ -552,6 +557,14 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
       const response = await signWithPasskey(step.webAuthnChallenge);
       await sent(api.withdrawGrant(signedIn.csrfToken, asset, step.challengeId, response));
     },
+    decideFee: async (making, decision) => {
+      if (making.quote === null) throw new ApiError(409, "moved", {});
+      const step = await sent(api.prepareFeeDecision(signedIn.csrfToken, making.actionId, { decision, revision: making.quote.revision, maximumMicros: making.quote.maximumMicros }));
+      const response = await signWithPasskey(step.webAuthnChallenge);
+      await sent(api.recordFeeDecision(signedIn.csrfToken, making.actionId, { challengeId: step.challengeId, response }));
+    },
+    makeAgain: async (again) => (await sent(api.makeSharedAsset(signedIn.csrfToken, { token: crypto.randomUUID(), ...again }))).asset,
+    go: (path) => router.navigate(path, { replace: path === location.pathname }),
     reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
   }, null, kept)], { keepScroll: reloaded });
 }
