@@ -7,7 +7,7 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Lease, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
-import { studioHostedWorkCeiling } from "./agent-availability.ts";
+import { studioHostedWorkCeiling } from "./agent-ceiling.ts";
 import { assembleAgentContext, STUDIO_AGENT_REVIEW_NOT_READY } from "./agent-context.ts";
 import { instructionsFor, type StudioAgentSubjectMaker } from "./agent-instructions.ts";
 import { agentRowMakers } from "./agent-makers.ts";

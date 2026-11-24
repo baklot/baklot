@@ -8,8 +8,6 @@ import type { StudioAddress } from "./controller-core.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { agentWorkOpenHasRoom, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState } from "./agent-records.ts";
 import { STAGE_REASON_LINES, type StudioLineLink } from "./stage-view.ts";
-import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
-import { studioClassCeiling, type StudioCostCeiling } from "./spend.ts";
 
 /** C2 supplies validated, shipped task data through this lookup. */
 export type StudioAgentTaskLookup = (stageId: CreativeStation) => StudioAgentTask | null;
@@ -86,26 +84,4 @@ export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAd
     return { state: "needs_executor", line: `No model your saved keys reach can ${action}.`, links: [], reason: readiness.reason };
   }
   return { state: "needs_executor", line: STAGE_REASON_LINES[readiness.reason], links: [], reason: readiness.reason };
-}
-
-/**
- * What the studio may spend on one piece of work it runs, whatever the account's executor choice says now. Work the studio has
- * claimed keeps sending if the owner switches to the connected assistant afterwards, so the bound on that spend comes from here
- * and never from the current choice. It is one operation of the work's class with its attempt limit, through the same ceiling
- * admission holds it to (spend.ts).
- */
-export function studioHostedWorkCeiling(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: CreativeStation; readonly kind: "make" | "revise" | "read" }): Promise<StudioCostCeiling> {
-  const operationClass = input.kind === "read" ? "model-review" : "agent-authoring";
-  return studioClassCeiling(rt, address, [{ stageId: input.stageId, operationClass, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT }]);
-}
-
-/**
- * The most a hosted agent call may spend before it is sent, as a person is shown it. The connected assistant's work costs the
- * studio nothing, so its ceiling is `connected`. Otherwise it is the studio's own bound, so the "at most" a person reads is the
- * bound admission enforces.
- */
-export async function studioAgentWorkCeiling(rt: StudioRuntime, address: StudioAddress, input: { readonly stageId: CreativeStation; readonly kind: "make" | "revise" | "read" }): Promise<StudioCostCeiling> {
-  const choice = await readAgentExecutor(rt.db, address.accountId);
-  if (choice.choice === "assistant") return { kind: "connected" };
-  return studioHostedWorkCeiling(rt, address, input);
 }

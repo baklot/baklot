@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
-import { studioAgentWorkCeiling } from "../../src/hosted/studio/agent-availability.ts";
+import { studioAgentWorkCeiling, studioHostedWorkCeiling } from "../../src/hosted/studio/agent-ceiling.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioClassCeiling } from "../../src/hosted/studio/spend.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -40,6 +40,19 @@ async function chooseStudio(rt: StudioRuntime): Promise<void> {
 test("with no recorded executor choice, a make is connected and carries no studio ceiling", async () => {
   const rt = await seed({ authoring: AUTHORING_CAP, review: REVIEW_CAP });
   expect(await studioAgentWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual({ kind: "connected" });
+});
+
+test("the studio's own bound on work it runs does not read the executor choice, so a switch to the assistant after the claim cannot drop it", async () => {
+  const rt = await seed({ authoring: AUTHORING_CAP, review: REVIEW_CAP });
+  const priced = { kind: "priced", maximumMicros: AUTHORING_CAP * 2, withinLimits: true } as const;
+  // With no choice recorded the ceiling a person is shown is connected, and the bound on work the studio runs is still priced.
+  expect(await studioAgentWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual({ kind: "connected" });
+  expect(await studioHostedWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual(priced);
+  await chooseStudio(rt);
+  expect(await studioAgentWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual(priced);
+  await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "assistant", expectedRevision: 1 });
+  expect(await studioAgentWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual({ kind: "connected" });
+  expect(await studioHostedWorkCeiling(rt, ADDRESS, { stageId: STAGE, kind: "make" })).toEqual(priced);
 });
 
 test("with the studio executor, a make is priced as one agent-authoring operation at two attempts", async () => {
