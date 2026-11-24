@@ -366,14 +366,14 @@ describe("tools screens in the browser", () => {
   );
 
   test(
-    "Remotion's page shows the unconfirmed commercial condition and omits empty parts",
+    "Remotion's page shows the confirmed commercial condition and omits empty parts",
     async () => {
       await withBrowser(async (session) => {
         await session.page.setViewportSize({ width: 1440, height: 900 });
         const remotion = (await show(session.page, "tool", "/api/studio/tools/remotion")) as StudioToolView;
         const shown = await readTool(session.page);
         expect(shown).toEqual(expectedTool(remotion));
-        expect(shown.facts).toContainEqual(["Commercial work", "Not confirmed. Whether Baklot qualifies for Remotion's free licence (a for-profit organization with up to three employees) or needs a Company License is not recorded yet. Jason must supply that fact."]);
+        expect(shown.facts).toContainEqual(["Commercial work", "Allowed"]);
         // The same record with every part empty: its facts, and no heading over nothing.
         const bare: StudioToolView = { ...remotion, usedFor: [], neverFor: [], howItRuns: null, commands: [], stages: [], techniques: [], detail: { licence: null } };
         await show(session.page, "tool", { view: bare });
