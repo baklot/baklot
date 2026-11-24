@@ -181,6 +181,18 @@ describe("the writer attestation document", () => {
     expect(studioWriterAttestationHolds(attestation(), { ...IDENTITY, database: "" })).toBe(false);
   });
 
+  test("it opens only the deployment that drained: the runtime's revision must be the one the drain recorded", () => {
+    const newer = "c".repeat(40);
+    expect(studioWriterAttestationHolds(attestation(), IDENTITY)).toBe(true);
+    for (const sourceRevision of [newer, "a".repeat(40), "", "main", "local", REVISION.toUpperCase(), REVISION.slice(0, 39), `${REVISION}0`]) {
+      expect({ sourceRevision, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, sourceRevision }) }).toEqual({ sourceRevision, holds: false });
+    }
+    // The same shape drained by the newer deployment holds for the newer runtime and no longer for the older one.
+    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } });
+    expect(studioWriterAttestationHolds(drainedNewer, { ...IDENTITY, sourceRevision: newer })).toBe(true);
+    expect(studioWriterAttestationHolds(drainedNewer, IDENTITY)).toBe(false);
+  });
+
   test("the builder refuses input the reader would refuse, so no operator writes a document that never opens", () => {
     expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION } })).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } })).toThrow("not valid");
@@ -236,6 +248,20 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
         await expect(act(kind, runtime(db))).rejects.toMatchObject({ code: "not_ready" });
         expect({ name, kind, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ name, kind, unchanged: true });
       }
+    }
+  });
+
+  test("a deploy leaves the attestation stale: each act refuses, and writes nothing, until that deploy is attested", async () => {
+    const newer = "c".repeat(40);
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      const before = snapshot(db);
+      const rt = runtime(db, { ...IDENTITY, sourceRevision: newer });
+      await expect(act(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
+      expect({ kind, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, unchanged: true });
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }));
+      expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
     }
   });
 

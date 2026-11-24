@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Page, Request as BrowserRequest, Response as BrowserResponse } from "playwright";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { StudioPolicySnapshot } from "../../../../packages/core/src/studio/policy.ts";
-import { isLoopbackHost } from "../../server/config.ts";
+import { isLoopbackHost, LOCAL_SOURCE_REVISION } from "../../server/config.ts";
 import { startStudioLocalStack, STUDIO_LOCAL_DATABASE_IDENTITY, type StudioLocalStack } from "../../server/local-stack.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
 import { studioWorkRuntime } from "../../server/runtime.ts";
@@ -529,8 +529,9 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       requireThat(result.status === 409 && result.body.error === "not_ready", `unready archive answered ${result.status} ${String(result.body.error)}`);
     }, "unready archive");
     await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });
-    // The production's own receipt is not the store's attestation. With none written, and with one written for another
-    // store, Archive and Pause are refused and write nothing; the attestation for this store opens them.
+    // The production's own receipt is not the store's attestation. With none written, with one written for another store, and
+    // with one another deployment drained, Archive and Pause are refused and write nothing; the attestation for this store and
+    // this revision opens them.
     const refusedHold = (label: string) => unchanged(db, async () => {
       const archive = await archiveFromHome(page, local!.origin);
       requireThat(archive.status === 409 && archive.body.error === "not_ready", `${label}: archive answered ${archive.status} ${String(archive.body.error)}`);
@@ -538,9 +539,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       requireThat(pause.status === 409 && pause.body.error === "not_ready", `${label}: pause answered ${pause.status} ${String(pause.body.error)}`);
     }, label);
     await refusedHold("no writer attestation");
-    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation("projects/another-project/databases/another")); });
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation("projects/another-project/databases/another", LOCAL_SOURCE_REVISION)); });
     await refusedHold("an attestation for another store");
-    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY)); });
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, "a".repeat(40))); });
+    await refusedHold("an attestation another deployment drained");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION)); });
 
     // Accepting Brief through the browser creates real connected work to race and later claim.
     await page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
@@ -670,7 +673,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       const refused = await browserRequest(archivePage, "POST", `${root}/restore`, {});
       requireThat(refused.status === 409 && refused.body.error === "not_ready", `restore without a writer attestation answered ${refused.status} ${String(refused.body.error)}`);
     }, "restore without a writer attestation");
-    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY)); });
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION)); });
     const restoreMark = db.mark();
     const restoredResponse = archivePage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/restore"));
     await archivePage.getByRole("button", { name: `Restore ${TITLE}` }).click();

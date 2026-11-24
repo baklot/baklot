@@ -10,14 +10,14 @@ export const TEST_READINESS = {
 };
 
 /**
- * Test input only. The document the real attestation reader accepts for the named store, built by the real builder, with
- * placeholder evidence: no deploy drained and no inventory was run. It is not an attestation of anything and must never be
- * written outside local memory.
+ * Test input only. The document the real attestation reader accepts for the named store and the revision the runtime
+ * serves, built by the real builder, with placeholder evidence: no deploy drained and no inventory was run. It is not an
+ * attestation of anything and must never be written outside local memory.
  */
-export function simulatedWriterAttestation(database: string): StudioWriterAttestation {
+export function simulatedWriterAttestation(database: string, revision: string): StudioWriterAttestation {
   return buildStudioWriterAttestation({
     database,
-    drain: { deployRunId: "1", revision: "a".repeat(40) },
+    drain: { deployRunId: "1", revision },
     inventory: { runId: "2", digest: `sha256:${"b".repeat(64)}`, productions: 0 },
     writtenBy: "simulated attestation for a local proof; nothing was drained or inventoried",
     at: "2026-11-18T00:00:00.000Z",
