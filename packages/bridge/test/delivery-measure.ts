@@ -40,8 +40,8 @@ export function runMeasure(operation: string, files: readonly MeasureTestFile[],
 /** One check's result and reasons. */
 export type CheckResult = { readonly result: string; readonly reasons: readonly string[] };
 
-/** The answer's checks by id (the four the delivery operations report; a test reads only the ids it asked for). A refusal to measure throws, naming its reason. */
-export function resultsOf(outcome: MeasureOutcome): Readonly<Record<"manifest" | "files" | "sizes" | "request", CheckResult>> {
+/** The answer's checks by id, with the reasons each carries. A refusal to measure throws, naming its reason. */
+export function resultsOf(outcome: MeasureOutcome): Readonly<Record<string, CheckResult>> {
  if (outcome.kind !== "measure") throw new Error(`the worker would not measure: ${outcome.reason}`);
- return Object.fromEntries(outcome.checks.map((check) => [check.check, { result: check.result, reasons: check.reasons }])) as Record<"manifest" | "files" | "sizes" | "request", CheckResult>;
+ return Object.fromEntries(outcome.checks.map((check) => [check.check, { result: check.result, reasons: check.reasons }]));
 }
