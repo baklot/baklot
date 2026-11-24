@@ -3,14 +3,15 @@
  * in its protected environment; the route verifies it, registers the supplied passkey as the configured account's only
  * operator passkey, and returns a 30-minute operator session. The route exists only when the proof environment is
  * configured: production passes operatorProofRoutes(deps.proof), and an unconfigured deployment has no such route, so
- * the path answers exactly like an unknown path (404).
+ * the path answers exactly like an unknown path (404). The route is also the only writer of the account's proof marker
+ * (SR-1): it marks the configured proof account and no other, and refuses an account that carries any other marker.
  */
 import { createHash, createPublicKey, randomBytes, verify, type KeyObject } from "node:crypto";
 import { cose, decodeCredentialPublicKey } from "@simplewebauthn/server/helpers";
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import type { StudioProofEnvironment } from "./config.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "./http.ts";
-import { digestOf, mintAccountId, normalizeEmail, readIdentity, writeIdentity } from "./identity.ts";
+import { accountPath, digestOf, mintAccountId, normalizeEmail, OPERATOR_PROOF_KIND, readIdentity, type StudioAccountRecord, type StudioProofMarker, writeIdentity } from "./identity.ts";
 import { passkeyCredentialPath, passkeySummaryPath, readPasskeySummary, type StoredPasskeyCredential, type StoredPasskeySummary } from "./passkeys.ts";
 import { sessionCookieName, sessionPath, type StudioSessionRecord } from "./session.ts";
 
@@ -204,6 +205,12 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     const summary = existing === null ? null : await readPasskeySummary(tx, accountId);
     const index = existing === null ? null : await tx.get<OperatorPasskeyIndex>(operatorIndexPath(accountId));
     const priorSessions = existing === null ? null : await tx.get<OperatorSessionsIndex>(operatorSessionsPath(accountId));
+    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(accountId));
+    const marker: StudioProofMarker = { kind: OPERATOR_PROOF_KIND, email: armed.email };
+    // SR-1: the marker is checked on every request. An account that names any other address or marker is refused, never re-marked.
+    if (account !== null && (account.email !== marker.email || (account.proof !== undefined && (account.proof.kind !== marker.kind || account.proof.email !== marker.email)))) {
+      throw new HttpError(409, "proof_marker_conflict");
+    }
     const previous: { readonly path: string; readonly record: StoredPasskeyCredential }[] = [];
     for (const credentialId of new Set(index?.credentialIds ?? [])) {
       const path = passkeyCredentialPath(accountId, credentialId);
@@ -217,7 +224,8 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     const active = Math.max(0, (summary?.active ?? 0) - previous.length) + 1;
     if (!Number.isSafeInteger(active)) throw new StateValueIntegrityError("studio passkey summary count overflow");
 
-    if (existing === null) writeIdentity(tx, armed.email, accountId, now, 1);
+    if (existing === null) writeIdentity(tx, armed.email, accountId, now, 1, marker);
+    else if (account !== null && account.proof === undefined) tx.set<StudioAccountRecord>(accountPath(accountId), { ...account, proof: marker });
     const revokedAt = new Date(now).toISOString();
     for (const { path, record } of previous) tx.set<StoredPasskeyCredential>(path, { ...record, revokedAt });
     // A new proof session replaces every operator session the account holds (SR1-SERVER-003). The digest is session.ts's

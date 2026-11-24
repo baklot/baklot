@@ -308,6 +308,41 @@ export async function submitPlanVerdict(
   return { workId, result };
 }
 
+/** The one line of the made brief's expected effect, shown to the person beside the candidate. */
+const BRIEF_EFFECT = "The brief states the commission's own facts for the person to accept.";
+
+/**
+ * Makes the production's brief over MCP: the producer's make work, answered with one root `set`, since a brief has no base
+ * and the studio takes the value as the document. Deterministic: the agent calls no model and spends nothing. The studio
+ * checks the candidate and shows it to the person, who accepts it.
+ */
+export async function submitBriefMake(client: Client, input: { readonly productionId: string; readonly brief: unknown }): Promise<{ readonly workId: string }> {
+  const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId: input.productionId } }));
+  const makes = arrayOf(fieldOf(listed, "items")).filter((item) =>
+    fieldOf(item, "productionId") === input.productionId && fieldOf(item, "stageId") === "brief" && fieldOf(item, "kind") === "make");
+  if (makes.length !== 1) throw new Error("the production does not have exactly one brief make");
+  const workId = requiredString(fieldOf(makes[0], "workId"), "workId");
+  const bound = parseToolResult(await client.callTool({ name: "studio_work_read", arguments: { workId } }));
+  if (fieldOf(bound, "workId") !== workId || fieldOf(bound, "kind") !== "make") throw new Error("the studio returned different work");
+  const challengeId = requiredString(fieldOf(bound, "challengeId"), "challengeId");
+  const submitted = parseToolResult(await client.callTool({
+    name: "studio_work_submit",
+    arguments: {
+      workId,
+      challengeId,
+      documents: [{ artifactId: "brief", operations: [{ op: "set", path: "", from: null, before: null, value: input.brief }] }],
+      expectedEffects: [BRIEF_EFFECT],
+      answers: [],
+    },
+  }));
+  if (fieldOf(submitted, "result") === "refused") {
+    const code = fieldOf(fieldOf(submitted, "refusal"), "code");
+    throw new ProofAgentRefused(typeof code === "string" ? code : "unknown_error");
+  }
+  if (fieldOf(submitted, "result") !== "candidate" || fieldOf(submitted, "workId") !== workId) throw new Error("the studio did not take the brief as a candidate");
+  return { workId };
+}
+
 /**
  * The whole agent: connect, read the bound plan, judge it with the agent's own checks, and submit. The summary names the
  * digests the agent read and says that no model judged. Nothing is submitted for a plan the agent cannot read.

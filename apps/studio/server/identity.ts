@@ -12,10 +12,29 @@ export interface StudioIdentityRecord {
   readonly createdAt: number;
 }
 
+/** The operator proof marker (SR-1): only the operator route writes it, and only for the configured proof account. */
+export const OPERATOR_PROOF_KIND = "operator-proof" as const;
+
+export interface StudioProofMarker {
+  readonly kind: typeof OPERATOR_PROOF_KIND;
+  readonly email: string;
+}
+
 export interface StudioAccountRecord {
   readonly format: "studio-account-v1";
   readonly email: string;
   readonly createdAt: number;
+  readonly proof?: StudioProofMarker;
+}
+
+/**
+ * True when the account carries the marker for the configured proof account: the marker names that address and the account
+ * still holds it. Reads only. Without a proof configuration nothing verifies.
+ */
+export function operatorProofVerified(proof: { readonly accountEmail: string } | undefined, account: StudioAccountRecord): boolean {
+  if (proof === undefined || account.proof === undefined) return false;
+  const configured = normalizeEmail(proof.accountEmail);
+  return account.proof.kind === OPERATOR_PROOF_KIND && account.proof.email === configured && normalizeEmail(account.email) === configured;
 }
 
 export function normalizeEmail(raw: string): string {
@@ -62,10 +81,10 @@ export async function readIdentity(tx: StateTransaction, email: string): Promise
 }
 
 /** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
-export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0): void {
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
-  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now });
+  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now, ...(proof === undefined ? {} : { proof }) });
   tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 

@@ -4,7 +4,7 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
-import { accountPath, digestOf, type StudioAccountRecord } from "./identity.ts";
+import { accountPath, digestOf, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
 import { studioStandingOf } from "./standing.ts";
 
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -44,6 +44,8 @@ export interface LiveSession {
   readonly freshUntil: number;
   /** True when an operator issued the session (L75). */
   readonly operatorIssued: boolean;
+  /** True when the session is an operator session whose account holds the verified proof marker (SR-1). */
+  readonly proofAccount: boolean;
 }
 
 export function sessionPath(token: string): string {
@@ -95,12 +97,19 @@ export function openSession(
   return token;
 }
 
-/** The session for a token, or null when it is unknown, signed out, expired or its account no longer exists. */
+/**
+ * The session for a token, or null when it is unknown, signed out, expired or its account no longer exists. An operator
+ * session is honoured only while its account holds the proof marker for the configured proof account (SR-1). The marker
+ * is read on every request, so a session cannot outlive the marker or the configuration that named its account.
+ */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
   const record = await deps.db.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
   if (record === null || !("accountId" in record) || now >= record.expiresAt) return null;
   const account = await deps.db.get<StudioAccountRecord>(accountPath(record.accountId));
   if (account === null) return null;
+  const operator = record.origin === "operator";
+  const proofAccount = operator && operatorProofVerified(deps.proof, account);
+  if (operator && !proofAccount) return null;
   return {
     token,
     accountId: record.accountId,
@@ -108,7 +117,8 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
     standing: await studioStandingOf(deps.config, deps.db, account.email),
     fresh: record.freshUntil !== undefined && now < record.freshUntil,
     freshUntil: record.freshUntil ?? 0,
-    operatorIssued: record.origin === "operator",
+    operatorIssued: operator,
+    proofAccount,
   };
 }
 
