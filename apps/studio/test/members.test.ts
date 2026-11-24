@@ -241,7 +241,7 @@ test("an unlisted operator proof account owns its production and can manage invi
   });
   await withServer(deps, [], async (port) => {
     const signed = operatorProofRequest({
-      privateKey: signing.privateKey, timestamp: now,
+      privateKey: signing.privateKey, timestamp: now, origin,
       passkey: operatorPasskeyOf({ credentialId: randomBytes(32).toString("base64url"), publicKey: credential.publicKey })
     });
     const issued = await loopbackRequest(port, { method: signed.method, path: signed.path, headers: signed.headers, body: Buffer.from(signed.body) });

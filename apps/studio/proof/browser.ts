@@ -1,5 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { chromium, type Browser, type BrowserContext, type CDPSession, type Page } from "playwright";
 import { isLoopbackHost } from "../server/config.ts";
+import { installBrowserProcessGuard, LAUNCH_SWITCH, takeBrowserProcess } from "./browser-process.ts";
+
+// Every proof browser is launched through the guarded spawn (browser-process.ts): a Bun before 1.4.4 would otherwise close the
+// DevTools pipe of the browser launched after another one, and the run would hang on it.
+installBrowserProcessGuard();
 
 /**
  * Automated proof runs in an isolated headless browser (never the user's Chrome, never a headed window). Playwright's
@@ -48,11 +54,21 @@ export interface BrowserSessionOptions {
 export interface BrowserSession {
   /** The browser's product string from CDP Browser.getVersion, which starts with HeadlessChrome/. */
   readonly version: string;
+  /** The browser's process id, when its launch was followed. */
+  readonly processId: number | undefined;
   readonly context: BrowserContext;
   readonly page: Page;
   /** The CDP session that owns the virtual authenticator. Closing it removes the authenticator. */
   readonly cdp: CDPSession;
   readonly authenticator: VirtualAuthenticator;
+  /**
+   * Resolves once, with how the browser went away, when it goes without close(): its process ended on its own, or the
+   * connection to it closed. Never rejects. A step races it, so a browser that is gone fails the step by name at once and
+   * not after a stall.
+   */
+  readonly lost: Promise<string>;
+  /** The same text once the browser is lost, undefined while it runs. */
+  lostReason(): string | undefined;
   /** Origins of every network request in the context whose host is not loopback. */
   nonLoopbackRequests(): readonly string[];
   /** Updates the virtual authenticator's user-verified flag for subsequent ceremonies. */
@@ -60,38 +76,96 @@ export interface BrowserSession {
   close(): Promise<void>;
 }
 
+/** The longest a browser that failed to open is given to close. */
+const CLEANUP_MS = 10_000;
+/** How long a closed connection waits for the browser's process to report how it ended, before it is reported without that. */
+const DISCONNECT_GRACE_MS = 1_000;
+
 export async function openBrowserSession(options: BrowserSessionOptions = {}): Promise<BrowserSession> {
-  const browser: Browser = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+  const launchId = randomUUID();
+  let browser: Browser;
   try {
-    const version = await headlessProduct(browser);
-    const context = await browser.newContext();
-    const nonLoopback: string[] = [];
-    context.on("request", (request) => {
-      const url = safeUrl(request.url());
-      if (url !== undefined && NETWORK_PROTOCOLS.has(url.protocol) && !isLoopbackHost(url.hostname)) nonLoopback.push(url.origin);
+    browser = await chromium.launch({ headless: true, args: [...LAUNCH_ARGS, `${LAUNCH_SWITCH}=${launchId}`] });
+  } catch (error) {
+    takeBrowserProcess(launchId);
+    throw error;
+  }
+  const followed = takeBrowserProcess(launchId);
+  const lost = Promise.withResolvers<string>();
+  let reason: string | undefined;
+  let closing = false;
+  const lose = (why: string): void => {
+    if (closing || reason !== undefined) return;
+    reason = why;
+    lost.resolve(why);
+  };
+  // The connection usually closes a moment before the process is reaped. Its exit code and last words are what a failure
+  // needs, so a bare disconnect waits briefly for them.
+  browser.on("disconnected", () => {
+    const { promise: grace, resolve } = Promise.withResolvers<string>();
+    const timer = setTimeout(() => resolve("lost its connection to the proof"), DISCONNECT_GRACE_MS);
+    void Promise.race([followed?.ended ?? grace, grace]).then((why) => {
+      clearTimeout(timer);
+      lose(why);
     });
-    const page = await context.newPage();
-    const { cdp, authenticator } = await addVirtualAuthenticator(context, page, options.userVerification ?? true, options.userVerified ?? options.userVerification ?? true);
+  });
+  void followed?.ended.then(lose);
+  const gone = lost.promise.then((why): never => {
+    throw new Error(`the browser ${why} while it was being opened`);
+  });
+  try {
+    const opened = await Promise.race([openPage(browser, options), gone]);
     return {
-      version,
-      context,
-      page,
-      cdp,
-      authenticator,
-      nonLoopbackRequests: () => [...nonLoopback],
-      setUserVerified: async (verified: boolean) => {
-        await cdp.send("WebAuthn.setUserVerified", { authenticatorId: authenticator.authenticatorId, isUserVerified: verified });
-      },
+      ...opened,
+      processId: followed?.pid,
+      lost: lost.promise,
+      lostReason: () => reason,
       close: async () => {
-        await cdp.detach().catch(() => undefined);
-        await context.close().catch(() => undefined);
+        closing = true;
+        if (reason === undefined) {
+          await opened.cdp.detach().catch(() => undefined);
+          await opened.context.close().catch(() => undefined);
+        }
         await browser.close();
       },
     };
   } catch (error) {
-    await browser.close().catch(() => undefined);
+    closing = true;
+    await closeWithin(browser.close());
     throw error;
   }
+}
+
+/** The page, the context and the virtual authenticator a session needs, opened in a browser. */
+async function openPage(browser: Browser, options: BrowserSessionOptions): Promise<Omit<BrowserSession, "processId" | "lost" | "lostReason" | "close">> {
+  const version = await headlessProduct(browser);
+  const context = await browser.newContext();
+  const nonLoopback: string[] = [];
+  context.on("request", (request) => {
+    const url = safeUrl(request.url());
+    if (url !== undefined && NETWORK_PROTOCOLS.has(url.protocol) && !isLoopbackHost(url.hostname)) nonLoopback.push(url.origin);
+  });
+  const page = await context.newPage();
+  const { cdp, authenticator } = await addVirtualAuthenticator(context, page, options.userVerification ?? true, options.userVerified ?? options.userVerification ?? true);
+  return {
+    version,
+    context,
+    page,
+    cdp,
+    authenticator,
+    nonLoopbackRequests: () => [...nonLoopback],
+    setUserVerified: async (verified: boolean) => {
+      await cdp.send("WebAuthn.setUserVerified", { authenticatorId: authenticator.authenticatorId, isUserVerified: verified });
+    },
+  };
+}
+
+/** Waits for work that may hang, then moves on after CLEANUP_MS. */
+async function closeWithin(work: Promise<unknown>): Promise<void> {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const timer = setTimeout(resolve, CLEANUP_MS);
+  await Promise.race([work.catch(() => undefined), promise]);
+  clearTimeout(timer);
 }
 
 /** The product string is the browser's own statement that it is headless. Playwright's version() omits it. */
