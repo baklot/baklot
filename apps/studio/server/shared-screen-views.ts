@@ -3,6 +3,9 @@ import { studioDayMonth, studioMoney } from "../../../packages/pipeline/src/host
 import type { StudioAssetView, StudioProductionSharedView, StudioProjectRow, StudioProjectView, StudioSharedAssetSummary, StudioSharedLibraryView } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type { StudioProductionLibraryItem, StudioProductionLibraryView } from "../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import type { AssetScreenView, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAsset, SharedLibraryView, SharedPlace, SharedProject } from "../web/api-shared.ts";
+import type { StudioAssetRef } from "../../../packages/core/src/studio/asset-ref.ts";
+import type { StudioAssetMaking } from "../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 
 function sharedProject(project: StudioProjectRow): SharedProject {
  return { projectId: project.projectId, kind: project.kind, title: project.title, kindWord: project.kindWord, placeName: project.placeName };
@@ -55,7 +58,25 @@ export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, imag
   withdraw: view.asset.type === "rights" && view.assetState.kind !== "withdrawn" ? { hasPasskey } : null,
   value: { cost: money(view.value.actualCostMicros), uses: view.value.verifiedProductions, costPerUse: money(view.value.costPerUseMicros), avoided: money(view.value.avoidedMicros),
    versions: view.value.versions.map((entry) => ({ version: entry.version, uses: entry.verifiedProductions, cost: money(entry.actualCostMicros) })) },
+  making: null,
   viewDigest: view.viewDigest,
+ };
+}
+
+/** A made asset before any version exists: its page shows the make, read from its make record and the quote it has. */
+export function makingScreenView(accountId: string, asset: StudioAssetRef, holder: SharedProject, making: StudioAssetMaking, fileName: string | null, hasPasskey: boolean): AssetScreenView {
+ const fee = making.fee, record = making.record;
+ const quote = fee === null ? null : { revision: fee.revision, maximumMicros: fee.maximumMicros, provider: fee.provider, model: fee.model, why: making.why, quotedOn: studioDayMonth(new Date(fee.quotedAtMs).toISOString(), "UTC"), catalogRevision: fee.catalogRevision };
+ const again = making.status === "declined" ? { holderId: record.projectId, kind: record.kind, name: record.name, words: record.words, file: record.file } : null;
+ return {
+  accountId, asset, name: record.name, kindLabel: "Characters & voices", holder, craft: null,
+  purpose: "A character in this cast, made from the client's own reference image.", state: { kind: "making" },
+  call: { kind: "made", line: "", mayAsk: false }, madeBy: null, blocks: [], image: null,
+  checked: { tools: [], reads: [], empty: "Nothing to check yet.", toolsEmpty: "No tool measures this.", agentsEmpty: "No agent has read this yet." },
+  files: fileName === null ? [] : [{ name: fileName, line: `Added by you, ${studioDayMonth(new Date(record.createdAtMs).toISOString(), "UTC")}` }],
+  versions: [], compare: null, uses: [], ifYouAccept: [], notes: [], withdraw: null, value: null,
+  making: { actionId: record.actionId, status: making.status, quote, held: making.held, hasPasskey, again },
+  viewDigest: studioDigest({ asset, actionId: record.actionId, status: making.status, held: making.held, quote }),
  };
 }
 
