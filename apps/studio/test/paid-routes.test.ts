@@ -31,7 +31,7 @@ import { createElevenLabsWireFake, ELEVENLABS_FAKE_API_KEY } from "../../../pack
 import { createKieWireFake } from "../../../packages/providers/test/wire-fakes/kie.ts";
 import { createFalWireFake } from "../../../packages/providers/test/wire-fakes/fal.ts";
 import { mountStudioWireFakes } from "../../../packages/providers/test/wire-fakes/mounts.ts";
-import { writeIdentity } from "../server/identity.ts";
+import { accountPath, writeIdentity } from "../server/identity.ts";
 import { PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidRoutePreflight, refuseUnconfiguredPaidRouteEntry, runPaidRoutePlan, type PaidRouteRun } from "../proof/paid-routes.ts";
 
 const ACCOUNT = F3_ACCOUNT_ID;
@@ -247,6 +247,18 @@ describe("paid route acceptance", () => {
    expect(w.fake.requests.filter((request) => request.method === "POST")).toHaveLength(0);
    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   }
+ });
+
+ test("SR1-PROOF-SPEND-CAPS: on a proof-marked account the studio's own policy holds a media class that has no proof ceiling, before any provider request", async () => {
+  const w = await world();
+  await w.db.transaction(async (tx) => {
+   tx.set(accountPath(ACCOUNT), { format: "studio-account-v1", email: EMAIL, createdAt: NOW, proof: { kind: "operator-proof", email: EMAIL } });
+  });
+  const result = await runPaidRoutePlan(w.input);
+  expect(result[0]).toMatchObject({ step: "fal-still", status: "pending", reason: "the provider action has not reached a recorded result" });
+  expect(w.fake.requests.filter((request) => request.method === "POST")).toHaveLength(0);
+  expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  expect(await readStudioLedger(w.db, ADDRESS)).toMatchObject({ rows: [] });
  });
 
  test("the documented fal fake reaches real admission, scheduler, artifact and ledger, without fabricating settlement", async () => {

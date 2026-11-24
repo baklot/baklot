@@ -93,7 +93,7 @@ function base32(bytes: Uint8Array, length: number): string {
 }
 
 /** The account already named for this address, or null. Reads only; call it before any write in the transaction. */
-export async function readIdentity(tx: StateTransaction, email: string): Promise<string | null> {
+export async function readIdentity(tx: Pick<StateTransaction, "get">, email: string): Promise<string | null> {
   const record = await tx.get<StudioIdentityRecord>(identityPath(email));
   return record === null ? null : record.accountId;
 }
