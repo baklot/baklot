@@ -34,6 +34,8 @@ export interface StudioServerDeps {
   readonly config: StudioConfig;
   /** The one store every studio record lives in (L68). */
   readonly db: StateDatabase;
+  /** The canonical name of that store (studioDatabaseIdentity). The hold attestation is bound to it. Absent in a bare test deps. */
+  readonly databaseIdentity?: string;
   /** In-memory test simulation only; never evidence of a deployed writer cutover. */
   readonly testOnlySimulatedHoldWriterCutover?: NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]>;
   readonly clock: StudioClock;

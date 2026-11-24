@@ -793,11 +793,25 @@ export interface StudioChangeInterpreter {
   interpret(input: StudioInterpretationInput & { readonly ceilingMicros?: number }): Promise<StudioInterpretation>;
 }
 
+/**
+ * The store a process writes and the commit it serves. A hold cutover is bound to this actual store, so an attestation
+ * written for another database, or copied from a local one, never opens Pause, Archive or Restore here. The revision is
+ * what a production created by this process names in its readiness receipt.
+ */
+export interface StudioStoreIdentity {
+  /** The store's canonical name: projects/<project>/databases/<database> when deployed. */
+  readonly database: string;
+  /** The 40-character commit this process serves. */
+  readonly sourceRevision: string;
+}
+
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
+  /** Which store and revision this process is. Without it no attestation is accepted and no creation receipt is written. */
+  identity?: StudioStoreIdentity;
   clock?: () => number;
   leaseMs: number;
   maxClockSkewMs: number;

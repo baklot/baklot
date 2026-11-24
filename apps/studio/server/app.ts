@@ -76,6 +76,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     db: deps.db,
     ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
+    ...(deps.databaseIdentity === undefined ? {} : { identity: { database: deps.databaseIdentity, sourceRevision: deps.config.sourceRevision } }),
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
     maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
