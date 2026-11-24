@@ -9,7 +9,8 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { formatStudioActivityRuns, studioActivity } from "../../src/hosted/studio/activity.ts";
 import { STUDIO_ADMISSION, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
-import { readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage, studioSpendTotals, studioStageSpend } from "../../src/hosted/studio/spend.ts";
+import { readStudioSharedLibrarySpend, studioAccountSpend, studioClassCeiling, studioSpendPage } from "../../src/hosted/studio/spend.ts";
+import { studioStageFigures, type StageId } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
@@ -104,6 +105,14 @@ async function addRun(db: StateDatabase, input: RunInput): Promise<void> {
 
 function total(rows: readonly { spentMicros: number; reservedMicros: number }[]) {
  return rows.reduce((result, row) => ({ spentMicros: result.spentMicros + row.spentMicros, reservedMicros: result.reservedMicros + row.reservedMicros }), { spentMicros: 0, reservedMicros: 0 });
+}
+
+/** A stage's row from the spend page, with its limit from the stage record. */
+async function stageSpend(db: StateDatabase, stageId: StageId): Promise<{ spentMicros: number; reservedMicros: number; limitMicros: number | null }> {
+ const row = (await studioSpendPage(db, ADDRESS)).byStage.find((stage) => stage.stage?.id === stageId);
+ const budget = await db.get<Budget>(stationBudgetPath(ACCOUNT, ADDRESS.productionId, stageId));
+ const { rows } = await readStudioLedger(db, ADDRESS);
+ return { spentMicros: row?.spentMicros ?? 0, reservedMicros: row?.reservedMicros ?? 0, limitMicros: studioStageFigures(rows, stageId, budget).limitMicros };
 }
 
 async function fixture(db: StateDatabase): Promise<void> {
@@ -215,7 +224,7 @@ describe("lasting spend and activity views", () => {
   expect(page.note).toBeNull();
   expect(page.toSettle).toMatchObject([{ operationId: "unknown", what: "Shot stills · Sources", reserved: "$0.75", whyLine: "It may have reached the provider; nothing came back." }]);
   expect(page.keysLine).toContain("fal: shot stills");
-  expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 350_000, reservedMicros: 1_000_000, limitMicros: null });
+  expect(await stageSpend(db, "sources")).toEqual({ spentMicros: 350_000, reservedMicros: 1_000_000, limitMicros: null });
  });
  test("the key line names one key in the singular and several in the plural", async () => {
   const db = new MemoryStateDatabase();
@@ -385,13 +394,21 @@ describe("lasting spend and activity views", () => {
   await addRun(db, { id: "spent", basis: "actual", amount: 100 });
   await addRun(db, { id: "reserved", basis: "pending", amount: 50 });
   const path = stationBudgetPath(ACCOUNT, ADDRESS.productionId, "sources");
-  expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 100, reservedMicros: 50, limitMicros: null });
-  await db.transaction(async (tx) => { tx.set(path, { ...EMPTY, spentMicros: 90, reservedMicros: 90 }); });
-  expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 100, reservedMicros: 90, limitMicros: LIMIT });
-  await db.transaction(async (tx) => { tx.set(path, { ...EMPTY, spentMicros: 120, reservedMicros: 20 }); });
-  expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 120, reservedMicros: 50, limitMicros: LIMIT });
-  await db.transaction(async (tx) => { tx.set(path, { ...EMPTY, spentMicros: 100, reservedMicros: 50 }); });
-  expect(await studioStageSpend(db, ADDRESS, "sources")).toEqual({ spentMicros: 100, reservedMicros: 50, limitMicros: LIMIT });
+  // The production budget must cover the stage record, or the spend page refuses the breakdown.
+  const setStage = async (spentMicros: number, reservedMicros: number) => {
+   await db.transaction(async (tx) => {
+    const production = await tx.get<Budget>(productionBudgetPath(ACCOUNT, ADDRESS.productionId));
+    tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), { ...production!, spentMicros: Math.max(100, spentMicros), reservedMicros: Math.max(50, reservedMicros) });
+    tx.set(path, { ...EMPTY, spentMicros, reservedMicros });
+   });
+  };
+  expect(await stageSpend(db, "sources")).toEqual({ spentMicros: 100, reservedMicros: 50, limitMicros: null });
+  await setStage(90, 90);
+  expect(await stageSpend(db, "sources")).toEqual({ spentMicros: 100, reservedMicros: 90, limitMicros: LIMIT });
+  await setStage(120, 20);
+  expect(await stageSpend(db, "sources")).toEqual({ spentMicros: 120, reservedMicros: 50, limitMicros: LIMIT });
+  await setStage(100, 50);
+  expect(await stageSpend(db, "sources")).toEqual({ spentMicros: 100, reservedMicros: 50, limitMicros: LIMIT });
  });
 
  test("pre-ledger and pre-stage-budget work is never understated and each table adds up", async () => {
@@ -411,9 +428,9 @@ describe("lasting spend and activity views", () => {
   expect(total(page.byCategory)).toEqual({ spentMicros: 1_340_000, reservedMicros: 1_300_000 });
   expect(page.note).toBe("Earlier work is counted in the total and is not listed here yet.");
   expect((await studioActivity(db, ADDRESS, { now: NOW })).note).toBe(page.note);
-  const totals = await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] });
-  expect(totals.byCategory.at(-1)).toMatchObject({ category: null, label: "Earlier work", spentMicros: 200_000, reservedMicros: 300_000 });
-  expect(totals.note).toBe(page.note);
+  await db.transaction(async (tx) => { tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() }] }); });
+  const account = await studioAccountSpend(db, ACCOUNT, NOW);
+  expect(account).toMatchObject({ spentMicros: 1_340_000, reservedMicros: 1_300_000, note: page.note });
  });
  test("shared library totals distinguish layer kind, deduplicate and leave legacy work unattributed", async () => {
   const db = new MemoryStateDatabase();
@@ -427,11 +444,10 @@ describe("lasting spend and activity views", () => {
   const series = { kind: "series" as const, id: "same" };
   expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [client, client])).toEqual({ spentMicros: 100, reservedMicros: 0 });
   expect(await readStudioSharedLibrarySpend(db, ACCOUNT, [series])).toEqual({ spentMicros: 0, reservedMicros: 200 });
-  const result = await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId, ADDRESS.productionId], libraryScopes: [client, client, series] });
-  expect(result.library).toMatchObject({ spentMicros: 100, reservedMicros: 200 });
-  expect(result).toMatchObject({ spentMicros: 150, reservedMicros: 200 });
-  expect(result.productions).toHaveLength(1);
-  expect(result.line).toContain("and the shared library");
+  const library = await readStudioSharedLibrarySpend(db, ACCOUNT, [client, client, series]);
+  const film = await studioSpendPage(db, ADDRESS);
+  expect(library).toEqual({ spentMicros: 100, reservedMicros: 200 });
+  expect({ spentMicros: film.headline.spentMicros + library.spentMicros, reservedMicros: film.headline.reservedMicros + library.reservedMicros }).toEqual({ spentMicros: 150, reservedMicros: 200 });
  });
  test("account month follows admission in the person's time zone and excludes reservations", async () => {
   const db = new MemoryStateDatabase();
@@ -481,9 +497,11 @@ describe("lasting spend and activity views", () => {
   expect(await db.get(legacyAccountBudgetPath(ACCOUNT))).toBeNull();
   const actual = await studioAccountSpend(db, ACCOUNT, NOW);
   await db.transaction(async (tx) => {
-   tx.set(studioArchivedPath(ACCOUNT), { format: STUDIO_ARCHIVED_FORMAT, productions: [{
+   tx.set(studioArchivedPath(ACCOUNT), {
+    format: STUDIO_ARCHIVED_FORMAT, productions: [{
     productionId: "film-a", archivedAt: new Date(NOW).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
-   }] });
+    }]
+   });
   });
   expect(await studioAccountSpend(db, ACCOUNT, NOW)).toEqual(actual);
   expect(actual).toMatchObject({
@@ -508,16 +526,15 @@ describe("lasting spend and activity views", () => {
   await addRun(db, { id: "checks", productionId: "studio-checks", stage: null, basis: "pending", amount: 900_000 });
   await seedBudget(db, ADDRESS.productionId, "other-account");
   await addRun(db, { id: "other-account-run", accountId: "other-account", basis: "actual", amount: 900_000 });
-  const all = await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-a", "film-b", "studio-library", "studio-checks", "film-a"] });
-  expect(all.productions.map(({ productionId, spentMicros, reservedMicros }) => ({ productionId, spentMicros, reservedMicros }))).toEqual([{ productionId: "film-a", spentMicros: 1_140_000, reservedMicros: 1_000_000 }, { productionId: "film-b", spentMicros: 50_000, reservedMicros: 0 }]);
-  expect(all.line).toBe("$1.19 spent across 2 productions · $1.00 reserved for work in progress");
-  expect(total(all.byCategory)).toEqual({ spentMicros: 1_190_000, reservedMicros: 1_000_000 });
-  expect(all.byCategory).toMatchObject([{ category: "video", spentMicros: 40_000, reservedMicros: 0 }, { category: "images", spentMicros: 400_000, reservedMicros: 1_000_000 }, { category: "audio", spentMicros: 750_000, reservedMicros: 0 }]);
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-b"] })).line).toBe("$0.05 spent across 1 production");
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-b", "film-d"] })).line).toBe("$0.05 spent across 2 productions");
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-c"] })).line).toBe("$0.00 spent across 1 production · $0.0001 reserved for work in progress");
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-b", "film-c"] })).line).toBe("$0.05 spent across 2 productions · $0.0001 reserved for work in progress");
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [] })).line).toBe("Nothing spent yet.");
+  const filmA = await studioSpendPage(db, ADDRESS);
+  const filmB = await studioSpendPage(db, { accountId: ACCOUNT, productionId: "film-b" });
+  const filmC = await studioSpendPage(db, { accountId: ACCOUNT, productionId: "film-c" });
+  expect([filmA.headline, filmB.headline].map(({ spentMicros, reservedMicros }) => ({ spentMicros, reservedMicros }))).toEqual([{ spentMicros: 1_140_000, reservedMicros: 1_000_000 }, { spentMicros: 50_000, reservedMicros: 0 }]);
+  const categories = [...filmA.byCategory, ...filmB.byCategory];
+  expect(total(categories)).toEqual({ spentMicros: 1_190_000, reservedMicros: 1_000_000 });
+  expect(["video", "images", "audio"].map((id) => total(categories.filter((row) => row.category === id)))).toEqual([{ spentMicros: 40_000, reservedMicros: 0 }, { spentMicros: 400_000, reservedMicros: 1_000_000 }, { spentMicros: 750_000, reservedMicros: 0 }]);
+  expect(filmC.headline).toMatchObject({ spentMicros: 0, reservedMicros: 100 });
+  expect((await studioSpendPage(db, { accountId: ACCOUNT, productionId: "film-d" })).empty).toBe("Nothing spent yet.");
   expect((await readStudioLedger(db, ADDRESS)).rows.map((row) => row.operationId)).toEqual(["actual", "provisional", "written-off", "pending", "unknown"]);
   await expect(studioSpendPage(db, { ...ADDRESS, productionId: "studio-library" })).rejects.toThrow("production address");
   await expect(studioActivity(db, { ...ADDRESS, productionId: "studio-checks" })).rejects.toThrow("production address");
@@ -533,11 +550,11 @@ describe("lasting spend and activity views", () => {
    tx.create(productionBudgetPath(ACCOUNT, "orphan-film"), { ...EMPTY, spentMicros: 400_000 });
   });
   for (const ids of [["film-a", "foreign-film"], ["foreign-film"], ["orphan-film"], ["missing-film"]]) {
-   await expect(studioSpendTotals(db, ACCOUNT, { productionIds: ids })).rejects.toThrow("studio production not found");
+   await db.transaction(async (tx) => { tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: ids.map((productionId) => ({ productionId, createdAt: new Date(NOW).toISOString() })) }); });
+   await expect(studioAccountSpend(db, ACCOUNT, NOW)).rejects.toThrow("studio production not found");
   }
-  const owned = await studioSpendTotals(db, ACCOUNT, { productionIds: ["film-a", "film-a"] });
-  expect(owned.line).toBe("$1.00 spent across 1 production");
-  expect(owned.productions.map((item) => item.productionId)).toEqual(["film-a"]);
+  await db.transaction(async (tx) => { tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: ["film-a", "film-a"].map((productionId) => ({ productionId, createdAt: new Date(NOW).toISOString() })) }); });
+  expect(await studioAccountSpend(db, ACCOUNT, NOW)).toMatchObject({ spentMicros: 1_000_000, reservedMicros: 0 });
  });
 
  test("activity prints every accounting basis and newest day first", async () => {
@@ -594,7 +611,7 @@ describe("lasting spend and activity views", () => {
   expect(total(page.byCategory).spentMicros).toBe(page.headline.spentMicros);
   expect(page.byStageRoundingNote).toBe(note);
   expect(page.byCategoryRoundingNote).toBe(note);
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).byCategoryRoundingNote).toBe(note);
+  expect((await studioSpendPage(db, ADDRESS)).byCategoryRoundingNote).toBe(note);
 
   const sameCategory = new MemoryStateDatabase();
   await seedBudget(sameCategory);
@@ -617,7 +634,7 @@ describe("lasting spend and activity views", () => {
   expect(page.amounts.spent).toBe("$0.0003");
   expect(page.byStageRoundingNote).toBeNull();
   expect(page.byCategoryRoundingNote).toBeNull();
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).byCategoryRoundingNote).toBeNull();
+  expect((await studioSpendPage(db, ADDRESS)).byCategoryRoundingNote).toBeNull();
  });
 
  test("an under-minimum amount and zeros reconcile independently of another column", async () => {
@@ -630,7 +647,7 @@ describe("lasting spend and activity views", () => {
   expect([page.amounts.spent, page.amounts.reserved]).toEqual(["under $0.0001", "$0.01"]);
   expect(page.byStageRoundingNote).toBeNull();
   expect(page.byCategoryRoundingNote).toBeNull();
-  expect((await studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).byCategoryRoundingNote).toBeNull();
+  expect((await studioSpendPage(db, ADDRESS)).byCategoryRoundingNote).toBeNull();
   await addRun(db, { id: "another-spent", basis: "actual", amount: 100, stage: "takes", operationClass: "shot-video" });
   const withAnotherSpent = await studioSpendPage(db, ADDRESS);
   expect(withAnotherSpent.byStageRoundingNote).toBe("Rows are rounded to four decimal places and may not add up to the total exactly.");
@@ -660,7 +677,8 @@ describe("lasting spend and activity views", () => {
   await addRun(db, { id: "unmatched", basis: "actual", amount: 100 });
   await db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, ADDRESS.productionId), EMPTY); });
   await expect(studioSpendPage(db, ADDRESS)).rejects.toThrow("exceeds production total");
-  await expect(studioSpendTotals(db, ACCOUNT, { productionIds: [ADDRESS.productionId] })).rejects.toThrow("exceeds production total");
+  await db.transaction(async (tx) => { tx.set(studioIndexPath(ACCOUNT), { format: STUDIO_PRODUCTION_INDEX_FORMAT, productions: [{ productionId: ADDRESS.productionId, createdAt: new Date(NOW).toISOString() }] }); });
+  await expect(studioAccountSpend(db, ACCOUNT, NOW)).rejects.toThrow("exceeds production total");
   await expect(studioActivity(db, ADDRESS, { now: NOW })).rejects.toThrow("exceeds production total");
  });
 

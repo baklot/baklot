@@ -64,7 +64,9 @@ interface Refusal {
  * first, or a new client; Part of, the client's projects as a tree with each one's kind, between On its own and A new
  * project, which opens a project's kind, where it goes and its name; then Form, Picture or sound, Story and what the
  * person is asking for. Every place, kind and form comes from the server's choices. Form follows the place until the
- * person picks one, and a form the place does not take is said under Form. Nothing is filled in for the person.
+ * person picks one, and a form the place does not take is said under Form. Opened in a place, Picture or sound and Story
+ * start as the server's sibling defaults for that place have them, once; otherwise nothing is filled in for the person.
+ * The page ends on the spend line: a new production has no spending limit until one is set.
  *
  * A create carries one token per page. Sending the same request again keeps it, so the server places the production
  * once; once anything in the request changes after a send, the next send mints a new one.
@@ -241,7 +243,8 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
     if (making) {
       const keep = insideFor === forValue ? inside.value : lastProject ?? CLIENT_PARENT;
       const places: [string, string][] = [
-        [CLIENT_PARENT, clientTitle(forValue)],
+        // An unnamed new client is a place of its own, so its line starts with a capital: The new client.
+        [CLIENT_PARENT, forValue === NEW_CLIENT && clientName.value.trim() === "" ? "The new client" : clientTitle(forValue)],
         ...choices.projects
           .filter((project) => forValue !== NEW_CLIENT && project.clientId === forValue && project.kind !== "client" && project.childKinds.length > 0)
           .map((project): [string, string] => [`${PROJECT}${project.projectId}`, pathLabel(project)]),
@@ -308,6 +311,8 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
       const name = partName.value.trim();
       if (kind === undefined) return { refusal: "Projects go at most eight levels deep.", field: inside };
       if (name === "") return { refusal: "Give it a name.", field: partName };
+      // The server's bound, counted in characters. Typing stops at the field's maxlength; a value set past it is refused here.
+      if ([...name].length > 120) return { refusal: "A name is at most 120 characters.", field: partName };
       if (parent.childTitles.some((existing) => existing.toLowerCase() === name.toLowerCase())) return { refusal: `${parent.title} already holds something with this name.`, field: partName };
       const label = word.value.trim();
       if (kind === "other" && label === "") return { refusal: "Say what kind of group this is.", field: word };
@@ -363,6 +368,14 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
   });
 
   sync();
+  // Opened in its place, Picture or sound and Story start as that place's sibling has them. Once, here: a later choice of
+  // place leaves them as they are. Under Podcast the medium stays Sound only, and leaving Podcast gives the sibling's back.
+  const sibling = choices.siblingDefaults;
+  if (sibling !== null && firstPart !== ON_ITS_OWN && chosenPart() === firstPart) {
+    story.value = sibling.story;
+    if (medium.disabled) ownMedium = sibling.picture;
+    else medium.value = sibling.picture;
+  }
   return h(
     "div",
     { class: "new-production" },
@@ -372,6 +385,12 @@ export function newProductionScreen(choices: Choices, preset: NewProductionPrese
       h("div", null, h("h1", { tabindex: "-1" }, "New production"), h("p", { class: "lead" }, "A new production starts at its brief.")),
     ),
     form,
+    // Every new production starts with no spending limit, so the page always ends on the line that says so.
+    h(
+      "div",
+      { class: "spend" },
+      h("p", { class: "spend-line" }, "No spending limit set. Nothing can be spent until you set one. ", h("a", { href: "/account/limits" }, "Spending limits")),
+    ),
   );
 }
 

@@ -87,7 +87,7 @@ describe("studio transport router", () => {
     for (const [host, provider] of [
       ["fal.run", "fal"], ["queue.fal.run", "fal"], ["v3.fal.media", "fal"], ["v3b.fal.media", "fal"],
       ["api.atlascloud.ai", "atlas"], ["atlas-media.oss-us-west-1.aliyuncs.com", "atlas"], ["atlas-output.fake.invalid", "atlas"],
-      ["api.kie.ai", "kie"], ["kieai.redpandaai.co", "kie"], ["kie-output.fake.invalid", "kie"],
+      ["api.kie.ai", "kie"], ["kieai.redpandaai.co", "kie"], ["tempfile.aiquickdraw.com", "kie"],
       ["hub.oxen.ai", "oxen"], ["api.elevenlabs.io", "elevenLabs"], ["api.openai.com", "openai"], ["generativelanguage.googleapis.com", "gemini"],
     ] as const) expect(await (await fetcher(`https://${host}/`)).text()).toBe(provider);
     expect(() => fetcher("https://unmounted.invalid/")).toThrow("unmounted fake host");

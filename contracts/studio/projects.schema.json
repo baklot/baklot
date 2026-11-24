@@ -34,12 +34,13 @@
         "parentId": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/projects.schema.json#/$defs/projectId" }, { "type": "null" }] },
         "plannedEpisodes": { "anyOf": [{ "type": "integer", "minimum": 1, "maximum": 999 }, { "type": "null" }] },
         "createdAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" },
-        "createdBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }
+        "createdBy": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" },
+        "podcast": { "const": true, "description": "Only a series may be a podcast: the form Podcast made it." }
       },
       "allOf": [
         { "if": { "properties": { "kind": { "const": "client" } }, "required": ["kind"] }, "then": { "additionalProperties": true, "description": "Constrains parentId only; the project schema governs the other fields.", "properties": { "parentId": { "type": "null" } } }, "else": { "additionalProperties": true, "description": "Constrains parentId only; the project schema governs the other fields.", "properties": { "parentId": { "type": "string" } } } },
         { "if": { "properties": { "kind": { "const": "other" } }, "required": ["kind"] }, "then": { "additionalProperties": true, "description": "Constrains label only; the project schema governs the other fields.", "properties": { "label": { "type": "string" } } }, "else": { "additionalProperties": true, "description": "Constrains label only; the project schema governs the other fields.", "properties": { "label": { "type": "null" } } } },
-        { "if": { "properties": { "kind": { "const": "series" } }, "required": ["kind"] }, "else": { "additionalProperties": true, "description": "Constrains plannedEpisodes and projectId only; the project schema governs the other fields.", "properties": { "plannedEpisodes": { "type": "null" }, "projectId": { "type": "string", "pattern": "^p_[a-z2-7]{26}$" } } } }
+        { "if": { "properties": { "kind": { "const": "series" } }, "required": ["kind"] }, "else": { "additionalProperties": true, "description": "Constrains plannedEpisodes, podcast and projectId only; the project schema governs the other fields.", "properties": { "plannedEpisodes": { "type": "null" }, "podcast": false, "projectId": { "type": "string", "pattern": "^p_[a-z2-7]{26}$" } } } }
       ]
     },
     "placement": {

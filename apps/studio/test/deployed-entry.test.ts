@@ -95,7 +95,7 @@ describe("studio deployed entry", () => {
         expect(String(url)).toBe("https://broker.example/fetch");
         expect(init?.redirect).toBe("error");
         expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fake-token");
-        expect(init?.body).toBe(JSON.stringify({ provider: "studio.fal.image", url: "https://fal.media/result" }));
+        expect(init?.body).toBe(JSON.stringify({ provider: "studio.fal", types: ["image/png"], url: "https://fal.media/result" }));
         const bytes = new Uint8Array([1, 2, 3]);
         return new Response(bytes, {
           headers: {
@@ -114,7 +114,7 @@ describe("studio deployed entry", () => {
       expect(studio.deps.sweeperEmail).toBe("sweeper@example.com");
       expect(studio.deps.pricing).toEqual({ quoteMaxAgeMs: 600000, trustedTariffKeys: {} });
       expect(fetches).toBe(0);
-      const result = await studio.deps.providerIo!.fetch("studio.fal.image", "https://fal.media/result", ["image/png"], () => { });
+      const result = await studio.deps.providerIo!.fetch("studio.fal", "https://fal.media/result", ["image/png"], () => { });
       expect([...result.bytes]).toEqual([1, 2, 3]);
       expect(result.mediaType).toBe("image/png");
       expect(fetches).toBe(1);
@@ -139,7 +139,7 @@ describe("studio deployed entry", () => {
       vendorFetch: async () => { fetches++; throw new Error("network refused"); },
     });
     try {
-      await expect(studio.deps.providerIo!.fetch("studio.fal.image", "https://fal.media/result", ["image/png"], () => { }))
+      await expect(studio.deps.providerIo!.fetch("studio.fal", "https://fal.media/result", ["image/png"], () => { }))
         .rejects.toThrow("Injected vendor fetch requires a broker token provider");
       expect(fetches).toBe(0);
     } finally {

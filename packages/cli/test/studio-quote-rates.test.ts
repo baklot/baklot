@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { OPERATION_CLASSES, type OperationClass } from "../../core/src/operation-classes.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact, type QuoteRate } from "../../core/src/provider-catalog-entry.ts";
 import { selectProvider, type SelectionInput, type SelectionQuote } from "../../core/src/provider-selection.ts";
 import type { StudioMediaRequest } from "../../pipeline/src/hosted/studio/contract.ts";
 import { loadProviderCatalog } from "../../pipeline/src/hosted/provider-catalog.ts";
-import { quoteFromRate } from "../src/studio/quote-source.ts";
+import { quoteFromRate, SERVICE_CAPABILITY } from "../src/studio/quote-source.ts";
 
 const unknown = { unknown: true } as const;
 const source = { kind: "provider_document", observedAt: "2026-11-16" } as const;
@@ -29,6 +30,12 @@ function entry(rate: QuoteRate, model = "model", provider = "kie"): CatalogEntry
 const rate = (unit: QuoteRate["unit"], amountMicroUsd: number): QuoteRate => ({ unit, amountMicroUsd, tier: "default" });
 
 describe("provider-facts upper bounds", () => {
+ test("matches each signed tariff capability to the operation class", () => {
+  const mismatches = Object.entries(SERVICE_CAPABILITY).flatMap(([operationClass, capability]) =>
+   OPERATION_CLASSES[operationClass as OperationClass].serviceCapabilities.some((declared) => declared === capability)
+    ? [] : [`${operationClass}: ${capability}`]);
+  expect(mismatches).toEqual([]);
+ });
  test("rounds every supported unit up at its boundary and counts Unicode code points", () => {
   expect(quoteFromRate(entry(rate("per_image", 17)), image)).toBe(17);
   expect(quoteFromRate(entry(rate("per_megapixel", 1)), image)).toBe(2);
