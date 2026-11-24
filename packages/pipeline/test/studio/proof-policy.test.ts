@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import type { OperationClass } from "../../../core/src/operation-classes.ts";
-import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import { appendOperationLedgerEntry, readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, operationTransportDigest, OperationRepository, type OperationAuthority } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, ProductionRepository, type Action, type Lease } from "../../src/hosted/production-state.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
+import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "../../src/hosted/studio/library.ts";
 import {
   STUDIO_PROOF_ACCOUNT_CEILING_MICROS,
   STUDIO_PROOF_REFUSALS,
@@ -152,6 +153,8 @@ describe("a proof-marked account's paid admission is held to immutable ceilings"
   test("the run ceiling holds: one production never passes $15 spent and reserved, whatever its budget says", async () => {
     const edge = await fixture({ proof: true, maximum: 50_000, spent: STUDIO_PROOF_RUN_CEILING_MICROS - 50_000 });
     expect((await edge.operations.beginOperation(edge.request)).operation.maximumMicros).toBe(50_000);
+    // The admitted request is held, and a held amount counts against the run as spent does.
+    await expect(edge.operations.beginOperation({ ...edge.request, logicalStepId: "step-2" })).rejects.toThrow(STUDIO_PROOF_REFUSALS.run);
     const over = await fixture({ proof: true, maximum: 50_000, spent: STUDIO_PROOF_RUN_CEILING_MICROS - 49_999 });
     await expect(over.operations.beginOperation(over.request)).rejects.toThrow(STUDIO_PROOF_REFUSALS.run);
     await over.untouched();
@@ -163,6 +166,27 @@ describe("a proof-marked account's paid admission is held to immutable ceilings"
     const over = await fixture({ proof: true, maximum: 50_000, otherSpent: STUDIO_PROOF_ACCOUNT_CEILING_MICROS - 49_999 });
     await expect(over.operations.beginOperation(over.request)).rejects.toThrow(STUDIO_PROOF_REFUSALS.account);
     await over.untouched();
+  });
+
+  test("the account ceiling counts what the shared library and the checks address hold, which no production budget records", async () => {
+    for (const held of [STUDIO_LIBRARY_PRODUCTION_ID, STUDIO_CHECKS_PRODUCTION_ID]) {
+      const hold = async (db: MemoryStateDatabase, micros: number) => {
+        await db.transaction(async (tx) => {
+          const appended = await appendOperationLedgerEntry(tx, ACCOUNT, held, { operationId: `${held}-operation`, actionId: `${held}-action`, operationClass: "poc-study", stationId: null, createdAtMs: NOW });
+          appended.commit();
+          tx.create<Reservation>(reservationPath(ACCOUNT, `${held}-operation`), {
+            actionId: `${held}-operation`, productionId: held, maximumMicros: micros, status: "reserved", actualMicros: null, settlementEvidence: null, accounting: { schema: 1, basis: "pending" },
+          });
+        });
+      };
+      const edge = await fixture({ proof: true, maximum: 50_000 });
+      await hold(edge.db, STUDIO_PROOF_ACCOUNT_CEILING_MICROS - 50_000);
+      expect({ held, maximum: (await edge.operations.beginOperation(edge.request)).operation.maximumMicros }).toEqual({ held, maximum: 50_000 });
+      const over = await fixture({ proof: true, maximum: 50_000 });
+      await hold(over.db, STUDIO_PROOF_ACCOUNT_CEILING_MICROS - 49_999);
+      await expect(over.operations.beginOperation(over.request)).rejects.toThrow(STUDIO_PROOF_REFUSALS.account);
+      await over.untouched();
+    }
   });
 
   test("the reservation of an admitted request counts against the account at the next admission", async () => {

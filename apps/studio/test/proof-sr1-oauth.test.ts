@@ -6,7 +6,9 @@ import { consentOverJsonRoute } from "../proof/consent.ts";
 import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
 import { readStudioConfig } from "../server/config.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
-import { csrfTokenFor } from "../server/session.ts";
+import { digestOf } from "../server/identity.ts";
+import { tokenPath, type AgentGrantRecord } from "../server/oauth.ts";
+import { csrfTokenFor, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { authorizePath, CLIENT_REDIRECT, connectAgent, fieldOf, form, json, loopbackFetch, parse, registeredClient, requestIdOf, sessionChannel, verifierOf, withServer, type SignedIn } from "./agent-support.ts";
 import { manualClock } from "./browser-acts.ts";
 import { loopbackRequest, testDeps } from "./support.ts";
@@ -141,6 +143,40 @@ describe("an agent connected from the proof session ends with it (SR1-PROOF-OAUT
         body: form({ grant_type: "authorization_code", code: code ?? "", client_id: clientId, redirect_uri: CLIENT_REDIRECT, code_verifier: verifier }),
       });
       expect({ status: exchanged.status, error: JSON.parse(exchanged.body).error }).toEqual({ status: 400, error: "invalid_grant" });
+    });
+  });
+
+  test("a grant whose parent is not an operator session of its own account is refused, and the same grant is honoured with its real parent", async () => {
+    const clock = manualClock(START);
+    const db = new MemoryStateDatabase();
+    const deps = depsOver(db, clock, true);
+    await withServer(deps, [], async (port) => {
+      const operator = await mint(port, deps);
+      const tokens = await connectAgent(port, deps, operator, await registeredClient(port), verifierOf());
+      expect((await mcp(port, tokens.access)).status).toBe(200);
+      const issued = await db.get<{ readonly grantId: string }>(tokenPath(tokens.access));
+      const grantPath = `studioAgentGrants/${issued?.grantId ?? ""}`;
+      const grant = await db.get<AgentGrantRecord>(grantPath);
+      if (grant === null) throw new Error("the connected agent has no grant");
+      expect(grant.proofSession).toBe(digestOf(operator.token));
+
+      const ordinary = "ef".repeat(32);
+      const foreign = "ab".repeat(32);
+      await db.transaction(async (tx) => {
+        tx.create<StudioSessionRecord>(sessionPath(ordinary), { format: "studio-session-v1", accountId: grant.accountId, email: PROOF_EMAIL, origin: "email_code", createdAt: START, expiresAt: START + 3_600_000 });
+        tx.create<StudioSessionRecord>(sessionPath(foreign), { format: "studio-session-v1", accountId: "acct_SOMEONEELSESOMEONEELSE", email: "other@example.test", origin: "operator", createdAt: START, expiresAt: START + 3_600_000 });
+      });
+      const bindTo = async (parent: string) => {
+        await db.transaction(async (tx) => {
+          tx.set<AgentGrantRecord>(grantPath, { ...grant, proofSession: parent });
+        });
+      };
+      for (const parent of [ordinary, foreign]) {
+        await bindTo(digestOf(parent));
+        await expectEnded(port, tokens);
+      }
+      await bindTo(digestOf(operator.token));
+      expect((await mcp(port, tokens.access)).status).toBe(200);
     });
   });
 });
