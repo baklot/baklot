@@ -281,12 +281,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
           // L-PROD's decision handler and front door validate choices when they ship.
           if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
           const candidate = candidateOf(body);
           const input = {
-            person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access,
+            person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access, expectedEpoch,
             ...(candidate === undefined ? {} : { candidate }),
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };

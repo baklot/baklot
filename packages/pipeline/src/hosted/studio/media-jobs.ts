@@ -645,7 +645,7 @@ async function armDeclinedAssetCompletion(db: StateDatabase, address: StudioAddr
   if (production === null || !isStudioLibrary(production) || production.revision !== revision || production.status !== "active") throw new StateConflict("media claim moved");
   assertStudioLease(action, lease, address.productionId, clock(), runtime.maxClockSkewMs);
   await assertAssetFeeDisposition(tx, address, action, true);
- });
+ }, lease.workEpoch ?? null);
 }
 /** A held outcome names the route that produced it. Only that route's owner write-off may settle the operation. */
 type RoutedHeld = Extract<StudioMediaOutcome, { outcome: "held" }> & { readonly route: UnverifiedHoldRoute };
@@ -706,7 +706,7 @@ async function finishResult(db: StateDatabase, address: StudioAddress, lease: Le
  if (resultRevision?.operationId !== operation.id) {
   const catalogRevision = (operation as ProviderOperation & { catalogRevision?: string }).catalogRevision;
   if (!catalogRevision) throw new StateConflict("media operation has no catalog revision");
-  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.artifactInputDigest ?? payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now }, async (tx) => {
+  resultRevision = await writeStudioArtifact(db, { ...address, artifactId: payload.result.artifactId, type: payload.result.type, baseRevision: current?.pointer.revision ?? null, content: null, digest: stored.digest, author: SYSTEM, origin: "generation", summary: payload.result.summary, operationId: operation.id, inputDigest: payload.artifactInputDigest ?? payload.inputDigest, inputs: payload.result.inputs, generator: { provider: operation.provider, model: operation.model, parametersDigest: studioDigest({ draft: payload.draft, operationClass: payload.operationClass }), promptDigest: studioDigest(payload.draft), catalogRevision } }, { clock: runtime.clock ?? Date.now, expectedEpoch: lease.workEpoch ?? null }, async (tx) => {
    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    const currentOperation = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, operation.id));

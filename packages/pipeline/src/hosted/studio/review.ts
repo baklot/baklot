@@ -340,18 +340,22 @@ function checkRoundBinding(items: readonly StudioRoundItem[], binding: StudioRev
  }
 }
 
+/** The clock, and the work epoch the caller began under. Omitted: the epoch current at the first read. */
+export interface StudioWorkFenceOptions extends StudioClockOptions {
+ readonly expectedEpoch?: string | null;
+}
 /**
  * Opens a review version and makes it current for every subject it names (L23, L24). One transaction writes the version,
  * its state and the head. Nothing else is written.
  */
-export async function openStudioReviewVersion(db: StateDatabase, address: StudioAddress, input: OpenStudioReviewInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+export async function openStudioReviewVersion(db: StateDatabase, address: StudioAddress, input: OpenStudioReviewInput, options: StudioWorkFenceOptions = {}): Promise<StudioReviewVersion> {
  const createdAt = iso(nowOf(options));
  if (input.stage === "take") refuse("invalid_payload", "take rounds are not available yet");
  if ((input.round === undefined) === (input.subject === undefined)) refuse("invalid_payload", "a version is a round or names one subject, not both and not neither");
  if (input.round !== undefined) checkRoundBinding(input.round, input.binding);
  if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the still of each shot of a round");
  if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(db, address);
+ const workFence = await assertStudioWorkActive(db, address, options.expectedEpoch);
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
   await assertStudioWorkActive(tx, address, workFence.epoch);
@@ -480,7 +484,7 @@ function targetsOf(version: StudioReviewVersion, parts: DecisionParts, currentSh
  * subject it names, and a payload the version cannot take. A round is decided over the items still current for this
  * version (L25): that subset is frozen into the challenge. It writes the challenge and nothing else (L27).
  */
-export async function prepareStudioDecision(db: StateDatabase, address: StudioAddress, input: StudioDecisionInput, options: StudioClockOptions = {}): Promise<PreparedStudioDecision> {
+export async function prepareStudioDecision(db: StateDatabase, address: StudioAddress, input: StudioDecisionInput, options: StudioWorkFenceOptions = {}): Promise<PreparedStudioDecision> {
  const now = nowOf(options);
  if (input.outcome?.kind === "execute_substitution" && "model" in input.outcome && input.outcome.model !== undefined) {
   refuse("invalid_payload", "model substitutions are not available yet");
@@ -491,7 +495,7 @@ export async function prepareStudioDecision(db: StateDatabase, address: StudioAd
  }
  const parts: DecisionParts = { decision: input.decision?.value, reason: input.decision?.reason, vector: input.vector, outcome: input.outcome };
  if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(db, address);
+ const workFence = await assertStudioWorkActive(db, address, options.expectedEpoch);
  return db.transaction(async (tx) => {
   const production = await productionOf(tx, address);
   await assertStudioWorkActive(tx, address, workFence.epoch);
