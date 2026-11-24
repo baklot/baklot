@@ -9,6 +9,7 @@ import { loadStudioTechniqueRegistry } from "../../../packages/pipeline/src/host
 import { studioTechniqueView, type StudioTechniqueView, type StudioToolsView, type StudioToolView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, type StudioViewport } from "../proof/measure.ts";
+import { settleStudioPage } from "../proof/settle.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath } from "../server/identity.ts";
 import { toolsRoutes } from "../server/routes/tools.ts";
@@ -334,6 +335,7 @@ describe("tools screens in the browser", () => {
           await session.page.setViewportSize(viewport);
           for (const id of ["blender", "ffmpeg", "ffprobe"]) {
             await show(session.page, "tool", `/api/studio/tools/${id}`);
+            await settleStudioPage(session.page);
             const read = await session.page.evaluate(() => {
               const split: string[] = [];
               let words = 0;
