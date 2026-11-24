@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { STUDIO_WRITER_ATTESTATION_PATH } from "../../src/hosted/studio/hold-writer-cutover.ts";
-import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUDIO_STORE_READERS, type StudioHoldWriter, type StudioStoreReader } from "../../src/hosted/studio/hold-writers.ts";
+import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUDIO_SHARED_STORE_MUTATORS, STUDIO_STORE_READERS, type StudioHoldWriter, type StudioStoreReader } from "../../src/hosted/studio/hold-writers.ts";
 
 /**
  * The hold writer inventory. Pause, Archive and Restore are safe only while every process that can write the studio store
@@ -290,6 +290,25 @@ describe("the inventory analyzer", () => {
     ]);
   });
 
+  test("a route, MCP tool or sweep helper that uses the database its process already opened is a shared-store writer: reported until it fences or is reviewed", () => {
+    const variants = [
+      ["apps/studio/server/routes/rogue.ts", `export function handler(rt) { return rt.db.transaction(async (tx) => { tx.set("studioWork/x", { ok: true }); }); }\n`],
+      ["apps/studio/server/mcp-rogue.ts", `export function tool(rt) { return rt.db.transaction(async () => 1); }\n`],
+      ["apps/studio/server/sweep-helper.ts", `export function write(tx) { tx.create("studioWork/y", 1); }\n`],
+    ] as const;
+    const files = (extra: Record<string, string>) => repo({ "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD, ...extra });
+    const entry = [writer({ id: "service", entry: "apps/studio/server/main.ts" })];
+    for (const [path, handler] of variants) {
+      const root = files({ [path]: handler });
+      // It constructs nothing, so the opener scan passes it however the process itself is fenced.
+      expect({ path, openers: inventoryProblems(root, entry, []) }).toEqual({ path, openers: [] });
+      expect(sharedStoreProblems(root, [])).toEqual([`${path} mutates the shared store, calls no work fence and is not in the shared-store inventory`]);
+      expect(sharedStoreProblems(files({ [path]: `${handler}export const guarded = () => assertStudioWorkActive(tx, address);\n` }), [])).toEqual([]);
+      expect(sharedStoreProblems(root, [path])).toEqual([]);
+    }
+    expect(sharedStoreProblems(files({}), ["apps/studio/server/routes/gone.ts"])).toEqual(["shared-store inventory: apps/studio/server/routes/gone.ts no longer mutates the store, or is gone"]);
+    expect(sharedStoreProblems(files({ "apps/studio/server/routes/reader.ts": `const seen = new Map(); seen.set("a", 1); export const read = (rt) => rt.db.get("x");\n` }), [])).toEqual([]);
+  });
   test("reads the datastore grants of a Terraform module by the account each service account declares", () => {
     const grants = datastoreGrants([{
       text: [
@@ -334,6 +353,12 @@ describe("the studio's own writers", () => {
     expect(STUDIO_WRITER_ATTESTATION_PATH).toBe("studioHold/writerAttestation");
   });
 
+  test("the server files that mutate the shared store are fenced or reviewed, and the fence names are the inventory's", () => {
+    expect(sharedStoreProblems(REPOSITORY, STUDIO_SHARED_STORE_MUTATORS)).toEqual([]);
+    const service = STUDIO_HOLD_WRITERS.find((entry) => entry.hold.kind === "fence");
+    expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
+  });
+
   test("the service accounts with a datastore grant in Terraform are exactly the identities the inventory's services and jobs run as", () => {
     const directory = join(REPOSITORY, "infra/studio");
     const modules = readdirSync(directory).filter((name) => name.endsWith(".tf")).map((name) => ({ text: readFileSync(join(directory, name), "utf8") }));
@@ -352,3 +377,36 @@ describe("the studio's own writers", () => {
     for (const name of processes) expect({ name, studio: /hosted\/studio\//.test(readFileSync(join(directory, name), "utf8")) }).toEqual({ name, studio: false });
   });
 });
+
+/** The calls that read the work fence; the same names the inventory's fence writers must reach. */
+const SHARED_STORE_FENCES: readonly string[] = ["assertStudioWorkActive", "fenceStudioWorkDatabase", "readStudioWorkFence"];
+
+/** Whether the file mutates the store directly: a transaction of its own, or a write through a transaction handle named tx. */
+export function mutatesStore(file: string, text: string): boolean {
+  let mutates = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+      const name = node.expression.name.text, receiver = node.expression.expression;
+      if (name === "transaction" || (["set", "create", "delete"].includes(name) && ts.isIdentifier(receiver) && receiver.text === "tx")) mutates = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceOf(file, text));
+  return mutates;
+}
+
+/**
+ * Server files that mutate the shared store, which every handler, MCP tool and sweep helper of a process reaches through the database
+ * that process opened, so none of them is an opener. Each must call the work fence itself or be in the reviewed baseline, and each
+ * baseline entry must still mutate the store.
+ */
+export function sharedStoreProblems(root: string, mutators: readonly string[]): string[] {
+  const problems: string[] = [];
+  const found = sourceFiles(root, ["apps/studio/server"]).filter((file) => mutatesStore(file, readFileSync(join(root, file), "utf8")));
+  for (const file of found) {
+    const calls = callsOf(file, readFileSync(join(root, file), "utf8"));
+    if (!SHARED_STORE_FENCES.some((name) => calls.has(name)) && !mutators.includes(file)) problems.push(`${file} mutates the shared store, calls no work fence and is not in the shared-store inventory`);
+  }
+  for (const entry of mutators) if (!found.includes(entry)) problems.push(`shared-store inventory: ${entry} no longer mutates the store, or is gone`);
+  return problems;
+}
