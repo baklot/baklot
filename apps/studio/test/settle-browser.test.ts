@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { Page } from "playwright";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { settleStudioPage } from "../proof/settle.ts";
-import { drawFrames, HELD_FRAMES, holdObservers, releaseObservers } from "./held-page.ts";
+import { appendStylesheetDuringSample, drawFrames, HELD_FRAMES, holdObservers, releaseObservers } from "./held-page.ts";
 import { closeServer, listenLoopback } from "./support.ts";
 
 /**
@@ -20,6 +20,8 @@ import { closeServer, listenLoopback } from "./support.ts";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FONT = path.join(here, "../../../packages/identity/assets/fonts/source-serif-4-latin-opsz-normal.woff2");
 const TIMEOUT_MS = 120_000;
+/** Readings in a row the wait needs; the controls add their link while the last of them is taken. */
+const STABLE_FRAMES = 3;
 
 type Handler = (request: IncomingMessage, response: ServerResponse) => void | Promise<void>;
 
@@ -138,6 +140,24 @@ describe("settleStudioPage", () => {
       await target.goto(`${origin}/`, { waitUntil: "load" });
       await sheet.asked;
       const atReturn = settleStudioPage(target).then(() => target.evaluate(() => document.getElementById("late")?.getBoundingClientRect().width ?? -1));
+      await drawFrames(target, HELD_FRAMES);
+      sheet.release();
+      expect(await atReturn).toBe(300);
+    });
+  }, TIMEOUT_MS);
+
+  test("waits for a stylesheet the page adds while the last reading is being taken", async () => {
+    const sheet = held((response) => response.writeHead(200, { "content-type": "text/css" }).end("#late { width: 300px; }"));
+    page(`<!doctype html><html lang="en"><head><meta charset="utf-8"><title>last reading</title><style>body { margin: 0; }</style></head>
+<body><main data-ready="true"><div id="late">late</div></main></body></html>`);
+    routes.set("/late.css", sheet.handler);
+    await withPage(async (target) => {
+      // The link arrives after the round's scan of the page's links and before that round's reading: with the wait taking
+      // its third matching reading, the layout reads the same as the two before it and still has no sheet to make it differ.
+      await appendStylesheetDuringSample(target, "/late.css", STABLE_FRAMES);
+      await target.goto(`${origin}/`, { waitUntil: "load" });
+      const atReturn = settleStudioPage(target, { stableFrames: STABLE_FRAMES }).then(() => target.evaluate(() => document.getElementById("late")?.getBoundingClientRect().width ?? -1));
+      await sheet.asked;
       await drawFrames(target, HELD_FRAMES);
       sheet.release();
       expect(await atReturn).toBe(300);

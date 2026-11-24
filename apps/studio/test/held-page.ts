@@ -47,3 +47,30 @@ export async function releaseObservers(page: Page): Promise<void> {
     release();
   });
 }
+
+/**
+ * Adds a stylesheet link to the page while the settle wait is taking its `sample`th reading. The wait scans the page's links at
+ * the start of each round and asks the document for one observer delivery in the middle of it, so a link added when that
+ * observer starts watching the document arrives after the round's scan and before its reading is taken. Call it before the
+ * page loads.
+ */
+export async function appendStylesheetDuringSample(page: Page, href: string, sample: number): Promise<void> {
+  await page.addInitScript((input) => {
+    const Native = window.IntersectionObserver;
+    let rounds = 0;
+    window.IntersectionObserver = class extends Native {
+      override observe(target: Element): void {
+        if (target === document.documentElement) {
+          rounds += 1;
+          if (rounds === input.sample) {
+            const link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = input.href;
+            document.head.append(link);
+          }
+        }
+        super.observe(target);
+      }
+    };
+  }, { href, sample });
+}

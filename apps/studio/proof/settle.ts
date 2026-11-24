@@ -22,8 +22,9 @@ import type { Page } from "playwright";
  * loaded and the document has no font load left, every stylesheet and image is in, every finite animation has ended (for up to
  * the 3 s the measure has always given them: one that cannot finish, as a transition on a dialog that is not drawn, is left), the
  * window has the size the page was given, and then the layout of every element has read the same on `stableFrames` frames
- * in a row, each taken after the page's observers have been delivered for that frame. A page that cannot settle in the
- * budget fails with what it was waiting on; it is never measured half way.
+ * in a row, each taken after the page's observers have been delivered for that frame, with nothing still on its way when the
+ * last one is taken: a stylesheet, image or face the page asked for while the layout was read starts the count again. A page
+ * that cannot settle in the budget fails with what it was waiting on; it is never measured half way.
  */
 
 export interface SettleOptions {
@@ -74,6 +75,7 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
   let faces: FontFace[] = [];
   let stylesheets = 0;
   let images = 0;
+  const STYLESHEET_LINKS = 'link[rel~="stylesheet"]:not([rel~="alternate"])';
 
   const abandoned = (): void => {
     if (cancelled) throw new Error("the settle wait was abandoned");
@@ -120,7 +122,7 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
   };
 
   const settleStylesheets = async (): Promise<void> => {
-    const links = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"]:not([rel~="alternate"])'));
+    const links = Array.from(document.querySelectorAll<HTMLLinkElement>(STYLESHEET_LINKS));
     stylesheets = links.length;
     for (const link of links) {
       if (link.sheet !== null || link.disabled) continue;
@@ -140,15 +142,19 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
     }
   };
 
-  /** Every face of a family the page uses is asked for now, so the wait on the document's fonts has something to wait on. */
-  const settleFonts = async (): Promise<void> => {
+  /** Every face of a family the page uses, whether or not it has been asked for yet. */
+  const usedFaces = (): FontFace[] => {
     const stacks = new Set<string>();
     for (const element of [document.body, ...Array.from(document.body.querySelectorAll("*"))]) stacks.add(getComputedStyle(element).fontFamily);
     const used = new Set<string>();
     for (const stack of stacks) for (const name of stack.split(",")) used.add(quoted(name));
     const declared: FontFace[] = [];
     document.fonts.forEach((face) => declared.push(face));
-    faces = declared.filter((face) => used.has(quoted(face.family)));
+    return declared.filter((face) => used.has(quoted(face.family)));
+  };
+  /** Every face of a family the page uses is asked for now, so the wait on the document's fonts has something to wait on. */
+  const settleFonts = async (): Promise<void> => {
+    faces = usedFaces();
     const unsettled = faces.filter((face) => face.status !== "loaded");
     if (unsettled.length > 0) {
       waitingOn = `the fonts ${unsettled.map(describeFace).join(", ")}`;
@@ -162,11 +168,12 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
 
   const gaveUp = new WeakSet<Animation>();
   let unfinished = 0;
+  const runningAnimations = (): Animation[] => document.getAnimations().filter((animation) => !gaveUp.has(animation) && animation.playState === "running" && animation.effect?.getComputedTiming().endTime !== Infinity);
   /** Every finite animation or transition the page has running, and any it starts when those end, for up to 3 s in all. */
   const settleAnimations = async (): Promise<void> => {
     const deadline = performance.now() + 3000;
     for (;;) {
-      const running = document.getAnimations().filter((animation) => !gaveUp.has(animation) && animation.playState === "running" && animation.effect?.getComputedTiming().endTime !== Infinity);
+      const running = runningAnimations();
       if (running.length === 0) return;
       const left = deadline - performance.now();
       if (left <= 0) {
@@ -206,6 +213,23 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
     return null;
   };
 
+  /**
+   * What the page has asked for that has not arrived, seen now. A reading forces a layout, and the page may have asked for
+   * more while it was taken: a stylesheet or image added after this round's waits, a face the new layout needs. None of
+   * that is in the reading, so a reading that matches the ones before it counts only when nothing is on its way.
+   */
+  const stillPending = (): string | null => {
+    for (const link of Array.from(document.querySelectorAll<HTMLLinkElement>(STYLESHEET_LINKS))) {
+      if (link.sheet === null && !link.disabled) return `the stylesheet ${link.href}`;
+    }
+    for (const image of Array.from(document.images)) {
+      if (!image.complete && image.loading !== "lazy") return `the image ${image.currentSrc || image.src}`;
+    }
+    const face = usedFaces().find((candidate) => candidate.status !== "loaded");
+    if (face !== undefined) return `the font ${describeFace(face)}`;
+    return runningAnimations().length > 0 ? "a running animation" : null;
+  };
+
   const run = async (): Promise<SettleReport> => {
     let previous: number[] | null = null;
     let held = 1;
@@ -239,7 +263,13 @@ async function settleInPage(input: SettleInput): Promise<SettleReport> {
         held += 1;
       }
       previous = reading;
-      if (held >= input.stableFrames) break;
+      if (held >= input.stableFrames) {
+        const open = stillPending();
+        if (open === null) break;
+        // The reading cannot include what is still on its way: count again from here.
+        held = 1;
+        layoutNote = `${open} was still on its way when the layout held still`;
+      }
     }
     window.scrollTo(0, 0);
     return { viewport: `${innerWidth}x${innerHeight}`, frames, moves, faces: faces.map(describeFace), stylesheets, images, unfinishedAnimations: unfinished };
