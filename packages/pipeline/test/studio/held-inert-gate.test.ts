@@ -32,7 +32,11 @@ let counter = 0;
 function gate(over: Partial<Action> & { authority?: "instrument" | "agent" } = {}): Action {
   const { authority, ...rest } = over;
   const id = `gate-${++counter}`;
-  const payload = { format: STUDIO_GATE_ACTION_FORMAT, authority: authority ?? "instrument", cost: "free", gate: "script-review", unitId: "intent" };
+  const payload = {
+    format: STUDIO_GATE_ACTION_FORMAT, authority: authority ?? "instrument", cost: "free", gate: "script-review", unitId: "intent", unitKind: "intent",
+    binding: { artifactDigest: DIGEST, inputDigest: DIGEST, rubricDigest: DIGEST, configDigest: DIGEST, controlDigest: DIGEST, implementationDigest: DIGEST },
+    planRevision: 1, planDigest: DIGEST,
+  };
   return {
     id, productionId: PRODUCTION, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: payload as unknown as Json, fingerprint: `fingerprint-${id}`,
     status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, authorizedEpoch: EARLIER, createdAtMs: 1, updatedAtMs: 1, result: null, ...rest,
@@ -111,6 +115,41 @@ describe("studioHeldInertGate: only a held gate with no claim, payment, binding 
   test("a gate named for another action or another fingerprint stays inert", () => {
     const held = gate();
     expect(studioHeldInertGate(held, EPOCH, release({ instrumentGates: [{ actionId: "gate-other", fingerprint: held.fingerprint }, { actionId: held.id, fingerprint: "other" }].sort((a, b) => a.actionId.localeCompare(b.actionId)) }))).toBe(true);
+  });
+});
+
+describe("studioHeldInertGate: a gate whose payload cannot be recognized is never inert", () => {
+  // Firestore's listActions returns the stored document as an Action without checking its payload, so the lease fields alone
+  // say nothing about what the action is. Only a payload every reader of a gate recognizes can classify it as one that never ran.
+  const valid = (): Record<string, unknown> => ({ ...(gate().payload as Record<string, unknown>) });
+  const without = (key: string): Record<string, unknown> => { const payload = valid(); delete payload[key]; return payload; };
+  const unrecognized: readonly (readonly [string, unknown])[] = [
+    ["a payload that is gone", null], ["a text payload", "gate"], ["a number payload", 7], ["a list as the payload", [valid()]], ["an empty payload", {}],
+    ["another format", { ...valid(), format: "studio-gate-action-v0" }], ["no format", without("format")],
+    ["an authority that is neither", { ...valid(), authority: "human" }], ["no authority", without("authority")], ["an authority that is not text", { ...valid(), authority: 1 }],
+    ["no unit", without("unitId")], ["a unit that is not text", { ...valid(), unitId: 5 }],
+    ["no gate", without("gate")], ["a gate that is not text", { ...valid(), gate: ["script-review"] }],
+    ["no binding", without("binding")], ["a binding that is gone", { ...valid(), binding: null }], ["a list as the binding", { ...valid(), binding: [] }], ["a text binding", { ...valid(), binding: "bound" }],
+  ];
+  for (const [name, payload] of unrecognized) {
+    test(`${name} keeps the gate serializing, whatever its lease fields say`, () => {
+      expect(studioHeldInertGate(gate({ payload: payload as Json }), EPOCH, release())).toBe(false);
+      expect(studioHeldInertGate(gate({ payload: payload as Json }), EPOCH, release({ agentWork: [{ workId: `work_${"c".repeat(64)}`, inputBindingDigest: DIGEST, executor: "assistant" }] }))).toBe(false);
+    });
+  }
+
+  test("the same gate with a recognizable payload is inert, so the refusals above are the payload's alone", () => {
+    expect(studioHeldInertGate(gate({ payload: valid() as Json }), EPOCH, release())).toBe(true);
+    expect(studioHeldInertGate(gate({ payload: { ...valid(), authority: "agent" } as Json }), EPOCH, release())).toBe(true);
+  });
+
+  test("a persisted gate with an unrecognized payload keeps serializing the production, beside one that never ran", async () => {
+    const gone = gate({ payload: null as unknown as Json });
+    const foreign = gate({ payload: { format: "studio-gate-action-v0", authority: "instrument", gate: "script-review", unitId: "intent", binding: {} } as Json });
+    const inert = gate();
+    const db = await world({ actions: [gone, foreign, inert] });
+    expect(idsOf(await studioSerializingActions(db, address))).toEqual(idsOf([gone, foreign]));
+    expect(await db.get<Action>(hostedActionPath(ACCOUNT, gone.id))).toEqual(gone);
   });
 });
 

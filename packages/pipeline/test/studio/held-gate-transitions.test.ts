@@ -99,6 +99,8 @@ const DOUBTS: readonly (readonly [string, (action: Action) => Action])[] = [
   ["a gate whose lease expired with its provider outcome unknown", (action) => ({ ...action, status: "running", epoch: 1, owner: "runner-1", claimId: "claim-1", expiresAtMs: now - 10 * LEASE_MS })],
   ["a paid gate", (action) => ({ ...action, paid: true })],
   ["a gate bound to agent work", (action) => ({ ...action, studioWorkId: `work_${"b".repeat(64)}` })],
+  ["a gate whose payload is gone", (action) => ({ ...action, payload: null as unknown as Json })],
+  ["a gate whose payload is not a Studio gate payload", (action) => ({ ...action, payload: { format: "studio-gate-action-v0", authority: "instrument", gate: "plan", unitId: "intent", binding: {} } as unknown as Json })],
 ];
 
 async function refusedWith(attempt: Promise<unknown>): Promise<string> {
@@ -177,7 +179,10 @@ describe("generation behind a held gate", () => {
     await lockIntent(db, release);
     const gate: Action = {
       id: "held-gate-f3", productionId: F3.productionId, kind: "studio.gate", paid: false,
-      payload: { format: "studio-gate-action-v1", authority: "instrument", cost: "free", gate: "script-review", unitId: "intent" } as unknown as Json,
+      payload: {
+        format: "studio-gate-action-v1", authority: "instrument", cost: "free", gate: "script-review", unitId: "intent", unitKind: "intent",
+        binding: { artifactDigest: "a", inputDigest: "b", rubricDigest: "c", configDigest: "d", controlDigest: "e", implementationDigest: "f" }, planRevision: 1, planDigest: "g",
+      } as unknown as Json,
       fingerprint: "held-gate-f3", status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: 1, updatedAtMs: 1, result: null,
     };
     await db.transaction(async (tx) => tx.set(hostedActionPath(F3.accountId, gate.id), gate));
