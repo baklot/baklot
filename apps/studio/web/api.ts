@@ -200,7 +200,7 @@ export const api = {
     postJson<{ invitationId: string }>(`${productionPath(productionId)}/invitations`, input.role === null ? { email: input.email } : input, sessionToken),
   passkeyOptions: (csrfToken: string) => postJson<{ challengeId: string; options: Readonly<Record<string, unknown>> }>("/account/passkeys/options", {}, csrfToken),
   passkeyVerify: (csrfToken: string, challengeId: string, response: unknown) => postJson<{ credentialId: string; createdAt: string }>("/account/passkeys/verify", { challengeId, response }, csrfToken),
-  newProductionChoices: () => getJson<StudioNewProductionChoices>("/api/studio/new"),
+  newProductionChoices: (part: string | null = null) => getJson<StudioNewProductionChoices>(part === null ? "/api/studio/new" : `/api/studio/new?part=${encodeURIComponent(part)}`),
   createProduction: (csrfToken: string, body: StudioCommissionCreateBody) => postJson<{ productionId: string }>("/api/studio/productions", body, csrfToken),
   /** Archived productions, the owner's alone: an invited member is answered 404. */
   archived: () => getJson<StudioArchivedView>("/api/studio/archived"),

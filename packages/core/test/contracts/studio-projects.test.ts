@@ -144,4 +144,18 @@ describe("project hierarchy invariants", () => {
     expect(schema()(doc)).toBe(true);
     expect(validateStudioProjects(doc).valid).toBe(true);
   });
+
+  test("only a series may be a podcast, and the schema and mirror agree", () => {
+    const doc = fixture("valid-franchise");
+    doc.projects.find((project) => project.kind === "series")!.podcast = true;
+    expect(schema()(doc)).toBe(true);
+    expect(validateStudioProjects(doc).valid).toBe(true);
+    const other = doc.projects.find((project) => project.kind !== "series")!;
+    other.podcast = true;
+    expect(schema()(doc)).toBe(false);
+    expect(validateStudioProjects(doc).valid).toBe(false);
+    delete other.podcast;
+    expect(schema()(doc)).toBe(true);
+    expect(validateStudioProjects(doc).valid).toBe(true);
+  });
 });

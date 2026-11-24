@@ -94,6 +94,7 @@ export async function readStudioPlacement(reader: Pick<StateTransaction, "get">,
 function kindWord(project: StudioProjectNode, parent: StudioProjectNode | undefined): string {
  if (project.kind === "other") return project.label!;
  if (project.kind === "franchise" && parent?.kind === "franchise") return "Sub-franchise";
+ if (project.kind === "series" && project.podcast === true) return "Podcast series";
  return project.kind.charAt(0).toUpperCase() + project.kind.slice(1);
 }
 export function readStudioProjectChoices(projects: StudioProjects): StudioProjectChoices {
@@ -169,8 +170,8 @@ function projectNode(projects: StudioProjects, projectId: string): StudioProject
 function isUnder(projects: StudioProjects, projectId: string, clientId: string): boolean {
  try { return studioProjectClient(projects, projectId).projectId === clientId; } catch { return false; }
 }
-function sameProject(project: StudioProject | undefined, expected: Pick<StudioProject, "projectId" | "parentId" | "kind" | "title" | "label" | "plannedEpisodes">): boolean {
- return project !== undefined && project.projectId === expected.projectId && project.parentId === expected.parentId && project.kind === expected.kind && project.title === expected.title && project.label === expected.label && project.plannedEpisodes === expected.plannedEpisodes;
+function sameProject(project: StudioProject | undefined, expected: Pick<StudioProject, "projectId" | "parentId" | "kind" | "title" | "label" | "plannedEpisodes" | "podcast">): boolean {
+ return project !== undefined && project.projectId === expected.projectId && project.parentId === expected.parentId && project.kind === expected.kind && project.title === expected.title && project.label === expected.label && project.plannedEpisodes === expected.plannedEpisodes && (project.podcast === true) === (expected.podcast === true);
 }
 export type StudioPlacementOptions = StudioClockOptions & { readonly seedSeries?: { readonly seriesId: string; readonly title: string; readonly plannedEpisodes: number } };
 /** Calculates the complete projects document without writing it. */
@@ -185,7 +186,8 @@ export function calculateStudioPlacement(stored: unknown, address: StudioAddress
  const newPart = selected.part !== null && "newProject" in selected.part ? selected.part.newProject : null;
  const partId = selected.part === null ? clientId : "projectId" in selected.part ? selected.part.projectId : mintId(`${address.productionId}\nproject`);
  const parentId = newPart === null ? null : newPart.parent === "client" ? clientId : newPart.parent.projectId;
- const requested = newPart === null ? null : { projectId: partId, parentId, kind: newPart.kind, title: newPart.title.trim(), label: newPart.label?.trim() ?? null, plannedEpisodes: newPart.plannedEpisodes ?? null };
+ const podcast = newPart !== null && newPart.kind === "series" && form === "podcast";
+ const requested = newPart === null ? null : { projectId: partId, parentId, kind: newPart.kind, title: newPart.title.trim(), label: newPart.label?.trim() ?? null, plannedEpisodes: newPart.plannedEpisodes ?? null, ...(podcast ? { podcast: true as const } : {}) };
  if (existing !== null) {
   const sameClient = clientTitle === null ? isUnder(projects, existing.projectId, clientId) : sameProject(projects.projects.find((item) => item.projectId === clientId), { projectId: clientId, parentId: null, kind: "client", title: clientTitle, label: null, plannedEpisodes: null });
   const samePart = existing.projectId === partId && (requested === null || sameProject(projects.projects.find((item) => item.projectId === partId), requested));

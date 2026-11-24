@@ -81,8 +81,7 @@ main:has(> .corner) { padding-bottom: 96px; }
   .key-row > .status-line { grid-column: 1 / -1; }
 }
 .ledger-pane { margin-bottom: 20px; padding: 6px 8px; }
-/* Labels wrap to different lengths; each row of fields lines up on its fields, the labels rising above them. */
-.limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); align-items: end; gap: 16px 20px; padding: 20px 22px 22px; }
+.limits-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 16px 20px; padding: 20px 22px 22px; }
 .limits-form .actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
 .limits-form .actions .meta { margin-top: 0; }
 .limits-form > .status-line { grid-column: 1 / -1; }
