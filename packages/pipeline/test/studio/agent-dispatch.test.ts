@@ -5,7 +5,7 @@ import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork } from "../../src/hosted/studio/agent-records.ts";
 import { agentDispatchBlocksArchive, requestAgentWorkDispatch, requestSuccessorAgentWorkDispatch } from "../../src/hosted/studio/agent-dispatch.ts";
 import { readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
-import { claimAgentRunner, claimAgentWork, releaseAgentRunner } from "../../src/hosted/studio/agent-work.ts";
+import { claimAgentRunner, claimAgentWork, releaseAgentRunner, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
@@ -487,7 +487,7 @@ describe("successor launch after a consumed launch", () => {
     expect(runner).not.toBeNull();
     await releaseAgentRunner(rt, ADDRESS, runner!);
     now += 1_000;
-    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, true)).toEqual({ ok: true });
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, { consumedAttemptId: first.attemptId })).toEqual({ ok: true });
     expect(dispatches).toBe(2);
     const successor = (await readAgentWorkIndex(db, ADDRESS)).launch!;
     expect(successor.attemptId).not.toBe(first.attemptId);
@@ -544,6 +544,72 @@ describe("successor launch after a consumed launch", () => {
     expect(dispatches).toBe(1);
     await releaseAgentRunner(rt, ADDRESS, runner!);
   });
+  test("a launch whose request failed at its sender after it started the runner keeps its retry window, though its run recorded progress", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    let lose = true;
+    let lease: AgentRunnerLease | null = null;
+    const base = runtimeOver(db, null, () => now);
+    const rt = {
+      ...base, workDispatcher: {
+        // The Cloud Run request starts the runner, and its response is lost: the sender sees a failure.
+        async dispatch(_address: typeof ADDRESS, permit: StudioAgentLaunchPermit) {
+          dispatches += 1;
+          if (!lose) return;
+          lease = await claimAgentRunner(base, ADDRESS, { attemptId: permit.attemptId, epoch: permit.epoch });
+          throw new Error("response lost");
+        },
+      },
+    };
+    const log = spyOn(console, "error").mockImplementation(() => { });
+    try {
+      expect((await requestAgentWorkDispatch(rt, ADDRESS)).ok).toBe(false);
+      const first = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+      expect(first).toMatchObject({ consumed: true, state: "failed" });
+      expect(lease).not.toBeNull();
+      await releaseAgentRunner(base, ADDRESS, lease!);
+      now += 1_000;
+      // The run ended a claim with an outcome under the ticket it consumed, but that ticket failed at its sender.
+      expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, { consumedAttemptId: first.attemptId })).toMatchObject({ ok: false, deferred: true });
+      expect(dispatches).toBe(1);
+      expect((await readAgentWorkIndex(db, ADDRESS)).launch).toEqual(first);
+      lose = false;
+      now += 60_000;
+      expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, { consumedAttemptId: first.attemptId })).toEqual({ ok: true });
+      expect(dispatches).toBe(2);
+    } finally {
+      log.mockRestore();
+    }
+  });
+  test("a successor earns nothing against a ticket its run did not consume: another launch took the index while the run was releasing", async () => {
+    const db = await startedWithWork();
+    let now = CLOCK_MS;
+    let dispatches = 0;
+    const rt = { ...runtimeOver(db, null, () => now), workDispatcher: { async dispatch() { dispatches += 1; } } };
+    // Run A consumes ticket A and releases its lease.
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const ticketA = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    const runnerA = await claimAgentRunner(rt, ADDRESS, { attemptId: ticketA.attemptId, epoch: null });
+    await releaseAgentRunner(rt, ADDRESS, runnerA!);
+    // Before A asks for its successor the backoff passes, and another launch consumes ticket B and releases with no progress.
+    now += 61_000;
+    expect(await requestAgentWorkDispatch(rt, ADDRESS)).toEqual({ ok: true });
+    const ticketB = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    expect(ticketB.attemptId).not.toBe(ticketA.attemptId);
+    const runnerB = await claimAgentRunner(rt, ADDRESS, { attemptId: ticketB.attemptId, epoch: null });
+    await releaseAgentRunner(rt, ADDRESS, runnerB!);
+    const consumedB = (await readAgentWorkIndex(db, ADDRESS)).launch!;
+    expect(consumedB).toMatchObject({ attemptId: ticketB.attemptId, consumed: true, state: "requested" });
+    now += 1_000;
+    // A's progress is under ticket A. Ticket B is consumed and has not failed, but it is not A's, and its backoff stands.
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, { consumedAttemptId: ticketA.attemptId })).toMatchObject({ ok: false, deferred: true });
+    expect(dispatches).toBe(2);
+    expect((await readAgentWorkIndex(db, ADDRESS)).launch).toEqual(consumedB);
+    // Progress under ticket B itself earns the skip.
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, { consumedAttemptId: ticketB.attemptId })).toEqual({ ok: true });
+    expect(dispatches).toBe(3);
+  });
 });
 
 describe("successor launch after a run without progress", () => {
@@ -558,12 +624,12 @@ describe("successor launch after a run without progress", () => {
     expect(runner).not.toBeNull();
     await releaseAgentRunner(rt, ADDRESS, runner!);
     now += 1_000;
-    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toMatchObject({ ok: false, deferred: true });
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, undefined)).toMatchObject({ ok: false, deferred: true });
     expect(dispatches).toBe(1);
     now += 30_000;
-    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toMatchObject({ ok: false, deferred: true });
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, undefined)).toMatchObject({ ok: false, deferred: true });
     now += 30_000;
-    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).toEqual({ ok: true });
+    expect(await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, undefined)).toEqual({ ok: true });
     expect(dispatches).toBe(2);
   });
   test("repeated releases without progress launch no faster than the backoff", async () => {
@@ -581,7 +647,7 @@ describe("successor launch after a run without progress", () => {
       // The sweep-style request is held until the backoff passes; a bounded number of one-second ticks reaches it.
       for (let tick = 0; tick < 120 && !launched; tick += 1) {
         now += 1_000;
-        launched = (await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, false)).ok;
+        launched = (await requestSuccessorAgentWorkDispatch(rt, ADDRESS, null, undefined)).ok;
       }
       expect(launched).toBe(true);
     }

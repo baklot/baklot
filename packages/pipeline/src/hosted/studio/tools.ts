@@ -200,7 +200,7 @@ const EXACT_MARK_COMMANDS: Readonly<Record<string, { readonly argv: readonly (st
     params: { input: exactRule("input", SVG_NAME), output: exactRule("output", PNG_NAME) },
   },
   "imagemagick/distort-perspective": {
-    argv: ["magick", exactParam("input"), "-background", "none", "-extent", exactParam("extent"), "-virtual-pixel", "transparent", "-distort", "Perspective", exactParam("points"), "-define", "png:color-type=6", exactParam("output")],
+    argv: ["magick", exactParam("input"), "-background", "none", "-virtual-pixel", "transparent", "-set", "option:distort:viewport", exactParam("extent"), "-distort", "Perspective", exactParam("points"), "-define", "png:color-type=6", exactParam("output")],
     params: { input: exactRule("input", PNG_NAME), extent: exactRule("filter", "^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$"), points: exactRule("filter", "^[0-9]{1,4},[0-9]{1,4}( [0-9]{1,4},[0-9]{1,4}){7}$"), output: exactRule("output", PNG_NAME) },
   },
   "imagemagick/composite-mark": {

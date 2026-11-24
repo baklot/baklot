@@ -208,7 +208,10 @@ export async function runProductionWork(rt: StudioRuntime, address: StudioAddres
       });
       if (needsSuccessor) {
         if (rt.workDispatcher === undefined) throw new Error("agent work dispatcher is required for the successor");
-        const launch = await requestSuccessorAgentWorkDispatch(rt, address, runner.workEpoch ?? null, progressed || terminalFailure);
+        // Progress is the run's own, recorded under the ticket its own claim consumed (claimAgentRunner consumed exactly options.launch).
+        // A run with no ticket, a legacy job, has none to name and waits out the backoff.
+        const progress = options.launch !== undefined && (progressed || terminalFailure) ? { consumedAttemptId: options.launch.attemptId } : undefined;
+        const launch = await requestSuccessorAgentWorkDispatch(rt, address, runner.workEpoch ?? null, progress);
         if (!launch.ok && !launch.deferred) throw launch.error;
       }
     }
@@ -225,6 +228,11 @@ export function parseWorkAddress(args: readonly string[]): StudioAddress {
     && (args[7] === "none" || /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(args[7] ?? "")));
   if (!validAddress || !validLaunch) throw new Error("expected --account <accountId> --production <productionId> [--attempt <id> --epoch <id|none>]");
   return { accountId: args[1]!, productionId: args[3]! };
+}
+
+/** The launch ticket the job was started with, as the job's arguments carry it: absent for a job started without one. */
+export function parseWorkLaunch(args: readonly string[]): { readonly attemptId: string; readonly epoch: string | null } | undefined {
+  return args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
 }
 
 export interface DeployedWorkInjection {
@@ -275,7 +283,7 @@ export function bindDeployedAgentWork(runtime: StudioRuntime, deps: StudioServer
 /** Validates the job configuration before opening the store or reading the vault key. */
 export async function startDeployedWork(env: Readonly<Record<string, string | undefined>>, args: readonly string[], injected: DeployedWorkInjection): Promise<void> {
   const address = parseWorkAddress(args);
-  const launch = args.length === 8 ? { attemptId: args[5]!, epoch: args[7] === "none" ? null : args[7]! } : undefined;
+  const launch = parseWorkLaunch(args);
   const environment = readDeployedJobConfig(env);
   if (environment.work === undefined) throw new Error("STUDIO_WORK_JOB and STUDIO_RENDER_URL are required for studio-work");
   const db = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);

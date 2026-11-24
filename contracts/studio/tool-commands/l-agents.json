@@ -579,14 +579,14 @@
     {
       "tool": "imagemagick",
       "id": "distort-perspective",
-      "argv": ["magick", {"param": "input"}, "-background", "none", "-extent", {"param": "extent"}, "-virtual-pixel", "transparent", "-distort", "Perspective", {"param": "points"}, "-define", "png:color-type=6", {"param": "output"}],
+      "argv": ["magick", {"param": "input"}, "-background", "none", "-virtual-pixel", "transparent", "-set", "option:distort:viewport", {"param": "extent"}, "-distort", "Perspective", {"param": "points"}, "-define", "png:color-type=6", {"param": "output"}],
       "params": {
         "input": {"kind": "input", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$", "min": null, "max": null},
         "extent": {"kind": "filter", "pattern": "^[1-9][0-9]{0,3}x[1-9][0-9]{0,3}$", "min": null, "max": null},
         "points": {"kind": "filter", "pattern": "^[0-9]{1,4},[0-9]{1,4}( [0-9]{1,4},[0-9]{1,4}){7}$", "min": null, "max": null},
         "output": {"kind": "output", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.png$", "min": null, "max": null}
       },
-      "does": "Lays a bound mark in perspective on a canvas the size of its picture.",
+      "does": "Lays a bound mark in perspective on a canvas the size of its picture, whatever size the mark's raster is.",
       "timeoutMs": 60000
     },
     {
