@@ -11,7 +11,7 @@ import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
-import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
+import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
@@ -344,7 +344,10 @@ export async function loadStageBindingSource(db: StateDatabase, address: StudioA
  const placement = await readStudioPlacement(db, address);
  let seriesId = placement?.seriesId ?? null;
  if (placement === null) {
-  const series = await readStudioArtifact(db, { ...address, artifactId: "series-state" });
+  // The artifact reader refuses a stored series-state its schema no longer accepts. For a stage binding that is the production's integrity error, as is a document that fails the check below.
+  const series = await readStudioArtifact(db, { ...address, artifactId: "series-state" }).catch((error: unknown) => {
+   throw error instanceof StudioArtifactRefused ? new StateValueIntegrityError("invalid production series-state") : error;
+  });
   if (series?.content !== null && series?.content !== undefined) {
    const checked = validateSeriesState(series.content);
    if (!checked.valid) throw new StateValueIntegrityError("invalid production series-state");

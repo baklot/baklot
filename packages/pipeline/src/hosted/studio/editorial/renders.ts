@@ -170,10 +170,19 @@ async function readClaimed(reader: Pick<StateTransaction, "get">, address: Studi
   return record;
 }
 
+/** A claimed record that may still work: the production holds the epoch the render was requested under. */
+async function readAuthorizedClaim(tx: StateTransaction, address: StudioAddress, renderId: string, claim: Claim): Promise<StudioEditorialRender> {
+  const record = await readClaimed(tx, address, renderId, claim);
+  await assertStudioWorkActive(tx, address, record.workEpoch);
+  return record;
+}
+
 /**
  * Requests a render. The record and the index are written in one transaction. The plan is first stored under its
  * digest, so every record names a plan a job can read. The same plan renders once: a request for a settled plan with
- * the same inputs changes nothing, and a queued record older than a minute is started again.
+ * the same inputs changes nothing, and a queued record older than a minute is started again. The record carries the
+ * work epoch the production holds when the request commits. A request that starts a record again carries it to the epoch
+ * now in force, and a record requested under an earlier epoch is started again at once, because no run could claim it.
  */
 export async function requestEditorialRender(
   rt: StudioEditorialRequestRuntime,
@@ -207,7 +216,7 @@ export async function requestEditorialRender(
   }
 
   const result = await rt.db.transaction(async (tx) => {
-    await assertStudioWorkActive(tx, address);
+    const fence = await assertStudioWorkActive(tx, address);
     const existing = await readRecord(tx, address, renderId);
     const index = await readIndex(tx, address);
     const indexPath = editorialRenderIndexPath(address);
@@ -216,13 +225,15 @@ export async function requestEditorialRender(
         format: "studio-editorial-render-v1", schemaVersion: 1, renderId, productionId: address.productionId,
         kind: input.kind, profile: plan.profile, planDigest, subject, inputs: [...input.inputs], writes,
         state: "queued", attempt: 0, lease: null, outcome: null, timeline: input.timeline, failure: null,
-        worker: WORKER, createdAt: stamp, updatedAt: stamp,
+        worker: WORKER, workEpoch: fence.epoch, createdAt: stamp, updatedAt: stamp,
       }));
       tx.set(indexPath, checkedIndex(withRender(index, renderId, key, true)));
       return { state: "queued" as const, start: true };
     }
     const sameInputs = canonicalStateJson([existing.inputs, existing.writes, existing.timeline])
       === canonicalStateJson([input.inputs, writes, input.timeline]);
+    // A record requested under another epoch cannot be claimed: any run for it is stopped, so a request under this epoch takes it over.
+    const current = existing.workEpoch === fence.epoch;
     const retarget = (value: StudioEditorialRender, open: boolean, start: boolean) => {
       tx.set(indexPath, checkedIndex(withRender(index, renderId, key, open)));
       return { state: value.state, start };
@@ -231,17 +242,18 @@ export async function requestEditorialRender(
       case "failed":
         return retarget(existing, false, false);
       case "running": {
-        // A claim whose lease has run out belongs to a task that died. A request starts the record again, and that run takes the claim over.
+        // A claim whose lease has run out belongs to a task that died. A request starts the record again, and that run takes the claim over under the epoch now in force.
         const expired = existing.lease === null || existing.lease.untilMs <= now;
+        if (expired && !current) tx.set(path, checkedRecord({ ...existing, workEpoch: fence.epoch, updatedAt: stamp }));
         return retarget(existing, true, expired);
       }
       case "queued": {
         if (!sameInputs) {
-          tx.set(path, checkedRecord({ ...existing, inputs: [...input.inputs], writes, timeline: input.timeline, updatedAt: stamp }));
-          return retarget(existing, true, false);
+          tx.set(path, checkedRecord({ ...existing, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp }));
+          return retarget(existing, true, !current);
         }
-        const stale = now - Date.parse(existing.updatedAt) > RESTART_AFTER_MS;
-        if (stale) tx.set(path, checkedRecord({ ...existing, updatedAt: stamp }));
+        const stale = !current || now - Date.parse(existing.updatedAt) > RESTART_AFTER_MS;
+        if (stale) tx.set(path, checkedRecord({ ...existing, workEpoch: fence.epoch, updatedAt: stamp }));
         return retarget(existing, true, stale);
       }
       case "finished": {
@@ -249,7 +261,7 @@ export async function requestEditorialRender(
         // The plan is the same, but the revision it writes must follow the current inputs, so the render runs again.
         const requeued = checkedRecord({
           ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
-          inputs: [...input.inputs], writes, timeline: input.timeline, updatedAt: stamp,
+          inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp,
         });
         tx.set(path, requeued);
         return retarget(requeued, true, true);
@@ -290,9 +302,10 @@ async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddr
     if (record === null) return { kind: "missing", record: null };
     if (record.state === "finished" || record.state === "failed") return { kind: "settled", record };
     if (record.state === "running" && record.lease !== null && record.lease.untilMs > now) return { kind: "busy", record };
-    // A held or archived production claims nothing. The record waits in the queue, untouched, until a Resume.
+    // A held or archived production claims nothing, and neither does one resumed under another epoch than the record was
+    // requested under. The record waits in the queue, untouched, until a request under the epoch now in force restarts it.
     try {
-      await assertStudioWorkActive(tx, address);
+      await assertStudioWorkActive(tx, address, record.workEpoch);
     } catch (error) {
       if (error instanceof StudioWorkStopped) return { kind: "held", record };
       throw error;
@@ -318,7 +331,7 @@ async function claimRender(rt: StudioEditorialRenderRuntime, address: StudioAddr
 async function renewClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number): Promise<void> {
   const stamp = now();
   await rt.db.transaction(async (tx) => {
-    const record = await readClaimed(tx, address, renderId, claim);
+    const record = await readAuthorizedClaim(tx, address, renderId, claim);
     tx.set(editorialRenderPath(address, renderId), checkedRecord({
       ...record, lease: { runner: claim.runner, untilMs: stamp + LEASE_MS }, updatedAt: iso(stamp),
     }));
@@ -340,7 +353,8 @@ async function renderUnderLease(
 ): Promise<ProgramWorkerResult> {
   const timer = setInterval(() => {
     renewClaim(rt, address, renderId, claim, now).catch((error: unknown) => {
-      if (!(error instanceof EditorialClaimLost)) console.error("Editorial render lease renewal failed", error);
+      // A lost claim, or a production that was stopped, is the run's own finding at its next step, which releases or abandons the claim.
+      if (!(error instanceof EditorialClaimLost) && !(error instanceof StudioWorkStopped)) console.error("Editorial render lease renewal failed", error);
     });
   }, LEASE_MS / 3);
   try {
@@ -373,7 +387,7 @@ interface Settlement {
 async function settleClaim(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, now: () => number, settlement: Settlement): Promise<StudioEditorialRender> {
   const stamp = iso(now());
   return rt.db.transaction(async (tx) => {
-    const record = await readClaimed(tx, address, renderId, claim);
+    const record = await readAuthorizedClaim(tx, address, renderId, claim);
     const index = await readIndex(tx, address);
     if (settlement.facts !== undefined) {
       await putMediaFacts(tx, address, settlement.facts.probes, settlement.facts.silences, renderId, { probedAt: stamp, tool: settlement.facts.tool });
@@ -483,6 +497,8 @@ async function writeRevision(
       summary: REVISION_SUMMARY[artifactId], inputs: writes.inputs, inputDigest: writes.inputDigest,
     }, {
       ...(rt.clock === undefined ? {} : { clock: rt.clock }),
+      // The write is refused unless the production still holds the epoch this render was requested under.
+      expectedEpoch: record.workEpoch,
       guard: async (tx) => {
         await readClaimed(tx, address, record.renderId, claim);
         for (const ref of refs) {
@@ -542,6 +558,23 @@ async function conclude(
   return { disposition: "finished", record: finished };
 }
 
+/**
+ * The production was paused or archived while the render ran, or resumed under another epoch than the render was
+ * requested under. The attempt does not count: the claim goes back to the queue, and the first request after a Resume
+ * starts the render again under the epoch then in force.
+ */
+async function holdClaim(
+  rt: StudioEditorialRenderRuntime,
+  address: StudioAddress,
+  record: StudioEditorialRender,
+  claim: Claim,
+  now: () => number,
+  stopped: StudioWorkStopped,
+): Promise<StudioEditorialRenderRun> {
+  const held = await releaseClaim(rt, address, record.renderId, claim, now, true);
+  return { disposition: "held", record: held, detail: stopped.message.slice(0, 500) };
+}
+
 /** A failed attempt. Terminal failures settle the record; anything else queues it for a later attempt. */
 async function recover(
   rt: StudioEditorialRenderRuntime,
@@ -554,17 +587,18 @@ async function recover(
 ): Promise<StudioEditorialRenderRun> {
   try {
     if (error instanceof EditorialFailure) {
-      const failed = await settleClaim(rt, address, record.renderId, claim, now, {
-        state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
-      });
-      return { disposition: "failed", record: failed };
+      try {
+        const failed = await settleClaim(rt, address, record.renderId, claim, now, {
+          state: "failed", outcome: recordable(outcome), failure: { code: error.code, detail: error.message.slice(0, 500) },
+        });
+        return { disposition: "failed", record: failed };
+      } catch (stopped) {
+        // The production was stopped before the failure could be recorded. The run has no authority left to settle the record.
+        if (!(stopped instanceof StudioWorkStopped)) throw stopped;
+        return await holdClaim(rt, address, record, claim, now, stopped);
+      }
     }
-    if (error instanceof StudioWorkStopped) {
-      // The production was paused or archived while the render ran. The attempt does not count: the claim goes back to the
-      // queue, and the first request after a Resume starts the render again.
-      const held = await releaseClaim(rt, address, record.renderId, claim, now, true);
-      return { disposition: "held", record: held, detail: error.message.slice(0, 500) };
-    }
+    if (error instanceof StudioWorkStopped) return await holdClaim(rt, address, record, claim, now, error);
     const queued = await releaseClaim(rt, address, record.renderId, claim, now);
     const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "unknown error";
     return { disposition: "retry", record: queued, detail };
@@ -577,7 +611,9 @@ async function recover(
 /**
  * Runs one render: claims its record, verifies and sends the plan and inputs, stores the outputs, writes the revision
  * when its inputs are current, and settles the record. A second execution of a settled record does nothing; a second
- * execution of a running record reports busy. A lost claim writes nothing.
+ * execution of a running record reports busy. A lost claim writes nothing. Every claim, renewal, revision and settlement
+ * holds the work epoch the record was requested under: a production paused, archived or resumed in the meantime stops the
+ * run, which writes nothing and puts the claim back on the queue.
  */
 export async function runStudioEditorialRender(
   rt: StudioEditorialRenderRuntime,

@@ -4,13 +4,15 @@ import { artifactIdSchema, creativeStationSchema, digestSchema, nonEmptyStringSc
 import { studioProgramOutcomeSchema } from "./program-render.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_EDITORIAL_RENDER_SCHEMA_SHA256 = "dee5e76f6eaa499e0eb72a85b18d168b1dee221b18e233e6d7c4b672ba15e5b1";
+export const STUDIO_EDITORIAL_RENDER_SCHEMA_SHA256 = "7be6b061f12dc78cc6b49fda34d9064e38257615e49d095531f405d992bdfae8";
 const renderId = z.string().regex(/^render_[0-9a-f]{32}$/);
 const nonnegative = z.number().int().min(0);
 const positive = z.number().int().min(1);
 const artifactRef = z.object({ artifactId: artifactIdSchema, revision: positive, digest: digestSchema }).strict();
 const kind = z.enum(["probe", "pauses", "cut", "reel", "graded", "mix", "titled", "finished"]);
 const profile = z.enum(["probe-v1", "cut-v1", "mix-v1", "finished-v1"]);
+/** The work epoch a render was requested under: the id of the hold in force, or null before any hold. */
+const workEpoch = z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/).nullable();
 
 /** The canonical input is a two-string JSON array, whose order is significant. */
 export function studioEditorialRenderId(kind: string, planDigest: string): string {
@@ -28,6 +30,7 @@ export const studioEditorialRenderSchema = z.object({
   outcome: studioProgramOutcomeSchema.nullable(), timeline: z.object({ digest: digestSchema }).strict().nullable(),
   failure: z.object({ code: z.enum(["invalid_plan", "input_mismatch", "too_large", "short_source", "unsupported_join", "render_failed", "timeout", "worker_unavailable", "source_missing"]), detail: z.string().max(500) }).strict().nullable(),
   worker: z.object({ service: z.literal("studio-assembly"), vcpu: z.literal(8), memoryGib: z.literal(16) }).strict(),
+  workEpoch,
   createdAt: timestampSchema, updatedAt: timestampSchema,
 }).strict().superRefine((record, ctx) => {
   if (record.renderId !== studioEditorialRenderId(record.kind, record.planDigest)) {

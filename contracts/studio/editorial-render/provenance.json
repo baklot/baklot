@@ -58,6 +58,51 @@
         "instancePath": "/worker/vcpu",
         "keyword": "const"
       }
+    },
+    "valid-render-never-held.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json#/workEpoch"
+      ],
+      "assumptions": [
+        "A render requested before any hold names no epoch."
+      ],
+      "dropped": [],
+      "target": "#/$defs/render"
+    },
+    "invalid-work-epoch.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json#/workEpoch"
+      ],
+      "assumptions": [
+        "Replaced the hold id with a value that is not one."
+      ],
+      "dropped": [],
+      "target": "#/$defs/render",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/workEpoch",
+        "keyword": "anyOf"
+      }
+    },
+    "invalid-missing-work-epoch.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/editorial-render/valid-render.json#/workEpoch"
+      ],
+      "assumptions": [
+        "Dropped the work epoch, as a record written before the epoch carry has none."
+      ],
+      "dropped": [
+        "workEpoch"
+      ],
+      "target": "#/$defs/render",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "",
+        "keyword": "required"
+      }
     }
   }
 }
