@@ -261,7 +261,7 @@
               "type": "array",
               "minItems": 1,
               "uniqueItems": true,
-              "items": { "enum": ["mechanical-change", "turntable"] }
+              "items": { "enum": ["mechanical-change", "turntable", "mark-place"] }
             }
           }
         },

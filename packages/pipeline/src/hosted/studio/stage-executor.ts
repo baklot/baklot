@@ -29,3 +29,19 @@ export async function makerAvailability(
       return null;
   }
 }
+
+/**
+ * Shared work for one asset above the production (L-ASSETS 3.10, L-AGENTS E5). It is queued beside production work, at
+ * `<layer root>/agentWork/<b64(workId)>`, and runs under the account's lease with the production work's claim rules.
+ */
+export interface StudioSharedAgentWork {
+  readonly workId: string;
+  readonly accountId: string;
+  readonly asset: { readonly clientId: string; readonly where: string; readonly type: string; readonly key: string };
+  readonly role: string;
+  readonly kind: "make" | "revise" | "read";
+  readonly startedBy: { readonly kind: "shared_request" | "asset_note" | "send_back" | "version"; readonly id: string };
+  readonly base: { readonly artifactId: string; readonly revision: number; readonly digest: string } | null;
+  readonly noteIds: readonly string[];
+  readonly contextDigest: string;
+}

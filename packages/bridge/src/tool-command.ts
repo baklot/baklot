@@ -89,6 +89,10 @@ function safeFilter(command: string, name: string, value: string): boolean {
     const match = name === "sampling" ? /^(?:fps=([1-9]\d{0,2}\.\d{4}),)?scale=160:90$/.exec(value) : null;
     return match !== null && (match[1] === undefined || Number(match[1]) <= 240);
   }
+  if (command === "distort-perspective") {
+    if (name === "extent") return /^[1-9]\d{0,3}x[1-9]\d{0,3}$/.test(value) && value.split("x").every((part) => Number(part) <= 8192);
+    return name === "points" && /^\d{1,4},\d{1,4}(?: \d{1,4},\d{1,4}){7}$/.test(value) && value.split(/[ ,]/).every((part) => Number(part) <= 8192);
+  }
   return SAFE_FILTER.test(value);
 }
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -207,7 +211,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const command = references.value.commands[0]!;
   validateStudioCommandSafety(command);
   const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
-  const markRaster = toolId === "imagemagick" && commandId === "shared-mark-raster";
+  const markRaster = toolId === "imagemagick" && (commandId === "shared-mark-raster" || commandId === "mark-raster-transparent");
   if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");
   if (!params || typeof params !== "object" || Array.isArray(params)) throw new Error("invalid command parameters");
   for (const key of Object.keys(params)) if (!Object.hasOwn(command.params, key)) throw new Error(`undeclared command parameter: ${key}`);

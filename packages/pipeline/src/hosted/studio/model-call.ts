@@ -476,7 +476,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     const model = { provider: candidate.provider, model: candidate.model };
     const modelFacts = port.factsOf(model.provider, model.model);
     const parts = providerParts.get(model.provider);
-    if (!modelFacts || !parts || quoteRefusal(modelFacts, facts.nowDate, { outputCap: request.maxOutputTokens, modalities }) !== null) throw new StateConflict("no sourced rate for the requested model input");
+    if (!modelFacts || !parts || quoteRefusal(modelFacts, facts.nowDate, { outputCap: request.maxOutputTokens, modalities }) !== null) throw new StudioAdmissionHeld("route_unavailable", `${model.provider}/${model.model} has no sourced rate for this request`);
     pricedFacts.set(modelKey(model), modelFacts);
     return port.prepare(model, request.operationClass, { instructions: request.instructions, parts, schema: request.schema, maxOutputTokens: request.maxOutputTokens });
    },

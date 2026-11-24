@@ -89,7 +89,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
-    ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
+    get workDispatcher() { return deps.workDispatcher; },
     ...(tools === undefined ? {} : { tools }),
   };
 }

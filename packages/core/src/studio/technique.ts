@@ -3,10 +3,10 @@ import { creativeStationSchema, operationClassSchema } from "./common.ts";
 import { studioGuaranteeCheckedBySchema, studioGuaranteeIdSchema } from "./guarantees.ts";
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
-export const STUDIO_TECHNIQUE_SCHEMA_SHA256 = "8c89b15488c9a7a3ed41035340775659dc2612aa3e29a6a637d128a5230b7191";
+export const STUDIO_TECHNIQUE_SCHEMA_SHA256 = "989c1306cbba350fc347b9849477227b2391f379d05ff36a9db606eecb99b5d5";
 const id = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const text = z.string().min(1);
-export const studioTechniqueAskKindSchema = z.enum(["mechanical-change", "turntable"]);
+export const studioTechniqueAskKindSchema = z.enum(["mechanical-change", "turntable", "mark-place"]);
 const step = z.object({ does: text, tool: id.nullable(), command: id.nullable(), operationClass: operationClassSchema.nullable(), person: z.boolean() }).strict();
 export const studioTechniqueSchema = z.object({
   schemaVersion: z.literal(1), id, name: text, sentence: text, kind: z.enum(["tools_only", "with_model"]),

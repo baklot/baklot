@@ -37,6 +37,7 @@ export const studioTechniqueMediaRefSchema = artifactRefSchema;
 export const studioTechniqueAskSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("mechanical-change"), base: studioTechniqueMediaRefSchema, operation: studioMechanicalOperationSchema }).strict(),
   z.object({ kind: z.literal("turntable"), product: artifactRefSchema, assembly: z.union([z.literal("none"), digestSchema]) }).strict(),
+  z.object({ kind: z.literal("mark-place"), surface: studioTechniqueMediaRefSchema, mark: artifactRefSchema, corners: z.tuple([z.tuple([offset, offset]), z.tuple([offset, offset]), z.tuple([offset, offset]), z.tuple([offset, offset])]), brand: z.object({ red: z.number().int().min(0).max(255), green: z.number().int().min(0).max(255), blue: z.number().int().min(0).max(255), tolerance: z.number().int().min(0).max(255) }).strict() }).strict(),
 ]);
 export type StudioTechniqueAsk = z.infer<typeof studioTechniqueAskSchema>;
 export type MechanicalFixOperation = z.infer<typeof studioMechanicalOperationSchema>;
