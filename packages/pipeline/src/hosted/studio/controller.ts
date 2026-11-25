@@ -36,6 +36,7 @@ import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
 import { assertStudioWorkActive, type StudioResumeIntent, type StudioResumePlanRef } from "./resume-hold.ts";
+import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts, type StudioShotAttempts } from "./attempts.ts";
 import { buildStudioBindingState } from "./binding-state.ts";
 import {
@@ -69,7 +70,7 @@ import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDiges
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
 import { readStudioPolicy } from "./production.ts";
-import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import {
@@ -218,6 +219,11 @@ export interface StudioOpeningInput {
 
 /** A still round judges the current still of each shot named. */
 export interface StudioStillRoundInput extends StudioOpeningInput {
+ readonly shotIds: readonly string[];
+}
+
+/** A take round judges the current take of each shot named. */
+export interface StudioTakeRoundInput extends StudioOpeningInput {
  readonly shotIds: readonly string[];
 }
 
@@ -965,12 +971,12 @@ function stillRoundItem(state: StudioBindingState, shotId: string): StudioRoundI
  return { shotId, stillDigest: candidate.digest, contractDigest: contract.digest, canonRefsDigest: studioDigest(canon.entries), binding: gate.binding };
 }
 
-/** The binding of a round (L25, 03 section 4.2): the sorted four-tuples, the sorted item bindings, and the gate's digests. */
+/** The binding of a round (L25, 03 section 4.2): the sorted tuples, the sorted item bindings, and the gate's digests. */
 function roundBinding(items: readonly StudioRoundItem[]): StudioReviewBinding {
  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
  const first = sorted[0]!.binding;
  return {
-  artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
+  artifactDigest: studioRoundArtifactDigest(items),
   inputDigest: studioDigest(sorted.map((item) => item.binding)),
   rubricDigest: first.rubricDigest,
   configDigest: first.configDigest,
@@ -1014,6 +1020,41 @@ export async function openStudioStillRound(db: StateDatabase, address: StudioAdd
  return openStudioReviewVersion(db, address, { stage: "still", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, { ...options, expectedEpoch: fenced.epoch });
 }
 
+/** The take a round judges for one shot, beside the approved still it was made from: its review gate's binding and the digests the round records. */
+function takeRoundItem(state: StudioBindingState, shotId: string): StudioRoundItem {
+ const candidate = studioCandidate(state, "take", shotId);
+ if (!candidate.ok || !candidate.current) throw new StudioControllerRefused(`shot ${shotId} has no current take to review`, candidate.reasons);
+ const approved = state.qualified?.get("approved")?.get(shotUnit(shotId).id);
+ if (approved === undefined || !("artifactId" in approved)) throw new StudioControllerRefused(`shot ${shotId} has no approved still behind its take`, [shotId]);
+ const gate = studioGateBinding(state, shotUnit(shotId), "review");
+ if (!gate.ok) throw new StudioControllerRefused(`the review gate of ${shotId} is unbound`, gate.reasons);
+ const contract = state.shotContracts.get(shotId);
+ if (contract === undefined || !("digest" in contract)) throw new StudioControllerRefused(`shot ${shotId} has no compiled contract`, [shotId]);
+ return { shotId, takeDigest: candidate.digest, contractDigest: contract.digest, stillDigest: approved.digest, binding: gate.binding };
+}
+
+/**
+ * Opens a round of takes: one version over the current take of each shot named, current for each of them. It mirrors the
+ * round of stills, and judges the review gate, so the person is the check while no confirmed judge decides it.
+ */
+export async function openStudioTakeRound(db: StateDatabase, address: StudioAddress, input: StudioTakeRoundInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
+ const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
+ db = fenced.db;
+ const artifactFence = await studioArtifactFence(db, address);
+ const reviewSequence = await studioReviewSequence(db, address);
+ const production = await studioProduction(db, address);
+ const state = await loadStudioBindingState(db, address, input.release);
+ const shotIds = [...new Set(input.shotIds)].sort();
+ if (shotIds.length === 0) throw new StudioControllerRefused("a take round names at least one shot", ["no shot is named"]);
+ const items = shotIds.map((shotId) => takeRoundItem(state, shotId));
+ const candidates = Object.fromEntries(shotIds.map((shotId) => {
+  const candidate = studioCandidate(state, "take", shotId);
+  if (!candidate.ok || !candidate.current) throw new StudioControllerRefused(`shot ${shotId} has no current take to review`, candidate.reasons);
+  return [shotId, candidate.artifactId];
+ }));
+ return openStudioReviewVersion(db, address, { stage: "take", round: items, binding: roundBinding(items), ...openingOf(input, production), artifactFence, reviewSequence, candidates }, { ...options, expectedEpoch: fenced.epoch });
+}
+
 /** Opens the cut review: one version over the production, bound to the cut lock gate (L20, L33). */
 export async function openStudioCutReview(db: StateDatabase, address: StudioAddress, input: StudioOpeningInput, options: StudioClockOptions = {}): Promise<StudioReviewVersion> {
  const fenced = await fenceStudioWorkDatabase(db, address, options.expectedEpoch);
@@ -1055,7 +1096,8 @@ export async function openStudioEscalation(db: StateDatabase, address: StudioAdd
  const reviewSequence = await studioReviewSequence(db, address);
  const view = await readStudioProductionView(db, address, input.release);
  if (view.run === null) throw new StudioControllerRefused("the production has no run to escalate", ["intent is not started"]);
- const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId });
+ const applied = await loadStudioAppliedEscalations(db, address, view.review);
+ const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId, applied });
  if (!attempts.escalation.required) throw new StudioControllerRefused(`shot ${shotId} needs no escalation`, [`its still and take budgets are not used up for ${shotId}`]);
  const bound = studioDecisionBinding(view.state, "escalation", { kind: "shot", shotId });
  if (!bound.ok) throw new StudioControllerRefused(`the escalation of ${shotId} is not bound`, bound.reasons);

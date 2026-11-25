@@ -18,8 +18,11 @@
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { StateConflict } from "../production-state.ts";
 import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope } from "./agent-context.ts";
+import { readStudioEscalationApplied } from "./applied-escalations.ts";
+import { studioRepairSteering } from "./check-words.ts";
+import { applyStudioEscalationOutcome, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, INTENT_UNIT, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
@@ -27,7 +30,7 @@ import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
 import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
-import { studioStillRoundStage } from "./production-rounds.ts";
+import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { openStudioRound, StudioRoundRefused } from "./rounds.ts";
@@ -99,7 +102,7 @@ function missingFreeGroup(read: StudioProductionRead, unitId: string, gate: stri
 }
 
 /** Whether every input stage of one stage is accepted under its current binding, as an agent read is claimed. */
-async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId: "sources" | "takes"): Promise<boolean> {
+async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId: "sources" | "takes" | "shot-review"): Promise<boolean> {
   const { rt, address } = ctx;
   const intent = read.view.evaluation === null ? undefined : unitViewOf(read.view.evaluation.graph, INTENT_UNIT.id);
   try {
@@ -127,9 +130,10 @@ async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId:
   }
 }
 
-/** A round judged this still and holds a reject on the shot. */
+/** A round of stills judged this still and holds a reject on the shot. A round of takes also names a still: only a still round judges it. */
 function stillRejectedByRound(review: StudioReviewState, shotId: string, stillDigest: string): boolean {
   return review.versions.some((record) => {
+    if (record.version.stage !== "still") return false;
     const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
     return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
   });
@@ -140,6 +144,25 @@ function stillInOpenRound(review: StudioReviewState, shotId: string, stillDigest
   const record = studioCurrentVersion(review, "still", { kind: "shot", shotId });
   if (record === null) return false;
   const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
+  return judged && !record.decisions.some((decision) => decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+}
+
+/** The note a person sent this take back with, or null while no round of takes holds a reject on it. */
+function takeRejectNote(review: StudioReviewState, shotId: string, takeDigest: string): string | null {
+  for (const record of review.versions) {
+    if (record.version.stage !== "take") continue;
+    if (!(record.version.round?.items.some((item) => item.shotId === shotId && "takeDigest" in item && item.takeDigest === takeDigest) ?? false)) continue;
+    const reject = record.decisions.find((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+    if (reject !== undefined) return reject.reason ?? null;
+  }
+  return null;
+}
+
+/** The take is in a round that has no decision on it yet. */
+function takeInOpenRound(review: StudioReviewState, shotId: string, takeDigest: string): boolean {
+  const record = studioCurrentVersion(review, "take", { kind: "shot", shotId });
+  if (record === null) return false;
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && "takeDigest" in item && item.takeDigest === takeDigest) ?? false;
   return judged && !record.decisions.some((decision) => decision.subject.kind === "shot" && decision.subject.shotId === shotId);
 }
 
@@ -184,6 +207,35 @@ async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boole
   return resolved.units.length > 0;
 }
 
+/**
+ * Step 2: apply each escalation decision a person recorded and nobody applied yet. A model choice pins the shot's route and
+ * opens a fresh budget; nothing is sent here. Only the current decision of a shot is applied, and the ceiling its passkey
+ * answered is the one the choice may spend.
+ */
+async function stepOutcomes(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  let applied = false;
+  const head = read.view.review.head;
+  for (const record of read.view.review.versions) {
+    for (const decision of record.decisions) {
+      if (decision.stage !== "escalation" || decision.subject.kind !== "shot" || decision.outcome === undefined) continue;
+      if (head?.current[studioSubjectKey("escalation", decision.subject)] !== decision.version) continue;
+      if (await readStudioEscalationApplied(ctx.rt.db, ctx.address, decision.id) !== null) continue;
+      try {
+        await applyStudioEscalationOutcome(ctx.rt, ctx.address, decision.id, { reads: ctx.reads, assertApprovedChoice: studioEscalationConsentAuthority(ctx.address) }, ctx.epoch);
+        ctx.result.opened.push(`applied:${decision.id}`);
+        applied = true;
+      } catch (error) {
+        if (error instanceof StudioEscalationRefused || error instanceof StateConflict) {
+          hold(ctx, shotUnit(decision.subject.shotId).id, "decision_required", error.message);
+          continue;
+        }
+        throw error;
+      }
+    }
+  }
+  return applied;
+}
+
 /** Step 3: enqueue and run each check a shot's current still or take has not had on its live binding. */
 async function stepGates(ctx: Context, read: StudioProductionRead): Promise<boolean> {
   for (const item of read.shots) {
@@ -208,26 +260,43 @@ async function stepGates(ctx: Context, read: StudioProductionRead): Promise<bool
   return false;
 }
 
-/** Whether a take of this shot is due, and why a due take is not made. */
-function takeDue(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): boolean {
+/**
+ * The steering of the next take of this shot, or null when none is due. The first take of an approved still has none. A
+ * deciding technical failure buys one repair steered by what was measured, and a person's reject of this take buys the next
+ * one steered by their note. An editorial failure never buys a take.
+ */
+function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): { readonly steering: readonly string[] } | null {
   const unit = shotUnit(item.shot.id).id;
-  if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) return false;
+  if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) return null;
   if (item.attempts.escalation.required) {
     hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
-    return false;
+    return null;
   }
-  if (item.attempts.take.exhausted) return false;
-  return !item.take.ok || !item.take.current;
+  if (item.attempts.take.exhausted) return null;
+  if (!item.take.ok || !item.take.current) return { steering: [] };
+  if (item.gates.technical === "failed") {
+    try {
+      const steering = studioRepairSteering(item.checks.filter((entry) => entry.gate === "technical").map((entry) => entry.check));
+      return steering.length === 0 ? null : { steering };
+    } catch (error) {
+      // A failure with no measured words never becomes an instruction: the take is left for a person.
+      hold(ctx, unit, "decision_required", error instanceof Error ? error.message : "The failed check has no repair wording.");
+      return null;
+    }
+  }
+  const note = takeRejectNote(read.view.review, item.shot.id, item.take.digest);
+  return note === null ? null : { steering: [note] };
 }
 
-/** Step 4: the first take of a shot whose still a person approved, one action at a time. */
+/** Step 4: the next take of a shot whose still a person approved, one action at a time. */
 async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<boolean> {
-  if (!read.shots.some((item) => takeDue(ctx, read, item))) return false;
+  if (!read.shots.some((item) => nextTake(ctx, read, item) !== null)) return false;
   if (!await inputsAccepted(ctx, read, "takes")) return false;
   for (const item of read.shots) {
     const unit = shotUnit(item.shot.id).id;
-    if (!takeDue(ctx, read, item) || retryBlocked(ctx, read.view.run!, unit, "take")) continue;
-    if (await enqueue(ctx, item.shot.id, "take")) return true;
+    const next = nextTake(ctx, read, item);
+    if (next === null || retryBlocked(ctx, read.view.run!, unit, "take")) continue;
+    if (await enqueue(ctx, item.shot.id, "take", next.steering)) return true;
   }
   return false;
 }
@@ -258,9 +327,9 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
 }
 
 /** Enqueues one generation. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
-async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "take"): Promise<boolean> {
+async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
   try {
-    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
     ctx.result.enqueued.push(enqueued.actionId);
     return true;
   } catch (error) {
@@ -301,12 +370,38 @@ async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boo
   return true;
 }
 
+/** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
+async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const ready: string[] = [];
+  for (const item of read.shots) {
+    if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null || item.attempts.escalation.required) continue;
+    if (!item.take.ok || !item.take.current || item.gates.technical !== "passed") continue;
+    if (takeInOpenRound(read.view.review, item.shot.id, item.take.digest) || takeRejectNote(read.view.review, item.shot.id, item.take.digest) !== null) continue;
+    if (item.gates.review === "waiting_human") ready.push(item.shot.id);
+  }
+  if (ready.length === 0) return false;
+  if (!await inputsAccepted(ctx, read, "shot-review")) return false;
+  try {
+    await openStudioRound(ctx.rt, ctx.address, studioTakeRoundStage(ready));
+  } catch (error) {
+    if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
+      hold(ctx, "shot-review", "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
+  ctx.result.opened.push(`take:${ready.join(",")}`);
+  return true;
+}
+
 async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
   if (await stepLock(ctx, read)) return "progressed";
+  if (await stepOutcomes(ctx, read)) return "progressed";
   if (await stepGates(ctx, read)) return "progressed";
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
   if (await stepRounds(ctx, read)) return "progressed";
+  if (await stepTakeRound(ctx, read)) return "progressed";
   return "idle";
 }
 

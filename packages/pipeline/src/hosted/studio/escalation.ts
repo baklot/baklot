@@ -285,6 +285,46 @@ export async function prepareStudioEscalationChoice(rt: StudioRuntime, address: 
  return selectionFrom(rt, address, snapshot, outcome, expectedChoicesDigest);
 }
 
+/**
+ * What a person's call consented to: the choice and the ceiling they were shown, bound to the challenge their passkey
+ * answers. It is written when the call is prepared and never changes. A model choice is applied only while it still
+ * stays under that ceiling, so a model cannot be spent on beyond what was shown.
+ */
+export interface StudioEscalationConsent {
+ readonly challengeId: string;
+ readonly shotId: string;
+ readonly choiceId: string;
+ readonly maximumMicros: number | null;
+ readonly choicesDigest: string;
+}
+
+export function studioEscalationConsentPath(address: StudioAddress, challengeId: string): string {
+ return `${studioReviewChallengePath(address.accountId, address.productionId, challengeId)}/escalationChoice/current`;
+}
+
+/** Records the consent of a prepared escalation call once. A second record of the same challenge must be the same consent. */
+export async function recordStudioEscalationConsent(db: StateDatabase, address: StudioAddress, input: { readonly challengeId: string; readonly shotId: string; readonly selection: StudioEscalationSelection }): Promise<StudioEscalationConsent> {
+ const consent: StudioEscalationConsent = { challengeId: input.challengeId, shotId: input.shotId, choiceId: input.selection.choice.id, maximumMicros: input.selection.choice.maximumMicros, choicesDigest: input.selection.choicesDigest };
+ const path = studioEscalationConsentPath(address, input.challengeId);
+ await db.transaction(async (tx) => {
+  const existing = await tx.get<StudioEscalationConsent>(path);
+  if (existing === null) { tx.create(path, consent); return; }
+  if (studioDigest(existing) !== studioDigest(consent)) throw new StateConflict("the escalation consent of this challenge moved");
+ });
+ return consent;
+}
+
+/** The authority `applyStudioEscalationOutcome` needs for a model: the decision's own challenge consented to this choice, at no lower a ceiling. */
+export function studioEscalationConsentAuthority(address: StudioAddress): NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> {
+ return async (tx, decision, choice) => {
+  const consent = await tx.get<StudioEscalationConsent>(studioEscalationConsentPath(address, decision.challengeId));
+  if (consent === null || consent.challengeId !== decision.challengeId || decision.subject.kind !== "shot" || consent.shotId !== decision.subject.shotId
+   || consent.choiceId !== choice.id || consent.maximumMicros === null || choice.maximumMicros === null || choice.maximumMicros > consent.maximumMicros) {
+   throw new StudioEscalationRefused("choice_unavailable", "The ceiling you approved is not the one this choice would spend.");
+  }
+ };
+}
+
 
 async function signedDecision(reader: Reader, address: StudioAddress, decisionId: string): Promise<StudioReviewDecision> {
  const checked = validateReviewDecision(await reader.get<unknown>(studioReviewDecisionPath(address.accountId, address.productionId, decisionId)));

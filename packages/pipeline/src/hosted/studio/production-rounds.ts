@@ -1,5 +1,5 @@
 import type { StudioRoundStage } from "./rounds.ts";
-import { openStudioStillRound } from "./controller.ts";
+import { openStudioEscalation, openStudioStillRound, openStudioTakeRound } from "./controller.ts";
 
 /**
  * The decision rounds of production, as L-F's round helpers take them (X2). The driver opens a round when its shots are
@@ -12,5 +12,25 @@ export function studioStillRoundStage(shotIds: readonly string[]): StudioRoundSt
   return {
     stageId: "sources", humanStage: "still", subject: { kind: "production" }, opensAtCall: false,
     open: (db, address, input, options) => openStudioStillRound(db, address, { ...input, shotIds }, options),
+  };
+}
+
+/**
+ * A round over the takes of these shots, decided on Shot review by one vector while no confirmed judge decides the review
+ * gate. The reel the person watches is the takes reel.
+ */
+export function studioTakeRoundStage(shotIds: readonly string[]): StudioRoundStage {
+  return {
+    stageId: "shot-review", humanStage: "take", subject: { kind: "production" }, opensAtCall: false,
+    reviewMedia: { stageId: "takes", artifactId: "reel/takes" },
+    open: (db, address, input, options) => openStudioTakeRound(db, address, { ...input, shotIds }, options),
+  };
+}
+
+/** The escalation of one shot that used its tries. It opens at the call, so the person always sees the choices first. */
+export function studioEscalationRoundStage(shotId: string): StudioRoundStage {
+  return {
+    stageId: "shot-review", humanStage: "escalation", subject: { kind: "shot", shotId }, opensAtCall: true,
+    open: (db, address, input, options) => openStudioEscalation(db, address, shotId, input, options),
   };
 }

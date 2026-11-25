@@ -27,6 +27,7 @@ import {
  type StudioReviewDecision,
  type StudioReviewOutcome,
  type StudioStillRoundItem,
+ type StudioTakeRoundItem,
  type StudioReviewVersion,
 } from "../../../../core/src/studio/review.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
@@ -66,8 +67,8 @@ import { readStudioReviewVersion, type StudioReviewHead, type StudioReviewVersio
 export const STUDIO_CHALLENGE_LIFETIME_MS = 300_000;
 
 export type StudioReviewBinding = StudioReviewVersion["binding"];
-/** One shot of a round of stills. `stillDigest` is the candidate still's media digest; `binding` is the still gate's binding (L25). */
-export type StudioRoundItem = StudioStillRoundItem;
+/** One shot of a round: of stills (the still's media digest and the still gate's binding, L25) or of takes (the take's media digest and the review gate's binding). */
+export type StudioRoundItem = StudioStillRoundItem | StudioTakeRoundItem;
 /** One item of a decision vector: a decision for one shot of the round, and its reason when it is a reject. */
 export type StudioVectorItem = NonNullable<StudioReviewChallenge["vector"]>[number];
 type MembershipPrincipal = StudioPolicySnapshot["memberships"][number]["principal"];
@@ -150,7 +151,7 @@ export interface OpenStudioReviewInput {
  readonly artifactFence?: string;
  /** The review head's sequence the items and bindings were computed under. Refused, writing nothing, when it moved (S8 decision 4). */
  readonly reviewSequence?: number | null;
- /** Still rounds only: the candidate still artifact of each judged shot, by shot id (S8 decision 3). */
+ /** Rounds only: the current candidate artifact of each judged shot, by shot id: its still, or its take (S8 decision 3). */
  readonly candidates?: Readonly<Record<string, string>>;
 }
 
@@ -323,15 +324,26 @@ export async function readStudioReviewChallenge(reader: StudioReader, address: S
 }
 
 /**
- * A round's version binding (03 4.2, L24): artifactDigest is the digest of the sorted four-tuples, inputDigest the digest
- * of the sorted item bindings, and the other four digests are the still gate's, which every item shares.
+ * The artifact digest of a round: the digest of its items' sorted tuples (03 4.2, L24). A round of stills digests each
+ * shot's still, contract and canon references; a round of takes digests each shot's take, contract and the approved still
+ * the take was made from.
+ */
+export function studioRoundArtifactDigest(items: readonly StudioRoundItem[]): string {
+ const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
+ return studioDigest(sorted.map((item) => "takeDigest" in item
+  ? { shotId: item.shotId, takeDigest: item.takeDigest, contractDigest: item.contractDigest, stillDigest: item.stillDigest }
+  : { shotId: item.shotId, stillDigest: item.stillDigest, contractDigest: item.contractDigest, canonRefsDigest: item.canonRefsDigest }));
+}
+
+/**
+ * A round's version binding (03 4.2, L24): artifactDigest is the digest of the sorted tuples, inputDigest the digest of the
+ * sorted item bindings, and the other four digests are the gate's, which every item shares.
  */
 function checkRoundBinding(items: readonly StudioRoundItem[], binding: StudioReviewBinding): void {
  if (items.length === 0) refuse("invalid_payload", "a round carries at least one item");
  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
- const artifactDigest = studioDigest(sorted.map((item) => ({ shotId: item.shotId, stillDigest: item.stillDigest, contractDigest: item.contractDigest, canonRefsDigest: item.canonRefsDigest })));
  const inputDigest = studioDigest(sorted.map((item) => item.binding));
- if (binding.artifactDigest !== artifactDigest) refuse("invalid_payload", "binding.artifactDigest is not the digest of the round's sorted items");
+ if (binding.artifactDigest !== studioRoundArtifactDigest(items)) refuse("invalid_payload", "binding.artifactDigest is not the digest of the round's sorted items");
  if (binding.inputDigest !== inputDigest) refuse("invalid_payload", "binding.inputDigest is not the digest of the round's sorted item bindings");
  for (const item of items) {
   for (const field of ["rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const) {
@@ -350,10 +362,13 @@ export interface StudioWorkFenceOptions extends StudioClockOptions {
  */
 export async function openStudioReviewVersion(db: StateDatabase, address: StudioAddress, input: OpenStudioReviewInput, options: StudioWorkFenceOptions = {}): Promise<StudioReviewVersion> {
  const createdAt = iso(nowOf(options));
- if (input.stage === "take") refuse("invalid_payload", "take rounds are not available yet");
+ if (input.stage === "take" && input.round === undefined) refuse("invalid_payload", "a take version is a round");
  if ((input.round === undefined) === (input.subject === undefined)) refuse("invalid_payload", "a version is a round or names one subject, not both and not neither");
+ for (const item of input.round ?? []) {
+  if ((input.stage === "take") !== ("takeDigest" in item)) refuse("invalid_payload", `round item ${item.shotId} does not match the ${input.stage} stage`);
+ }
  if (input.round !== undefined) checkRoundBinding(input.round, input.binding);
- if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the still of each shot of a round");
+ if (input.candidates !== undefined && input.round === undefined) refuse("invalid_payload", "candidates name the current artifact of each shot of a round");
  if (await isStudioProductionArchived(db, address)) refuse("not_found", "studio production not found");
  const workFence = await assertStudioWorkActive(db, address, options.expectedEpoch);
  return db.transaction(async (tx) => {
@@ -486,8 +501,9 @@ function targetsOf(version: StudioReviewVersion, parts: DecisionParts, currentSh
  */
 export async function prepareStudioDecision(db: StateDatabase, address: StudioAddress, input: StudioDecisionInput, options: StudioWorkFenceOptions = {}): Promise<PreparedStudioDecision> {
  const now = nowOf(options);
- if (input.outcome?.kind === "execute_substitution" && "model" in input.outcome && input.outcome.model !== undefined) {
-  refuse("invalid_payload", "model substitutions are not available yet");
+ if (input.outcome?.kind === "execute_substitution" && (input.outcome.substitution === "same_family" || input.outcome.substitution === "alternate_model")
+  && !("model" in input.outcome && input.outcome.model !== undefined)) {
+  refuse("invalid_payload", "a model substitution names its model");
  }
  if (input.candidateBinding !== undefined && (!creativeStationSchema.safeParse(input.candidateBinding.stageId).success ||
   !studioAgentCandidateIdSchema.safeParse(input.candidateBinding.candidateId).success || !digestSchema.safeParse(input.candidateBinding.viewDigest).success)) {

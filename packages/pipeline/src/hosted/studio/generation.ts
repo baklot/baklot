@@ -229,7 +229,8 @@ function nextAttemptNumber(state: StudioBindingState, run: StudioRunValue, kind:
 function stillRejected(review: StudioReviewState, shotId: string, judgedDigest: string | null): boolean {
  if (judgedDigest === null) return false;
  return review.versions.some((record) => {
-  const judged = record.version.round?.items.some((item) => item.shotId === shotId && item.stillDigest === judgedDigest) ?? false;
+  if (record.version.stage !== "still") return false;
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === judgedDigest) ?? false;
   return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
  });
 }
@@ -238,6 +239,22 @@ function stillRejected(review: StudioReviewState, shotId: string, judgedDigest: 
 function stillJudgedDigest(state: StudioBindingState, shotId: string): string | null {
  const still = studioCandidate(state, "shot-still", shotId);
  return still.ok ? still.digest : null;
+}
+
+/** A take is rejected when a take round judged its current take and holds a reject on the shot: only a person's reject buys the next take. */
+function takeRejected(review: StudioReviewState, shotId: string, judgedDigest: string | null): boolean {
+ if (judgedDigest === null) return false;
+ return review.versions.some((record) => {
+  if (record.version.stage !== "take") return false;
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && "takeDigest" in item && item.takeDigest === judgedDigest) ?? false;
+  return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+ });
+}
+
+/** The media digest of the shot's current take, or null while the shot has none. */
+function takeJudgedDigest(state: StudioBindingState, shotId: string): string | null {
+ const take = studioCandidate(state, "take", shotId);
+ return take.ok ? take.digest : null;
 }
 
 /** The payload of a studio generation action this production owns. */
@@ -316,7 +333,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   const candidate = studioCandidate(state, kind === "still" ? "shot-still" : "take", target.shotId);
   const due = !candidate.ok || !candidate.current
    || (kind === "still" && stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)))
-   || (kind === "take" && (gateFailed(evaluation, unit.id, "technical") || steering.length > 0));
+   || (kind === "take" && (gateFailed(evaluation, unit.id, "technical") || takeRejected(review, target.shotId, takeJudgedDigest(state, target.shotId))));
   if (!due) refuse(`no new ${target.artifact} attempt is due for ${target.shotId}`, [unit.id]);
  }
 

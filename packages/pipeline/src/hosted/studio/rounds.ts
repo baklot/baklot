@@ -12,7 +12,7 @@ import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
 import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -392,7 +392,7 @@ export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioA
 
 export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
   readonly person: StudioPerson; readonly challengeId: string; readonly response: Json;
-}, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
+}, options: { readonly verifier: StudioAssertionVerifier; readonly prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }> {
   const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
   if (challenge === null || challenge.challenge.stage !== round.humanStage || canonicalStateJson(challenge.actor) !== canonicalStateJson(input.person)) {
     throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
@@ -422,6 +422,6 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
       return body(tx);
     }),
   };
-  const decisions = await recordStudioDecision(guarded, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, { verifier: options.verifier, live, ...(rt.clock === undefined ? {} : { clock: rt.clock }) });
+  const decisions = await recordStudioDecision(guarded, address, { challengeId: input.challengeId, actor: input.person, response: input.response }, { verifier: options.verifier, live, ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }), ...(rt.clock === undefined ? {} : { clock: rt.clock }) });
   return { decisionIds: decisions.map((decision) => decision.id) };
 }

@@ -139,6 +139,25 @@ function callOf(body: Record<string, unknown>): "accept" | "send_back" {
   return call;
 }
 
+/** The call a prepare may name: Accept or Send back, or Choose on a decision that offers choices. */
+function prepareCallOf(body: Record<string, unknown>): "accept" | "send_back" | "choose" {
+  const call = body["call"];
+  if (call !== "accept" && call !== "send_back" && call !== "choose") throw new HttpError(400, "invalid_body");
+  return call;
+}
+
+const CHOICE_ID = /^[A-Za-z0-9._:/-]{1,200}$/;
+/** A choice is named exactly when the call is Choose. */
+function choiceOf(body: Record<string, unknown>, call: "accept" | "send_back" | "choose"): string | undefined {
+  const choice = body["choice"];
+  if (call !== "choose") {
+    if (choice !== undefined) throw new HttpError(400, "invalid_body");
+    return undefined;
+  }
+  if (typeof choice !== "string" || !CHOICE_ID.test(choice)) throw new HttpError(400, "invalid_body");
+  return choice;
+}
+
 function candidateOf(body: Record<string, unknown>): { readonly candidateId: string; readonly viewDigest: string } | undefined {
   const value = body["candidate"];
   if (value === undefined) return undefined;
@@ -283,11 +302,11 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const address = access.address;
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
-          // L-PROD's decision handler and front door validate choices when they ship.
-          if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
+          const call = prepareCallOf(body);
+          const choice = choiceOf(body, call);
           const candidate = candidateOf(body);
           const input = {
-            person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access, expectedEpoch,
+            person: access.person, stageId, viewDigest: viewDigestOf(body), call, ...(choice === undefined ? {} : { choice }), access, expectedEpoch,
             ...(candidate === undefined ? {} : { candidate }),
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };
