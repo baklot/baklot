@@ -28,10 +28,10 @@ describe("the offline quote plan", () => {
   expect(plan.runCapMicros).toBe(PAID_ROUTE_PLAN_MAX_MICROS);
  });
 
- test("holds each request to exactly twice its quote, a shot's own still included, with no floor under a small quote, and the worst case inside the run's cap", () => {
+ test("holds each request to exactly twice its quote, or twice its sent tier's cost where that is lower, a shot's own still included, with no floor under a small quote", () => {
   const plan = buildPaidQuotePlan();
   for (const line of plan.lines) {
-   const basis = line.quoteMicros ?? line.expectedMicros;
+   const basis = Math.min(line.quoteMicros ?? line.expectedMicros, line.tierEstimateMicros ?? Number.POSITIVE_INFINITY);
    expect({ step: line.step, cap: line.capMicros }).toEqual({ step: line.step, cap: 2 * basis });
    if (line.still !== null) {
     const listed = paidStep(line.still.provider === "fal" ? "fal-still" : "atlas-still").expectedMicros;
@@ -41,7 +41,7 @@ describe("the offline quote plan", () => {
   const kie = paidCapOf(plan, "kie-shot");
   expect(kie.quoteMicros).not.toBeNull();
   expect(kie.quoteSource).toBe("sourced_rate");
-  expect(kie.capMicros).toBe(2 * (kie.quoteMicros ?? 0));
+  expect(kie.capMicros).toBeLessThan(2 * (kie.quoteMicros ?? 0));
   expect(paidRequestCapMicros(40_000)).toBe(80_000);
   expect(paidRequestCapMicros(60_000)).toBe(120_000);
   expect(paidRequestCapMicros(1)).toBe(2);
@@ -102,7 +102,7 @@ describe("the offline quote plan", () => {
  test("prints one header and one line per route", () => {
   const rendered = renderPaidQuotePlan(buildPaidQuotePlan());
   expect(rendered).toHaveLength(22);
-  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote$/);
+  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote, or twice its sent tier's list cost where that is lower$/);
   expect(rendered.filter((line) => line.includes("its result route has no fetch-policy row"))).not.toHaveLength(0);
   expect(rendered.some((line) => line.includes("deferred: decision D5 (a)"))).toBe(true);
  });

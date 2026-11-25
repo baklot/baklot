@@ -59,6 +59,8 @@ function atlasQuote(body: unknown): Response {
 export interface PaidFakeOptions {
  /** The take every video route returns. Default: a video whose first frame is the still. */
  readonly video?: "matching" | "black";
+ /** The credits KIE reports each of its tasks consumed. Default 3. */
+ readonly kieCredits?: number;
 }
 
 /** Every vendor the run sends to, as in-process wire fakes behind one fetch, with media the studio's own store can measure. */
@@ -77,7 +79,7 @@ export async function createPaidFakes(options: PaidFakeOptions = {}): Promise<Pa
  const sized = (still: Uint8Array, seed: number) => (_path: string, width: number, height: number): Uint8Array => width === PAID_PICTURE.width && height === PAID_PICTURE.height ? still : texturedPng(width, height, seed);
  const fal = createFalWireFake({ apiKey: FAKE_FAL_KEY, statusScript: ["COMPLETED"], imageBytes: sized(stills.fal, 1) });
  const atlas = createAtlasWireFake({ imageBytes: sized(stills.atlas, 2), syntheticAudio: true, videoPriceDollars: 0.5 });
- const kie = createKieWireFake({ apiKey: FAKE_KIE_KEY, steps: [{ state: "success" }], outputBytes: videos.fal, creditsConsumed: 3 });
+ const kie = createKieWireFake({ apiKey: FAKE_KIE_KEY, steps: [{ state: "success" }], outputBytes: videos.fal, creditsConsumed: options.kieCredits ?? 3 });
  const elevenLabs = createElevenLabsWireFake();
  // The reads answer in the one shape the run asks for. The OpenAI read is refused before any send (no sourced image rate), so its fake keeps its default.
  const gemini = createGeminiWireFake({ answerText: JSON.stringify({ summary: "a paper boat on a pond" }) });

@@ -38,8 +38,8 @@ interface Run {
  readonly memory: MemorySink;
  report: PaidRunReport | null;
 }
-async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number } = {}): Promise<Run> {
- const fakes = await createPaidFakes(options.video === undefined ? {} : { video: options.video });
+async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number } = {}): Promise<Run> {
+ const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }) });
  const world = await createPaidWorld({ clock: steppedPaidClock(START), network: fakes.network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
  return { fakes, world, plan: buildPaidQuotePlan(options.runCapMicros), memory: memorySink(), report: null };
 }
@@ -74,22 +74,38 @@ describe("the whole composition on fakes", () => {
   expect(run.fakes.kie.jobs().every((job) => job.model !== "kling-video-v4-0-image-to-video")).toBe(true);
  });
 
- test("holds each request to twice its quote and the run to its cap, and the plan's own worst case fits the cap", () => {
+ test("authorizes each request at twice its quote, the take at twice the tier it is sent at, and holds the run to its cap, whose plan worst case fits", () => {
   const report = reportOf();
   expect(run.plan.totalCapMicros).toBeLessThanOrEqual(run.world.runCapMicros);
   for (const outcome of report.outcomes) {
    if (!("evidence" in outcome)) continue;
    const line = paidCapOf(run.plan, outcome.step);
-   expect({ step: outcome.step, held: outcome.evidence.maximumMicros <= line.capMicros }).toEqual({ step: outcome.step, held: true });
+   // What the studio reserved is its own quote, under the class cap the run gave it; what settled is under what the run authorized.
+   expect({ step: outcome.step, reserved: outcome.evidence.maximumMicros <= line.studioCapMicros }).toEqual({ step: outcome.step, reserved: true });
+   if (outcome.evidence.settledMicros !== null) expect({ step: outcome.step, settled: outcome.evidence.settledMicros <= line.capMicros }).toEqual({ step: outcome.step, settled: true });
   }
-  for (const row of report.evidence.ledger) expect(row.maximumMicros).toBeLessThanOrEqual(run.plan.lines.reduce((most, line) => Math.max(most, line.capMicros, line.still?.capMicros ?? 0), 0));
+  for (const row of report.evidence.ledger) expect(row.maximumMicros).toBeLessThanOrEqual(run.plan.lines.reduce((most, line) => Math.max(most, line.studioCapMicros, line.still?.capMicros ?? 0), 0));
   expect(report.evidence.spentMicros + report.evidence.heldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
   expect(report.evidence.ledger.length).toBeGreaterThanOrEqual(17);
  });
 
+ test("sends KIE's Kling take at the standard tier without sound for five seconds, the tier the plan priced it at, and the studio reserves its own bound above the authorized cap", () => {
+  const sent = run.fakes.kie.jobs().filter((job) => job.model === "kling-3.0/video");
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.input).toMatchObject({ mode: "std", sound: false, duration: "5" });
+  const kie = paidCapOf(run.plan, "kie-shot");
+  expect(kie).toMatchObject({ capMicros: 755_000, studioCapMicros: 1_887_500 });
+  const take = reportOf().outcomes.find((outcome) => outcome.step === "kie-shot");
+  if (take === undefined || !("evidence" in take)) throw new Error("the Kling take was not sent");
+  expect(take.evidence.maximumMicros).toBe(1_887_500);
+  expect(take.evidence.settledMicros).not.toBeNull();
+  expect(take.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(755_000);
+  expect(run.world.egress.refused()).toBe(0);
+ });
+
  test("prints each run's quote and settlement, its result host and the first-frame match of each take", () => {
   const lines = reportOf().lines;
-  expect(lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: kling-3\.0\/video quoted \$1\.8875, settled \$/.test(line))).toBe(true);
+  expect(lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: kling-3\.0\/video quoted \$1\.8875, authorized \$0\.7550, settled \$/.test(line))).toBe(true);
   expect(lines.some((line) => /^STUDIO PAID ROUTE 5 fal still-edit: fal-ai\/flux-pro\/kontext quoted .*settled \$0\.0120 \(actual\)$/.test(line))).toBe(true);
   expect(lines).toContain("STUDIO PAID ROUTE 7 result host tempfile.aiquickdraw.com");
   expect(lines.filter((line) => /first frame: ssim .*matches the approved still$/.test(line))).toHaveLength(2);
@@ -203,6 +219,43 @@ describe("the first-frame measurement", () => {
    expect(report.outcomes).toHaveLength(1);
    expect(report.outcomes[0]).toMatchObject({ step: "kie-shot" });
    expect(report.lines.some((line) => /first frame: ssim .*does not match the approved still$/.test(line))).toBe(true);
+  } finally {
+   await close(run);
+   restore();
+  }
+ }, 300_000);
+});
+
+describe("the send rule, end to end", () => {
+ test("a take authorized for less than twice its sent tier is refused before KIE receives anything, and the run says so", async () => {
+  const restore = injectPaidFetchPolicies();
+  const run = await open();
+  try {
+   const doctored: PaidQuotePlan = { ...run.plan, lines: run.plan.lines.map((line) => line.step === "kie-shot" ? { ...line, capMicros: 700_000 } : line) };
+   const report = await runPaidRoutes({ world: run.world, plan: doctored, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+   expect(report.outcomes).toHaveLength(1);
+   expect(report.outcomes[0]).toMatchObject({ step: "kie-shot", status: "refused" });
+   expect(run.fakes.kie.requests).toHaveLength(0);
+   expect(run.fakes.kie.jobs()).toHaveLength(0);
+   expect(run.world.egress.refused()).toBe(1);
+   expect(report.complete).toBe(false);
+  } finally {
+   await close(run);
+   restore();
+  }
+ }, 300_000);
+
+ test("a settlement above what the run authorized is reported on its line, and the run is not complete", async () => {
+  const restore = injectPaidFetchPolicies();
+  const run = await open({ kieCredits: 200 });
+  try {
+   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+   const take = report.outcomes[0];
+   if (take === undefined || !("evidence" in take)) throw new Error("the take was not sent");
+   expect(take.evidence.settledMicros ?? 0).toBeGreaterThan(755_000);
+   expect(take.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(take.evidence.maximumMicros);
+   expect(report.lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: .*, OVER ITS AUTHORIZED CAP$/.test(line))).toBe(true);
+   expect(report.complete).toBe(false);
   } finally {
    await close(run);
    restore();
