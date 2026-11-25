@@ -32,6 +32,28 @@ export function takeRejectedByRound(review: StudioReviewState, shotId: string, t
   && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId));
 }
 
+/** A round of stills judged this still and holds a reject on the shot. A round of takes also names a still: only a still round judges it. */
+export function stillRejectedByRound(review: StudioReviewState, shotId: string, stillDigest: string): boolean {
+ return review.versions.some((record) => {
+  if (record.version.stage !== "still") return false;
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
+  return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+ });
+}
+
+/**
+ * Whether the shot's current still or take still waits on a person: it passed its free checks, no round sent it back, and nobody
+ * accepted it. Used tries stop more generation. They never take a passing candidate away from its review.
+ */
+export function candidateAwaitsReview(review: StudioReviewState, item: StudioProductionShotRead, context: "still" | "take"): boolean {
+ if (context === "still") {
+  const unapproved = item.approvedStill === null || !("artifactId" in item.approvedStill);
+  return item.still.ok && item.still.current && unapproved && item.gates.still === "waiting_human" && !stillRejectedByRound(review, item.shot.id, item.still.digest);
+ }
+ const unaccepted = item.acceptedTake === null || !("artifactId" in item.acceptedTake);
+ return item.take.ok && item.take.current && unaccepted && item.gates.technical === "passed" && item.gates.review !== "failed" && !takeRejectedByRound(review, item.shot.id, item.take.digest);
+}
+
 function transformOf(applied: readonly StudioEscalationApplied[], shotId: string, take: StudioCandidate, gates: StudioProductionShotRead["gates"], review: StudioReviewState): StudioProductionTransform | null {
  let last: StudioEscalationApplied | undefined;
  for (const marker of applied) {

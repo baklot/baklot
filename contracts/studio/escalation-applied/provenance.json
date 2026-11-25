@@ -33,6 +33,13 @@
       "assumptions": ["A stop cannot install a routing record."],
       "dropped": [],
       "rejects": { "layer": "mirror", "field": "routing" }
+    },
+    "invalid-model-without-ceiling.json": {
+      "class": "upgraded",
+      "sources": ["contracts/studio/escalation-applied/valid-model.json"],
+      "assumptions": ["A model application must record the ceiling the person's passkey allowed."],
+      "dropped": ["ceilingMicros"],
+      "rejects": { "layer": "mirror", "field": "ceilingMicros" }
     }
   }
 }

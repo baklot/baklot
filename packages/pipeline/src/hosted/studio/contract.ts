@@ -324,6 +324,16 @@ export type StudioAttempt = {
   readonly at: string;
 };
 
+/**
+ * The act that covers a generation, as the driver ran under it: a person's call or decision on a stage, or work that finished.
+ * It is recorded on the action so what was spent can be traced to the act that allowed it.
+ */
+export type StudioGenerationAuthority =
+  | { readonly kind: "stage_call"; readonly stageId: string; readonly callId: string }
+  | { readonly kind: "decision"; readonly stageId: string; readonly decisionIds: readonly string[] }
+  | { readonly kind: "agent_request"; readonly stageId: string; readonly candidateId: string }
+  | { readonly kind: "work_finished" };
+
 /** The payload of a studio generation action, as stored in `hostedAccounts/<acct>/actions/`. */
 export type StudioGenerateActionPayload = {
   readonly format: typeof STUDIO_GENERATE_ACTION_FORMAT;
@@ -346,6 +356,8 @@ export type StudioGenerateActionPayload = {
   readonly endFrame?: ArtifactRef | null;
   readonly steering?: readonly string[];
   readonly technique?: string | null;
+  /** The act the driver ran under when it queued this generation. Absent on actions queued before the driver existed. */
+  readonly authority?: StudioGenerationAuthority;
 };
 
 /** The approved still a take starts from. */

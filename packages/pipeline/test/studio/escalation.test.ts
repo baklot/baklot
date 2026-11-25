@@ -196,6 +196,7 @@ describe("escalation application", () => {
   const approved: NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> = async (tx, appliedDecision, current) => {
    const consent = await tx.get<{ challengeId: string; shotId: string; choiceId: string; maximumMicros: number }>(consentPath);
    if (!consent || consent.challengeId !== appliedDecision.challengeId || consent.shotId !== "SH03" || consent.choiceId !== current.id || current.maximumMicros === null || current.maximumMicros > consent.maximumMicros) throw new Error("consent moved");
+   return consent.maximumMicros;
   };
   const outcome = selected.outcome;
   if (outcome.kind !== "execute_substitution" || !("model" in outcome) || outcome.model === undefined) throw new Error("fixture selected no model");

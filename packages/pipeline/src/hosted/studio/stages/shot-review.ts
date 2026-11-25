@@ -52,11 +52,11 @@ async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "c
   if (call === "accept") return [];
   if (call === "send_back") {
     const noted = await notedShotsOf(ctx, "shot-review");
-    return studioTakesSendBackStartItems({ fps: read.plan.fps, shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
+    return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
   }
   const owed = read.shots.find((item) => item.attempts?.escalation.required === true);
   if (owed === undefined || choice === null) return [];
-  return studioEscalationStartItems({ fps: read.plan.fps, shot: owed.shot, context: owed.attempts!.escalation.stage ?? "take", model: !Object.hasOwn(FIXED_CHOICES, choice) });
+  return studioEscalationStartItems({ shot: owed.shot, context: owed.attempts!.escalation.stage ?? "take", model: !Object.hasOwn(FIXED_CHOICES, choice) });
 }
 
 export const stage: StudioStageModule = {

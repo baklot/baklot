@@ -21,16 +21,16 @@ import { hostedProductionPath, StateConflict } from "../production-state.ts";
 import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope } from "./agent-context.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
-import { applyStudioEscalationOutcome, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
+import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalationRefused, studioEscalationConsentAuthority } from "./escalation.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
-import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
+import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
 import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
@@ -103,15 +103,36 @@ function leaseOptions(ctx: Context) {
 
 const hasArtifact = (entry: StudioProductionShotRead["approvedStill"]): boolean => entry !== null && "artifactId" in entry;
 
-/** The newest attempt of a shot's still or take, or null. A held or unsent attempt is never retried by finished work. */
+/** The newest attempt of a shot's still or take, or null. */
 function lastAttempt(run: StudioRunValue, unitId: string, kind: "still" | "take") {
   return (run.attempts ?? []).filter((item) => item.unitId === unitId && item.kind === kind).at(-1) ?? null;
 }
 
-/** Work that finished a held step must not start it again: only a person's act retries it. */
+/** The stages whose person's call or decision covers paying for another try of a still or a take that ended held or unsent. */
+const RETRY_STAGES: Readonly<Record<"still" | "take", readonly string[]>> = {
+  still: ["sources", "shot-review"],
+  take: ["sources", "takes", "shot-review"],
+};
+
+/**
+ * A step that ended held or unsent is retried only by a person's call or decision on a stage that asks for that spend. Finished
+ * work, an agent request and a call on any other stage never spend on it: nothing established consent for the retry.
+ */
 function retryBlocked(ctx: Context, run: StudioRunValue, unitId: string, kind: "still" | "take"): boolean {
   const last = lastAttempt(run, unitId, kind);
-  return last !== null && (last.outcome === "held" || last.outcome === "not_submitted") && ctx.act.kind === "work_finished";
+  if (last === null || (last.outcome !== "held" && last.outcome !== "not_submitted")) return false;
+  const act = ctx.act;
+  return !((act.kind === "stage_call" || act.kind === "decision") && RETRY_STAGES[kind].includes(act.stageId));
+}
+
+/** The act the driver ran under, as the generation it queues records it. */
+function authorityOf(act: StudioProductionAct): StudioGenerationAuthority {
+  switch (act.kind) {
+    case "stage_call": return { kind: "stage_call", stageId: act.stageId, callId: act.callId };
+    case "decision": return { kind: "decision", stageId: act.stageId, decisionIds: [...act.decisionIds] };
+    case "agent_request": return { kind: "agent_request", stageId: act.stageId, candidateId: act.candidateId };
+    case "work_finished": return { kind: "work_finished" };
+  }
 }
 
 /** The instrument groups of one gate that have no evidence on their live binding. Judged groups spend, so they are left out. */
@@ -150,15 +171,6 @@ async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId:
     if (error instanceof StateConflict || error instanceof StudioControllerRefused) return false;
     throw error;
   }
-}
-
-/** A round of stills judged this still and holds a reject on the shot. A round of takes also names a still: only a still round judges it. */
-function stillRejectedByRound(review: StudioReviewState, shotId: string, stillDigest: string): boolean {
-  return review.versions.some((record) => {
-    if (record.version.stage !== "still") return false;
-    const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
-    return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
-  });
 }
 
 /** The still is in a round that has no decision on it yet. */
@@ -247,6 +259,8 @@ async function stepOutcomes(ctx: Context, read: StudioProductionRead): Promise<b
         ctx.result.opened.push(`applied:${decision.id}`);
         applied = true;
       } catch (error) {
+        // Another call is making this decision's take: the work it finishes brings the next call.
+        if (error instanceof StudioEscalationInFlight) continue;
         if (error instanceof StudioEscalationRefused || error instanceof StateConflict) {
           hold(ctx, shotUnit(decision.subject.shotId).id, "decision_required", error.message);
           continue;
@@ -275,6 +289,7 @@ async function stepGates(ctx: Context, read: StudioProductionRead): Promise<bool
         hold(ctx, unit.id, "binding_unavailable", error.message);
         continue;
       }
+      ctx.result.opened.push(`gate:${unit.id}/${gate}`);
       await runGates(ctx);
       return true;
     }
@@ -293,6 +308,8 @@ function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProducti
   if (item.attempts.escalation.required) {
     // A held still or licensed footage a person chose is a take like any other: it waits for its checks and its round, and asks nothing more of them.
     if (item.transform?.state === "in_flight") return null;
+    // Used tries stop more generation, not the review of a take that passed: it waits for its round.
+    if (candidateAwaitsReview(read.view.review, item, "take")) return null;
     hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
     return null;
   }
@@ -325,17 +342,28 @@ async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<bool
   return false;
 }
 
-/** Whether a still of this shot is due. */
+/** Whether a still of this shot is due. A still that failed a deciding check is made again at once, without waiting for a person to send it back. */
 function stillDue(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): boolean {
   const unit = shotUnit(item.shot.id).id;
   if (hasArtifact(item.approvedStill) || item.attempts === null) return false;
   if (item.attempts.escalation.required && item.attempts.escalation.stage === "still") {
-    hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
+    // Used tries stop more generation. A still that passed its checks still waits for its round.
+    if (!candidateAwaitsReview(read.view.review, item, "still")) hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
     return false;
   }
   if (item.attempts.still.exhausted) return false;
   if (!item.still.ok || !item.still.current) return true;
-  return stillRejectedByRound(read.view.review, item.shot.id, item.still.digest);
+  return item.gates.still === "failed" || stillRejectedByRound(read.view.review, item.shot.id, item.still.digest);
+}
+
+/** The measured words a still that failed its check is made again with. A failure that measured nothing is made again without any. */
+function stillRepairSteering(item: StudioProductionShotRead): readonly string[] {
+  if (item.gates.still !== "failed" || !item.still.ok || !item.still.current) return [];
+  try {
+    return studioRepairSteering(item.checks.filter((entry) => entry.gate === "still").map((entry) => entry.check));
+  } catch {
+    return [];
+  }
 }
 
 /** Step 5: a still for each shot that has none a person approved, one action at a time, in plan order. */
@@ -345,7 +373,7 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   for (const item of read.shots) {
     const unit = shotUnit(item.shot.id).id;
     if (!stillDue(ctx, read, item) || retryBlocked(ctx, read.view.run!, unit, "still")) continue;
-    if (await enqueue(ctx, item.shot.id, "shot-still")) return true;
+    if (await enqueue(ctx, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
   }
   return false;
 }
@@ -353,7 +381,7 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
 /** Enqueues one generation. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
 async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
   try {
-    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority: authorityOf(ctx.act) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
     ctx.result.enqueued.push(enqueued.actionId);
     return true;
   } catch (error) {
@@ -365,20 +393,32 @@ async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "t
   }
 }
 
-/** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */
-async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+/**
+ * The shots a round of stills may judge now, and how many shots it still waits on. A still that passed its checks and that nobody
+ * judged is ready, even on its last try: used tries stop more generation, not its review. A shot whose tries are used with nothing
+ * to review, one whose last attempt was held, and one whose still failed a deciding check (it is made again, or waits on a person)
+ * are not waited on: none of them holds the others back.
+ */
+export function stillRoundShots(read: StudioProductionRead): { readonly ready: readonly string[]; readonly pending: number } {
   const ready: string[] = [];
   let pending = 0;
   for (const item of read.shots) {
     if (hasArtifact(item.approvedStill) || item.attempts === null) continue;
     const unit = shotUnit(item.shot.id).id;
-    const escalated = item.attempts.escalation.required && item.attempts.escalation.stage === "still";
+    const escalated = item.attempts.escalation.required && item.attempts.escalation.stage === "still" && !candidateAwaitsReview(read.view.review, item, "still");
     const held = lastAttempt(read.view.run!, unit, "still")?.outcome === "held";
-    if (escalated || held) continue;
+    const failedCheck = item.still.ok && item.still.current && item.gates.still === "failed";
+    if (escalated || held || failedCheck) continue;
     if (item.still.ok && item.still.current && stillInOpenRound(read.view.review, item.shot.id, item.still.digest)) continue;
     if (item.still.ok && item.still.current && item.gates.still === "waiting_human" && !stillRejectedByRound(read.view.review, item.shot.id, item.still.digest)) ready.push(item.shot.id);
     else pending++;
   }
+  return { ready, pending };
+}
+
+/** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */
+async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const { ready, pending } = stillRoundShots(read);
   if (ready.length === 0 || pending > 0) return false;
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   try {
@@ -394,16 +434,25 @@ async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boo
   return true;
 }
 
-/** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
-async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+/**
+ * The shots a round of takes may judge now: each take passed its technical checks, nobody accepted it or sent it back, and no round
+ * holds it. A take on the last try is among them: used tries stop more generation, not the review of a take that passed.
+ */
+export function takeRoundShots(read: StudioProductionRead): readonly string[] {
   const ready: string[] = [];
   for (const item of read.shots) {
-    if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null || item.attempts.escalation.required) continue;
+    if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) continue;
     if (!item.take.ok || !item.take.current || item.gates.technical !== "passed") continue;
     if (takeInOpenRound(read.view.review, item.shot.id, item.take.digest) || takeRejectNote(read.view.review, item.shot.id, item.take.digest) !== null) continue;
     // A review gate that asks only a person has not run until one decides, so it reads pending until the round is open.
     if (item.gates.review === "pending" || item.gates.review === "waiting_human") ready.push(item.shot.id);
   }
+  return ready;
+}
+
+/** Step 7: one round of takes, opened for every take that passed its technical checks and waits for a person, once Takes is accepted. */
+async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const ready = takeRoundShots(read);
   if (ready.length === 0) return false;
   if (!await inputsAccepted(ctx, read, "shot-review")) return false;
   try {
@@ -462,7 +511,8 @@ async function stepReels(ctx: Context, read: StudioProductionRead): Promise<bool
 async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
   if (await stepLock(ctx, read)) return "progressed";
   if (await stepOutcomes(ctx, read)) return "progressed";
-  if (await stepGates(ctx, read)) return "progressed";
+  // A check is an outbox action: the call ends once one is written, and the work it finishes brings the next call (K19).
+  if (await stepGates(ctx, read)) return "action";
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
   if (await stepRounds(ctx, read)) return "progressed";

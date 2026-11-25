@@ -98,7 +98,7 @@ async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "c
       stillAttemptsRemaining: Math.max(0, left), note: note === undefined ? null : note === "region" ? "region" as const : "still" as const,
     };
   });
-  return studioSourcesStartItems({ call, fps: read.plan.fps, shots });
+  return studioSourcesStartItems({ call, shots });
 }
 
 export const stage: StudioStageModule = {

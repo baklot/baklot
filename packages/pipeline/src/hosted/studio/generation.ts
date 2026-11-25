@@ -59,6 +59,7 @@ import {
  type StudioBindingState,
  type StudioControllerHead,
  type StudioGenerateActionPayload,
+ type StudioGenerationAuthority,
  type StudioGenerationRequest,
  type StudioMediaTransport,
  type StudioQuoteSource,
@@ -82,6 +83,8 @@ export interface StudioGenerationTarget {
  /** The measured words of what failed, for a repair take. */
  readonly steering?: readonly string[];
  readonly technique?: string;
+ /** The act that covers this spend. The action keeps it. */
+ readonly authority?: StudioGenerationAuthority;
  /** Bridge requests stay refused until the transitions lane installs its continuity gate and transport. */
  readonly endFrame?: ArtifactRef;
 }
@@ -332,7 +335,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   if (counted.exhausted) refuse(`the ${target.artifact} attempt budget is used`, [`${counted.used} of ${counted.budget} used`]);
   const candidate = studioCandidate(state, kind === "still" ? "shot-still" : "take", target.shotId);
   const due = !candidate.ok || !candidate.current
-   || (kind === "still" && stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)))
+   || (kind === "still" && (stillRejected(review, target.shotId, stillJudgedDigest(state, target.shotId)) || gateFailed(evaluation, unit.id, "still")))
    || (kind === "take" && (gateFailed(evaluation, unit.id, "technical") || takeRejected(review, target.shotId, takeJudgedDigest(state, target.shotId))));
   if (!due) refuse(`no new ${target.artifact} attempt is due for ${target.shotId}`, [unit.id]);
  }
@@ -358,6 +361,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   startFrame,
   steering: [...steering],
   technique,
+  ...(target.authority === undefined ? {} : { authority: target.authority }),
  };
  // A hold or a cancel before admission admits no operation, so the step keeps its ordinal: its retry is a new action by suffix.
  const lapsed = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind && item.n === attempt && item.operationId === null && (item.outcome === "held" || item.outcome === "not_submitted")).length;

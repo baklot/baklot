@@ -9,7 +9,7 @@
  * A model never decides either. The handler only prepares and records the person's call; applying a recorded outcome is the
  * driver's step.
  */
-import type { StudioReviewVersionRecord } from "./review.ts";
+import type { StudioDecisionWritePreparation, StudioReviewVersionRecord } from "./review.ts";
 import { studioCurrentVersion, readStudioReviewChallenge, type PreparedStudioDecision, type StudioReviewState } from "./review.ts";
 import type { Json } from "../production-state.ts";
 import { studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -17,10 +17,10 @@ import { StudioAccessRefused } from "./access.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import {
-  prepareStudioEscalationChoice, recordStudioEscalationConsent, studioEscalationChoices, studioEscalationChoicesDigest,
+  prepareStudioEscalationChoice, recordStudioEscalationConsent, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationRecordGuard,
   StudioEscalationRefused, type StudioEscalationChoice,
 } from "./escalation.ts";
-import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
+import { candidateAwaitsReview, readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioEscalationRoundStage, studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "./rounds.ts";
@@ -45,6 +45,8 @@ function asCallRefusal(error: unknown): never {
 /** The shot's current escalation round has a decision that nothing more is owed on, or one that is waiting to be applied. */
 async function escalationOwed(rt: StudioRuntime, address: StudioAddress, review: StudioReviewState, item: StudioProductionShotRead): Promise<boolean> {
   if (item.attempts === null || !item.attempts.escalation.required) return false;
+  // Used tries stop more generation. A candidate that passed its checks and nobody sent back still waits for its round: no call is owed until it fails or is sent back.
+  if (candidateAwaitsReview(review, item, item.attempts.escalation.stage ?? "take")) return false;
   const current = studioCurrentVersion(review, "escalation", { kind: "shot", shotId: item.shot.id });
   const decision = current?.decisions.at(-1);
   if (current === null || decision === undefined || decision.outcome === undefined) return true;
@@ -168,7 +170,20 @@ export const escalationDecision: StudioStageDecisionHandler = {
       round = studioEscalationRoundStage(shotId);
     } else throw new StudioStageCallRefused("not_a_decision", "this stage decides escalations and take rounds");
     try {
-      return await recordStudioRoundCall(rt, address, round, { person: input.person, challengeId: input.challengeId, response: input.response as Json }, options);
+      let recording = options;
+      if (challenge.challenge.stage === "escalation") {
+        // The choice and its ceiling are read again inside the transaction that spends the passkey: a cap that moved since the call was prepared refuses it, unspent.
+        const shotId = round.subject.kind === "shot" ? round.subject.shotId : null;
+        if (shotId === null) throw new StudioStageCallRefused("not_found", "the challenge names no shot");
+        const guard = await studioEscalationRecordGuard(rt, address, { challengeId: input.challengeId, shotId, reads: readsOf(rt) });
+        const outer = options.prepareWrites;
+        const guarded: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
+          await guard(reader);
+          return outer === undefined ? [] : outer(reader, decisions);
+        }, outer?.stageId === undefined ? {} : { stageId: outer.stageId });
+        recording = { ...options, prepareWrites: guarded };
+      }
+      return await recordStudioRoundCall(rt, address, round, { person: input.person, challengeId: input.challengeId, response: input.response as Json }, recording);
     } catch (error) {
       return asCallRefusal(error);
     }

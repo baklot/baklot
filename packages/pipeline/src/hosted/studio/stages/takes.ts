@@ -72,10 +72,10 @@ async function starts(ctx: StudioStageContext, call: "accept" | "send_back" | "c
   if (read.plan === null) return [];
   if (call === "accept") {
     const agentReviews = read.view.state.policy.gates.some((gate) => gate.station === "produce" && gate.unitKind === "shot" && gate.gate === "review" && gate.authorities.includes("agent"));
-    return studioTakesAcceptStartItems({ fps: read.plan.fps, agentReviews, shots: read.shots.map((item) => ({ shot: item.shot, hasTake: item.take.ok })) });
+    return studioTakesAcceptStartItems({ agentReviews, shots: read.shots.map((item) => ({ shot: item.shot, hasTake: item.take.ok })) });
   }
   const noted = await notedShotsOf(ctx, "takes");
-  return studioTakesSendBackStartItems({ fps: read.plan.fps, shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
+  return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
 }
 
 export const stage: StudioStageModule = {

@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { knownValue, type CatalogEntry, type ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import { selectProvider } from "../../../../core/src/provider-selection.ts";
@@ -10,7 +11,7 @@ import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.t
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { approvedStartFrame, loadStudioAdmissionFacts, studioGenerationRequest } from "./admission.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, writePreparedStudioArtifactRevisions } from "./artifact-store.ts";
-import { loadStudioAppliedEscalations, readStudioEscalationApplied, studioEscalationAppliedPath } from "./applied-escalations.ts";
+import { loadStudioAppliedEscalations, readStudioEscalationApplied, studioEscalationAppliedPath, studioEscalationClaimPath } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
 import { studioDigest, studioHeadPath, studioReviewChallengePath, studioReviewConsumedPath, studioReviewDecisionPath, studioReviewHeadPath, studioSubjectKey, type StudioAttempt, type StudioControllerHead, type StudioRuntime } from "./contract.ts";
@@ -54,6 +55,14 @@ export class StudioEscalationRefused extends Error {
  constructor(readonly code: "choice_unavailable" | "model_not_eligible" | "view_changed", message: string) {
   super(message);
   this.name = "StudioEscalationRefused";
+ }
+}
+
+/** Another call holds the claim on this decision's take: it is being made, so nothing is made here. */
+export class StudioEscalationInFlight extends StateConflict {
+ constructor(readonly decisionId: string) {
+  super("this decision's take is being made by another call");
+  this.name = "StudioEscalationInFlight";
  }
 }
 const sameModel = (left: ModelRef, right: ModelRef) => left.provider === right.provider && left.model === right.model;
@@ -314,7 +323,10 @@ export async function recordStudioEscalationConsent(db: StateDatabase, address: 
  return consent;
 }
 
-/** The authority `applyStudioEscalationOutcome` needs for a model: the decision's own challenge consented to this choice, at no lower a ceiling. */
+/**
+ * The authority `applyStudioEscalationOutcome` needs for a model: the decision's own challenge consented to this choice, at no lower
+ * a ceiling. It answers the ceiling the person allowed, which the application records and admission then keeps to.
+ */
 export function studioEscalationConsentAuthority(address: StudioAddress): NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> {
  return async (tx, decision, choice) => {
   const consent = await tx.get<StudioEscalationConsent>(studioEscalationConsentPath(address, decision.challengeId));
@@ -322,7 +334,56 @@ export function studioEscalationConsentAuthority(address: StudioAddress): NonNul
    || consent.choiceId !== choice.id || consent.maximumMicros === null || choice.maximumMicros === null || choice.maximumMicros > consent.maximumMicros) {
    throw new StudioEscalationRefused("choice_unavailable", "The ceiling you approved is not the one this choice would spend.");
   }
+  return consent.maximumMicros;
  };
+}
+
+/**
+ * What a person's passkey may record. Read again inside the recording transaction, the shot must still offer exactly the choices,
+ * each with its ceiling, that the call was prepared against. A cap that moved between the two leaves the passkey unspent and the
+ * shot owed a fresh call, instead of a decision nothing can apply.
+ */
+export async function studioEscalationRecordGuard(rt: StudioRuntime, address: StudioAddress, input: { readonly challengeId: string; readonly shotId: string; readonly reads: StudioReads }): Promise<(reader: Reader) => Promise<void>> {
+ const snapshot = await snapshotOf(rt, address, input.shotId, input.reads);
+ return async (reader) => {
+  await assertSnapshot(reader, address, snapshot);
+  const consent = await reader.get<StudioEscalationConsent>(studioEscalationConsentPath(address, input.challengeId));
+  if (consent === null || consent.challengeId !== input.challengeId || consent.shotId !== input.shotId) throw new StudioEscalationRefused("choice_unavailable", "This call has no recorded choice.");
+  const fresh = await choicesFrom(rt, reader, address, snapshot);
+  const choice = fresh.find((item) => item.id === consent.choiceId);
+  if (studioEscalationChoicesDigest(fresh) !== consent.choicesDigest || choice === undefined || !choice.enabled || choice.maximumMicros !== consent.maximumMicros) {
+   throw new StudioEscalationRefused("view_changed", "The choices or their ceilings changed since you were shown them. Choose again.");
+  }
+ };
+}
+
+const TRANSFORM_CLAIM_MS = 15 * 60 * 1000;
+interface TransformClaim { readonly format: "studio-escalation-claim-v1"; readonly decisionId: string; readonly token: string; readonly claimedAtMs: number }
+
+/**
+ * Claims the render and the probe of a decision's take before anyone runs them. The claim is one create (or one takeover of a claim
+ * older than the render may take) in one transaction, so two calls cannot both render: the second finds the live claim.
+ */
+async function claimEscalationTransform(rt: StudioRuntime, address: StudioAddress, decisionId: string): Promise<"applied" | "held" | { readonly token: string }> {
+ const path = studioEscalationClaimPath(address, decisionId);
+ const now = (rt.clock ?? Date.now)();
+ const token = `claim_${randomBytes(16).toString("hex")}`;
+ return rt.db.transaction(async (tx) => {
+  if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return "applied" as const;
+  const existing = await tx.get<TransformClaim>(path);
+  if (existing !== null && now < existing.claimedAtMs + TRANSFORM_CLAIM_MS) return "held" as const;
+  const claim: TransformClaim = { format: "studio-escalation-claim-v1", decisionId, token, claimedAtMs: now };
+  if (existing === null) tx.create(path, claim); else tx.set(path, claim);
+  return { token };
+ });
+}
+
+async function releaseEscalationTransformClaim(rt: StudioRuntime, address: StudioAddress, decisionId: string, token: string): Promise<void> {
+ const path = studioEscalationClaimPath(address, decisionId);
+ await rt.db.transaction(async (tx) => {
+  const existing = await tx.get<TransformClaim>(path);
+  if (existing !== null && existing.token === token) tx.delete(path);
+ });
 }
 
 
@@ -355,7 +416,7 @@ async function signedDecision(reader: Reader, address: StudioAddress, decisionId
 export interface StudioEscalationApplyOptions {
  readonly reads: StudioReads;
  /** Required for models. Checks the durable, challenge-bound approved ceiling inside this transaction. */
- readonly assertApprovedChoice?: (tx: StateTransaction, decision: StudioReviewDecision, choice: StudioEscalationChoice) => Promise<void>;
+ readonly assertApprovedChoice?: (tx: StateTransaction, decision: StudioReviewDecision, choice: StudioEscalationChoice) => Promise<number>;
  /** Required for a held still or licensed footage. Makes the take the choice asks for, beside the record that applies it. */
  readonly transform?: StudioEscalationTransform;
 }
@@ -377,20 +438,30 @@ export async function applyStudioEscalationOutcome(input: StudioRuntime, address
 if (model === undefined && outcome.kind === "execute_substitution") {
  const kind = outcome.substitution;
  if (options.transform === undefined || (kind !== "still_frame" && kind !== "stock") || snapshot.context !== "take") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
- const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
- const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
- const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
- const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
- const checked = validateStudioEscalationApplied(candidate);
- if (!checked.valid) throw new StateConflict("invalid escalation application");
- await rt.db.transaction(async (tx) => {
-  if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
-  if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
-  await selection.guard(tx);
-  await made.guard(tx);
-  const revision = await prepareStudioArtifactRevision(tx, prepared, madeAt, expectedEpoch);
-  writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);
- });
+ // The render and the probe are claimed before they run, so one decision renders once however many calls arrive.
+ const claim = await claimEscalationTransform(rt, address, decisionId);
+ if (claim === "applied") return;
+ if (claim === "held") throw new StudioEscalationInFlight(decisionId);
+ try {
+  const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
+  const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
+  const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
+  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
+  const checked = validateStudioEscalationApplied(candidate);
+  if (!checked.valid) throw new StateConflict("invalid escalation application");
+  await rt.db.transaction(async (tx) => {
+   if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
+   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
+   await selection.guard(tx);
+   await made.guard(tx);
+   const revision = await prepareStudioArtifactRevision(tx, prepared, madeAt, expectedEpoch);
+   writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);
+   tx.delete(studioEscalationClaimPath(address, decisionId));
+  });
+ } catch (error) {
+  await releaseEscalationTransformClaim(rt, address, decisionId, claim.token);
+  throw error;
+ }
  return;
 }
 if (model === undefined) {
@@ -420,9 +491,9 @@ if (model === undefined) {
   if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
   if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
   await selection.guard(tx);
-  await options.assertApprovedChoice!(tx, decision, selection.choice);
+  const ceilingMicros = await options.assertApprovedChoice!(tx, decision, selection.choice);
   const revision = await prepareStudioArtifactRevision(tx, prepared, at, expectedEpoch);
-  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, routing: { artifactId, revision: revision.record.revision, digest: revision.record.digest }, appliedAt: at };
+  const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, routing: { artifactId, revision: revision.record.revision, digest: revision.record.digest }, ceilingMicros, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");
   writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);

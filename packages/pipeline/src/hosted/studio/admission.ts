@@ -88,6 +88,25 @@ export async function studioReadmissionRemaining(reader: Pick<StateTransaction, 
  return Math.max(0, bound.ceilingMicros - spent);
 }
 
+/**
+ * What is left of the ceiling a person's passkey allowed for the new tries of one shot and context after a model was pinned. Every
+ * operation admitted for those tries counts what it holds and what it spent, so a request still in flight costs the ceiling its
+ * reservation, and one that was never sent costs it nothing.
+ */
+export async function studioSignedCeilingRemaining(reader: Pick<StateTransaction, "get">, address: StudioAddress, bound: { readonly ceilingMicros: number; readonly operationIds: readonly string[] }): Promise<number> {
+ if (!Number.isSafeInteger(bound.ceilingMicros) || bound.ceilingMicros < 1 || new Set(bound.operationIds).size !== bound.operationIds.length) throw new StateConflict("invalid signed ceiling");
+ let held = 0;
+ for (const id of bound.operationIds) {
+  const reservation = await reader.get<Reservation>(reservationPath(address.accountId, id));
+  if (!reservation || reservation.productionId !== address.productionId) throw new StateConflict("request accounting unavailable");
+  validateReservationBudgetKind(reservation);
+  const amounts = ledgerAmounts(reservation);
+  held += amounts.reservedMicros + amounts.spentMicros;
+  if (!Number.isSafeInteger(held)) throw new StateConflict("request accounting overflow");
+ }
+ return Math.max(0, bound.ceilingMicros - held);
+}
+
 /** The studio fields a quote carries beyond the outbox's (L42, L44): its endpoint, its source and the record that bounds it, the catalog it ran under, and its transport. */
 export interface StudioOperationExtras {
  readonly operationClass: OperationClass;
@@ -490,6 +509,8 @@ export interface StudioAdmitInput<Request, Payload> {
  readonly logicalStepId: string;
  readonly expectedOrdinal: number;
  readonly readmissionBound?: StudioReadmissionBound | undefined;
+ /** What is left of the ceiling the person allowed for a pinned model's tries. Absent when no ceiling binds this request. */
+ readonly signedRemaining?: number | null | undefined;
  /** Null keeps language-model reader and judge eligibility with their existing gates. */
  readonly requestShape: ((entry: CatalogEntry, request: Request) => StudioRequestShapeResult) | null;
  readonly requestFor: (model: ModelRef) => Request;
@@ -507,7 +528,10 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
  const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
- const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(remaining === null ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, remaining) }) };
+ const signed = input.signedRemaining ?? null;
+ if (signed === 0) throw new StudioAdmissionHeld("spend_refused", "the ceiling you allowed for this shot's new tries has no room remaining");
+ const room = [remaining, signed].filter((value): value is number => value !== null);
+ const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(room.length === 0 ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, ...room) }) };
  const keyOf = (model: ModelRef) => JSON.stringify([model.provider, model.model]);
  const permitted = new Set(baseSelection.rule.permitted.map(keyOf));
  const entries = new Map(baseSelection.catalog.kind === "consulted" ? baseSelection.catalog.entries.map((entry) => [keyOf(entry), entry] as const) : []);
@@ -672,9 +696,17 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
   readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: membership.operationIds };
   expectedOrdinal = (current.admissionOrdinal ?? 0) + 1;
  }
+ // A model the person chose was allowed one ceiling for its new tries together. Each is priced under the lesser of the live class cap and what is left of it.
+ let signedRemaining: number | null = null;
+ const marker = counted.applied === null ? undefined : context.applied?.find((item) => item.decisionId === counted.applied!.decisionId);
+ if (marker?.ceilingMicros !== undefined) {
+  const kind = payload.artifact === "shot-still" ? "still" : "take";
+  const operationIds = [...new Set((context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === kind && item.n > marker.afterAttempt && item.operationId !== null).map((item) => item.operationId!))];
+  signedRemaining = await studioSignedCeilingRemaining(db, { accountId, productionId }, { ceilingMicros: marker.ceilingMicros, operationIds });
+ }
  return admitStudioRequest({
   db, address: { accountId, productionId }, actionId, operationClass, payload, facts, plan, fence,
-  logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, clock,
+  logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, signedRemaining, clock,
   lease: input.lease, maxClockSkewMs: input.maxClockSkewMs,
   requestShape: studioRequestShape,
   requestFor: (candidate) => studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass, model: candidate, startFrame, steering }),

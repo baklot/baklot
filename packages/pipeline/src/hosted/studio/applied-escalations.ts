@@ -12,6 +12,12 @@ export function studioEscalationAppliedPath(address: StudioAddress, decisionId: 
  return `${hostedProductionPath(address.accountId, address.productionId)}/escalationApplied/${decisionId}`;
 }
 
+/** The claim on the take a held still or licensed footage decision makes. It is made before the render, so one decision renders once. */
+export function studioEscalationClaimPath(address: StudioAddress, decisionId: string): string {
+ if (!recordIdSchema.safeParse(decisionId).success) throw new StateConflict("invalid escalation decision id");
+ return `${hostedProductionPath(address.accountId, address.productionId)}/escalationClaim/${decisionId}`;
+}
+
 /** A malformed application is an integrity error, not an absent application. */
 export async function readStudioEscalationApplied(reader: Reader, address: StudioAddress, decisionId: string): Promise<StudioEscalationApplied | null> {
  const value = await reader.get<unknown>(studioEscalationAppliedPath(address, decisionId));
