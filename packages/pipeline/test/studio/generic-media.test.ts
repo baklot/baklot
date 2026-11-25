@@ -126,16 +126,16 @@ test("the shared hook resolves the requested stage's own primary and validates b
   const sound = await w.put("source/second", "source", "audio/wav", 1);
   const registry = loadStudioStageRegistry();
   const mutable = registry.byId as Record<string, StudioStageDefinition>;
-  const old = mutable.sources!;
-  mutable.sources = { ...old, artifacts: { ...old.artifacts, primary: "source/second" } };
+  const old = mutable.sound!;
+  mutable.sound = { ...old, artifacts: { ...old.artifacts, primary: "source/second" } };
   try {
-    expect(STUDIO_STAGE_MODULES.animatic).toBe(STUDIO_STAGE_MODULES.sources);
+    expect(STUDIO_STAGE_MODULES.animatic).toBe(STUDIO_STAGE_MODULES.sound);
     const video = await genericStage.reviewSource!(w.rt, w.address, 1, "animatic");
-    const audio = await genericStage.reviewSource!(w.rt, w.address, 1, "sources");
+    const audio = await genericStage.reviewSource!(w.rt, w.address, 1, "sound");
     expect(video?.programs[0]?.digest).toBe(picture.revision.digest);
     expect(audio?.programs[0]?.digest).toBe(sound.revision.digest);
     expect(video).toMatchObject({ stageId: "animatic", version: 1, tracks: [{ id: "V1", label: "Picture" }] });
-    expect(audio).toMatchObject({ stageId: "sources", version: 1, tracks: [{ id: "A1", label: "Sound" }] });
+    expect(audio).toMatchObject({ stageId: "sound", version: 1, tracks: [{ id: "A1", label: "Sound" }] });
     expect(validateReviewSource(video).valid).toBe(true);
     expect(await genericStage.reviewSource!(w.rt, w.address, 1, "brief")).toBeNull();
     expect(validateReviewSource(audio).valid).toBe(true);
@@ -144,7 +144,7 @@ test("the shared hook resolves the requested stage's own primary and validates b
     expect(await genericStage.reviewSource!(w.plain, w.address, 1, "animatic")).toBeNull();
     const specialized = async (_rt: unknown, _address: unknown, version: number) => version;
     expect(await specialized(w.rt, w.address, 1)).toBe(1);
-  } finally { mutable.sources = old; }
+  } finally { mutable.sound = old; }
 });
 
 test("all stage and call view digests agree with and without media", async () => {

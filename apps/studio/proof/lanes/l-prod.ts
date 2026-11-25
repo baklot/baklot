@@ -82,7 +82,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(first?.startFrame != null, "the first take was not made from an approved still");
   lines.push(`SH03 still 2 made; SH01, SH02 and SH04 kept their approval; SH01 take ${first.attempt} sent with the approved still ${first.startFrame.artifactId} as its start frame`);
   const repair = takes.find((payload) => payload.shotId === "SH02" && payload.attempt === 2);
-  requireThat(repair !== undefined && repair.steering.join() === SIZE_LINE, "the repair was not steered by the measured size");
+  requireThat(repair !== undefined && (repair.steering ?? []).join() === SIZE_LINE, "the repair was not steered by the measured size");
   lines.push(`SH02 take 1 failed Size; take 2 steered "${SIZE_LINE}" and passed`);
 
   // B: a shot that used its tries goes to a person, who pins a model with one passkey; the budget is fresh.

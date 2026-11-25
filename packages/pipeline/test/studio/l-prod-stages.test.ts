@@ -265,7 +265,7 @@ describe("the stage modules read the production", () => {
     const ctx = await contextOf(world, "sources", owner);
     const read = await readStudioProductionRead(ctx.rt, ADDRESS, ctx.reads);
     // A composed shot makes its take with the studio's own tools: only a generated shot's take is paid.
-    const expected = read.shots.filter((item) => item.shot.stillSource === "generated").map((item) => ({ stageId: "takes", operationClass: "shot-video", quantity: Math.ceil(item.shot.targetFrames / read.plan!.fps), attempts: 2 }));
+    const expected = read.shots.filter((item) => item.shot.stillSource === "generated").map((item) => ({ stageId: "takes" as const, operationClass: "shot-video" as const, quantity: Math.ceil(item.shot.targetFrames / read.plan!.fps), attempts: 2 }));
     expect(expected.length).toBeGreaterThan(0);
     expect(await STUDIO_STAGE_MODULES.sources.starts!(ctx, "accept", null)).toEqual(expected);
     expect(await STUDIO_STAGE_MODULES.sources.starts!(ctx, "choose", "x")).toEqual([]);
