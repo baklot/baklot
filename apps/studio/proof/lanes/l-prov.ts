@@ -429,7 +429,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const root = `${origin}/studio/${encodeURIComponent(stack.productionId)}`;
   const api = `/api/studio/productions/${encodeURIComponent(stack.productionId)}`;
   const lines: string[] = [`starter outstanding: ${JSON.stringify(starterActions)}; provider jobs use a separate commissioned production`];
-  await addVirtualPasskey(page);
+  await addVirtualPasskey(page, stack.local);
   await visit(page, `${origin}/account/keys`, "providers");
   const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
   const labels = await page.locator('nav.rail-links[aria-label="Categories"] a').allTextContents();

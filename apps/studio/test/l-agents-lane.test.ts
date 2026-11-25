@@ -50,6 +50,56 @@ describe("the l-agents lane checks the browser and the server it drives itself",
   }, LANE_TIMEOUT_MS);
 });
 
+/** What a lane that drives a stack of its own must put back, as the process shows it. */
+interface ProcessState {
+  readonly env: readonly string[];
+  readonly listeners: Readonly<Record<string, number>>;
+  readonly listening: readonly string[];
+  readonly children: readonly string[];
+}
+
+function outputLines(command: readonly string[]): string[] {
+  return Bun.spawnSync([...command]).stdout.toString().split("\n").filter((line) => line !== "");
+}
+
+/** The environment, the listeners on process events, the TCP sockets this process listens on, and the processes it started. */
+function processState(): ProcessState {
+  const pid = String(process.pid);
+  return {
+    env: Object.entries(process.env).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, value]) => `${key}=${value}`),
+    listeners: Object.fromEntries(process.eventNames().map((name) => [String(name), process.listenerCount(name)])),
+    listening: outputLines(["lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN", "-Fn"]).filter((line) => line.startsWith("n")).sort(),
+    children: outputLines(["ps", "-axo", "pid=,ppid=,command="]).map((line) => line.trim().split(/\s+/)).filter((fields) => fields[1] === pid).map((fields) => fields.slice(2).join(" ").slice(0, 100)).sort(),
+  };
+}
+
+/** What the lane left in the process that was not there before it. Names the thing, so a failure says what leaked. */
+function leftovers(before: ProcessState, after: ProcessState): string[] {
+  return [
+    ...after.env.filter((entry) => !before.env.includes(entry)).map((entry) => `environment variable ${entry.split("=")[0]} was set`),
+    ...before.env.filter((entry) => !after.env.includes(entry)).map((entry) => `environment variable ${entry.split("=")[0]} was removed`),
+    ...Object.entries(after.listeners).filter(([name, count]) => count > (before.listeners[name] ?? 0)).map(([name]) => `a listener on the process's ${name} event`),
+    ...after.listening.filter((socket) => !before.listening.includes(socket)).map((socket) => `a socket listening on ${socket.slice(1)}`),
+    ...after.children.filter((child) => !before.children.includes(child)).map((child) => `a child process: ${child}`),
+  ];
+}
+
+// The lane opens a server and a browser of its own beside the shared stack's, and runs after the lanes that share one process. What it
+// leaves in that process, a port still listening, a browser still running, a changed variable, is what the lanes after it inherit.
+describe("the l-agents lane leaves the process as it found it", () => {
+  test("after its own stack closes, no environment variable, process listener, listening socket or child process of the lane remains", async () => {
+    const before = processState();
+    await runLane([]);
+    expect(leftovers(before, processState())).toEqual([]);
+  }, LANE_TIMEOUT_MS);
+
+  test("a lane that fails leaves nothing either", async () => {
+    const before = processState();
+    await expect(runLane([reachVendor])).rejects.toThrow("refused vendor requests 1");
+    expect(leftovers(before, processState())).toEqual([]);
+  }, LANE_TIMEOUT_MS);
+});
+
 const BROWSER_TIMEOUT_MS = 60_000;
 const CALLBACK_URL = `${PROOF_AGENT_REDIRECT_URI}?code=fixture-code&state=fixture-state`;
 /**
