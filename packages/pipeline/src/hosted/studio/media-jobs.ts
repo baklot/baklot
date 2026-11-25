@@ -64,7 +64,7 @@ export interface StudioMediaJobInput {
  /** The animatic source's artifact input digest when it was planned: an enqueue over another graph digest is refused before anything is reserved. */
  readonly plannedInputDigest?: string | undefined;
  /** A paid animatic source: queued, and admitted, only while the board's greenlight stands. Not part of the job's identity. */
- readonly requiresGreenlight?: true | undefined;
+ readonly requiresGreenlight?: true;
 }
 
 export interface StudioMediaEnqueueOptions {

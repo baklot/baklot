@@ -283,8 +283,8 @@ async function installProduceForTechniqueTest(db: StateDatabase): Promise<void> 
  await commitStudioTransition(db, ADDRESS, { expectedRevision: current.revision, expectedHead: { sequence: head.sequence, tailDigest: head.tailDigest }, eventId: `technique-fixture:${head.sequence}`, kind: "studio.lock", payload: { test: "install" }, run: next }, { maxClockSkewMs: 0, clock });
 }
 
-const BOARD_OWNER: Principal = { kind: "person", accountId: F3_OWNER_ID };
-const BOARD_APPROVER: Principal = { kind: "person", accountId: "f3-approver-1" };
+const BOARD_OWNER = { kind: "person", accountId: F3_OWNER_ID } as const;
+const BOARD_APPROVER = { kind: "person", accountId: "f3-approver-1" } as const;
 const boardVerifier = {
  async verify({ challenge, response }: { readonly challenge: Json; readonly response: Json }) {
   const request = typeof challenge === "object" && challenge !== null && !Array.isArray(challenge) ? challenge : {};
