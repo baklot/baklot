@@ -152,6 +152,25 @@ describe("a recorded animatic", () => {
     expect(w.reviewStarts).toEqual([]);
   }, 240_000);
 
+  test("is refused as stale, writing nothing, when an input the render ran on is no longer the current revision, and when the item it belongs to does not stand", async () => {
+    const w = await world();
+    const { sources, plan } = await sourcesOf(w);
+    const version = ((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))?.pointer.revision ?? 0) + 1;
+    const { build, requested } = await rendered(w, sources, version);
+    const planRef = { artifactId: "production-plan", revision: plan.revision, digest: plan.digest };
+    // The render ran on an earlier revision of an input: the production names another now.
+    expect(await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [{ ...planRef, digest: studioDigest("an earlier plan") }] })).toEqual({ kind: "stale" });
+    expect(await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [{ ...planRef, revision: plan.revision + 1 }] })).toEqual({ kind: "stale" });
+    // The input digest the sources were read under has moved.
+    expect(await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [planRef], inputDigest: studioDigest("sources that moved") })).toEqual({ kind: "stale" });
+    // No item stands under that id: the render was recorded, or dropped, by another.
+    expect(await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [planRef], work: { workId: "0".repeat(32) } })).toEqual({ kind: "settled" });
+    expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))?.pointer.revision ?? 0).toBe(version - 1);
+    expect(w.reviewStarts).toEqual([]);
+    // With the inputs the render ran on, and no item to settle, it records.
+    expect(await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [planRef] })).toMatchObject({ kind: "recorded" });
+  }, 240_000);
+
   test("the animatic and screening stages show its player, and its copy was asked for the source its evidence names", async () => {
     const w = await world();
     const { sources, plan } = await sourcesOf(w);

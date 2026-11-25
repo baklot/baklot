@@ -413,9 +413,11 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
   const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const owner = { kind: "person" as const, accountId: address.accountId };
   const [view, roster] = await Promise.all([studioRoundView(rt, address, owner, SCREENING_ROUND, reads), studioRoundRoster(rt, address, SCREENING_ROUND, reads)]);
-  // The version shows itself to the people it names when it opens, so a version stands only for the screeners it was opened for.
+  // The version shows itself to the people it names when it opens, so an undecided version stands only for the screeners it was
+  // opened for, and is opened again when they change. A version someone has decided stands as decided: a later invitation does
+  // not void a call that was made on what that person watched.
   const named = view.version !== null && roster.frozen !== null && roster.frozen.length === roster.live.length && roster.frozen.every((id, index) => id === roster.live[index]);
-  if (view.version !== null && named) return { kind: "screening", version: view.version.version };
+  if (view.version !== null && (named || (view.decided?.count ?? 0) > 0)) return { kind: "screening", version: view.version.version };
   if (roster.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
   try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch })).version }; }
   catch (error) {
