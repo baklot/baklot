@@ -19,7 +19,7 @@
 .still-earlier ul, .shot-list-states { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; }
 .still-earlier img { width: min(100%, 240px); }
 
-/* The aside says what the player's own shot panel does, and more: where it is mounted it is the one shown. */
+/* Where the aside is mounted it replaces the player's own shot panel, and says more. */
 .stage-page[data-stage="shot-review"]:has(.shot-aside) .player-shot-details { display: none; }
 .shot-aside { margin-top: 20px; padding: 20px 24px 22px; overflow-wrap: anywhere; }
 

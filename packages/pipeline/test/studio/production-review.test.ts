@@ -1,12 +1,14 @@
 /**
- * The independent review of PR 322 (nine findings), each pinned by the case that was wrong: a signed ceiling that a raised cap
+ * The independent reviews of PR 322, each finding pinned by the case that was wrong. First review: a signed ceiling that a raised cap
  * could exceed, spend not bound to the act that covers it, passing candidates stranded before their review, a still that failed a
  * deciding check waiting for a person who could not reject it, a passkey spent on a choice that moved, a take rendered twice, a
- * call that kept writing after its first outbox write, and a forecast that left the handles out. The forecast is pinned in
- * production-starts.test.ts, the render claim's release in production-work.test.ts.
+ * call that kept writing after its first outbox write, and a forecast that left the handles out. Second review: the passkey and the
+ * ceiling the page displayed, a production stranded after its first check, retries bound to the shot and the kind of spend, the
+ * escalation's choices on a stage that is not waiting, a choice signed before a limit was raised, and a taken-over render claim.
+ * The forecast is pinned in production-starts.test.ts, the render claim in production-work.test.ts.
  */
 import { describe, expect, test } from "bun:test";
-import { studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
@@ -16,6 +18,10 @@ import { studioSignedCeilingRemaining } from "../../src/hosted/studio/admission.
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { readStudioEscalationApplied } from "../../src/hosted/studio/applied-escalations.ts";
 import { studioEscalationChoices } from "../../src/hosted/studio/escalation.ts";
+import type { StageNoteAnchor } from "../../../core/src/studio/stage-note.ts";
+import { studioAnchorShot } from "../../src/hosted/studio/anchors.ts";
+import { studioStageCallPath, studioStageNotePath } from "../../src/hosted/studio/stage-calls.ts";
+import { studioActAnchorShot, studioActPaths } from "../../src/hosted/studio/production-authority.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { escalationDecision } from "../../src/hosted/studio/production-handlers.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
@@ -331,11 +337,13 @@ describe("the passkey signs the ceiling the page displayed", () => {
       const module = STUDIO_STAGE_MODULES["shot-review"];
       const descriptor = Object.getOwnPropertyDescriptor(module, "decision")!;
       let seen = 0;
-      const watched = { ...escalationDecision, view: async (...args: Parameters<typeof escalationDecision.view>) => {
-        seen += 1;
-        if (seen === raiseOn) await setOperationCaps(world.db, { "shot-still": 100_000_000, "shot-video": 8_000_000 }, 2);
-        return escalationDecision.view(...args);
-      } };
+      const watched = {
+        ...escalationDecision, view: async (...args: Parameters<typeof escalationDecision.view>) => {
+          seen += 1;
+          if (seen === raiseOn) await setOperationCaps(world.db, { "shot-still": 100_000_000, "shot-video": 8_000_000 }, 2);
+          return escalationDecision.view(...args);
+        }
+      };
       Object.defineProperty(module, "decision", { configurable: true, get: () => watched });
       try {
         const outcome = await studioPrepareStageDecision(rt, ADDRESS, { person: owner, stageId: "shot-review", call: "choose", choice: model.id, viewDigest: view.viewDigest }, options).then((value) => ({ value }), (error: unknown) => ({ error }));
@@ -360,5 +368,25 @@ describe("the escalation's choices are shown whenever the decision is ready", ()
     expect(view.call).toMatchObject({ kind: "decide", heading: "SH03: its still was sent back 2 times." });
     if (view.call.kind !== "decide") throw new Error("Shot review shows no decision");
     expect(view.call.choices?.map((choice) => choice.id)).toContain("stop_shot");
+  });
+});
+
+describe("the coverage module reads the records the stage calls write", () => {
+  test("its paths and its shot rule are the stage calls' and the anchors'", () => {
+    for (const stageId of ["sources", "takes", "shot-review"] as const) {
+      expect(studioActPaths.call(ADDRESS, stageId, "call_x")).toBe(studioStageCallPath(ADDRESS, stageId, "call_x"));
+      expect(studioActPaths.note(ADDRESS, stageId, "note_x")).toBe(studioStageNotePath(ADDRESS, stageId, "note_x"));
+    }
+    const digest = studioDigest({ picture: "SH03" });
+    const anchors = [
+      { kind: "object", objectId: "SH03", digest },
+      { kind: "region", frame: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.2, artifact: { artifactId: "shot-still/SH03/1", revision: 1, digest } },
+      { kind: "region", frame: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.2 },
+      { kind: "timeline", track: "V1", item: "SH03" },
+      { kind: "frame", sourceShotId: "SH03" },
+      { kind: "time", sourceShotId: null },
+      { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } },
+    ] as unknown as readonly StageNoteAnchor[];
+    for (const anchor of anchors) expect(studioActAnchorShot(anchor)).toBe(studioAnchorShot(anchor));
   });
 });
