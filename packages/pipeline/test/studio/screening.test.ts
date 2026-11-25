@@ -367,4 +367,33 @@ describe("the screening decision", () => {
     expect(await studioRoundRosterChanged(f.rt, ADDRESS, SCREENING_ROUND, f.reads)).toBe(false);
     expect(await handler().view(f.rt, ADDRESS, late, f.reads)).toMatchObject({ ready: true });
   });
+
+  test("a screener the version names who then approved the production as an approver, and came back as a screener, cannot decide it", async () => {
+    const f = await fixture();
+    const traveller: StudioPerson = { kind: "person", accountId: "screening-traveller" };
+    await invite(f, traveller, "screener", "inv_traveller_screener");
+    await finishedCopy(f);
+    const version = await openStudioScreening(f.rt, ADDRESS);
+    expect(version.eligibleReviewersByRole.screener?.map((person) => person.accountId).sort()).toEqual([SCREENER.accountId, traveller.accountId].sort());
+    const revoke = async () => {
+      const policy = await readStudioPolicy(f.db, ADDRESS);
+      await f.db.transaction(async (tx) => {
+        tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, policy.version), {
+          ...policy, memberships: policy.memberships.map((membership) => membership.principal.kind === "person" && membership.principal.accountId === traveller.accountId ? { ...membership, revokedAt: AT } : membership),
+        });
+      });
+    };
+    // Withdrawn as a screener, invited as an approver, approves the board, withdrawn again, invited back as a screener.
+    await revoke();
+    await invite(f, traveller, "approver", "inv_traveller_approver");
+    const board = await openStudioIntentReview(f.db, ADDRESS, "board", { release: f.rt.release!, eligibleReviewersByRole: { approver: [traveller] }, viewingDigests: [studioDigest({ viewed: "screening-fixture" })], workingDocumentsShown: [] }, { clock });
+    await decide(f.db, f.rt.release!, traveller, board.version, { decision: { value: "approve" } });
+    await revoke();
+    await invite(f, traveller, "screener", "inv_traveller_again");
+    // The opened version still names them, but the live policy no longer does: they are not asked, and the call is refused.
+    const view = await handler().view(f.rt, ADDRESS, traveller, f.reads);
+    expect(view).toMatchObject({ ready: false, why: "You are not asked to make this call." });
+    await expect(handler().prepare(f.rt, ADDRESS, { person: traveller, viewDigest: view.viewDigest, call: "accept", reason: null })).rejects.toMatchObject({ code: "not_found" });
+    expect(await handler().view(f.rt, ADDRESS, SCREENER, f.reads)).toMatchObject({ ready: true });
+  });
 });

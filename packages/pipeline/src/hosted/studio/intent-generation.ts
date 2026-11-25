@@ -213,7 +213,10 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
   const castDocument = state.artifacts.get("cast");
   const cast = castDocument?.content == null ? null : validateCast(castDocument.content);
   if (cast === null || !cast.valid) return { kind: "waiting", reason: "The cast is unavailable." };
+  // The digest a job is pinned to is read from the same graph state admission binds, so an enqueue over a moved graph is the only one refused.
+  const graphState = await loadStudioBindingState(rt.db, address);
   const jobs: StudioStudyJobPlan[] = [];
+  const pinned = (artifactId: string): string | undefined => { const planned = studioArtifactInputDigest(graphState, artifactId); return planned.ok ? planned.digest : undefined; };
   for (const line of studioProductionVoiceLines(plan)) {
     if (line.startFrame === null) continue;
     const artifactId = `scratch-narration/${line.id}`;
@@ -225,7 +228,7 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
     if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
     const input: StudioMediaJobInput = {
       operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
-      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1,
+      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: pinned(artifactId),
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
     };
     jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });
@@ -245,7 +248,7 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
     const input: StudioMediaJobInput = {
       operationClass: "temp-score", unit: { kind: "score", id: `score-${studioDigest({ artifactId: "temp-score", binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
       draft: studioProductionMusicDraft(plan, { number: 1, startFrame: 0, endFrame: frames, durationSeconds: seconds }, chosen.text, null),
-      technique: null, pin: null, attempt: (score?.revision ?? 0) + 1,
+      technique: null, pin: null, attempt: (score?.revision ?? 0) + 1, plannedInputDigest: pinned("temp-score"),
       result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the animatic", inputs: [] },
     };
     jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });

@@ -2,7 +2,7 @@ import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts"
 import { openStudioIntentReview } from "./controller.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { StudioRuntime } from "./contract.ts";
-import { openStudioRound, type StudioRoundStage } from "./rounds.ts";
+import { openStudioRound, type StudioRoundCurrent, type StudioRoundStage } from "./rounds.ts";
 
 /**
  * The screening is a round of one subject, the production, as Release is (X2). It uses L-F's round helpers: eligibility is
@@ -26,6 +26,6 @@ export const SCREENING_ROUND: StudioRoundStage = {
  * Opens the screening review on the current animatic once its review copy is finished. Refused `not_ready` before that.
  * `expectedEpoch` is the epoch the caller began under; an opening under another is refused.
  */
-export function openStudioScreening(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null } = {}): Promise<StudioReviewVersion> {
+export function openStudioScreening(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent } = {}): Promise<StudioReviewVersion> {
   return openStudioRound(rt, address, SCREENING_ROUND, options);
 }

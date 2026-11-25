@@ -36,6 +36,8 @@ export type StudioAnimaticMakeRuntime = StudioRuntime & { readonly media: Studio
  */
 export interface StudioAnimaticOptions {
   readonly expectedEpoch?: string | null | undefined;
+  /** Asked before the first paid source is started: the greenlight must still stand. Absent, nothing is asked. */
+  readonly mayBuySources?: ((state: StudioBindingState) => Promise<boolean>) | undefined;
 }
 
 export interface StudioAnimaticRecordInput {
@@ -91,6 +93,8 @@ export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, addres
   const { build } = input;
   const render = await readEditorialRender(rt.db, address, input.renderId);
   if (render === null || render.state !== "finished" || render.outcome === null || render.outcome.status !== "ok") throw new StudioAnimaticRefused("invalid_sources", "the render has not finished");
+  // A render finished under another epoch is never published by this one: the epoch it was requested under is the epoch this call works under.
+  if (render.workEpoch !== epoch) return { kind: "stale" };
   if (render.kind !== "cut" || render.planDigest !== studioDigest(build.program)) throw new StudioAnimaticRefused("invalid_sources", "the render is of another plan");
   const outcome = render.outcome;
   const program = outcome.outputs.find((output) => output.name === "program");
@@ -256,6 +260,7 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const needed = [...lines.map((line) => `scratch-narration/${line.id}`), "temp-score"];
   const stale = needed.filter((id) => state.artifacts.get(id) === undefined || !studioArtifactCurrency(state, id).current);
   if (stale.length > 0) {
+    if (options.mayBuySources !== undefined && !await options.mayBuySources(state)) return { kind: "waiting", detail: "The greenlight no longer stands, so no source is started." };
     const started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch });
     return started.kind === "queued" ? started : { kind: "held", reason: "sources_missing", detail: started.kind === "waiting" ? started.reason : `${stale.join(", ")} is not current.` };
   }
@@ -303,8 +308,8 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   let build: StudioAnimaticBuild;
   try { build = buildStudioAnimatic(sources); }
   catch (error) { if (error instanceof StudioAnimaticRefused) return { kind: "held", reason: "sources_missing", detail: error.message }; throw error; }
-  const current = await readStudioArtifact(rt.db, { ...address, artifactId: "animatic" });
-  const version = (current?.pointer.revision ?? 0) + 1;
+  // The revision observed with the state this call decided on, before anything was built: the install is refused when another recorded one since.
+  const version = (state.artifacts.get("animatic")?.revision ?? 0) + 1;
   const requested = await requestEditorialRender({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), media: rt.media, editorial: rt.editorial }, address, {
     kind: "cut", subject: { stageId: "animatic", version, candidateId: null },
     plan: build.program, inputs: refs, writes: null, timeline: null,
@@ -316,6 +321,9 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const now = (rt.clock ?? Date.now)();
   const kept = await rt.db.transaction(async (tx) => {
     await assertStudioWorkActive(tx, address, epoch);
+    // The animatic recorded since this call read it settles the render it prepared: a render already recorded is not installed again under a new item.
+    const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "animatic"));
+    if ((pointer?.revision ?? 0) + 1 !== version) return null;
     const raw = await tx.get<unknown>(studioAnimaticWorkPath(address));
     const existing = raw === null ? null : workSchema.parse(raw);
     // The production stays in the work index while the item stands, so the sweep records a render that finishes in another process.
@@ -326,6 +334,7 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
     open();
     return work;
   });
+  if (kept === null) return { kind: "waiting", detail: "The animatic was recorded while its render was being prepared." };
   return { kind: "rendering", renderId: kept.renderId };
 }
 
@@ -343,7 +352,7 @@ async function dropWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, w
  * The work item's next step, or null when the item is gone and the animatic is read from the production's state instead.
  * An item started under another epoch is dropped: no call under this one may record what the old epoch began.
  */
-async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, work: StudioAnimaticWork, epoch: string | null): Promise<StudioAnimaticProgress | null> {
+async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, work: StudioAnimaticWork, epoch: string | null, mayBuySources: StudioAnimaticOptions["mayBuySources"]): Promise<StudioAnimaticProgress | null> {
   if (work.epoch !== epoch) {
     await dropWork(rt, address, work.workId, epoch);
     return null;
@@ -371,7 +380,7 @@ async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress
   if (recorded.kind === "settled") return null;
   // A source moved while the render ran: what it made answers older inputs. The item is dropped and the animatic is made again.
   await dropWork(rt, address, work.workId, epoch);
-  return makeStudioAnimatic(rt, address, { expectedEpoch: epoch });
+  return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, mayBuySources });
 }
 
 /**
@@ -402,28 +411,32 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
   const epoch = await studioAnimaticEpoch(rt.db, address, options.expectedEpoch);
   const work = await readWork(rt.db, address);
   if (work !== null) {
-    const progress = await advanceWork(rt, address, work, epoch);
+    const progress = await advanceWork(rt, address, work, epoch, options.mayBuySources);
     if (progress !== null) return progress;
   }
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
-  if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch });
+  if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, mayBuySources: options.mayBuySources });
   const animatic = state.artifacts.get("animatic")!;
   const copy = await reviewCopyOf(rt, address, animatic, epoch);
   if (copy === "failed") return { kind: "held", reason: "review_failed", detail: "The review copy of the animatic could not be made." };
   if (copy === "preparing") return { kind: "waiting", detail: "The review copy is still being prepared." };
   const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const owner = { kind: "person" as const, accountId: address.accountId };
-  const [view, roster] = await Promise.all([studioRoundView(rt, address, owner, SCREENING_ROUND, reads), studioRoundRoster(rt, address, SCREENING_ROUND, reads)]);
-  // The version shows itself to the people it names when it opens, so an undecided version stands only for the screeners it was
-  // opened for, and is opened again when they change. A version someone has decided stands as decided: a later invitation does
-  // not void a call that was made on what that person watched.
-  const named = view.version !== null && roster.frozen !== null && roster.frozen.length === roster.live.length && roster.frozen.every((id, index) => id === roster.live[index]);
-  if (view.version !== null && (named || (view.decided?.count ?? 0) > 0)) return { kind: "screening", version: view.version.version };
-  if (roster.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
-  try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch })).version }; }
-  catch (error) {
-    if (error instanceof StudioRoundRefused && error.code === "not_ready") return { kind: "waiting", detail: "The review copy is still being prepared." };
-    throw error;
+  for (let attempt = 0; ; attempt++) {
+    const [view, roster] = await Promise.all([studioRoundView(rt, address, owner, SCREENING_ROUND, reads), studioRoundRoster(rt, address, SCREENING_ROUND, reads)]);
+    // The version shows itself to the people it names when it opens, so an undecided version stands only for the screeners it was
+    // opened for, and is opened again when they change. A version someone has decided stands as decided: a later invitation does
+    // not void a call that was made on what that person watched.
+    const named = view.version !== null && roster.frozen !== null && roster.frozen.length === roster.live.length && roster.frozen.every((id, index) => id === roster.live[index]);
+    if (view.version !== null && (named || (view.decided?.count ?? 0) > 0)) return { kind: "screening", version: view.version.version };
+    if (roster.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
+    try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch, replaces: roster.current })).version }; }
+    catch (error) {
+      if (error instanceof StudioRoundRefused && error.code === "not_ready") return { kind: "waiting", detail: "The review copy is still being prepared." };
+      // Another call opened it, or a screener decided it, while this one was deciding to open: decide again on what stands now. What stands is never replaced.
+      if (error instanceof StudioRoundRefused && error.code === "view_changed" && attempt < 2) continue;
+      throw error;
+    }
   }
 }
 

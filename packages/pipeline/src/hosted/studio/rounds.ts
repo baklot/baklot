@@ -12,7 +12,7 @@ import type { StudioAddress, StudioClockOptions } from "./controller-core.ts";
 import { resolveStudioSelector, studioDecisionBinding, studioGateBinding } from "./graph.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioReviewMediaFor, studioViewingDigests, type StudioReviewMediaRead } from "./review-media.ts";
-import { HUMAN_CURRENCY_KEYS, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
+import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge, recordStudioDecision, reviewTargetsOf, StudioDecisionRefused, studioCurrentVersion, studioEligibility, type PreparedStudioDecision, type StudioDecisionWritePreparation, type StudioReviewState, type StudioReviewVersionRecord, type StudioVectorItem } from "./review.ts";
 import { assertStageNotesCanAccept, loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStageSourceFence, StudioStageCallRefused, type StageId, type StudioDecisionCall, type StudioNoteState, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageSourceFence } from "./stage-calls.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -90,13 +90,15 @@ function reviewersOf(round: StudioRoundStage, policy: StudioPolicySnapshot, revi
 }
 
 /**
- * An independent round is decided only by a person its opened version names. The version names the live policy's people less
- * anyone who decided another stage of this production (`reviewersOf`), so a person who approved, was withdrawn and was
- * invited again is not named, and a person added after it opened is not named until it opens again.
+ * An independent round is decided only by a person its opened version names who is also named now. The version names the live
+ * policy's people less anyone who decided another stage of this production (`reviewersOf`), so a person who approved, was
+ * withdrawn and was invited again is not named, and a person added after it opened is not named until it opens again. The
+ * frozen version alone is not enough: a person it names who has since decided another stage (the only named screener, withdrawn,
+ * who approved as an approver and came back as a screener) or been withdrawn is not named now, so they never sign it.
  */
-function independentReviewer(round: StudioRoundStage, record: StudioReviewVersionRecord | null, person: StudioPerson): boolean {
+function independentReviewer(round: StudioRoundStage, record: StudioReviewVersionRecord | null, person: StudioPerson, live: readonly string[]): boolean {
   if (round.independent !== true || person.kind !== "person") return true;
-  return record === null || rosterOf(record.version.eligibleReviewersByRole).includes(person.accountId);
+  return live.includes(person.accountId) && (record === null || rosterOf(record.version.eligibleReviewersByRole).includes(person.accountId));
 }
 export function studioStillVector(input: {
   readonly currentShotIds: readonly string[];
@@ -281,7 +283,8 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const record = currentRound(review, round);
   const items = record === null ? [] : currentItems(review, record);
   const version = record?.version ?? null;
-  const eligible = canDecide(access, production.state.policy, round) && independentReviewer(round, record, person);
+  const live = rosterOf(reviewersOf(round, production.state.policy, review, address.accountId));
+  const eligible = canDecide(access, production.state.policy, round) && independentReviewer(round, record, person, live);
   const eligibleScreeners = reviewersOf(round, production.state.policy, review, address.accountId).screener ?? [];
   const decisions = record?.decisions.filter((decision) => decision.decision !== undefined
     && (version?.round === undefined || decision.subject.kind === "shot" && items.includes(decision.subject.shotId))) ?? [];
@@ -327,11 +330,25 @@ export async function studioRoundView(rt: StudioRuntime, address: StudioAddress,
   return (await roundSnapshot(rt, address, person, round, reads)).view;
 }
 
+/** A round's current version: its number (null when none) and how many decisions it holds. */
+export interface StudioRoundCurrent { readonly version: number | null; readonly decisions: number }
+
+function roundCurrentOf(review: StudioReviewState, round: StudioRoundStage): StudioRoundCurrent {
+  const record = currentRound(review, round);
+  return { version: record?.version.version ?? null, decisions: record?.decisions.length ?? 0 };
+}
+
+/** An opening that replaces what stands names what it saw: inside its own transaction it is refused when that version moved or was decided since. */
+async function assertRoundReplaces(tx: StateTransaction, address: StudioAddress, round: StudioRoundStage, expected: StudioRoundCurrent): Promise<void> {
+  const current = roundCurrentOf(await loadStudioReviewState(snapshotDatabase(tx), address), round);
+  if (current.version !== expected.version || current.decisions !== expected.decisions) throw new StudioRoundRefused("view_changed", "The review changed while it was being opened.");
+}
+
 /**
  * Opening is fenced to the artifacts, policy, review head and review copy it showed. `expectedEpoch` is the work epoch the
  * caller began under: an opening for a production that was paused or resumed since is refused, never adopted.
  */
-export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null } = {}): Promise<StudioReviewVersion> {
+export async function openStudioRound(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, options: { readonly expectedEpoch?: string | null; readonly replaces?: StudioRoundCurrent } = {}): Promise<StudioReviewVersion> {
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   const media: unknown = Reflect.get(rt, "media");
@@ -350,6 +367,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertRoundFence(tx, address, loaded.source, mediaRead);
+      if (options.replaces !== undefined) await assertRoundReplaces(tx, address, round, options.replaces);
       return body(tx);
     }),
   };
@@ -368,12 +386,13 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
  * The people the round's open version names (`frozen`, null when none is open) and the people the live policy would name
  * now (`live`), each sorted by account. They differ once someone is invited or withdrawn after the version opened.
  */
-export async function studioRoundRoster(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, reads: StudioReads): Promise<{ readonly live: readonly string[]; readonly frozen: readonly string[] | null }> {
+export async function studioRoundRoster(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, reads: StudioReads): Promise<{ readonly live: readonly string[]; readonly frozen: readonly string[] | null; readonly current: StudioRoundCurrent }> {
   const production = await (await loadStageBindingSource(rt.db, address, reads.release)).productionView();
   const record = currentRound(production.review, round);
   return {
     live: rosterOf(reviewersOf(round, production.state.policy, production.review, address.accountId)),
     frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole),
+    current: roundCurrentOf(production.review, round),
   };
 }
 

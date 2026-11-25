@@ -1,5 +1,6 @@
 import { StudioAnimaticRefused } from "./animatic.ts";
 import { advanceStudioAnimatic, studioAnimaticCurrent, type StudioAnimaticProgress } from "./animatic-make.ts";
+import { readStudioCurrentGreenlight } from "./change.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
 import { INTENT_UNIT, type StudioBindingState, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
@@ -24,13 +25,16 @@ import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from
  * greenlight: it never spends.
  */
 
-/** Whether the board's greenlight stands on the production as it is now: an approval on the board's current review version, bound to the live binding. */
+/**
+ * Whether the board's greenlight stands on the production as it is now: the latest decision on the board's current review
+ * version is an approval (a board sent back since an approval does not stand), bound to the live binding.
+ */
 async function greenlightStands(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
   const live = studioGateBinding(state, INTENT_UNIT, "greenlight");
   if (!live.ok) return false;
+  if (await readStudioCurrentGreenlight(rt.db, address) === null) return false;
   const board = studioCurrentVersion(await loadStudioReviewState(rt.db, address), "board", { kind: "production" });
-  return board !== null && HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])
-    && board.decisions.some((decision) => decision.decision === "approve");
+  return board !== null && HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key]);
 }
 
 /**
@@ -54,7 +58,7 @@ export async function advanceStudioAnimaticAfterAct(rt: StudioRuntime, address: 
   if (media === undefined || rt.editorial === undefined || address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) return null;
   if (!await studioAnimaticDue(rt, address)) return null;
   try {
-    return await advanceStudioAnimatic({ ...rt, media }, address, { expectedEpoch });
+    return await advanceStudioAnimatic({ ...rt, media }, address, { expectedEpoch, mayBuySources: (state) => greenlightStands(rt, address, state) });
   } catch (error) {
     if (error instanceof StudioAnimaticRefused) return { kind: "held", reason: "sources_missing", detail: error.message };
     throw error;
@@ -70,7 +74,7 @@ export async function resumeStudioAnimatic(rt: StudioRuntime, address: StudioAdd
   if (media === undefined || rt.editorial === undefined) return "done";
   try {
     const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
-    await advanceStudioAnimatic({ ...rt, db: fenced.db, media }, address, { expectedEpoch: fenced.epoch });
+    await advanceStudioAnimatic({ ...rt, db: fenced.db, media }, address, { expectedEpoch: fenced.epoch, mayBuySources: (state) => greenlightStands(rt, address, state) });
     return "done";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "stopped";

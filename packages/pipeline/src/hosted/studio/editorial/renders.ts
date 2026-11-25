@@ -261,7 +261,8 @@ export async function requestEditorialRender(
         return retarget(existing, true, stale);
       }
       case "finished": {
-        if (sameInputs) return retarget(existing, false, false);
+        // A caller that names its epoch never publishes another epoch's finished render: it is run again under this one.
+        if (sameInputs && (options.expectedEpoch === undefined || current)) return retarget(existing, false, false);
         // The plan is the same, but the revision it writes must follow the current inputs, so the render runs again.
         const requeued = checkedRecord({
           ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,

@@ -60,6 +60,8 @@ export interface StudioMediaJobInput {
  readonly result: StudioMediaResultTarget;
  readonly priorOutcome?: StudioMediaOutcome;
  readonly studyAuthorization?: StudioStudyAuthorization;
+ /** The animatic source's artifact input digest when it was planned: an enqueue over another graph digest is refused before anything is reserved. */
+ readonly plannedInputDigest?: string | undefined;
 }
 
 export interface StudioMediaEnqueueOptions {
@@ -157,6 +159,7 @@ const jobSchema = z.object({
  result: z.object({ artifactId: artifactIdSchema, type: artifactTypeSchema, summary: nonempty(2000), inputs: z.array(artifactRefSchema) }).strict(),
  priorOutcome: priorOutcomeSchema.optional(),
  studyAuthorization: studyAuthorizationSchema.optional(),
+ plannedInputDigest: digestSchema.optional(),
 }).strict();
 
 /** Library results live under their layer; production results keep their requested artifact id. */
@@ -283,7 +286,9 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
  const boardBinding = await graphBinding(db, address, value.operationClass, value.result);
- const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
+ if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
+ const { plannedInputDigest: _planned, ...unplanned } = value;
+ const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
  const { priorOutcome: _priorOutcome, studyAuthorization, ...bindingInput } = normalized;
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
  const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });

@@ -275,6 +275,8 @@ export function studioAnimaticReviewSource(record: StudioAnimaticEvidenceRecord,
   const picture: StudioReviewSource["tracks"][number]["items"][number][] = [];
   const sound: StudioReviewSource["tracks"][number]["items"][number][] = [];
   const markers: StudioReviewSource["markers"][number][] = [];
+  // Every item names the animatic revision it belongs to: the revision is the timeline file, the program is the video rendered from it, and an agent read of the revision is bound to the timeline, not to the video's digest.
+  const subject = { artifactId: "animatic", revision: input.version, digest: record.measurement.bundleDigest };
   for (const track of timeline.tracks.children) {
     if (track.OTIO_SCHEMA !== "Track.1") continue;
     let cursor = 0;
@@ -285,10 +287,10 @@ export function studioAnimaticReviewSource(record: StudioAnimaticEvidenceRecord,
       if (child.OTIO_SCHEMA === "Clip.2") {
         const metadata = (child.metadata as { backlot?: { role?: string; shotId?: string; cueId?: string; text?: string } } | undefined)?.backlot;
         if (track.kind === "Video" && metadata?.shotId !== undefined) {
-          picture.push({ id: clip(metadata.shotId), label: clip(metadata.shotId), description: null, start: cursor, duration, source: null });
+          picture.push({ id: clip(metadata.shotId), label: clip(metadata.shotId), description: null, start: cursor, duration, source: { ...subject, start: cursor, duration } });
         } else if (track.kind === "Audio" && metadata?.role === "narration" && metadata.cueId !== undefined && cursor < frames) {
           const held = Math.min(duration, frames - cursor);
-          sound.push({ id: clip(metadata.cueId), label: clip(metadata.cueId), description: null, start: cursor, duration: held, source: null });
+          sound.push({ id: clip(metadata.cueId), label: clip(metadata.cueId), description: null, start: cursor, duration: held, source: { ...subject, start: cursor, duration: held } });
           markers.push({ kind: "line", id: clip(metadata.cueId), label: clip(metadata.cueId), text: clip(metadata.text ?? metadata.cueId), start: cursor, duration: held });
         }
       }
