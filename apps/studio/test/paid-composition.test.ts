@@ -7,11 +7,17 @@ import { buildPaidQuotePlan, paidCapOf, paidJobOf, paidStep, type PaidQuotePlan 
 import { runPaidRoutes, type PaidRunEvidence, type PaidRunReport, type PaidRunSink } from "../proof/paid-routes.ts";
 import { createPaidWorld, paidApiHosts, paidResultHosts, PaidSendRefused, setPaidClassCap, steppedPaidClock, type PaidClock, type PaidWorld } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies, type PaidFakes } from "./paid-fakes.ts";
+import fetchPolicies from "../server/media-fetch-policies.json";
 
 /** Ahead of real time: the studio's direct-audio spool compares its deadline with the process clock, so a stepped clock in the past would expire it. */
 const START = Date.now() + 3_600_000;
 const HEAD = "a".repeat(40);
 const A1 = { reservationId: "paid-routes-1-1", reservedMicros: 15_000_000, remainingBeforeMicros: 100_000_000 } as const;
+
+/** What the process held when this file began. Every test here puts back what it takes, and the last test in the file proves it. */
+let fetchAtStart: typeof fetch;
+let policiesAtStart: typeof fetchPolicies;
+beforeAll(() => { fetchAtStart = globalThis.fetch; policiesAtStart = structuredClone(fetchPolicies); });
 
 interface MemorySink {
  readonly sink: PaidRunSink;
@@ -165,7 +171,8 @@ interface Run {
  readonly receipts: Receipts;
  report: PaidRunReport | null;
 }
-async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number; readonly geminiThoughtsTokens?: number } = {}): Promise<Run> {
+interface OpenOptions { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number; readonly geminiThoughtsTokens?: number }
+async function open(options: OpenOptions = {}): Promise<Run> {
  const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }), ...(options.geminiThoughtsTokens === undefined ? {} : { geminiThoughtsTokens: options.geminiThoughtsTokens }) });
  const plan = buildPaidQuotePlan(options.runCapMicros);
  const memory = memorySink();
@@ -182,11 +189,36 @@ async function open(options: { readonly video?: "matching" | "black"; readonly r
   }
   return fakes.network(input, init);
  };
- const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
+ // A world that cannot be built must not leave the fakes behind.
+ const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) })
+  .catch(async (error: unknown) => { await fakes.close(); throw error; });
  holder.world = world;
  return { fakes, world, plan, memory, receipts, report: null };
 }
-const close = async (run: Run): Promise<void> => { await run.world.dispose(); await run.fakes.close(); };
+/** Puts the process's own fetch back and removes the fakes, and removes the fakes even when putting the fetch back throws. */
+const close = async (run: Run): Promise<void> => {
+ try { await run.world.dispose(); } finally { await run.fakes.close(); }
+};
+/**
+ * Opens a run over the result rows the fakes need and gives it to the body. The rows are taken out again and the run closed whatever
+ * the opening or the body does, so a test that fails, or a world that cannot be built, leaves the shared fetch-policy table, the
+ * process's own fetch and the fakes as they were, and no later test in the same process sees any of it.
+ */
+async function withRun<T>(options: OpenOptions, body: (run: Run) => Promise<T>): Promise<T> {
+ const restore = injectPaidFetchPolicies();
+ try {
+  const run = await open(options);
+  try { return await body(run); } finally { await close(run); }
+ } finally { restore(); }
+}
+/** The same for a test that builds its own world over the fakes: the result rows go in before the fakes are made and come out after they are removed. */
+async function withFakes<T>(body: (fakes: PaidFakes) => Promise<T>): Promise<T> {
+ const restore = injectPaidFetchPolicies();
+ try {
+  const fakes = await createPaidFakes({});
+  try { return await body(fakes); } finally { await fakes.close(); }
+ } finally { restore(); }
+}
 const posts = (run: Run): number => run.fakes.fal.requests.length + run.fakes.kie.requests.length + run.fakes.atlas.requests.length;
 
 describe("the whole composition on fakes", () => {
@@ -199,7 +231,8 @@ describe("the whole composition on fakes", () => {
   run = await open();
   run.report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, settleWaitMs: 300_000 });
  }, 600_000);
- afterAll(async () => { await close(run); restore(); });
+ // The rows come out even when there is no run to close (the opening failed) or closing it throws: a leak here reaches every later file in the process.
+ afterAll(async () => { try { if (run !== undefined) await close(run); } finally { restore(); } });
 
  test("runs every launch route once, in process: the sendable ones are sent, the held ones are refused before any send, Oxen.ai is only listed", () => {
   const report = reportOf();
@@ -423,82 +456,52 @@ describe("the checked-in fetch-policy table", () => {
 });
 
 describe("the first-frame measurement", () => {
- test("reports a take that does not open on its still, and the run still finishes the shot", async () => {
-  const restore = injectPaidFetchPolicies();
-  const run = await open({ video: "black" });
-  try {
-   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
-   expect(report.outcomes).toHaveLength(1);
-   expect(report.outcomes[0]).toMatchObject({ step: "kie-shot" });
-   expect(report.lines.some((line) => /first frame: ssim .*does not match the approved still$/.test(line))).toBe(true);
-  } finally {
-   await close(run);
-   restore();
-  }
- }, 300_000);
+ test("reports a take that does not open on its still, and the run still finishes the shot", () => withRun({ video: "black" }, async (run) => {
+  const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+  expect(report.outcomes).toHaveLength(1);
+  expect(report.outcomes[0]).toMatchObject({ step: "kie-shot" });
+  expect(report.lines.some((line) => /first frame: ssim .*does not match the approved still$/.test(line))).toBe(true);
+ }), 300_000);
 });
 
 describe("the send rule, end to end", () => {
- test("a take authorized for less than twice its sent tier is refused before KIE receives anything, and the run says so", async () => {
-  const restore = injectPaidFetchPolicies();
-  const run = await open();
-  try {
-   const doctored: PaidQuotePlan = { ...run.plan, lines: run.plan.lines.map((line) => line.step === "kie-shot" ? { ...line, capMicros: 700_000 } : line) };
-   const report = await runPaidRoutes({ world: run.world, plan: doctored, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
-   expect(report.outcomes).toHaveLength(1);
-   expect(report.outcomes[0]).toMatchObject({ step: "kie-shot", status: "refused" });
-   expect(run.fakes.kie.requests).toHaveLength(0);
-   expect(run.fakes.kie.jobs()).toHaveLength(0);
-   expect(run.world.egress.refused()).toBe(1);
-   expect(report.lines.some((line) => /^STUDIO PAID ROUTES GUARD REFUSED api\.kie\.ai\/api\/v1\/jobs\/createTask: twice the 5 s Kling estimate at mode std is more than the request's authorized cap, so it is not sent$/.test(line))).toBe(true);
-   expect(report.evidence.guardRefusals).toHaveLength(1);
-   expect(report.complete).toBe(false);
-  } finally {
-   await close(run);
-   restore();
-  }
- }, 300_000);
+ test("a take authorized for less than twice its sent tier is refused before KIE receives anything, and the run says so", () => withRun({}, async (run) => {
+  const doctored: PaidQuotePlan = { ...run.plan, lines: run.plan.lines.map((line) => line.step === "kie-shot" ? { ...line, capMicros: 700_000 } : line) };
+  const report = await runPaidRoutes({ world: run.world, plan: doctored, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+  expect(report.outcomes).toHaveLength(1);
+  expect(report.outcomes[0]).toMatchObject({ step: "kie-shot", status: "refused" });
+  expect(run.fakes.kie.requests).toHaveLength(0);
+  expect(run.fakes.kie.jobs()).toHaveLength(0);
+  expect(run.world.egress.refused()).toBe(1);
+  expect(report.lines.some((line) => /^STUDIO PAID ROUTES GUARD REFUSED api\.kie\.ai\/api\/v1\/jobs\/createTask: twice the 5 s Kling estimate at mode std is more than the request's authorized cap, so it is not sent$/.test(line))).toBe(true);
+  expect(report.evidence.guardRefusals).toHaveLength(1);
+  expect(report.complete).toBe(false);
+ }), 300_000);
 
- test("a settlement above what the run authorized is reported on its line, and the run is not complete", async () => {
-  const restore = injectPaidFetchPolicies();
-  const run = await open({ kieCredits: 200 });
-  try {
-   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
-   const take = report.outcomes[0];
-   if (take === undefined || !("evidence" in take)) throw new Error("the take was not sent");
-   expect(take.evidence.settledMicros ?? 0).toBeGreaterThan(755_000);
-   expect(take.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(take.evidence.maximumMicros);
-   expect(report.lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: .*, OVER ITS AUTHORIZED CAP$/.test(line))).toBe(true);
-   expect(report.complete).toBe(false);
-  } finally {
-   await close(run);
-   restore();
-  }
- }, 300_000);
+ test("a settlement above what the run authorized is reported on its line, and the run is not complete", () => withRun({ kieCredits: 200 }, async (run) => {
+  const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+  const take = report.outcomes[0];
+  if (take === undefined || !("evidence" in take)) throw new Error("the take was not sent");
+  expect(take.evidence.settledMicros ?? 0).toBeGreaterThan(755_000);
+  expect(take.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(take.evidence.maximumMicros);
+  expect(report.lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: .*, OVER ITS AUTHORIZED CAP$/.test(line))).toBe(true);
+  expect(report.complete).toBe(false);
+ }), 300_000);
 
- test("a read that settles above twice its quote is reported over its bound, not judged against the table's ceiling that it is still under", async () => {
-  const restore = injectPaidFetchPolicies();
-  const run = await open({ geminiThoughtsTokens: 3_000 });
-  try {
-   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["fal-still", "gemini-image-read"] });
-   const read = report.outcomes.find((outcome) => outcome.step === "gemini-image-read");
-   if (read === undefined || !("evidence" in read)) throw new Error("the read was not sent");
-   const bound = 2 * read.evidence.maximumMicros;
-   expect(read.evidence.settledMicros ?? 0).toBeGreaterThan(bound);
-   expect(read.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThan(paidCapOf(run.plan, "gemini-image-read").capMicros);
-   expect(report.evidence.ledger.find((row) => row.operationId === read.evidence.operationId)?.authorizedMicros).toBe(bound);
-   expect(report.lines.filter((line) => line.endsWith("OVER ITS AUTHORIZED CAP"))).toEqual([expect.stringMatching(/^STUDIO PAID ROUTE 4 gemini model-review: gemini-3\.5-flash-lite quoted \$0\.0047, authorized \$0\.0093, settled \$/)]);
-  } finally {
-   await close(run);
-   restore();
-  }
- }, 300_000);
+ test("a read that settles above twice its quote is reported over its bound, not judged against the table's ceiling that it is still under", () => withRun({ geminiThoughtsTokens: 3_000 }, async (run) => {
+  const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["fal-still", "gemini-image-read"] });
+  const read = report.outcomes.find((outcome) => outcome.step === "gemini-image-read");
+  if (read === undefined || !("evidence" in read)) throw new Error("the read was not sent");
+  const bound = 2 * read.evidence.maximumMicros;
+  expect(read.evidence.settledMicros ?? 0).toBeGreaterThan(bound);
+  expect(read.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThan(paidCapOf(run.plan, "gemini-image-read").capMicros);
+  expect(report.evidence.ledger.find((row) => row.operationId === read.evidence.operationId)?.authorizedMicros).toBe(bound);
+  expect(report.lines.filter((line) => line.endsWith("OVER ITS AUTHORIZED CAP"))).toEqual([expect.stringMatching(/^STUDIO PAID ROUTE 4 gemini model-review: gemini-3\.5-flash-lite quoted \$0\.0047, authorized \$0\.0093, settled \$/)]);
+ }), 300_000);
 });
 
 describe("A1's hold, end to end", () => {
- test("a lost acknowledgement keeps the request's whole authorized cap in the settlement summary, not the studio's smaller quote, to the end", async () => {
-  const restore = injectPaidFetchPolicies();
-  const fakes = await createPaidFakes({});
+ test("a lost acknowledgement keeps the request's whole authorized cap in the settlement summary, not the studio's smaller quote, to the end", () => withFakes(async (fakes) => {
   const lost: VendorFetch = async (input, init) => {
    const response = await fakes.network(input, init);
    if ((init?.method ?? "GET") === "POST" && new URL(String(input)).hostname === "fal.run") throw new Error("the acknowledgement was lost after the vendor accepted the request");
@@ -521,14 +524,10 @@ describe("A1's hold, end to end", () => {
    for (const total of memory.settlements.slice(1)) expect(total.heldMicros).toBeGreaterThanOrEqual(line.capMicros);
   } finally {
    await world.dispose();
-   await fakes.close();
-   restore();
   }
- }, 300_000);
+ }), 300_000);
 
- test("the settlement wait admits and sends nothing: a request still queued after the last step stays queued, and no vendor receives it", async () => {
-  const restore = injectPaidFetchPolicies();
-  const fakes = await createPaidFakes({});
+ test("the settlement wait admits and sends nothing: a request still queued after the last step stays queued, and no vendor receives it", () => withFakes(async (fakes) => {
   const lost: VendorFetch = async (input, init) => {
    const response = await fakes.network(input, init);
    if ((init?.method ?? "GET") === "POST" && new URL(String(input)).hostname === "fal.run") throw new Error("the acknowledgement was lost after the vendor accepted the request");
@@ -564,14 +563,10 @@ describe("A1's hold, end to end", () => {
    expect((await readStudioMediaJob(world.db, world.address, actionId)).state).toBe("queued");
   } finally {
    await world.dispose();
-   await fakes.close();
-   restore();
   }
- }, 300_000);
+ }), 300_000);
 
- test("a request to another vendor, made while a step's own request is in dispatch, is refused by the guard, and the step's own request still goes", async () => {
-  const restore = injectPaidFetchPolicies();
-  const fakes = await createPaidFakes({});
+ test("a request to another vendor, made while a step's own request is in dispatch, is refused by the guard, and the step's own request still goes", () => withFakes(async (fakes) => {
   const stray: { world: PaidWorld | null; outcome: string | null } = { world: null, outcome: null };
   const network: VendorFetch = async (input, init) => {
    // The fal still has passed the guard and is on its way. Another request now tries to leave for KIE, though the one operation in dispatch goes to fal.run.
@@ -594,10 +589,8 @@ describe("A1's hold, end to end", () => {
    expect(report.evidence.ledger).toHaveLength(1);
   } finally {
    await world.dispose();
-   await fakes.close();
-   restore();
   }
- }, 300_000);
+ }), 300_000);
 });
 
 describe("the receipts watcher fails on what it exists to catch", () => {
@@ -663,5 +656,12 @@ describe("the receipts watcher fails on what it exists to catch", () => {
    const unknown = free(method, url);
    expect({ method, url, paid: unknown.paid, violations: unknown.violations.length }).toEqual({ method, url, paid: [], violations: 1 });
   }
+ });
+});
+
+describe("what the composition leaves behind", () => {
+ test("the process's own fetch and the fetch-policy table are as this file found them, so no later test in the process sees a run's guard or its result rows", () => {
+  expect(globalThis.fetch).toBe(fetchAtStart);
+  expect(fetchPolicies).toEqual(policiesAtStart);
  });
 });

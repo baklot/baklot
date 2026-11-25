@@ -21,6 +21,11 @@ import fetchPolicies from "../server/media-fetch-policies.json";
 const SHA = "b".repeat(40);
 const A1 = { reservationId: "paid-routes-1-1", reservedMicros: PAID_ROUTE_PLAN_MAX_MICROS, remainingBeforeMicros: 100_000_000 } as const;
 
+/** What the process held when this file began. Every test here puts back what it takes, and the last test in the file proves it. */
+let fetchAtStart: typeof fetch;
+let policiesAtStart: typeof fetchPolicies;
+beforeAll(() => { fetchAtStart = globalThis.fetch; policiesAtStart = structuredClone(fetchPolicies); });
+
 describe("the offline quote plan", () => {
  test("lists the 21 routes in the order the run sends them, each once, numbered as L-PROV 12 numbers them", () => {
   const plan = buildPaidQuotePlan();
@@ -465,6 +470,98 @@ describe("the egress guard", () => {
   expect(globalThis.fetch).toBe(original);
  });
 
+ /** The process's own fetch, replaced for one test as a test suite's preload replaces it. The function this returns puts back what was there. */
+ function replaceProcessFetch(next: typeof fetch): () => void {
+  const before = globalThis.fetch;
+  globalThis.fetch = next;
+  return () => { globalThis.fetch = before; };
+ }
+
+ test("puts back exactly the fetch it found, a bare function with no preconnect included, as the deterministic suite's preload leaves it", () => {
+  const bare = (async () => new Response("the suite's own")) as unknown as typeof fetch;
+  expect("preconnect" in bare).toBe(false);
+  const put = replaceProcessFetch(bare);
+  try {
+   const restore = installGlobalVendorFetch(guarded().egress.fetch);
+   expect(globalThis.fetch).not.toBe(bare);
+   expect(typeof globalThis.fetch.preconnect).toBe("function");
+   restore();
+   expect(globalThis.fetch).toBe(bare);
+  } finally {
+   put();
+  }
+ });
+
+ test("opens no connection of its own: the guard's preconnect takes none from the fetch it replaced, and that fetch's own is left alone", () => {
+  const opened: unknown[] = [];
+  const previous = Object.assign((async () => new Response("previous")) as unknown as typeof fetch, { preconnect: (...args: unknown[]): void => { opened.push(args); } });
+  const put = replaceProcessFetch(previous);
+  try {
+   const restore = installGlobalVendorFetch(guarded().egress.fetch);
+   globalThis.fetch.preconnect("https://api.kie.ai/");
+   expect(opened).toEqual([]);
+   restore();
+   expect(globalThis.fetch).toBe(previous);
+   // The recorder works: the fetch that was there records the call it is given.
+   globalThis.fetch.preconnect("https://api.kie.ai/");
+   expect(opened).toHaveLength(1);
+  } finally {
+   put();
+  }
+ });
+
+ test("a reference still held to the guard once it is put back sends on to the fetch it replaced, not to the run's guard", async () => {
+  const sentOn: string[] = [];
+  const previous = (async (input: string | URL | Request) => { sentOn.push(String(input)); return new Response("previous"); }) as unknown as typeof fetch;
+  const put = replaceProcessFetch(previous);
+  try {
+   const { egress, calls } = guarded();
+   const restore = installGlobalVendorFetch(egress.fetch);
+   const held = globalThis.fetch;
+   restore();
+   expect(await (await held("https://evil.example/")).text()).toBe("previous");
+   expect(sentOn).toEqual(["https://evil.example/"]);
+   expect(calls).toEqual([]);
+   expect(egress.requests).toEqual([]);
+   expect(egress.refused()).toBe(0);
+  } finally {
+   put();
+  }
+ });
+
+ test("putting it back twice puts it back once: the second does not undo a fetch someone has put there since", () => {
+  const first = (async () => new Response("first")) as unknown as typeof fetch;
+  const later = (async () => new Response("later")) as unknown as typeof fetch;
+  const put = replaceProcessFetch(first);
+  try {
+   const restore = installGlobalVendorFetch(guarded().egress.fetch);
+   restore();
+   expect(globalThis.fetch).toBe(first);
+   globalThis.fetch = later;
+   restore();
+   expect(globalThis.fetch).toBe(later);
+  } finally {
+   put();
+  }
+ });
+
+ test("a world that cannot be built puts the process's own fetch back before it throws", async () => {
+  const original = globalThis.fetch;
+  let guardedWhenItFailed = false;
+  // The world reads its log once the guard is in place and the rest of it is being built, so a log that throws is a world that fails there.
+  const options = {
+   clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => new Response("ok"), keys: {},
+   get log(): (line: string) => void { guardedWhenItFailed = globalThis.fetch !== original; throw new Error("the world could not be built"); },
+  };
+  try {
+   await expect(createPaidWorld(options)).rejects.toThrow("the world could not be built");
+   expect(guardedWhenItFailed).toBe(true);
+   expect(globalThis.fetch).toBe(original);
+  } finally {
+   globalThis.fetch = original;
+  }
+ }, 120_000);
+
  test("a run's world points the process's own fetch at its guard until it is disposed", async () => {
   const original = globalThis.fetch;
   let reached = 0;
@@ -730,5 +827,12 @@ describe("when a run is complete", () => {
   expect(paidRunComplete(plan, [...all, { step: "gemini-image-read", status: "pending", reason: "waiting" }], [])).toBe(false);
   const refused = all.findIndex((outcome) => outcome.status === "refused");
   expect(paidRunComplete(plan, all.map((outcome, index) => index === refused ? { step: outcome.step, status: "deferred" as const, reason: "x" } : outcome), [])).toBe(false);
+ });
+});
+
+describe("what these tests leave behind", () => {
+ test("the process's own fetch and the fetch-policy table are as this file found them, so no later test in the process sees a run's guard or its result rows", () => {
+  expect(globalThis.fetch).toBe(fetchAtStart);
+  expect(fetchPolicies).toEqual(policiesAtStart);
  });
 });
