@@ -113,6 +113,11 @@ export interface StudioMediaReconcileInput {
   /** The execution a worker that claimed the launch ran in, as it recorded it. Absent until a worker claims the launch. */
   readonly runner?: string;
   readonly launchedAtMs: number;
+  /**
+   * True only when the launch is known to have been sent once under this attempt id. A ticket an earlier launcher wrote may have been
+   * sent more than once under one id, and then every execution that carries the id has to be accounted for.
+   */
+  readonly singleSend: boolean;
 }
 export interface StudioMediaReconciled {
   readonly outcome: StudioLaunchOutcome;

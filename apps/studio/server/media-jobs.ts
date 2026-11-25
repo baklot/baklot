@@ -51,11 +51,13 @@ export function cloudRunMediaJobs(input: {
       }
     },
     async reconcile(request) {
-      // A claim recorded the execution it ran in: it is read by name, and it must be the one the launch named when it named one.
-      const claimed = request.runner === undefined ? null : `${job}/executions/${request.runner}`;
+      // A launch known to have been sent once is read by the execution it named, or that its worker's claim recorded, which must be the
+      // one the launch named when it named one. A ticket that may have been sent more than once under one attempt id is matched against
+      // every execution that carries the id: naming one says nothing of its siblings, and a sibling may still run.
+      const claimed = !request.singleSend || request.runner === undefined ? null : `${job}/executions/${request.runner}`;
       if (claimed !== null && request.execution !== null && request.execution.split("/").pop() !== request.runner) return { outcome: "unknown", execution: request.execution };
       try {
-        return await reconcileStudioCloudRunLaunch(access, job, { attemptId: request.attemptId, execution: request.execution ?? claimed });
+        return await reconcileStudioCloudRunLaunch(access, job, { attemptId: request.attemptId, execution: request.singleSend ? request.execution ?? claimed : null });
       } catch {
         return { outcome: "unknown", execution: request.execution };
       }

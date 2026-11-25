@@ -126,6 +126,11 @@ interface PermittedReviewLaunch {
   readonly deadlineMs: number;
   readonly wireNonce?: string;
   readonly consumed?: boolean;
+  /**
+   * True when this attempt id was minted for this launch alone, so one request at most carries it. A ticket without it was written
+   * by a launcher that reused the id when it retried: several executions may carry one id, and reading one by name says nothing of its siblings.
+   */
+  readonly exclusive?: boolean;
   /** What the send established: refused means no request reached the execution platform, so no execution exists. */
   readonly delivery?: "unconfirmed" | "accepted" | "refused";
   readonly nextAttemptAtMs?: number;
@@ -153,6 +158,7 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
   if (value.format === "studio-review-launch-v2" &&
     (("wireNonce" in value && (typeof value.wireNonce !== "string" || !UUID.test(value.wireNonce))) ||
       ("consumed" in value && typeof value.consumed !== "boolean") ||
+      ("exclusive" in value && typeof value.exclusive !== "boolean") ||
       ("delivery" in value && value.delivery !== "unconfirmed" && value.delivery !== "accepted" && value.delivery !== "refused") ||
       ("nextAttemptAtMs" in value && (!Number.isSafeInteger(value.nextAttemptAtMs) || (value.nextAttemptAtMs as number) < 0)))) {
     throw new StateConflict("invalid review launch retry");
@@ -554,7 +560,7 @@ async function prepareReviewLaunch(
       prior.consumed !== true && state.state === "queued" && !launchResolved(prior);
     const next: PermittedReviewLaunch = {
       format: "studio-review-launch-v2", atMs: now, attempts, attemptId: stable ? prior.attemptId : randomUUID(),
-      epoch: fence.epoch, deadlineMs: now + LAUNCH_PERMIT_MS, wireNonce: randomUUID(), consumed: false,
+      epoch: fence.epoch, deadlineMs: now + LAUNCH_PERMIT_MS, wireNonce: randomUUID(), consumed: false, exclusive: !stable,
       delivery: "unconfirmed", nextAttemptAtMs: now + Math.min(RESTART_MS * 2 ** Math.min(attempts - 1, 6), MAX_RESTART_MS),
     };
     const nextPermits: ReviewLaunchPermitIndex = { format: "studio-review-launch-permits-v1", entries: [...livePermits, { id, attemptId: next.attemptId, deadlineMs: next.deadlineMs }] };
@@ -688,7 +694,7 @@ export async function reconcileStudioReviewLaunch(rt: StudioReviewReclaimRuntime
   const runner = prior.consumed === true && rawState !== null ? checkedState(rawState).runner : null;
   let reconciled: StudioMediaReconciled;
   try {
-    reconciled = await jobs.reconcile({ attemptId: prior.attemptId, execution: prior.execution ?? null, ...(runner === null ? {} : { runner }), launchedAtMs: prior.atMs });
+    reconciled = await jobs.reconcile({ attemptId: prior.attemptId, execution: prior.execution ?? null, ...(runner === null ? {} : { runner }), launchedAtMs: prior.atMs, singleSend: prior.exclusive === true });
   } catch {
     return "unknown";
   }
