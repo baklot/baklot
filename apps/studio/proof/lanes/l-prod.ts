@@ -103,19 +103,26 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   requireThat(after.attempts?.still.used === 1 && after.attempts.still.budget === 2, "the budget is not fresh");
   lines.push(`SH03 used its tries; Shot review offered ${offered.length} choices; chose ${model.label} with one passkey; still ${third.attempt} made on ${await providerOf(stuck.world, "shot-still/SH03/3")}; ${after.attempts.still.used} of ${after.attempts.still.budget} tries used`);
 
-  // C: the take round over every take. Its review copy is the render worker's output, which waits for the measure lane, so the round
-  // is opened by the engine and the one decision is recorded on the engine's call; the handler's own readiness is not proven here.
-  const { db, release } = await seedWorld({ reviewRoute: "human" });
-  await passIntentGates(db, release);
+  // C: the take round over every take. Its review copy is the render worker's output, which this lane does not run. So the driver is
+  // asked for the round and held on that one thing, the engine opens the round, and the stage handler says the copy is still being
+  // prepared: the driver opening the round, and the handler's call on a ready round, are not proven here.
+  const { db, release } = await seedWorld({ reviewRoute: "human", ownerAccountId: ACCOUNT });
+  await passIntentGates(db, release, person(ACCOUNT));
+  await db.transaction(async (tx) => { tx.create(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" }); });
   const round3: World = { db, release, rt: studioRuntime(db, release), runtime: runtimeOf(release, spend, new RoutedTransport(spend, variedStills())) };
   await takesMade(round3, DEPS);
   await acceptStage(round3.db, "takes", round3.release);
+  const asked = await advanceStudioProduction(round3.rt, ADDRESS, WORK, DEPS);
+  requireThat(asked.enqueued.length === 0 && asked.opened.length === 0 && asked.held.some((item) => item.unit === "shot-review" && item.detail === "The review copy is still being prepared."), `the driver was not held on the review copy: ${JSON.stringify(asked.held)}`);
+  lines.push("take round: the driver asked for it once Takes was accepted and was held on one thing, the takes reel's review copy (the render worker's output)");
   await openStudioTakeRound(round3.db, ADDRESS, { ...opening(round3.release), shotIds: [...F3_SHOT_IDS] }, OPTIONS);
+  const waiting = await escalationDecision.view(round3.rt, ADDRESS, person(ACCOUNT), { release: round3.release, agentGrants: [] });
+  requireThat(waiting.ready === false && waiting.why === "The review copy is still being prepared.", `the stage handler said: ${waiting.why}`);
   await decide(round3.db, round3.release, APPROVER, await latestVersion(round3.db), { vector: F3_SHOT_IDS.map((shotId) => ({ shotId, decision: "approve" as const })) });
   const decided = await readStudioProductionRead(round3.rt, ADDRESS, { release: round3.release, agentGrants: [] });
   const passed = decided.shots.filter((item) => item.gates.review === "passed").length;
   requireThat(passed === F3_SHOT_IDS.length, `${passed} review gates passed`);
-  lines.push(`take round: ${F3_SHOT_IDS.length} takes approved with one passkey (the review copy stood in); ${passed} review gates passed`);
+  lines.push(`take round: opened and decided at the engine, not through the stage handler (it says "${waiting.why}"); ${F3_SHOT_IDS.length} takes approved with one passkey; ${passed} review gates passed`);
 
   const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
   requireThat(external === 0, `the lane made ${external} non-loopback requests`);

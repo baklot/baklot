@@ -1040,6 +1040,7 @@ async function noteViews(rt: StudioRuntime, address: StudioAddress, person: Stud
     if (shown.kind === "document" || shown.kind === "table" || shown.kind === "checks" || shown.kind === "player") {
       for (const block of shown.blocks) {
         if (block.type === "sketch") images.push({ ref: block.media, objectId: block.shotId });
+        if (block.type === "stills") for (const card of block.cards) if (card.still !== null) images.push({ ref: card.still, objectId: card.shotId });
         if (block.type === "board") addBoard(block.board);
       }
     }

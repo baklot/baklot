@@ -282,7 +282,7 @@ describe("applied escalation loader", () => {
   const marker: StudioEscalationApplied = {
    schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId: decision.id, shotId: "SH03",
    outcome, context: "still", afterAttempt: 2, appliedAt: new Date(CLOCK_MS).toISOString(),
-   routing: { artifactId: "routing/shot/SH03", revision: 1, digest: studioDigest("route one") },
+   routing: { artifactId: "routing/shot/SH03", revision: 1, digest: studioDigest("route one") }, ceilingMicros: 2_000_000,
   };
   const values = new Map<string, unknown>();
   const reads: string[] = [];
@@ -305,7 +305,7 @@ describe("applied escalation loader", () => {
 
   const wrongShot = { ...marker, shotId: "SH04", routing: { ...marker.routing!, artifactId: "routing/shot/SH04" } };
   const wrongOutcome = { ...marker, outcome: { ...outcome, model: { provider: "fal", model: "another" } } };
-  for (const invalid of [wrongShot, wrongOutcome, { ...marker, routing: undefined }, { ...marker, decisionId: "decision-other" }]) {
+  for (const invalid of [wrongShot, wrongOutcome, { ...marker, routing: undefined }, { ...marker, ceilingMicros: undefined }, { ...marker, decisionId: "decision-other" }]) {
    values.set(firstPath, invalid);
    await expect(loadStudioAppliedEscalations(reader, ADDRESS, review)).rejects.toThrow();
   }
