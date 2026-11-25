@@ -385,7 +385,7 @@ export interface StudioReviewArchiveInspection {
 }
 
 /** Inspect every indexed job and its claim in the archive transaction, before any writes. */
-export async function inspectStudioReviewArchive(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<StudioReviewArchiveInspection> {
+export async function inspectStudioReviewArchive(tx: Pick<StateTransaction, "get">, address: StudioAddress, now: number, skew: number): Promise<StudioReviewArchiveInspection> {
   const notReady = (): StudioReviewArchiveInspection => ({ state: "not_ready", ids: [], stale: [] });
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime()) || !Number.isSafeInteger(skew) || skew < 0) return notReady();
   let ids: readonly string[], permits: ReviewLaunchPermitIndex;
@@ -451,8 +451,9 @@ export async function inspectStudioReviewArchive(tx: StateTransaction, address: 
 /**
  * What a hold would not see in one production's review media. Archive and Pause read the review work index and the launch
  * permit index, never the records themselves, so a review that is queued or running, or a launch whose permit is live, that
- * the indexes do not list is work they cannot wait for. `ids` are the review records that exist, found by listing the store.
- * Reads only; every issue is a reason not to grant coverage.
+ * the indexes do not list is work they cannot wait for, and an index entry that names no usable record refuses them. `ids` are
+ * the review records that exist, found by listing the store, and may be empty. Reads only; every issue is a reason not to grant
+ * coverage.
  */
 export async function inventoryStudioReviewWork(reader: Pick<StateTransaction, "get">, address: StudioAddress, ids: readonly string[], now: number, skew: number): Promise<readonly string[]> {
   let indexed: readonly string[], permits: ReviewLaunchPermitIndex;
@@ -478,6 +479,9 @@ export async function inventoryStudioReviewWork(reader: Pick<StateTransaction, "
       if (!(error instanceof StateConflict) && !(error instanceof StudioReviewMediaRefused)) throw error;
       issues.push(`review ${id} has an invalid record, state or launch`);
     }
+  }
+  if ((await inspectStudioReviewArchive(reader, address, now, skew)).state === "not_ready") {
+    issues.push("review work index or launch permit index names a record or launch that is not what the index says");
   }
   return issues;
 }

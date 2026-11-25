@@ -123,7 +123,9 @@ function isSettledMarker(value: unknown): boolean {
 /**
  * What a hold would not see in one production's change sends. Pause and Archive wait for the sends the send index lists and
  * never list the markers themselves, so a marker that claims a send the index does not list is work they cannot wait for.
- * `requestIds` are the markers that exist, found by listing the store. Reads only; every issue is a reason not to grant coverage.
+ * `requestIds` are the markers that exist, found by listing the store, and may be empty: the index is read and every entry it lists
+ * is checked the way Archive checks it, because a listed marker that is not a live send refuses Archive. Reads only; every issue is
+ * a reason not to grant coverage.
  */
 export async function inventoryStudioChangeSends(reader: Pick<StateTransaction, "get">, address: StudioAddress, requestIds: readonly string[]): Promise<readonly string[]> {
   let indexed: readonly string[];
@@ -141,6 +143,11 @@ export async function inventoryStudioChangeSends(reader: Pick<StateTransaction, 
       if (!listed.has(requestId)) issues.push(`change send ${requestId} is in flight and not in the send index`);
     } else if (!isSettledMarker(marker)) {
       issues.push(`change send ${requestId} has an invalid marker`);
+    }
+  }
+  for (const requestId of indexed) {
+    if (!isStudioSendingMarker(await reader.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId)))) {
+      issues.push(`send index lists ${requestId}, which has no sending marker`);
     }
   }
   return issues;
