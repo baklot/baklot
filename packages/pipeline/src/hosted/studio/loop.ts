@@ -202,6 +202,21 @@ export interface StudioIntentContinuationProjection {
  revalidate(reader: Pick<StateTransaction, "get">): Promise<boolean>;
 }
 
+/**
+ * Whether a media instrument has a file to measure on the intent unit now. A node whose subjects are unavailable or empty runs no
+ * measurement (it holds, or passes, without reaching the worker), so the preview has no measurement to bound for it: the intent
+ * animatic's narration check sits on every production and measures nothing until the animatic exists. A subject builder that throws
+ * counts as measuring.
+ */
+function measuresNow(state: StudioBindingState, node: StudioEvidenceNode): boolean {
+ const entry = STUDIO_INSTRUMENTS[node.instrument];
+ if (entry === undefined || entry.kind !== "media") return false;
+ try {
+  const subjects = entry.subject(state, INTENT_UNIT);
+  return "subjects" in subjects && subjects.subjects.length > 0;
+ } catch { return true; }
+}
+
 /** Bound the ordinary intent pass's possible effects without performing the pass or publishing a plan. */
 export async function prepareStudioIntentContinuation(rt: StudioRuntime, address: StudioAddress): Promise<StudioIntentContinuationProjection> {
  const observed = new Map<string, string>();
@@ -279,7 +294,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
      return payload === null || unit === null || studioEvidenceNodes(binding).some((node) => node.unitKind === unit.kind
       && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
     }) || instrumentGates.some((gate) => studioEvidenceNodes(binding).some((node) => node.unitKind === INTENT_UNIT.kind
-     && node.gate === gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media"
+     && node.gate === gate && node.authority === "instrument" && measuresNow(binding, node)
      && studioInstrumentCost({ node, state: binding, unit: INTENT_UNIT, release, registry: STUDIO_INSTRUMENTS }) !== "judged")))) {
      state = "unresolved";
     } else {
