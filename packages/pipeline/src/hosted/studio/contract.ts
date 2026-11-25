@@ -20,6 +20,7 @@ import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { ChangeProposal, ChangeRefusal, ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHostedExecutor, StudioToolPort, StudioWorkDispatcher } from "./agent-ports.ts";
 import type { StudioMediaRuntime } from "./media-ports.ts";
+import type { StudioProgramWorker } from "../../../../bridge/src/program-client.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
@@ -793,6 +794,12 @@ export interface StudioChangeInterpreter {
   interpret(input: StudioInterpretationInput & { readonly ceilingMicros?: number }): Promise<StudioInterpretation>;
 }
 
+/** The editorial render port. `worker` is null in a process that cannot reach the render worker. */
+export interface StudioEditorialRuntime {
+  readonly worker: StudioProgramWorker | null;
+  readonly jobs: { start(target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }): Promise<boolean> };
+}
+
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */
 export interface StudioRuntime {
   db: StateDatabase;
@@ -817,6 +824,8 @@ export interface StudioRuntime {
   measure?: StudioMeasurePort;
   tools?: StudioToolPort;
   production?: StudioProductionPort;
+  /** Absent in a process with no editorial renders configured. */
+  editorial?: StudioEditorialRuntime;
 }
 
 export function studioProposalPath(accountId: AccountId, productionId: string, proposalId: string): string {

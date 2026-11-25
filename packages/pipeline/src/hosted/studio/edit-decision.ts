@@ -31,6 +31,10 @@ export interface ResolvedPlacement {
  readonly durationInFrames: number;
  readonly volume: number;
  readonly duckTo: number | undefined;
+ readonly sourceInFrame: number;
+ readonly fadeInFrames: number;
+ readonly fadeOutFrames: number;
+ readonly loop: boolean | undefined;
 }
 
 export interface StudioEditDecisionRederive {
@@ -84,6 +88,10 @@ function resolveChecked(timeline: Timeline, soundEdit: SoundEdit): ResolvedPlace
    durationInFrames: placement.durationInFrames,
    volume: placement.volume,
    duckTo: placement.duckTo,
+   sourceInFrame: placement.sourceInFrame,
+   fadeInFrames: placement.fadeInFrames,
+   fadeOutFrames: placement.fadeOutFrames,
+   loop: placement.loop,
   };
  });
 }
@@ -141,16 +149,22 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
   durationInFrames: placement.durationInFrames,
   volume: placement.volume,
   ...(placement.duckTo === undefined ? {} : { duckTo: placement.duckTo }),
+  sourceInFrame: placement.sourceInFrame,
+  fadeInFrames: placement.fadeInFrames,
+  fadeOutFrames: placement.fadeOutFrames,
+  ...(placement.loop === undefined ? {} : { loop: placement.loop }),
  }));
 
  const voices = resolved
   .filter((placement) => placement.kind === "voice")
   .map((placement) => ({ digest: placement.digest, startFrame: placement.startFrame, durationInFrames: placement.durationInFrames }));
  return {
-  schemaVersion: 1,
+  schemaVersion: 2,
   takes,
   transitions,
   placements,
+  intentionalSilences: checkedSoundEdit.intentionalSilences.map(({ startFrame, endFrame }) => ({ startFrame, endFrame })),
+  duckRampFrames: checkedSoundEdit.duckRampFrames,
   captionTimingSource: { source: "narration_cues", digest: studioDigest(voices) },
  };
 }
@@ -160,7 +174,7 @@ export function deriveEditDecision(timeline: unknown, soundEdit: unknown): EditD
  * writes a new edit-decision revision (origin transform, authored by the system). Never touches the production document,
  * the controller head or an action (L18).
  */
-export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<StudioEditDecisionRederive> {
+export async function rederiveStudioEditDecision(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly summary?: string } = {}): Promise<StudioEditDecisionRederive> {
  const fence = options.expectedEpoch !== undefined ? { epoch: options.expectedEpoch } : await readStudioWorkFence(db, address);
  const state = await loadStudioBindingState(db, address);
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
@@ -189,7 +203,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
    digest,
    author: { kind: "system", component: "studio.edit-decision" },
    origin: "transform",
-   summary: "Derived the edit decision from the timeline and the sound edit",
+   summary: options.summary ?? "Derived the edit decision from the timeline and the sound edit",
    inputs: [
     { artifactId: timeline.artifactId, revision: timeline.revision, digest: timeline.digest },
     { artifactId: soundEdit.artifactId, revision: soundEdit.revision, digest: soundEdit.digest },

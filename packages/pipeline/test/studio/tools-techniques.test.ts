@@ -82,9 +82,10 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      // The shipped registry holds 55 commands: 51 declared before the mark placement and these four, in tool-commands/l-agents.json
+      // The shipped registry holds 79 commands, the sum of the tool-commands files: the 51 declared before the editorial render lane, 12 l-edit
+      // commands (E2), 12 assembly commands (CARRY) and the four mark placement commands in tool-commands/l-agents.json
       // (imagemagick/mark-raster-transparent, imagemagick/distort-perspective, imagemagick/composite-mark and opencv/trace-overlap).
-      expect(tools.commands).toHaveLength(55);
+      expect(tools.commands).toHaveLength(79);
       for (const id of ["imagemagick/mark-raster-transparent", "imagemagick/distort-perspective", "imagemagick/composite-mark", "opencv/trace-overlap"]) expect(tools.commandsById[id]).toBeDefined();
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
