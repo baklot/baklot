@@ -2388,6 +2388,8 @@ describe("studio media jobs", () => {
    if (!hooked.fired()) break;
    fired++;
    expect(w.sent.length).toBe(sentBefore);
+   // The admission's own two reads of the review are the fence's and the greenlight's: a rejection that lands before it has finished asking is held there, and nothing was ever reserved. The checks at dispatch would catch a later one, but not at the cost of a reservation.
+   if (nth <= 2) expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
    if ((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome === "held") held++;
   }
   expect(fired).toBeGreaterThanOrEqual(2);
