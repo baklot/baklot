@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "required": ["schemaVersion", "titles"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
     "titles": {
       "type": "object",
       "minProperties": 1,
@@ -17,29 +17,16 @@
         "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["text", "placement", "typography", "fromFrame", "toFrame"],
+          "required": ["text", "placement", "face", "size", "fromFrame", "toFrame"],
           "properties": {
-            "text": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
-            "placement": {
-              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-              "x-finding": {
-                "ref": "docs/plans/studio-application/stations/09-finishing.md field 2 and stations/10 finding about the set-type renderer (BUILD-2)",
-                "status": "open",
-                "note": "The placement vocabulary is not defined, so placement is free text."
-              }
-            },
-            "typography": {
-              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-              "x-finding": {
-                "ref": "docs/plans/studio-application/stations/09-finishing.md field 2 and BUILD-2",
-                "status": "open",
-                "note": "The typography reference is not defined; no set-type renderer exists in the grounding."
-              }
-            },
+            "text": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "placement": { "enum": ["upper-third", "center", "lower-third"] },
+            "face": { "enum": ["serif", "sans"] },
+            "size": { "enum": ["title", "credit"] },
             "fromFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
             "toFrame": {
               "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger",
-              "description": "Exclusive, and greater than fromFrame. Frames on the cut."
+              "description": "Exclusive and greater than fromFrame. Titles at the same placement cannot overlap; the mirror checks both rules."
             }
           }
         }

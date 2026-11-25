@@ -62,6 +62,7 @@ export interface DeployedJobEnvironment {
   readonly proof?: StudioProofEnvironment;
   readonly work?: StudioWorkEnvironment;
   readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string };
+  readonly editorial?: { readonly region: string; readonly job: string; readonly assemblyUrl: string };
   readonly sweeperEmail?: string;
   readonly pricing: StudioPricing;
   readonly mediaFetchUrl?: string;
@@ -83,6 +84,7 @@ const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-
 const CLOUD_RUN_JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const REVISION = /^[0-9a-f]{40}$/;
 const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
+const REGION_JOB = /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/;
 
 export function isLoopbackHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -152,6 +154,14 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     if (!match) throw new Error("STUDIO_MEDIA_JOB must be a region and job name");
     media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]! };
   }
+  // Both or neither (L-EDIT 5.6): the editorial job and the render worker it calls.
+  const editorialPair = pair(env, "STUDIO_EDITORIAL_JOB", "STUDIO_ASSEMBLY_URL");
+  let editorial: DeployedJobEnvironment["editorial"];
+  if (editorialPair !== undefined) {
+    const match = REGION_JOB.exec(editorialPair[0]);
+    if (!match) throw new Error("STUDIO_EDITORIAL_JOB must be a region and job name");
+    editorial = { region: match[1]!, job: match[2]!, assemblyUrl: parseAssemblyOrigin(editorialPair[1]) };
+  }
 
   const sweeperValue = optional(env, "STUDIO_SWEEPER_EMAIL");
   const sweeperEmail = sweeperValue === undefined ? undefined : parseEmail(sweeperValue, "STUDIO_SWEEPER_EMAIL");
@@ -202,6 +212,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     ...(proof === undefined ? {} : { proof }),
     ...(work === undefined ? {} : { work }),
     ...(media === undefined ? {} : { media }),
+    ...(editorial === undefined ? {} : { editorial }),
     ...(sweeperEmail === undefined ? {} : { sweeperEmail }),
     pricing,
     ...(mediaFetchUrl === undefined ? {} : { mediaFetchUrl }),
@@ -265,6 +276,13 @@ function parseInspectionOrigin(value: string): string {
   let url: URL;
   try { url = new URL(value); } catch { throw new Error("STUDIO_INSPECTION_URL must be an https origin"); }
   if (url.protocol !== "https:" || url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new Error("STUDIO_INSPECTION_URL must be an https origin");
+  return url.origin;
+}
+
+export function parseAssemblyOrigin(value: string): string {
+  let url: URL;
+  try { url = new URL(value); } catch { throw new Error("STUDIO_ASSEMBLY_URL must be an https origin"); }
+  if (url.protocol !== "https:" || url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new Error("STUDIO_ASSEMBLY_URL must be an https origin");
   return url.origin;
 }
 

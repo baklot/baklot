@@ -2,12 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/documents/mix.schema.json",
   "title": "Mix specification",
-  "description": "The mix specification: the program loudness target and the loudness rule the rendered mix is measured against (phase 9, station 37). The program target uses the field names of LoudnessExpectation (packages/core/src/ports.ts:259-264), per SD10. loudnessExpectation below is shared with master-spec, and no other slice needs it.",
+  "description": "A mix uses an explicitly chosen loudness standard, a rule and one gain per stem. The mirror checks that the program matches the named standard.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "program", "rule"],
+  "required": ["schemaVersion", "standard", "program", "rule", "stems"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
+    "standard": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
     "program": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation" },
     "rule": {
       "type": "string",
@@ -18,9 +19,28 @@
         "status": "open",
         "note": "The default loudness and the default rule are not stated; the enum names the two renders the mix may use, and the choice for a production is open."
       }
+    },
+    "stems": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["voice", "score", "bed", "effect"],
+      "properties": {
+        "voice": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/stem" },
+        "score": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/stem" },
+        "bed": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/stem" },
+        "effect": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/stem" }
+      }
     }
   },
   "$defs": {
+    "stem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gainDb"],
+      "properties": {
+        "gainDb": { "type": "number", "minimum": -30, "maximum": 12, "multipleOf": 0.1 }
+      }
+    },
     "loudnessExpectation": {
       "type": "object",
       "additionalProperties": false,
@@ -29,7 +49,7 @@
       "properties": {
         "targetLufs": { "type": "number" },
         "toleranceLu": { "type": "number", "minimum": 0 },
-        "maxLoudnessRangeLu": { "type": "number", "minimum": 0 },
+        "maxLoudnessRangeLu": { "type": ["number", "null"], "minimum": 0 },
         "maxTruePeakDbfs": { "type": "number" }
       }
     }

@@ -5,9 +5,9 @@
   "description": "What the cut lock binds (phase 8, station 35; 02 section 7.5): every placed take with its frames, every transition, every voice, score, bed and effect placement with its timing and level, and the caption timing source. Every reference is a content digest, never an artifact id (02 section 7.5, rule 2). It is derived from timeline and sound-edit (SD11), so it carries no ids at all. Its lists are in the order the cut plays them.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "takes", "transitions", "placements", "captionTimingSource"],
+  "required": ["schemaVersion", "takes", "transitions", "placements", "intentionalSilences", "duckRampFrames", "captionTimingSource"],
   "properties": {
-    "schemaVersion": { "const": 1 },
+    "schemaVersion": { "const": 2 },
     "takes": {
       "type": "array",
       "description": "Every placed item in cut order, by content digest. A composite or passage appears here with inFrame 0 and outFrame its duration.",
@@ -48,28 +48,59 @@
     },
     "placements": {
       "type": "array",
-      "description": "Every voice, score, bed and effect placement, sorted by startFrame and then by digest. startFrame is the timeline frame the placement starts on, derived from its anchor.",
+      "description": "Every placement sorted by start frame, digest and kind. A bed retains its loop choice.",
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["kind", "digest", "startFrame", "durationInFrames", "volume"],
+        "required": ["kind", "digest", "startFrame", "durationInFrames", "volume", "sourceInFrame", "fadeInFrames", "fadeOutFrames"],
         "properties": {
           "kind": { "$ref": "https://backlot.local/contracts/studio/documents/sound-edit.schema.json#/$defs/placementKind" },
           "digest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" },
           "startFrame": { "type": "integer" },
           "durationInFrames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" },
-          "volume": { "type": "number", "minimum": 0 },
-          "duckTo": { "type": "number", "minimum": 0, "description": "Required on a voice placement." }
+          "volume": { "type": "number", "minimum": 0, "maximum": 4 },
+          "duckTo": { "type": "number", "minimum": 0, "maximum": 4, "description": "Required on a voice placement." },
+          "sourceInFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "fadeInFrames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "fadeOutFrames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "loop": { "type": "boolean", "description": "Required for a bed and present only on beds." }
         },
-        "if": { "properties": { "kind": { "const": "voice" } }, "required": ["kind"] },
-        "then": {
-          "properties": { "duckTo": { "type": "number", "minimum": 0 } },
-          "required": ["duckTo"],
-          "additionalProperties": true,
-          "description": "A voice placement must state the music level under it. This constrains duckTo only; the parent forbids other keys."
+        "allOf": [
+          {
+            "if": { "properties": { "kind": { "const": "voice" } }, "required": ["kind"] },
+            "then": {
+              "properties": { "duckTo": { "type": "number", "minimum": 0, "maximum": 4 } },
+              "required": ["duckTo"],
+              "additionalProperties": true,
+              "description": "A voice placement states its ducking level. The parent governs other keys."
+            }
+          },
+          {
+            "if": { "properties": { "kind": { "const": "bed" } }, "required": ["kind"] },
+            "then": {
+              "properties": { "loop": { "type": "boolean" } },
+              "required": ["loop"],
+              "additionalProperties": true,
+              "description": "A bed states whether it loops. The parent governs other keys."
+            }
+          }
+        ]
+      }
+    },
+    "intentionalSilences": {
+      "type": "array",
+      "description": "The exclusive end of each silence is greater than its start; the mirror checks the pair.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["startFrame", "endFrame"],
+        "properties": {
+          "startFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" },
+          "endFrame": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger" }
         }
       }
     },
+    "duckRampFrames": { "type": "integer", "minimum": 1, "maximum": 60 },
     "captionTimingSource": {
       "type": "object",
       "additionalProperties": false,
@@ -81,8 +112,8 @@
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
           "x-finding": {
             "ref": "docs/plans/studio-application/stations/35-cut-review (Findings, open item 8)",
-            "status": "open",
-            "note": "The composition is the canonical digest of the voice placements as [{digest, startFrame, durationInFrames}], in cut order (sorted by startFrame, then by digest, as the converter sorts them). The schema cannot check it, so the document mirror must recompute it from the placements."
+            "status": "closed_by_schema",
+            "note": "The mirror recomputes the canonical digest of voice placements as [{digest, startFrame, durationInFrames}] in cut order."
           }
         }
       }

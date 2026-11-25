@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "kind": "cut",
+  "profile": "cut-v1",
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "frames": 180,
+  "picture": {
+    "items": [
+      {
+        "id": "SH001",
+        "input": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+        "inFrame": 0,
+        "outFrame": 90,
+        "grade": null
+      },
+      {
+        "id": "SH002",
+        "input": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+        "inFrame": 0,
+        "outFrame": 90,
+        "grade": null
+      }
+    ],
+    "joins": [
+      {
+        "after": 0,
+        "method": "dissolve",
+        "frames": 0
+      }
+    ],
+    "titles": []
+  },
+  "sound": {
+    "placements": [
+      {
+        "id": "line1",
+        "kind": "voice",
+        "input": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+        "sourceInFrame": 0,
+        "startFrame": 0,
+        "durationInFrames": 60,
+        "volume": 1,
+        "duckTo": 0.2,
+        "fadeInFrames": 0,
+        "fadeOutFrames": 0
+      },
+      {
+        "id": "bed1",
+        "kind": "bed",
+        "input": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+        "sourceInFrame": 0,
+        "startFrame": 0,
+        "durationInFrames": 180,
+        "volume": 0.5,
+        "duckTo": null,
+        "fadeInFrames": 5,
+        "fadeOutFrames": 5,
+        "loop": true
+      }
+    ],
+    "silences": [],
+    "duckRampFrames": 10,
+    "stems": null,
+    "loudness": null
+  },
+  "textFree": false,
+  "measure": {
+    "frames": true,
+    "loudness": true,
+    "stems": false,
+    "levels": false,
+    "joins": false,
+    "spans": [],
+    "pauses": [],
+    "probe": []
+  },
+  "archive": null,
+  "inputs": [
+    {
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+      "mediaType": "video/mp4",
+      "bytes": 1024
+    },
+    {
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+      "mediaType": "video/mp4",
+      "bytes": 1024
+    },
+    {
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000003",
+      "mediaType": "audio/wav",
+      "bytes": 1024
+    },
+    {
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000004",
+      "mediaType": "audio/wav",
+      "bytes": 1024
+    }
+  ]
+}

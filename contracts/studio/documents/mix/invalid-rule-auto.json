@@ -1,10 +1,25 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
+  "standard": "ebu-r128",
   "program": {
-    "targetLufs": -22.5,
-    "toleranceLu": 1.5,
-    "maxLoudnessRangeLu": 6,
-    "maxTruePeakDbfs": -3
+    "targetLufs": -23,
+    "toleranceLu": 0.2,
+    "maxLoudnessRangeLu": null,
+    "maxTruePeakDbfs": -1
   },
-  "rule": "auto"
+  "rule": "auto",
+  "stems": {
+    "voice": {
+      "gainDb": 0
+    },
+    "score": {
+      "gainDb": 0
+    },
+    "bed": {
+      "gainDb": 0
+    },
+    "effect": {
+      "gainDb": 0
+    }
+  }
 }
