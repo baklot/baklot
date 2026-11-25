@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { PaidHolds, paidCostVerified, type PaidHoldRow } from "../proof/paid-holds.ts";
 
 const row = (input: Partial<PaidHoldRow> & Pick<PaidHoldRow, "operationId">): PaidHoldRow => ({
-  operationClass: "shot-video", state: "dispatching", settledMicros: null, basis: "pending", reservedMicros: 0, maximumMicros: input.reservedMicros ?? 0, ...input,
+  operationClass: "shot-video", endpointId: "kie.video", state: "dispatching", settledMicros: null, basis: "pending", reservedMicros: 0, maximumMicros: input.reservedMicros ?? 0, ...input,
 });
 const settled = (operationId: string, settledMicros: number, extra: Partial<PaidHoldRow> = {}): PaidHoldRow => row({ operationId, state: "settled", settledMicros, basis: "actual", reservedMicros: 0, ...extra });
 
@@ -125,5 +125,74 @@ describe("A1's hold binds each request to the quote the studio bound for it", ()
     ];
     expect(holds.totals(rows)).toEqual({ spentMicros: 0, heldMicros: 1_400 + 9_400 });
     expect([holds.capOf("r1"), holds.capOf("r2")]).toEqual([1_400, 9_400]);
+  });
+});
+
+describe("a request that can cost money is covered only by the one operation in dispatch that the step armed and the studio quoted, going to its route's host", () => {
+  const HOSTS: Readonly<Record<string, string>> = { "fal.flux": "fal.run", "kie.video": "api.kie.ai", "atlas.image": "api.atlascloud.ai" };
+  const hostOf = (endpointId: string): string | null => HOSTS[endpointId] ?? null;
+  const armed = (): PaidHolds => {
+    const holds = new PaidHolds();
+    holds.arm([{ operationClass: "poc-study", capMicros: 5_530 }]);
+    return holds;
+  };
+  const dispatching = (extra: Partial<PaidHoldRow> = {}): PaidHoldRow => row({ operationId: "op-1", operationClass: "poc-study", endpointId: "fal.flux", state: "dispatching", reservedMicros: 2_765, maximumMicros: 2_765, ...extra });
+  const refusal = (holds: PaidHolds, rows: readonly PaidHoldRow[], host = "fal.run"): string | null => holds.sendRefusal(rows, { host }, hostOf);
+
+  test("covers the operation in dispatch that took an armed authorization, and binds its hold to the quote it was admitted at", () => {
+    const holds = armed();
+    expect(refusal(holds, [dispatching()])).toBeNull();
+    expect(holds.capOf("op-1")).toBe(5_530);
+    const small = armed();
+    expect(refusal(small, [dispatching({ reservedMicros: 700, maximumMicros: 700 })])).toBeNull();
+    expect(small.capOf("op-1")).toBe(1_400);
+    // Rows that finished in an earlier step already hold their own authorizations, so they do not count against this one.
+    const later = new PaidHolds();
+    later.arm([{ operationClass: "poc-study", capMicros: 5_530 }]);
+    const done = settled("done-1", 10, { operationClass: "poc-study" });
+    later.retire([done]);
+    later.arm([{ operationClass: "poc-study", capMicros: 5_530 }]);
+    expect(refusal(later, [done, dispatching()])).toBeNull();
+    expect(later.capOf("done-1")).toBe(5_530);
+  });
+
+  test("refuses when nothing is in dispatch: a reserved, acknowledged, finished, unknown or unsubmitted operation, or none at all, covers no send", () => {
+    expect(refusal(armed(), [])).toBe("the studio has admitted no request in dispatch, so no quote or reservation covers this one");
+    for (const state of ["reserved", "acknowledged", "result_ready", "settled", "unknown", "not_submitted"] as const) {
+      expect({ state, refusal: refusal(armed(), [dispatching({ state })]) }).toEqual({ state, refusal: "the studio has admitted no request in dispatch, so no quote or reservation covers this one" });
+    }
+  });
+
+  test("refuses when two are in dispatch, since this one cannot be told from the other", () => {
+    expect(refusal(armed(), [dispatching(), dispatching({ operationId: "op-2" })])).toBe("2 requests are in dispatch at once, so this one cannot be told from the others");
+  });
+
+  test("refuses an operation the step never armed: another class, or an authorization retired when its step ended", () => {
+    const other = armed();
+    expect(refusal(other, [dispatching({ operationClass: "sound-effect" })])).toBe("op-1 is not a request this step armed an authorization for");
+    expect(other.capOf("op-1")).toBeNull();
+    // A step that ended with its request still queued drops that authorization, so the request a later pass admits is not covered.
+    const retired = armed();
+    retired.retire([]);
+    expect(refusal(retired, [dispatching()])).toBe("op-1 is not a request this step armed an authorization for");
+    // An authorization that another row already took does not cover a second row of its class.
+    const taken = armed();
+    expect(refusal(taken, [dispatching()])).toBeNull();
+    expect(refusal(taken, [settled("op-1", 5, { operationClass: "poc-study", endpointId: "fal.flux" }), dispatching({ operationId: "op-9" })])).toBe("op-9 is not a request this step armed an authorization for");
+  });
+
+  test("refuses an operation the studio bound no quote for: none, zero, negative, fractional or not a number", () => {
+    for (const maximumMicros of [0, -5, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect({ maximumMicros, refusal: refusal(armed(), [dispatching({ maximumMicros })]) }).toEqual({ maximumMicros, refusal: "the studio bound no quote for op-1" });
+    }
+  });
+
+  test("refuses a request to another vendor than the operation's route names, and an operation whose route this run does not know", () => {
+    expect(refusal(armed(), [dispatching()], "api.kie.ai")).toBe("a request to api.kie.ai is not the one op-1 sends: its route goes to fal.run");
+    for (const host of ["api.atlascloud.ai", "queue.fal.run", "fal.run.evil.example", "FAL.RUN", ""]) {
+      expect({ host, refused: refusal(armed(), [dispatching()], host) !== null }).toEqual({ host, refused: true });
+    }
+    expect(refusal(armed(), [dispatching({ endpointId: "fal.unheard-of" })])).toBe("the route fal.unheard-of of op-1 names no vendor host this run knows");
+    expect(refusal(armed(), [dispatching({ endpointId: "atlas.image" })], "api.atlascloud.ai")).toBeNull();
   });
 });

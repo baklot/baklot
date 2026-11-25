@@ -5,7 +5,7 @@ import type { VendorFetch } from "../server/deps.ts";
 import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildPaidQuotePlan, paidCapOf, paidJobOf, paidStep, type PaidQuotePlan } from "../proof/paid-plan.ts";
 import { runPaidRoutes, type PaidRunEvidence, type PaidRunReport, type PaidRunSink } from "../proof/paid-routes.ts";
-import { createPaidWorld, paidApiHosts, paidResultHosts, setPaidClassCap, steppedPaidClock, type PaidWorld } from "../proof/paid-world.ts";
+import { createPaidWorld, paidApiHosts, paidResultHosts, PaidSendRefused, setPaidClassCap, steppedPaidClock, type PaidClock, type PaidWorld } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies, type PaidFakes } from "./paid-fakes.ts";
 
 /** Ahead of real time: the studio's direct-audio spool compares its deadline with the process clock, so a stepped clock in the past would expire it. */
@@ -341,6 +341,20 @@ describe("the whole composition on fakes", () => {
   for (const expected of ["01-fal-still.png", "02-atlas-still.png", "07-kie-shot-take.mp4", "08-atlas-shot-take.mp4", "05-fal-still-edit.png", "13-elevenlabs-speech.mp3", "14-atlas-speech.mp3", "18-kie-music.mp3"]) expect(names).toContain(expected);
  });
 
+ test("sends nothing once the last step has disarmed the gate: a request that can cost money is refused before the network, with the reason recorded", async () => {
+  expect(run.world.gate.current()).toBeNull();
+  const before = run.fakes.sent();
+  const refusals = run.world.egress.refusals.length;
+  const sends = [
+   ["https://fal.run/fal-ai/flux/schnell", { prompt: "p" }],
+   ["https://api.kie.ai/api/v1/jobs/createTask", { model: "volcengine/video-to-video-lip-sync", input: {} }],
+   ["https://api.atlascloud.ai/api/v1/model/generateImage", { model: "black-forest-labs/flux-dev", prompt: "p" }],
+  ] as const;
+  for (const [url, body] of sends) await expect(run.world.egress.fetch(url, { method: "POST", body: JSON.stringify(body) })).rejects.toBeInstanceOf(PaidSendRefused);
+  expect(run.fakes.sent()).toBe(before);
+  expect(run.world.egress.refusals.slice(refusals)).toEqual(sends.map(([url]) => `${new URL(url).hostname}${new URL(url).pathname}: no step is armed, so a request that can cost money is not sent`));
+ });
+
  test("an input URL on a host no policy names is refused by the studio with nothing sent", async () => {
   const kieShot = reportOf().outcomes.find((outcome) => outcome.step === "kie-shot");
   if (kieShot === undefined || !("evidence" in kieShot) || kieShot.evidence.still === undefined) throw new Error("the shot made no still");
@@ -505,6 +519,79 @@ describe("A1's hold, end to end", () => {
    expect(report.evidence).toMatchObject({ spentMicros: 0, heldMicros: line.capMicros });
    // Not only the last write: the one afterStep makes, and each between, keeps the whole cap while the cost is unknown.
    for (const total of memory.settlements.slice(1)) expect(total.heldMicros).toBeGreaterThanOrEqual(line.capMicros);
+  } finally {
+   await world.dispose();
+   await fakes.close();
+   restore();
+  }
+ }, 300_000);
+
+ test("the settlement wait admits and sends nothing: a request still queued after the last step stays queued, and no vendor receives it", async () => {
+  const restore = injectPaidFetchPolicies();
+  const fakes = await createPaidFakes({});
+  const lost: VendorFetch = async (input, init) => {
+   const response = await fakes.network(input, init);
+   if ((init?.method ?? "GET") === "POST" && new URL(String(input)).hostname === "fal.run") throw new Error("the acknowledgement was lost after the vendor accepted the request");
+   return response;
+  };
+  const stepped = steppedPaidClock(START);
+  const queued: { world: PaidWorld | null; actionId: string | null } = { world: null, actionId: null };
+  // The first pause of 30 s is the settlement wait's own. A request is queued then, as one that was still queued when its step timed out.
+  const clock: PaidClock = {
+   now: () => stepped.now(),
+   async pause(ms) {
+    if (ms === 30_000 && queued.actionId === null && queued.world !== null) {
+     const music = paidStep("kie-music");
+     const base = paidJobOf(music, {});
+     await setPaidClassCap(queued.world.db, queued.world.address.accountId, music.route.operationClass, 200_000);
+     queued.actionId = (await enqueueStudioMediaJob(queued.world.db, queued.world.address, { ...base, unit: { kind: "proof", id: "stray" }, result: { ...base.result, artifactId: "temp-score/paid-routes-stray/1" } }, { clock: () => stepped.now() })).actionId;
+    }
+    await stepped.pause(ms);
+   },
+  };
+  const world = await createPaidWorld({ clock, network: lost, keys: FAKE_KEYS });
+  queued.world = world;
+  const memory = memorySink();
+  try {
+   const report = await runPaidRoutes({ world, plan: buildPaidQuotePlan(), a1: A1, headSha: HEAD, sink: memory.sink, selected: ["fal-still"], settleWaitMs: 300_000 });
+   expect(report.outcomes[0]?.status === "unknown" || report.outcomes[0]?.status === "pending").toBe(true);
+   const actionId = queued.actionId;
+   if (actionId === null) throw new Error("the settlement wait never ran, so nothing was queued");
+   // The wait ran with a request queued and admitted nothing: the ledger holds the one request the step sent, and no other vendor was reached.
+   expect(report.evidence.ledger).toHaveLength(1);
+   expect(fakes.kie.requests).toHaveLength(0);
+   expect(world.egress.refused()).toBe(0);
+   expect((await readStudioMediaJob(world.db, world.address, actionId)).state).toBe("queued");
+  } finally {
+   await world.dispose();
+   await fakes.close();
+   restore();
+  }
+ }, 300_000);
+
+ test("a request to another vendor, made while a step's own request is in dispatch, is refused by the guard, and the step's own request still goes", async () => {
+  const restore = injectPaidFetchPolicies();
+  const fakes = await createPaidFakes({});
+  const stray: { world: PaidWorld | null; outcome: string | null } = { world: null, outcome: null };
+  const network: VendorFetch = async (input, init) => {
+   // The fal still has passed the guard and is on its way. Another request now tries to leave for KIE, though the one operation in dispatch goes to fal.run.
+   if ((init?.method ?? "GET") === "POST" && new URL(String(input)).hostname === "fal.run" && stray.world !== null && stray.outcome === null) {
+    stray.outcome = await stray.world.egress.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST", body: JSON.stringify({ model: "volcengine/video-to-video-lip-sync", input: {} }) })
+     .then(() => "sent", (error: unknown) => error instanceof PaidSendRefused ? error.message : "failed");
+   }
+   return fakes.network(input, init);
+  };
+  const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS });
+  stray.world = world;
+  const memory = memorySink();
+  try {
+   const report = await runPaidRoutes({ world, plan: buildPaidQuotePlan(), a1: A1, headSha: HEAD, sink: memory.sink, selected: ["fal-still"] });
+   expect(stray.outcome).toMatch(/^paid send refused: a request to api\.kie\.ai is not the one .* sends: its route goes to fal\.run$/);
+   expect(fakes.kie.requests).toHaveLength(0);
+   expect(world.egress.refusals).toEqual([expect.stringMatching(/^api\.kie\.ai\/api\/v1\/jobs\/createTask: a request to api\.kie\.ai is not the one .* sends: its route goes to fal\.run$/)]);
+   expect(report.outcomes[0]).toMatchObject({ step: "fal-still" });
+   expect(report.outcomes[0] !== undefined && "evidence" in report.outcomes[0]).toBe(true);
+   expect(report.evidence.ledger).toHaveLength(1);
   } finally {
    await world.dispose();
    await fakes.close();

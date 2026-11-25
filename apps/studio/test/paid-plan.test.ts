@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { EgressRefused, type VendorFetch } from "../server/deps.ts";
+import type { StudioWorkRuntime, StudioWorkStep } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { A1_SETTLEMENT_FORMAT, parseA1Settlement } from "../proof/a1-ledger.ts";
 import {
  buildPaidQuotePlan, PAID_DRY_RUN_FORMAT, PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidCapOf, paidDryRunArtifact, paidPlanDigest,
@@ -13,7 +14,7 @@ import {
 } from "../proof/paid-plan.ts";
 import { paidAdmissionBlockers } from "../proof/paid-plan.ts";
 import { PAID_KEY_ENV_NAMES, paidOverruns, paidRoutesMain, paidRunAdmission, paidRunComplete, type PaidRouteEvidence, type PaidRouteOutcome, type PaidRunLedgerEvidence } from "../proof/paid-routes.ts";
-import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, PaidSendRefused, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
+import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidDrainRuntime, paidEgress, paidEndpointHost, paidFreeWire, paidProviderIo, paidResultHosts, PaidSendRefused, steppedPaidClock, type PaidResultRecord, type PaidSendControls } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
 import fetchPolicies from "../server/media-fetch-policies.json";
 
@@ -273,15 +274,15 @@ describe("admission and the result routes", () => {
 });
 
 describe("the egress guard", () => {
- const hosts = { api: new Set(["api.kie.ai", "api.fal.ai", "api.elevenlabs.io"]), result: ["v3.fal.media", "tempfile.aiquickdraw.com"] };
- function guarded() {
+ const hosts = { api: new Set(["api.kie.ai", "api.fal.ai", "api.elevenlabs.io", "api.atlascloud.ai", "generativelanguage.googleapis.com"]), result: ["v3.fal.media", "tempfile.aiquickdraw.com"] };
+ function guarded(send?: PaidSendControls) {
   const calls: { readonly url: string; readonly init: RequestInit | undefined }[] = [];
-  const egress = paidEgress(async (input, init) => { calls.push({ url: String(input), init }); return new Response("ok", { status: 200 }); }, hosts);
+  const egress = paidEgress(async (input, init) => { calls.push({ url: String(input), init }); return new Response("ok", { status: 200 }); }, hosts, send);
   return { egress, calls };
  }
 
  test("lets an exact vendor or result host through over https, records it without its query, and forbids a redirect", async () => {
-  const { egress, calls } = guarded();
+  const { egress, calls } = guarded({ authorize: async () => null });
   await egress.fetch("https://api.kie.ai/api/v1/jobs/createTask?secret=1", { method: "POST" });
   await egress.fetch("https://v3.fal.media/files/out.png");
   expect(egress.requests).toEqual([
@@ -318,45 +319,136 @@ describe("the egress guard", () => {
   expect(egress.refused()).toBe(4);
  });
 
- test("binds the hold before a request that is not a read can leave, never for a read, and a hook that throws stops the request", async () => {
+ test("a guard built with no authorization is closed: any request that is not a read and not a listed free wire is refused before the network, and a read still passes", async () => {
+  const { egress, calls } = guarded();
+  const sends = [
+   ["https://api.kie.ai/api/v1/jobs/createTask", "POST"], ["https://api.elevenlabs.io/v1/text-to-speech/v", "POST"], ["https://api.elevenlabs.io/v1/history/x", "DELETE"],
+   ["https://api.kie.ai/api/v1/jobs/createTask", "PUT"], ["https://api.kie.ai/api/v1/jobs/recordInfo", "HEAD"], ["https://api.atlascloud.ai/api/v1/model/generateImage", "POST"],
+   ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", "POST"],
+  ] as const;
+  for (const [url, method] of sends) await expect(egress.fetch(url, { method, body: "{}" })).rejects.toBeInstanceOf(PaidSendRefused);
+  expect(calls).toHaveLength(0);
+  expect(egress.refused()).toBe(sends.length);
+  expect(egress.refusals).toHaveLength(sends.length);
+  expect(egress.refusals[0]).toBe("api.kie.ai/api/v1/jobs/createTask: no authorization is wired, so a request that can cost money is not sent");
+  await egress.fetch("https://api.kie.ai/api/v1/jobs/recordInfo?taskId=1");
+  await egress.fetch("https://v3.fal.media/files/out.png");
+  expect(calls).toHaveLength(2);
+ });
+
+ test("sends the listed free wires with nothing armed, and none of their lookalikes: another path, method, vendor or file route can cost money", async () => {
+  const free = [
+   ["https://api.atlascloud.ai/api/v1/model/calculate", "POST", "atlas price quote"], ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens", "POST", "gemini token count"],
+   ["https://generativelanguage.googleapis.com/upload/v1beta/files", "POST", "gemini file upload"], ["https://generativelanguage.googleapis.com/upload/v1beta/files/fake-1?upload_id=u", "POST", "gemini file upload"],
+   ["https://generativelanguage.googleapis.com/v1beta/files/fake-1", "DELETE", "gemini file delete"],
+  ] as const;
+  const { egress, calls } = guarded();
+  for (const [url, method, kind] of free) {
+   const target = new URL(url);
+   expect({ url, kind: paidFreeWire({ method, host: target.hostname, path: target.pathname, body: null }) }).toEqual({ url, kind });
+   await egress.fetch(url, { method, body: "{}" });
+  }
+  expect(calls).toHaveLength(free.length);
+  expect(egress.refused()).toBe(0);
+  const lookalikes = [
+   ["https://api.atlascloud.ai/api/v1/model/generateImage", "POST"], ["https://api.atlascloud.ai/api/v1/model/calculate", "DELETE"], ["https://api.atlascloud.ai/api/v1/model/calculate/x", "POST"],
+   ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent", "POST"], ["https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens", "DELETE"],
+   ["https://generativelanguage.googleapis.com/v1beta/files/fake-1", "POST"], ["https://generativelanguage.googleapis.com/v1beta/files/a/b", "DELETE"], ["https://generativelanguage.googleapis.com/upload/v1beta/files/a/b", "POST"],
+   ["https://api.kie.ai/api/v1/model/calculate", "POST"], ["https://api.elevenlabs.io/v1beta/models/x:countTokens", "POST"], ["https://api.elevenlabs.io/upload/v1beta/files", "POST"],
+  ] as const;
+  for (const [url, method] of lookalikes) {
+   const target = new URL(url);
+   expect({ url, method, kind: paidFreeWire({ method, host: target.hostname, path: target.pathname, body: null }) }).toEqual({ url, method, kind: null });
+   await expect(egress.fetch(url, { method, body: "{}" })).rejects.toBeInstanceOf(PaidSendRefused);
+  }
+  expect(calls).toHaveLength(free.length);
+ });
+
+ test("sends a request that can cost money only when the authorization covers it: after the send rule, awaited first, and nothing leaves when it refuses or throws", async () => {
   const order: string[] = [];
-  const egress = paidEgress(async () => { order.push("network"); return new Response("ok", { status: 200 }); }, hosts, undefined, async (request) => { order.push(`bind ${request.method} ${request.path}`); await Promise.resolve(); });
+  const egress = paidEgress(async () => { order.push("network"); return new Response("ok", { status: 200 }); }, hosts, {
+   rule: (request) => request.path === "/api/v1/jobs/ruled" ? "the rule refuses it" : null,
+   authorize: async (request) => { order.push(`authorize ${request.method} ${request.path}`); await Promise.resolve(); return request.path.endsWith("/no") ? "the authorization refuses it" : null; },
+  });
   await egress.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST", body: "{}" });
   await egress.fetch("https://v3.fal.media/files/out.png");
-  await egress.fetch("https://api.kie.ai/api/v1/jobs/recordInfo?taskId=1", { method: "GET" });
+  await egress.fetch("https://api.atlascloud.ai/api/v1/model/calculate", { method: "POST", body: "{}" });
+  await expect(egress.fetch("https://evil.example/x", { method: "POST" })).rejects.toBeInstanceOf(EgressRefused);
+  await expect(egress.fetch("https://api.kie.ai/api/v1/jobs/ruled", { method: "POST" })).rejects.toBeInstanceOf(PaidSendRefused);
+  await expect(egress.fetch("https://api.kie.ai/api/v1/jobs/no", { method: "POST" })).rejects.toBeInstanceOf(PaidSendRefused);
   await egress.fetch("https://api.elevenlabs.io/v1/history/x", { method: "DELETE" });
-  expect(order).toEqual(["bind POST /api/v1/jobs/createTask", "network", "network", "network", "bind DELETE /v1/history/x", "network"]);
-  const failing = paidEgress(async () => { order.push("leaked"); return new Response("ok"); }, hosts, undefined, async () => { throw new Error("the settlement summary could not be written"); });
+  expect(order).toEqual(["authorize POST /api/v1/jobs/createTask", "network", "network", "network", "authorize POST /api/v1/jobs/no", "authorize DELETE /v1/history/x", "network"]);
+  expect(egress.refusals).toEqual(["api.kie.ai/api/v1/jobs/ruled: the rule refuses it", "api.kie.ai/api/v1/jobs/no: the authorization refuses it"]);
+  expect(egress.refused()).toBe(3);
+  const failing = paidEgress(async () => { order.push("leaked"); return new Response("ok"); }, hosts, { authorize: async () => { throw new Error("the settlement summary could not be written"); } });
   await expect(failing.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST" })).rejects.toThrow("the settlement summary could not be written");
   expect(order).not.toContain("leaked");
   expect(failing.requests).toEqual([]);
  });
 
- test("binds only a request the host rules and the send rule let through, and after the send rule", async () => {
-  const bound: string[] = [];
-  const egress = paidEgress(async () => new Response("ok"), hosts, (request) => request.path === "/api/v1/jobs/createTask" ? "the rule refuses it" : null, async (request) => { bound.push(request.path); });
-  await expect(egress.fetch("https://evil.example/x", { method: "POST" })).rejects.toBeInstanceOf(EgressRefused);
-  await expect(egress.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST" })).rejects.toBeInstanceOf(PaidSendRefused);
-  await egress.fetch("https://api.elevenlabs.io/v1/text-to-speech/v", { method: "POST" });
-  expect(bound).toEqual(["/v1/text-to-speech/v"]);
-  expect(egress.refused()).toBe(2);
- });
-
- test("a run's world awaits the armed authorization's binding before every request that is not a read, and only while one is armed", async () => {
+ test("a run's world sends a request that can cost money only inside an armed step, and only when the armed authorization covers it: not before one is armed, not when it refuses, and not after it is disarmed", async () => {
   const events: string[] = [];
   const world = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => { events.push("network"); return new Response("ok"); }, keys: {} });
   try {
-   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
-   world.gate.arm({ step: "fal-still", capMicros: 5_530, bind: async () => { await Promise.resolve(); events.push("bind"); } });
-   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
+   const post = () => world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
+   await expect(post()).rejects.toThrow("no step is armed, so a request that can cost money is not sent");
+   world.gate.arm({ step: "fal-still", capMicros: 5_530, authorize: async () => { await Promise.resolve(); events.push("authorize"); return null; } });
+   await post();
    await world.egress.fetch("https://api.kie.ai/x");
+   world.gate.arm({ step: "fal-still", capMicros: 5_530, authorize: async () => "the armed authorization refuses it" });
+   await expect(post()).rejects.toThrow("the armed authorization refuses it");
    world.gate.arm(null);
-   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
-   expect(events).toEqual(["network", "bind", "network", "network", "network"]);
+   await expect(post()).rejects.toBeInstanceOf(PaidSendRefused);
+   // A quote is not a send: it needs no armed step.
+   await world.egress.fetch("https://api.atlascloud.ai/api/v1/model/calculate", { method: "POST", body: "{}" });
+   expect(events).toEqual(["authorize", "network", "network", "network"]);
+   expect(world.egress.refusals).toEqual([
+    "api.kie.ai/x: no step is armed, so a request that can cost money is not sent",
+    "api.kie.ai/x: the armed authorization refuses it",
+    "api.kie.ai/x: no step is armed, so a request that can cost money is not sent",
+   ]);
   } finally {
    await world.dispose();
   }
  }, 120_000);
+
+ test("the drain runtime steps no action and keeps everything else the work runtime reconciles and settles with", async () => {
+  const world = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => new Response("ok"), keys: {} });
+  try {
+   const calls: string[] = [];
+   const stepper = (name: string) => async (): Promise<StudioWorkStep> => { calls.push(name); return "finished"; };
+   const stepped: StudioWorkRuntime = { ...world.work, stepMedia: stepper("media"), stepGeneration: stepper("generation") };
+   const drain = paidDrainRuntime(stepped);
+   expect(await drain.stepMedia(world.address, "an-action", Date.now() + 60_000, null)).toBe("nothing");
+   expect(await drain.stepGeneration(world.address, "an-action", Date.now() + 60_000, null)).toBe("nothing");
+   expect(calls).toEqual([]);
+   for (const key of ["db", "clock", "maxClockSkewMs", "workerId", "leaseMs", "releaseKey", "settle", "reconcileUnknown", "afterWork", "productions", "log"] as const) expect({ key, same: drain[key] === stepped[key] }).toEqual({ key, same: true });
+   // The world's own drain is that construction over its own work runtime, so it steps nothing where its work runtime steps.
+   expect(await world.drain.stepMedia(world.address, "an-action", Date.now() + 60_000, null)).toBe("nothing");
+   expect(await world.drain.stepGeneration(world.address, "an-action", Date.now() + 60_000, null)).toBe("nothing");
+   expect(world.drain.settle).toBe(world.work.settle);
+   expect(world.drain.stepMedia).not.toBe(world.work.stepMedia);
+   expect(world.drain.stepGeneration).not.toBe(world.work.stepGeneration);
+  } finally {
+   await world.dispose();
+  }
+ }, 120_000);
+
+ test("names the vendor host of a route by the endpoint table, and no host for a route it does not know", () => {
+  expect(paidEndpointHost("fal.flux")).toBe("fal.run");
+  expect(paidEndpointHost("fal.queue")).toBe("queue.fal.run");
+  expect(paidEndpointHost("kie.music")).toBe("api.kie.ai");
+  expect(paidEndpointHost("atlas.image")).toBe("api.atlascloud.ai");
+  expect(paidEndpointHost("gemini.generateContent")).toBe("generativelanguage.googleapis.com");
+  expect(paidEndpointHost("elevenlabs.tts")).toBe("api.elevenlabs.io");
+  for (const unknown of ["", "fal", "fal.unheard-of", "FAL.FLUX"]) expect({ unknown, host: paidEndpointHost(unknown) }).toEqual({ unknown, host: null });
+  // Every route a sendable step is admitted on has a host, and it is one the guard lets a request go to.
+  const allowed = paidApiHosts();
+  for (const line of buildPaidQuotePlan().lines) {
+   if (line.status !== "send") continue;
+   for (const id of [line.endpointId, ...(line.still === null ? [] : [line.still.endpointId])]) expect({ id, allowed: allowed.has(paidEndpointHost(id) ?? "") }).toEqual({ id, allowed: true });
+  }
+ });
 
  test("points the process's own fetch at the guard for the run, and puts it back", async () => {
   const original = globalThis.fetch;
