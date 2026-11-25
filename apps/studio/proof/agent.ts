@@ -266,6 +266,28 @@ export async function openProofMcp(agent: ConnectedProofAgent): Promise<Client> 
   return client;
 }
 
+/**
+ * Ends the agent's grant (SR1-PROOF-OAUTH): the access token is revoked at the token endpoint (RFC 7009), which revokes the
+ * grant it belongs to and so every token of that grant, and the revoked token is then shown refused at /mcp. A 200 from the
+ * revocation endpoint proves nothing, since it answers 200 for any token, so the refusal is read from /mcp itself.
+ */
+export async function revokeProofAgent(agent: ConnectedProofAgent): Promise<void> {
+  const revoked = await agent.fetch(`${agent.origin}/oauth/revoke`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
+    body: new URLSearchParams({ token: agent.accessToken, client_id: agent.clientId }).toString(),
+  });
+  await revoked.arrayBuffer();
+  if (revoked.status !== 200) throw new Error(`the grant revocation answered ${revoked.status}, not 200`);
+  const probe = await agent.fetch(`${agent.origin}/mcp`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${agent.accessToken}`, "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  });
+  await probe.arrayBuffer();
+  if (probe.status !== 401) throw new Error(`the revoked token was not refused: /mcp answered ${probe.status}, not 401`);
+}
+
 /** Lists the production's Script review work and reads its subject over MCP. */
 export async function readBoundPlan(client: Client, productionId: string): Promise<BoundPlanRead> {
   const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId } }));
@@ -306,6 +328,41 @@ export async function submitPlanVerdict(
   const workId = requiredString(fieldOf(completed, "workId"), "workId");
   if (workId !== input.workId) throw new Error("the studio returned different work");
   return { workId, result };
+}
+
+/** The one line of the made brief's expected effect, shown to the person beside the candidate. */
+const BRIEF_EFFECT = "The brief states the commission's own facts for the person to accept.";
+
+/**
+ * Makes the production's brief over MCP: the producer's make work, answered with one root `set`, since a brief has no base
+ * and the studio takes the value as the document. Deterministic: the agent calls no model and spends nothing. The studio
+ * checks the candidate and shows it to the person, who accepts it.
+ */
+export async function submitBriefMake(client: Client, input: { readonly productionId: string; readonly brief: unknown }): Promise<{ readonly workId: string }> {
+  const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId: input.productionId } }));
+  const makes = arrayOf(fieldOf(listed, "items")).filter((item) =>
+    fieldOf(item, "productionId") === input.productionId && fieldOf(item, "stageId") === "brief" && fieldOf(item, "kind") === "make");
+  if (makes.length !== 1) throw new Error("the production does not have exactly one brief make");
+  const workId = requiredString(fieldOf(makes[0], "workId"), "workId");
+  const bound = parseToolResult(await client.callTool({ name: "studio_work_read", arguments: { workId } }));
+  if (fieldOf(bound, "workId") !== workId || fieldOf(bound, "kind") !== "make") throw new Error("the studio returned different work");
+  const challengeId = requiredString(fieldOf(bound, "challengeId"), "challengeId");
+  const submitted = parseToolResult(await client.callTool({
+    name: "studio_work_submit",
+    arguments: {
+      workId,
+      challengeId,
+      documents: [{ artifactId: "brief", operations: [{ op: "set", path: "", from: null, before: null, value: input.brief }] }],
+      expectedEffects: [BRIEF_EFFECT],
+      answers: [],
+    },
+  }));
+  if (fieldOf(submitted, "result") === "refused") {
+    const code = fieldOf(fieldOf(submitted, "refusal"), "code");
+    throw new ProofAgentRefused(typeof code === "string" ? code : "unknown_error");
+  }
+  if (fieldOf(submitted, "result") !== "candidate" || fieldOf(submitted, "workId") !== workId) throw new Error("the studio did not take the brief as a candidate");
+  return { workId };
 }
 
 /**

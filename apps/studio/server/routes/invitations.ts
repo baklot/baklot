@@ -4,7 +4,7 @@ import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/stu
 import { inviteToStudioProduction, listStudioInvitations, StudioInvitationRefused, withdrawStudioInvitation } from "../../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { readStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
-import { digestOf, resolveAccount } from "../identity.ts";
+import { digestOf, normalizeEmail, resolveAccount } from "../identity.ts";
 import { invitationMail } from "../invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "../mail.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
@@ -13,7 +13,7 @@ const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const INVITATION_ID = /^inv_[A-Za-z0-9_-]{1,128}$/;
 const STATUS: Readonly<Record<string, number>> = {
   invalid_email: 400, own_address: 400, invalid_role: 400, not_found: 404,
-  too_many_invitations: 409, already_member: 409, screener_conflict: 409, policy_busy: 409,
+  too_many_invitations: 409, already_member: 409, screener_conflict: 409, policy_busy: 409, reserved_address: 409,
 };
 
 async function guarded<T>(action: () => Promise<T>): Promise<T> {
@@ -77,7 +77,13 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
           const title = await readStudioTitle(rt.db, access.address);
           if (title === null) throw new Error("studio production has no title record");
           const invitation = await inviteToStudioProduction(rt, access.address, {
-            owner: access.person, email, role, mintAccount: (value) => resolveAccount(rt.db, value, ctx.deps.clock.now()),
+            owner: access.person, email, role,
+            mintAccount: async (value) => {
+              // SR1-PROOF-MEMBERSHIP: the configured proof address is reserved while the switch is on, so an invitation never
+              // mints an identity for it. An identity that already carries a proof marker is refused by the engine.
+              if (ctx.deps.proof !== undefined && normalizeEmail(value) === normalizeEmail(ctx.deps.proof.accountEmail)) throw new StudioInvitationRefused("reserved_address");
+              return resolveAccount(rt.db, value, ctx.deps.clock.now());
+            },
           });
           void sendInvitation(ctx, invitation.email, access.ownerEmail, title, invitation.role, access.address.productionId);
           ctx.json(200, { invitationId: invitation.id });

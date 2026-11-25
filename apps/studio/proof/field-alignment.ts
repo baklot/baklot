@@ -1,4 +1,5 @@
 import type { Page } from "playwright";
+import { settleStudioPage } from "./settle.ts";
 
 /**
  * Field alignment on New production and Spending limits, measured on the rendered page in an isolated headless browser.
@@ -65,15 +66,7 @@ interface PageAlignment {
  * otherwise returns one line per check made. The caller has navigated and waited for the screen to be ready.
  */
 export async function assertFieldAlignment(page: Page, screen: FieldAlignmentScreen, viewportWidth: number): Promise<readonly string[]> {
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    const timeout = Promise.withResolvers<void>();
-    setTimeout(timeout.resolve, 3000);
-    await Promise.race([
-      Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))),
-      timeout.promise,
-    ]);
-  });
+  await settleStudioPage(page);
   const measured = (await page.evaluate(alignmentInPage, SCREENS[screen])) as PageAlignment;
   const at = `${screen} at ${viewportWidth}px`;
   const px = (value: number): string => `${value.toFixed(1)}px`;
