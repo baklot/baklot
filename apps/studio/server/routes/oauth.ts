@@ -17,7 +17,8 @@ import {
   SIGN_IN_PATH,
   tokenRequest,
 } from "../oauth.ts";
-import { browserSessionOf, requireSignedInWrite, type BrowserSession } from "../session.ts";
+import { browserSessionOf, requireSignedInWrite, type BrowserSession, type LiveSession } from "../session.ts";
+import { digestOf } from "../identity.ts";
 import { refuseBearer } from "./browser-act.ts";
 import { clientOf } from "./auth.ts";
 
@@ -30,7 +31,7 @@ async function browserRead(ctx: StudioContext): Promise<BrowserSession> {
 }
 
 /** A browser write: no bearer token, the exact Origin, a live session and its CSRF token (L69). */
-async function browserWrite(ctx: StudioContext): Promise<{ readonly accountId: string }> {
+async function browserWrite(ctx: StudioContext): Promise<LiveSession> {
   refuseBearer(ctx);
   return requireSignedInWrite(ctx);
 }
@@ -122,7 +123,8 @@ export const oauthRoutes: StudioRouteModule = [
       const session = await browserWrite(ctx);
       await oauthGuard(ctx, async () => {
         const decision = decisionOf(ctx.readJson());
-        const location = await decideConsent(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, decision);
+        // SR1-PROOF-OAUTH: consent given from an operator session binds the code, and the grant it becomes, to that session.
+        const location = await decideConsent(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, decision, session.operatorIssued ? digestOf(session.token) : undefined);
         ctx.json(200, { redirect: location });
       });
     },
