@@ -248,27 +248,31 @@ describe("studio deployed entry", () => {
     }
   });
 
-  test("the deployed runtime names its store, the commit and image it serves and the operator's attestation key, and with no key or no image it accepts no attestation", async () => {
+  test("the deployed runtime names its store, the commit, image and rollout it serves and the operator's attestation key, and with no key, no image or no rollout it accepts no attestation", async () => {
     const holdKey = String(generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
     const image = `sha256:${"ab".repeat(32)}`;
-    const keyed = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_IMAGE_DIGEST: image }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
-    const imageless = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const rollout = "c0123456789ab-9000000001-1";
+    const keyed = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_IMAGE_DIGEST: image, STUDIO_ROLLOUT_ID: rollout }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const imageless = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_ROLLOUT_ID: rollout }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const rolloutless = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_IMAGE_DIGEST: image }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
     const bare = await deployedWith(deployedEnv({ PORT: String(await freePort()) }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
     try {
       const database = studioDatabaseIdentity("backlot-studio", "studio");
-      expect(studioRuntimeOf(keyed.deps).identity).toEqual({ database, sourceRevision: REVISION, imageDigest: image, attestationPublicKey: holdKey.trim() });
-      expect(studioRuntimeOf(imageless.deps).identity).toEqual({ database, sourceRevision: REVISION, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(keyed.deps).identity).toEqual({ database, sourceRevision: REVISION, imageDigest: image, rolloutId: rollout, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(imageless.deps).identity).toEqual({ database, sourceRevision: REVISION, rolloutId: rollout, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(rolloutless.deps).identity).toEqual({ database, sourceRevision: REVISION, imageDigest: image, attestationPublicKey: holdKey.trim() });
       expect(studioRuntimeOf(bare.deps).identity).toEqual({ database, sourceRevision: REVISION });
-      // Every response of a runtime that knows its image carries it, beside the commit; one that does not know it reports none.
+      // Every response of a runtime that knows its image and rollout carries them, beside the commit; one that does not know them reports none.
       const served = await loopbackRequest(keyed.port, { method: "GET", path: "/health" });
-      expect({ revision: served.headers["x-studio-revision"], image: served.headers["x-studio-image"] }).toEqual({ revision: REVISION, image });
+      expect({ revision: served.headers["x-studio-revision"], image: served.headers["x-studio-image"], rollout: served.headers["x-studio-rollout"] }).toEqual({ revision: REVISION, image, rollout });
       const unserved = await loopbackRequest(bare.port, { method: "GET", path: "/health" });
-      expect({ revision: unserved.headers["x-studio-revision"], image: unserved.headers["x-studio-image"] }).toEqual({ revision: REVISION, image: undefined });
+      expect({ revision: unserved.headers["x-studio-revision"], image: unserved.headers["x-studio-image"], rollout: unserved.headers["x-studio-rollout"] }).toEqual({ revision: REVISION, image: undefined, rollout: undefined });
       // No deployed environment variable sets the in-memory seam, so neither can open a hold through it.
       expect(studioRuntimeOf(keyed.deps).testOnlySimulatedHoldWriterCutover).toBeUndefined();
     } finally {
       await keyed.close();
       await imageless.close();
+      await rolloutless.close();
       await bare.close();
     }
   });

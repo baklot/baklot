@@ -27,6 +27,13 @@ export interface StudioConfig {
    * x-studio-image. Absent: no attestation is accepted, and the hold stays inert.
    */
   readonly imageDigest?: string;
+  /**
+   * The id of the App Hosting build, and of the rollout of it, this process was started from (STUDIO_ROLLOUT_ID). The release step writes it
+   * into the build's environment from the build id it creates, which is unique to a run and an attempt of the deploy workflow: the image does
+   * not name a rollout, because two builds of a commit can run the same image. Every response carries it as x-studio-rollout. Absent: no
+   * attestation is accepted, and the hold stays inert.
+   */
+  readonly rolloutId?: string;
 }
 
 /** The revision a local stack reports when no commit is given. It is not a deployed revision. */
@@ -91,6 +98,8 @@ const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-
 const CLOUD_RUN_JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const REVISION = /^[0-9a-f]{40}$/;
 const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+/** The id of an App Hosting build, as apphosting-release.sh accepts one: the release step names the build and its rollout with it. */
+const ROLLOUT_ID = /^[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
 const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
 
 export function isLoopbackHost(hostname: string): boolean {
@@ -109,6 +118,7 @@ export function readStudioConfig(env: Env): StudioConfig {
     trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
     ...imageDigestOf(env),
+    ...rolloutIdOf(env),
   };
 }
 
@@ -215,6 +225,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
       ...imageDigestOf(env),
+      ...rolloutIdOf(env),
     },
     gcpProject,
     firestoreDatabase,
@@ -343,6 +354,14 @@ function imageDigestOf(env: Env): { readonly imageDigest?: string } {
   if (value === undefined) return {};
   if (!IMAGE_DIGEST.test(value)) throw new Error("STUDIO_IMAGE_DIGEST must be a sha256 image digest (sha256: and 64 lowercase hex digits)");
   return { imageDigest: value };
+}
+
+/** The rollout id the environment names, as a member of the config, or nothing when it names none. */
+function rolloutIdOf(env: Env): { readonly rolloutId?: string } {
+  const value = optional(env, "STUDIO_ROLLOUT_ID");
+  if (value === undefined) return {};
+  if (!ROLLOUT_ID.test(value)) throw new Error("STUDIO_ROLLOUT_ID must be an App Hosting build id (lowercase letters, digits and hyphens, from 2 to 63 characters, starting with a letter)");
+  return { rolloutId: value };
 }
 
 function parseSecretVersion(value: string, name: string): string {

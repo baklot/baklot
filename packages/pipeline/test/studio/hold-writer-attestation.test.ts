@@ -29,12 +29,21 @@ const P256 = generateKeyPairSync("ec", { namedCurve: "P-256", publicKeyEncoding:
 /** The image this runtime runs, and the image of another rollout of the same commit: each deploy builds and pushes its own. */
 const IMAGE = `sha256:${"e".repeat(64)}`;
 const OTHER_IMAGE = `sha256:${"f".repeat(64)}`;
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, attestationPublicKey: OPERATOR.publicKey.trim() };
+/** The id of the App Hosting build this runtime was started from: the commit, the run and the attempt. A re-run of a deploy is another build and can run the same image. */
+const rolloutOf = (revision: string, run: string, attempt = 1): string => `c${revision.slice(0, 12)}-${run}-${attempt}`;
+const ROLLOUT = rolloutOf(REVISION, "9000000001");
+const OTHER_ROLLOUT = rolloutOf(REVISION, "9000000001", 2);
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim() };
 const DIGEST = `sha256:${"c".repeat(64)}`;
+/** What a deploy's drain names: its run, its commit, the image it pushed and the build it created. */
+const drainOf = (over: { readonly deployRunId?: string; readonly revision?: string; readonly image?: string; readonly attempt?: number } = {}) => {
+  const deployRunId = over.deployRunId ?? "9000000001", revision = over.revision ?? REVISION;
+  return { deployRunId, revision, image: over.image ?? IMAGE, rollout: rolloutOf(revision, deployRunId, over.attempt ?? 1) };
+};
 
 const input = (over: { readonly database?: string } = {}) => ({
   database: over.database ?? IDENTITY.database,
-  drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE },
+  drain: drainOf(),
   inventory: { runId: "9000000002", digest: DIGEST, productions: 3 },
   writtenBy: "github-actions:jwaldrip/backlot:studio-hold-readiness/9000000003 by jwaldrip",
   at: new Date(NOW).toISOString(),
@@ -121,7 +130,7 @@ describe("the writer attestation document", () => {
     const built = attestation();
     expect(built).toMatchObject({
       format: STUDIO_WRITER_ATTESTATION_FORMAT, database: IDENTITY.database, holdProtocol: STUDIO_HOLD_PROTOCOL,
-      drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, earlierImageExecutions: 0 },
+      drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, rollout: ROLLOUT, earlierImageExecutions: 0 },
       inventory: { runId: "9000000002", digest: DIGEST, productions: 3 },
     });
     expect([...built.writers].sort()).toEqual([...STUDIO_HOLD_WRITER_IDS].sort());
@@ -169,6 +178,16 @@ describe("the writer attestation document", () => {
       ["a drain image of another algorithm", (v) => { (v.drain as Record<string, unknown>).image = `sha512:${"e".repeat(64)}`; }],
       ["a drain image that is not text", (v) => { (v.drain as Record<string, unknown>).image = 7; }],
       ["the earlier attestation format, which named no image", (v) => { v.format = "studio-hold-writer-attestation-v2"; }],
+      ["the earlier attestation format, which named no rollout", (v) => { v.format = "studio-hold-writer-attestation-v3"; }],
+      ["no drain rollout", (v) => { delete (v.drain as Record<string, unknown>).rollout; }],
+      ["a drain rollout that is not a build id", (v) => { (v.drain as Record<string, unknown>).rollout = "latest"; }],
+      ["a drain rollout that is not text", (v) => { (v.drain as Record<string, unknown>).rollout = 7; }],
+      ["an upper-case drain rollout", (v) => { (v.drain as Record<string, unknown>).rollout = ROLLOUT.toUpperCase(); }],
+      ["a drain rollout of another run", (v) => { (v.drain as Record<string, unknown>).rollout = rolloutOf(REVISION, "9000000099"); }],
+      ["a drain rollout of another commit", (v) => { (v.drain as Record<string, unknown>).rollout = rolloutOf("a".repeat(40), "9000000001"); }],
+      ["a drain rollout with no attempt", (v) => { (v.drain as Record<string, unknown>).rollout = `c${REVISION.slice(0, 12)}-9000000001`; }],
+      ["a drain rollout with attempt zero", (v) => { (v.drain as Record<string, unknown>).rollout = rolloutOf(REVISION, "9000000001", 0); }],
+      ["a drain rollout with a suffix", (v) => { (v.drain as Record<string, unknown>).rollout = `${ROLLOUT}-extra`; }],
       ["an inventory run that is not a number", (v) => { (v.inventory as Record<string, unknown>).runId = "dry-run"; }],
       ["a digest without its algorithm", (v) => { (v.inventory as Record<string, unknown>).digest = "c".repeat(64); }],
       ["a short digest", (v) => { (v.inventory as Record<string, unknown>).digest = "sha256:abc"; }],
@@ -215,8 +234,8 @@ describe("the writer attestation document", () => {
       expect({ sourceRevision, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, sourceRevision }) }).toEqual({ sourceRevision, holds: false });
     }
     // The same shape drained by the newer deployment holds for the newer runtime and no longer for the older one.
-    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer, image: IMAGE } }, OPERATOR.privateKey);
-    expect(studioWriterAttestationHolds(drainedNewer, { ...IDENTITY, sourceRevision: newer })).toBe(true);
+    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: drainOf({ deployRunId: "9000000004", revision: newer }) }, OPERATOR.privateKey);
+    expect(studioWriterAttestationHolds(drainedNewer, { ...IDENTITY, sourceRevision: newer, rolloutId: rolloutOf(newer, "9000000004") })).toBe(true);
     expect(studioWriterAttestationHolds(drainedNewer, IDENTITY)).toBe(false);
   });
 
@@ -230,17 +249,39 @@ describe("the writer attestation document", () => {
     const { imageDigest: _unknown, ...imageless } = IDENTITY;
     expect(studioWriterAttestationHolds(attestation(), imageless)).toBe(false);
     // What the other rollout drained holds for that rollout alone, and the first holds for the first alone.
-    const other = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000005", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey);
-    expect(studioWriterAttestationHolds(other, { ...IDENTITY, imageDigest: OTHER_IMAGE })).toBe(true);
+    const other = buildStudioWriterAttestation({ ...input(), drain: drainOf({ deployRunId: "9000000005", image: OTHER_IMAGE }) }, OPERATOR.privateKey);
+    const otherIdentity = { ...IDENTITY, imageDigest: OTHER_IMAGE, rolloutId: rolloutOf(REVISION, "9000000005") };
+    expect(studioWriterAttestationHolds(other, otherIdentity)).toBe(true);
     expect(studioWriterAttestationHolds(other, IDENTITY)).toBe(false);
-    expect(studioWriterAttestationHolds(attestation(), { ...IDENTITY, imageDigest: OTHER_IMAGE })).toBe(false);
+    expect(studioWriterAttestationHolds(attestation(), otherIdentity)).toBe(false);
+  });
+
+  test("it opens only the build that drained: two builds of one commit can run one image, so the runtime's rollout must be the drain's", () => {
+    expect(studioWriterAttestationHolds(attestation(), IDENTITY)).toBe(true);
+    // Another build of the same commit that runs the same image: the same database, revision, image and key, and another build id.
+    for (const rolloutId of [OTHER_ROLLOUT, rolloutOf(REVISION, "9000000002"), rolloutOf("a".repeat(40), "9000000001"), ROLLOUT.toUpperCase(), "", "latest", `${ROLLOUT} `, `${ROLLOUT}-extra`]) {
+      expect({ rolloutId, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, rolloutId }) }).toEqual({ rolloutId, holds: false });
+    }
+    // A runtime that does not know its rollout accepts none, however well formed and well signed.
+    const { rolloutId: _unknown, ...rolloutless } = IDENTITY;
+    expect(studioWriterAttestationHolds(attestation(), rolloutless)).toBe(false);
+    // What the other build drained holds for that build alone, though both run IMAGE.
+    const rerun = buildStudioWriterAttestation({ ...input(), drain: drainOf({ attempt: 2 }) }, OPERATOR.privateKey);
+    expect(rerun.drain.image).toBe(attestation().drain.image);
+    expect(studioWriterAttestationHolds(rerun, { ...IDENTITY, rolloutId: OTHER_ROLLOUT })).toBe(true);
+    expect(studioWriterAttestationHolds(rerun, IDENTITY)).toBe(false);
+    expect(studioWriterAttestationHolds(attestation(), { ...IDENTITY, rolloutId: OTHER_ROLLOUT })).toBe(false);
   });
 
   test("the builder refuses input the reader would refuse, so no operator writes a document that never opens", () => {
-    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION, image: IMAGE } }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), drain: { ...drainOf(), deployRunId: "deploy" } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), at: "now" }, OPERATOR.privateKey)).toThrow("not valid");
-    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: REVISION, image: "latest" } }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), drain: { ...drainOf(), image: "latest" } }, OPERATOR.privateKey)).toThrow("not valid");
+    // A rollout that is not the build that run created for that commit is a document the reader would refuse.
+    for (const rollout of [rolloutOf(REVISION, "9000000099"), rolloutOf("a".repeat(40), "9000000001"), "latest", `c${REVISION.slice(0, 12)}-9000000001`]) {
+      expect({ rollout, thrown: (() => { try { buildStudioWriterAttestation({ ...input(), drain: { ...drainOf(), rollout } }, OPERATOR.privateKey); return null; } catch (error) { return (error as Error).message; } })() }).toEqual({ rollout, thrown: expect.stringContaining("not valid") });
+    }
   });
 });
 
@@ -266,10 +307,11 @@ describe("the writer attestation is signed by the operator's key", () => {
   test("every member is under the signature: edited after signing, even into the runtime's own values, a document is refused", () => {
     const elsewhere = attestation({ database: studioDatabaseIdentity("another-project", "studio") }) as unknown as Record<string, unknown>;
     expect(studioWriterAttestationHolds({ ...elsewhere, database: IDENTITY.database }, IDENTITY)).toBe(false);
-    const older = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: "a".repeat(40), image: IMAGE } }, OPERATOR.privateKey) as unknown as Record<string, unknown>;
-    expect(studioWriterAttestationHolds({ ...older, drain: { ...(older.drain as object), revision: REVISION } }, IDENTITY)).toBe(false);
+    const older = buildStudioWriterAttestation({ ...input(), drain: drainOf({ revision: "a".repeat(40) }) }, OPERATOR.privateKey) as unknown as Record<string, unknown>;
+    expect(studioWriterAttestationHolds({ ...older, drain: { ...(older.drain as object), revision: REVISION, rollout: ROLLOUT } }, IDENTITY)).toBe(false);
     const edits: readonly (readonly [string, (value: Record<string, unknown>) => void])[] = [
-      ["the deploy run", (v) => { (v.drain as Record<string, unknown>).deployRunId = "9000000099"; }],
+      ["the deploy run", (v) => { const drain = v.drain as Record<string, unknown>; drain.deployRunId = "9000000099"; drain.rollout = rolloutOf(REVISION, "9000000099"); }],
+      ["the drain rollout, to another attempt of the same run", (v) => { (v.drain as Record<string, unknown>).rollout = OTHER_ROLLOUT; }],
       ["the inventory run", (v) => { (v.inventory as Record<string, unknown>).runId = "9000000099"; }],
       ["the inventory digest", (v) => { (v.inventory as Record<string, unknown>).digest = `sha256:${"d".repeat(64)}`; }],
       ["the production count", (v) => { (v.inventory as Record<string, unknown>).productions = 4; }],
@@ -293,7 +335,23 @@ describe("the writer attestation is signed by the operator's key", () => {
     // Signed again by any other key over the edited image, it is well formed and the operator did not make it.
     expect(studioWriterAttestationHolds(resigned(edited, FORGER.privateKey), other)).toBe(false);
     // The operator's signature over the other rollout's document does not carry onto this one, nor this one's onto that.
-    const drainedOther = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey);
+    const drainedOther = buildStudioWriterAttestation({ ...input(), drain: drainOf({ image: OTHER_IMAGE }) }, OPERATOR.privateKey);
+    expect(drainedOther.signature).not.toBe(attestation().signature);
+    expect(studioWriterAttestationHolds({ ...plain(), signature: drainedOther.signature }, IDENTITY)).toBe(false);
+    expect(studioWriterAttestationHolds({ ...edited, signature: drainedOther.signature }, other)).toBe(true);
+    expect(studioWriterAttestationHolds({ ...edited, signature: attestation().signature }, other)).toBe(false);
+  });
+
+  test("the drain's rollout is under the signature: a document edited to name the runtime's own rollout is refused", () => {
+    // The document drained for ROLLOUT, edited after signing to name the build a runtime of another attempt runs: the image is the same.
+    const edited = plain();
+    (edited.drain as Record<string, unknown>).rollout = OTHER_ROLLOUT;
+    const other = { ...IDENTITY, rolloutId: OTHER_ROLLOUT };
+    expect(parseStudioWriterAttestation(edited)).not.toBeNull();
+    expect(studioWriterAttestationHolds(edited, other)).toBe(false);
+    expect(studioWriterAttestationHolds(resigned(edited, FORGER.privateKey), other)).toBe(false);
+    // The operator's signature over the other build's document does not carry onto this one, nor this one's onto that.
+    const drainedOther = buildStudioWriterAttestation({ ...input(), drain: drainOf({ attempt: 2 }) }, OPERATOR.privateKey);
     expect(drainedOther.signature).not.toBe(attestation().signature);
     expect(studioWriterAttestationHolds({ ...plain(), signature: drainedOther.signature }, IDENTITY)).toBe(false);
     expect(studioWriterAttestationHolds({ ...edited, signature: drainedOther.signature }, other)).toBe(true);
@@ -365,7 +423,7 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
   test("an attestation for another store, another protocol or fewer writers opens nothing", async () => {
     const wrongProtocol = { ...plain(), holdProtocol: "studio-hold-protocol-v0" };
     const fewerWriters = { ...plain(), writers: STUDIO_HOLD_WRITER_IDS.slice(1) };
-    const stillRunning = { ...plain(), drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, earlierImageExecutions: 2 } };
+    const stillRunning = { ...plain(), drain: { ...drainOf(), earlierImageExecutions: 2 } };
     for (const [name, value] of [
       ["another project", attestation({ database: studioDatabaseIdentity("another-project", "studio") })],
       ["the local stack", attestation({ database: "local:memory" })],
@@ -418,16 +476,25 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
     }
   });
 
+  test("a runtime that does not know its rollout refuses a document the operator signed", async () => {
+    const { rolloutId: _none, ...rolloutless } = IDENTITY;
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      await expect(act(kind, runtime(db, rolloutless))).rejects.toMatchObject({ code: "not_ready" });
+    }
+  });
+
   test("a deploy leaves the attestation stale: each act refuses, and writes nothing, until that deploy is attested", async () => {
     const newer = "c".repeat(40);
     for (const kind of ACTS) {
       const db = await stored(kind);
       await attest(db);
       const before = snapshot(db);
-      const rt = runtime(db, { ...IDENTITY, sourceRevision: newer, imageDigest: OTHER_IMAGE });
+      const rt = runtime(db, { ...IDENTITY, sourceRevision: newer, imageDigest: OTHER_IMAGE, rolloutId: rolloutOf(newer, "9000000004") });
       await expect(act(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
       expect({ kind, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, unchanged: true });
-      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer, image: OTHER_IMAGE } }, OPERATOR.privateKey));
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: drainOf({ deployRunId: "9000000004", revision: newer, image: OTHER_IMAGE }) }, OPERATOR.privateKey));
       expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
     }
   });
@@ -438,11 +505,26 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
       await attest(db);
       const before = snapshot(db);
       // The same commit, the same store and the same key; the deploy pushed another image.
-      const rt = runtime(db, { ...IDENTITY, imageDigest: OTHER_IMAGE });
+      const rt = runtime(db, { ...IDENTITY, imageDigest: OTHER_IMAGE, rolloutId: rolloutOf(REVISION, "9000000005") });
       const watched = observed(db);
-      await expect(act(kind, runtime(watched.db, { ...IDENTITY, imageDigest: OTHER_IMAGE }))).rejects.toMatchObject({ code: "not_ready" });
+      await expect(act(kind, runtime(watched.db, { ...IDENTITY, imageDigest: OTHER_IMAGE, rolloutId: rolloutOf(REVISION, "9000000005") }))).rejects.toMatchObject({ code: "not_ready" });
       expect({ kind, writes: watched.writes, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, writes: [], unchanged: true });
-      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000005", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey));
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: drainOf({ deployRunId: "9000000005", image: OTHER_IMAGE }) }, OPERATOR.privateKey));
+      expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
+    }
+  });
+
+  test("another build of the same commit that runs the same image leaves the attestation stale: each act refuses, and writes nothing, until that build is attested", async () => {
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      const before = snapshot(db);
+      // The same commit, the same image, the same store and the same key: only the build id differs.
+      const rt = runtime(db, { ...IDENTITY, rolloutId: OTHER_ROLLOUT });
+      const watched = observed(db);
+      await expect(act(kind, runtime(watched.db, { ...IDENTITY, rolloutId: OTHER_ROLLOUT }))).rejects.toMatchObject({ code: "not_ready" });
+      expect({ kind, writes: watched.writes, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, writes: [], unchanged: true });
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: drainOf({ attempt: 2 }) }, OPERATOR.privateKey));
       expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
     }
   });

@@ -80,6 +80,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
       identity: {
         database: deps.databaseIdentity, sourceRevision: deps.config.sourceRevision,
         ...(deps.config.imageDigest === undefined ? {} : { imageDigest: deps.config.imageDigest }),
+        ...(deps.config.rolloutId === undefined ? {} : { rolloutId: deps.config.rolloutId }),
         ...(deps.holdAttestationPublicKey === undefined ? {} : { attestationPublicKey: deps.holdAttestationPublicKey }),
       },
     }),
@@ -156,6 +157,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     res.setHeader("referrer-policy", "no-referrer");
     res.setHeader("x-studio-revision", deps.config.sourceRevision);
     if (deps.config.imageDigest !== undefined) res.setHeader("x-studio-image", deps.config.imageDigest);
+    if (deps.config.rolloutId !== undefined) res.setHeader("x-studio-rollout", deps.config.rolloutId);
     Promise.resolve().then(() => {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (shell !== undefined && isMissingShellNavigation(req, url.pathname, compiled, shells)) {

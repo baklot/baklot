@@ -810,6 +810,12 @@ export interface StudioStoreIdentity {
    */
   readonly imageDigest?: string;
   /**
+   * The id of the App Hosting build, and of the rollout of it, this process was started from (STUDIO_ROLLOUT_ID): one per run and attempt of
+   * the deploy workflow. The image does not name one, because two builds of a commit can run the same image. An attestation drained for
+   * another rollout does not hold here. Absent means no attestation is accepted.
+   */
+  readonly rolloutId?: string;
+  /**
    * The operator's Ed25519 public key (SPKI PEM) a writer attestation must be signed with. The runtime and media identities can
    * write this store, so a document there is evidence only when a key they do not hold signed it. Absent means no attestation is accepted.
    */

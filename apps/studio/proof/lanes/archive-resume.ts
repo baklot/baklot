@@ -12,7 +12,7 @@ import { providerCredentialPath, studioVault } from "../../server/vault.ts";
 import { connectProofAgent, openProofMcp, PROOF_AGENT_REDIRECT_URI, type FetchLike } from "../agent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
-import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_OTHER_IMAGE_DIGEST, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
+import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_OTHER_IMAGE_DIGEST, PROOF_ROLLOUT_ID, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
 import { installLegacyUnknownFixture } from "../archive-legacy-fixture.ts";
 import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
 import { seedLocalStarterProduction } from "../local-starter.ts";
@@ -512,7 +512,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const waits = await readStudioRendererWait(db, address);
     requireThat(waits.length === 1, "the local production has no single backed renderer wait");
 
-    local = await startStudioLocalStack({ db, vaultMaster: fixtureMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST });
+    local = await startStudioLocalStack({ db, vaultMaster: fixtureMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     stack.providers.setAddress(address);
     owner = await openBrowserSession();
@@ -547,6 +547,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await refusedHold("an attestation another key signed");
     await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION, "the proof's operator key", PROOF_OTHER_IMAGE_DIGEST)); });
     await refusedHold("an attestation another rollout of this commit drained");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION, "the proof's operator key", PROOF_IMAGE_DIGEST, 2)); });
+    await refusedHold("an attestation another build of this commit drained, running the same image");
     await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION)); });
 
     // Accepting Brief through the browser creates real connected work to race and later claim.
@@ -717,7 +719,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await activeClient.close(); activeClient = undefined;
     const firstVendorRefused = local.vendor.refused();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     client = await openProofMcp(connected);
     activeClient = await openProofMcp(activeConnected);
@@ -967,7 +969,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const secondVendorRefused = local.vendor.refused();
     const secondVendorServed = local.vendor.served();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     const restarted = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
     const retryWorker = studioWorkRuntime(local.deps, restarted, { log: () => undefined });
