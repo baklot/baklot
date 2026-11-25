@@ -10,6 +10,7 @@ import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
+import { holdLive } from "./live-page.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
@@ -617,6 +618,11 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
   drawChrome({ place: null, frame });
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
+  holdLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame,
+    readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
+    redraw: () => void renderStage(context, signedIn, "", true).catch((error: unknown) => failed(error, context.signal)),
+  });
 }
 
 function showStageNotFound(frame: StudioProductionFrameView): void {

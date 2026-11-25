@@ -3,6 +3,7 @@ import { createServer, request, type IncomingHttpHeaders, type Server } from "no
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { bumpStudioLive } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { writeImportedProduction, type ImportedProductionInput, type ImportedRecordInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { createStudioRequestListener, studioRuntimeOf } from "../server/app.ts";
 import { readStudioConfig } from "../server/config.ts";
@@ -343,5 +344,52 @@ describe("an imported production is the owner's to read alone (08 row 9)", () =>
     await stream.waitFor((frame) => frame.event === "ready");
     const change = await call("POST", `/api/studio/productions/${productionId}/changes`, owner, {});
     expect([change.status, json(change)]).toEqual([409, { error: "read_only" }]);
+  });
+});
+
+describe("the text of an imported record", () => {
+  const sha = (character: string): string => character.repeat(64);
+  const record = (name: string, stageId: "brief" | "pages", held: boolean): ImportedRecordInput => ({
+    name, sha256: sha(held ? "a" : "b"), views: [{ stageId, blocks: [] }], kind: "document", source: `manifests/${name}.json`, recordedAt: "2026-10-02T09:00:00.000Z",
+    mediaType: "application/json", bytes: null, size: 20, content: held ? { text: `${name} as it was kept.` } : null, durationSeconds: null,
+    summary: `${name} kept from the repository.`, acceptance: null, checks: [], costMicros: null,
+  });
+  const state: ImportedProductionInput["state"] = {
+    hostedAdmission: "imported-v1", stateFormat: "imported-state-v1",
+    import: {
+      source: { kind: "repository", path: "docs/plans/live-routes", revision: "a".repeat(40) }, sourceDigest: `sha256:${sha("e")}`,
+      importedAt: "2026-11-14T10:00:00.000Z", importedBy: { kind: "system", component: "import" }, importId: "imp-live-1", costMicros: null, costs: [],
+    },
+    form: "film", story: "scripted fiction", medium: "picture", recordedAs: "A pilot",
+  };
+
+  interface ListedRecord { readonly name: string; readonly held: boolean; readonly textUrl: string | null }
+  interface StageBody { readonly imported?: boolean; readonly made: { readonly blocks: readonly { readonly type: string; readonly records?: readonly ListedRecord[] }[] } }
+  /** The shape imported.ts sends for a stage view, read once here from the server's own answer. */
+  const stageBody = (response: { readonly body: string }): StageBody => JSON.parse(response.body) as StageBody;
+  const recordsOf = (body: StageBody): readonly ListedRecord[] => body.made.blocks.find((block) => block.type === "records")?.records ?? [];
+
+  test("is read by its owner from the stage that lists it, and the page's frame and stage say it is an import", async () => {
+    const written = await writeImportedProduction(db, { owner: { kind: "person", accountId: owner.accountId }, title: "Night Desk", state, records: [record("Brief", "brief", true), record("Script", "pages", false)], media: null }, { clock: () => Date.now(), dryRun: false });
+    const id = written.productionId;
+    const frame = json(await call("GET", `/api/studio/productions/${id}`, owner));
+    expect(frame["imported"]).toEqual({ sourceWords: "this repository's record of A pilot", importedAt: "2026-11-14T10:00:00.000Z" });
+    const view = stageBody(await call("GET", `/api/studio/productions/${id}/stages/brief`, owner));
+    expect(view.imported).toBe(true);
+    const listed = recordsOf(view);
+    expect(listed.map((item) => [item.name, item.held, item.textUrl !== null])).toEqual([["Brief", true, true]]);
+    const url = listed[0]!.textUrl!;
+    const read = await call("GET", url, owner);
+    expect([read.status, json(read)]).toEqual([200, { name: "Brief", text: "Brief as it was kept." }]);
+    // The same record under a stage that does not list it, an id that is not a record's, a stranger and no session all find nothing.
+    for (const path of [url.replace("/stages/brief/", "/stages/pages/"), url.replace(/imported\/.*$/, "imported/r-000000000000000000000000"), url.replace(/imported\/.*$/, "imported/not-a-record")]) {
+      const refused = await call("GET", path, owner);
+      expect([path, refused.status, json(refused)]).toEqual([path, 404, { error: "not_found" }]);
+    }
+    expect((await call("GET", url, stranger)).status).toBe(404);
+    expect((await call("GET", url)).status).toBe(401);
+    // A record that was named but not kept lists no text.
+    const pages = recordsOf(stageBody(await call("GET", `/api/studio/productions/${id}/stages/pages`, owner)));
+    expect(pages.map((item) => [item.held, item.textUrl])).toEqual([[false, null]]);
   });
 });

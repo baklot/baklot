@@ -195,6 +195,8 @@ export interface StudioStageView {
   readonly detailsNote: readonly string[];
   readonly next: StageLink | null;
   readonly viewDigest: string;
+  /** True on a view of an imported production: its page draws the stage with the generic blocks, and nothing on it can change or spend. */
+  readonly imported?: true;
 }
 export interface StudioStageStatus {
   readonly stamp: StageStamp;

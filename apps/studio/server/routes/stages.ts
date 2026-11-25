@@ -2,6 +2,7 @@ import { anchorSchema, creativeStationSchema } from "../../../../packages/core/s
 import type { StageNoteAnchor } from "../../../../packages/core/src/studio/stage-note.ts";
 import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
+import { readImportedRecordText } from "../../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { isStudioState } from "../../../../packages/pipeline/src/hosted/studio/kind.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -215,6 +216,21 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
           ctx.json(200, await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+        });
+      },
+    },
+    {
+      // The text of a held document of an imported production, which the stage's records block opens with Read the record (L-K 4.5).
+      method: "GET", path: "/api/studio/productions/:id/stages/:stageId/imported/:recordId",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireBrowserSession(ctx, { members: true });
+        await guarded(async () => {
+          const access = await accessOf(rt, ctx, session);
+          const recordId = ctx.params["recordId"] ?? "";
+          const record = /^r-[0-9a-f]{24}$/.test(recordId) ? await readImportedRecordText(rt.db, access.address, stageId, recordId) : null;
+          if (record === null) throw new HttpError(404, "not_found");
+          ctx.json(200, record);
         });
       },
     },
