@@ -75,7 +75,7 @@ async function refusal(promise: Promise<unknown>): Promise<A1Refused> {
   throw new Error("the ledger accepted what it must refuse");
 }
 
-const reserve = async (db: StateDatabase, id: string, capMicros: number, at = NOW): Promise<A1Standing> => (await reserveA1(db, { id, label: "paid-routes", runId: "4410", capMicros, now: at })).standing;
+const reserve = async (db: StateDatabase, id: string, capMicros: number, at = NOW): Promise<A1Standing> => (await reserveA1(db, { id, label: "paid-routes", runId: "4410", capMicros, attempt: 1, now: at })).standing;
 
 describe("A1 ledger: the contract", () => {
   test("the limit is A1's $100, the same figure the studio's proof policy and the deployed proof name", () => {
@@ -174,7 +174,7 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
     expect(await stored(db)).toEqual(before);
     expect(db.writes).toEqual([]);
     expect((await readA1Standing(db)).remainingMicros).toBe(85_000_000);
-    await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 0, basis: "run-not-started", evidence: null, now: NOW });
+    await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 0, basis: "run-not-started", evidence: null, attempt: 1, now: NOW });
     expect((await readA1Standing(db)).remainingMicros).toBe(100_000_000);
     await reserve(db, "paid-routes-4411-1", 15_000_000);
     expect((await readA1Standing(db)).open.map((item) => item.id)).toEqual(["paid-routes-4411-1"]);
@@ -202,7 +202,7 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
 
   test("a reservation id is used once: asking again for the one that is open, as it was made, is that reservation and writes nothing, and every other use of it is refused", async () => {
     const db = await opened();
-    const input = { id: "paid-routes-4410-1", label: "paid-routes", runId: "4410", capMicros: 1_000_000, now: NOW } as const;
+    const input = { id: "paid-routes-4410-1", label: "paid-routes", runId: "4410", capMicros: 1_000_000, attempt: 1, now: NOW } as const;
     const first = await reserveA1(db, input);
     expect(first.repeated).toBe(false);
     const before = await stored(db);
@@ -210,7 +210,7 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
     expect(await reserveA1(db, { ...input, now: NOW + 5 })).toEqual({ standing: first.standing, repeated: true });
     expect(await stored(db)).toEqual(before);
     expect(db.writes).toEqual([]);
-    for (const other of [{ capMicros: 1_000_001 }, { runId: "4411" }, { label: "other" }]) {
+    for (const other of [{ capMicros: 1_000_001 }, { runId: "4411" }, { label: "other" }, { attempt: 2 }]) {
       expect({ other, code: (await refusal(reserveA1(db, { ...input, ...other }))).code }).toEqual({ other, code: "duplicate_reservation" });
     }
     expect(db.writes).toEqual([]);
@@ -228,6 +228,31 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
     for (const [label, run, attempt] of [["Paid Routes", "4410", "1"], ["", "4410", "1"], ["paid-routes", "0", "1"], ["paid-routes", "441x", "1"], ["paid-routes", "4410", "0"], ["paid-routes", "4410", "100000"]] as const) {
       expect(() => a1ReservationIdFor(label, run, attempt)).toThrow(A1Refused);
     }
+  });
+
+  test("zero spend is recorded only by the settle step of the attempt that made the reservation: another attempt, or none, is refused and the reservation stays open", async () => {
+    const db = await opened();
+    await reserve(db, "paid-routes-4410-1", 15_000_000);
+    expect((await readA1Ledger(db))?.entries.at(-1)).toMatchObject({ kind: "reserve", id: "paid-routes-4410-1", attempt: 1 });
+    const zero = { id: "paid-routes-4410-1", spentMicros: 0, basis: "run-not-started", evidence: null, now: NOW } as const;
+    const before = await stored(db);
+    db.writes.length = 0;
+    for (const attempt of [2, 3, 99_999, undefined]) {
+      const refused = await refusal(settleA1(db, attempt === undefined ? zero : { ...zero, attempt }));
+      expect({ attempt, code: refused.code }).toEqual({ attempt, code: "attempt_mismatch" });
+      expect(refused.message).toContain("made in attempt 1");
+      expect(refused.message).toContain("whole cap");
+    }
+    for (const attempt of [0, 1.5, 100_000, Number.NaN]) expect({ attempt, code: (await refusal(settleA1(db, { ...zero, attempt }))).code }).toEqual({ attempt, code: "invalid" });
+    expect(await stored(db)).toEqual(before);
+    expect(db.writes).toEqual([]);
+    expect((await readA1Standing(db)).openMicros).toBe(15_000_000);
+    // The other readings need no attempt: the whole cap, and the run's own evidence, from any attempt.
+    const other = await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 15_000_000, basis: "no-run-evidence", evidence: null, attempt: 2, now: NOW });
+    expect(other.standing).toMatchObject({ spentMicros: 15_000_000, openMicros: 0 });
+    await reserve(db, "paid-routes-4411-1", 15_000_000);
+    await settleA1(db, { id: "paid-routes-4411-1", spentMicros: 0, basis: "run-not-started", evidence: null, attempt: 1, now: NOW });
+    expect((await readA1Standing(db)).spentMicros).toBe(15_000_000);
   });
 
   test("a run that cost more than it reserved is recorded as it happened, and it spends the room after it", async () => {
@@ -271,7 +296,7 @@ describe("A1 ledger: a document that is not exactly a ledger is refused, never t
     limitMicros: 100_000_000,
     entries: [
       { kind: "open", database: "studio", by: "github-actions[bot]", at: new Date(NOW).toISOString() },
-      { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, at: new Date(NOW).toISOString() },
+      { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, attempt: 1, at: new Date(NOW).toISOString() },
     ],
   });
   const at = new Date(NOW).toISOString();
@@ -317,6 +342,11 @@ describe("A1 ledger: a document that is not exactly a ledger is refused, never t
       ["an overrun flag that lies", { ...valid(), entries: [...valid().entries, { kind: "settle", id: "paid-routes-1-1", spentMicros: 15_000_001, basis: "run", evidence: DIGEST, overrun: false, at }] }],
       ["a settlement from a run with no evidence", { ...valid(), entries: [...valid().entries, { kind: "settle", id: "paid-routes-1-1", spentMicros: 1, basis: "run", evidence: null, overrun: false, at }] }],
       ["a basis nobody defined", { ...valid(), entries: [...valid().entries, { kind: "settle", id: "paid-routes-1-1", spentMicros: 1, basis: "estimate", evidence: null, overrun: false, at }] }],
+      ["a reservation with no attempt", { ...valid(), entries: [valid().entries[0], { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, at }] }],
+      ["an attempt of zero", { ...valid(), entries: [valid().entries[0], { ...valid().entries[1], attempt: 0 }] }],
+      ["an attempt as text", { ...valid(), entries: [valid().entries[0], { ...valid().entries[1], attempt: "1" }] }],
+      ["a fractional attempt", { ...valid(), entries: [valid().entries[0], { ...valid().entries[1], attempt: 1.5 }] }],
+      ["an attempt past 99999", { ...valid(), entries: [valid().entries[0], { ...valid().entries[1], attempt: 100_000 }] }],
     ];
     for (const [what, value] of bad) {
       let caught: unknown = null;
@@ -332,7 +362,7 @@ describe("A1 ledger: a document that is not exactly a ledger is refused, never t
 
   test("a ledger past its entry bound is refused", () => {
     const entries = [valid().entries[0]!];
-    for (let n = 0; n < A1_MAX_ENTRIES; n++) entries.push({ kind: "reserve", id: `paid-routes-${n}-1`, label: "paid-routes", runId: String(n), capMicros: 1, at });
+    for (let n = 0; n < A1_MAX_ENTRIES; n++) entries.push({ kind: "reserve", id: `paid-routes-${n}-1`, label: "paid-routes", runId: String(n), capMicros: 1, attempt: 1, at });
     expect(() => parseA1Ledger({ ...valid(), entries })).toThrow("more than");
   });
 
@@ -443,9 +473,9 @@ describe("the workflow's ledger steps", () => {
       const died = await runA1Mode(db, "settle", { A1_RESERVATION_ID: "paid-routes-4411-1", A1_RUN_RESULT: "failure" }, NOW);
       expect(died.lines[0]).toBe("A1 ledger: settled paid-routes-4411-1 at $15.00 (no-run-evidence)");
 
-      // A run whose keys job never started sent nothing.
+      // A run whose keys job never started sent nothing, and the settle step of the attempt that reserved saw it skipped: zero.
       await runA1Mode(db, "reserve", { ...env, A1_RUN_ID: "4412" }, NOW);
-      const skipped = await runA1Mode(db, "settle", { A1_RESERVATION_ID: "paid-routes-4412-1", A1_RUN_RESULT: "skipped" }, NOW);
+      const skipped = await runA1Mode(db, "settle", { A1_RESERVATION_ID: "paid-routes-4412-1", A1_RUN_ATTEMPT: "1", A1_RUN_RESULT: "skipped" }, NOW);
       expect(skipped.lines[0]).toBe("A1 ledger: settled paid-routes-4412-1 at $0.00 (run-not-started)");
 
       // A settlement that names another reservation, or is not a settlement, is no evidence: the cap, never zero.
@@ -464,7 +494,7 @@ describe("the workflow's ledger steps", () => {
 
   test("settle finds the reservation by the run's own number when the reserve step published nothing: the ledger job died after committing it", async () => {
     // The reserve step committed and its runner died before GITHUB_OUTPUT: the ledger holds the reservation and no job was told its id.
-    const lost = { A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_RESULT: "skipped" } as const;
+    const lost = { A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: "1", A1_RUN_RESULT: "skipped" } as const;
     const db = await opened();
     await runA1Mode(db, "reserve", env, NOW);
     expect((await runA1Mode(db, "reserve", { ...env, A1_RUN_ID: "4411" }, NOW)).refusal?.code).toBe("reservation_open");
@@ -477,6 +507,75 @@ describe("the workflow's ledger steps", () => {
     const failed = await runA1Mode(db, "settle", { A1_LABEL: "paid-routes", A1_RUN_ID: "4411", A1_RUN_RESULT: "failure" }, NOW);
     expect(failed.lines[0]).toBe("A1 ledger: settled paid-routes-4411-1 at $15.00 (no-run-evidence)");
     expect((await runA1Mode(db, "settle", { A1_LABEL: "paid-routes", A1_RUN_ID: "4411", A1_RUN_RESULT: "failure" }, NOW)).refusal?.code).toBe("already_settled");
+  });
+
+  test("a skipped run job is zero spend only in the attempt that reserved: a rerun skips it whatever attempt 1 sent, so the settle step charges the whole cap and says why", async () => {
+    const db = await opened();
+    // Attempt 1 reserved, its run job sent requests, and its artifact and settle step were lost: the reservation is open and nothing says what was spent.
+    await runA1Mode(db, "reserve", env, NOW);
+    // Attempt 2 re-ran every job: its ledger job refuses on the open reservation, so its run job is skipped, and its settle job finds attempt 1's reservation.
+    expect((await runA1Mode(db, "standing", { ...env, A1_RUN_ATTEMPT: "2" }, NOW)).refusal?.code).toBe("reservation_open");
+    const rerun = { A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: "2", A1_RUN_RESULT: "skipped" } as const;
+    const settled = await runA1Mode(db, "settle", rerun, NOW);
+    expect(settled.refusal).toBeNull();
+    expect(settled.lines).toEqual([
+      "A1 ledger: this settle step is attempt 2 and paid-routes-4410-1 was reserved in attempt 1, so a skipped run job shows nothing about what the run sent; the whole cap of $15.00 is charged",
+      "A1 ledger: settled paid-routes-4410-1 at $15.00 (no-run-evidence)",
+      expect.stringContaining("A1 ledger: limit $100.00, spent $15.00, reserved $0.00 in 0 open"),
+    ]);
+    expect(settled.outputs["spent_micros"]).toBe("15000000");
+    expect((await readA1Ledger(db))?.entries.at(-1)).toMatchObject({ kind: "settle", id: "paid-routes-4410-1", basis: "no-run-evidence", spentMicros: 15_000_000, overrun: false, evidence: null });
+    // Settled once: attempt 1's own settle step, arriving late, is refused rather than recording zero over it.
+    expect((await runA1Mode(db, "settle", { ...rerun, A1_RUN_ATTEMPT: "1" }, NOW)).refusal?.code).toBe("already_settled");
+    // The next run can reserve.
+    expect((await runA1Mode(db, "reserve", { ...env, A1_RUN_ID: "4411" }, NOW)).refusal).toBeNull();
+  });
+
+  test("a skip is zero only when the settle step names the very attempt the reservation was made in; a step that names another, or none, is charged the cap", async () => {
+    const db = await opened();
+    const cases = [["4410", "1", "$0.00", "run-not-started"], ["4411", "2", "$15.00", "no-run-evidence"], ["4412", "", "$15.00", "no-run-evidence"], ["4413", "99999", "$15.00", "no-run-evidence"]] as const;
+    for (const [run, attempt, spent, basis] of cases) {
+      await runA1Mode(db, "reserve", { ...env, A1_RUN_ID: run }, NOW);
+      const settled = await runA1Mode(db, "settle", { A1_LABEL: "paid-routes", A1_RUN_ID: run, A1_RUN_RESULT: "skipped", ...(attempt === "" ? {} : { A1_RUN_ATTEMPT: attempt }) }, NOW);
+      expect({ run, attempt, line: settled.lines.at(-2) }).toEqual({ run, attempt, line: `A1 ledger: settled paid-routes-${run}-1 at ${spent} (${basis})` });
+    }
+    expect((await readA1Standing(db)).spentMicros).toBe(45_000_000);
+  });
+
+  test("a usable summary settles at what the run says whichever attempt settles it, and only a skip without one is read as zero or the cap", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "a1-rerun-"));
+    try {
+      const file = join(dir, "settlement.json");
+      const db = await opened();
+      await runA1Mode(db, "reserve", env, NOW);
+      writeFileSync(file, JSON.stringify({ format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-4410-1", spentMicros: 1_000, heldMicros: 500, evidence: DIGEST }));
+      const settled = await runA1Mode(db, "settle", { A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: "2", A1_RUN_RESULT: "skipped", A1_SETTLEMENT_FILE: file }, NOW);
+      expect(settled.lines).toEqual(["A1 ledger: settled paid-routes-4410-1 at $0.0015 (run)", expect.stringContaining("spent $0.0015")]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the attempt a settle step names is a whole number or the step is refused with the reservation left open", async () => {
+    const db = await opened();
+    await runA1Mode(db, "reserve", env, NOW);
+    const before = await stored(db);
+    for (const bad of ["0", "1.5", "x", "100000", "-1", "1 2"]) {
+      const refused = await runA1Mode(db, "settle", { A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: bad, A1_RUN_RESULT: "skipped" }, NOW);
+      expect({ bad, code: refused.refusal?.code }).toEqual({ bad, code: "invalid" });
+    }
+    expect(await stored(db)).toEqual(before);
+  });
+
+  test("the reserve step records the attempt it ran in, so that the settle step can compare", async () => {
+    const db = await opened();
+    const reserved = await runA1Mode(db, "reserve", { ...env, A1_RUN_ATTEMPT: "1" }, NOW);
+    expect(reserved.refusal).toBeNull();
+    expect((await readA1Ledger(db))?.entries.at(-1)).toMatchObject({ kind: "reserve", id: "paid-routes-4410-1", runId: "4410", attempt: 1 });
+    const other = await opened();
+    const later = await runA1Mode(other, "reserve", { ...env, A1_RUN_ATTEMPT: "7" }, NOW);
+    expect(later.outputs["reservation_id"]).toBe("paid-routes-4410-7");
+    expect((await readA1Ledger(other))?.entries.at(-1)).toMatchObject({ kind: "reserve", id: "paid-routes-4410-7", attempt: 7 });
   });
 
   test("settle reads the run's summary under the derived id, and a name the caller gives wins over the derivation", async () => {
@@ -606,7 +705,7 @@ describe("A1 ledger: read through the production Firestore codec", () => {
   test("a document and a settlement as null-prototype maps parse as their plain twins, and a class instance does not", () => {
     const entries = [
       { kind: "open", database: "studio", by: "github-actions[bot]", at: new Date(NOW).toISOString() },
-      { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, at: new Date(NOW).toISOString() },
+      { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, attempt: 1, at: new Date(NOW).toISOString() },
     ];
     const ledger = { format: "studio-proof-a1-v1", limitMicros: 100_000_000, entries };
     expect(parseA1Ledger(nullPrototype(ledger))).toEqual(parseA1Ledger(ledger));
