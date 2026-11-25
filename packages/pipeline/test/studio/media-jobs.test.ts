@@ -2367,4 +2367,26 @@ describe("studio media jobs", () => {
   expect(fired).toBeGreaterThanOrEqual(2);
   expect(held).toBeGreaterThan(0);
  }, 900_000);
+
+ test("a board sent back after the admission checked the greenlight and before it reserves reserves and sends nothing: the reservation's fence refuses it", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  let sentBack = false;
+  const transport: StudioMediaTransport = {
+   ...w.runtime.transport,
+   async prepare(...args) {
+    // The admission has read the fence and found the greenlight standing; the board is sent back before it reserves.
+    if (!sentBack) { sentBack = true; await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }); }
+    return w.runtime.transport.prepare(...args);
+   },
+  };
+  await expect(advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).rejects.toThrow("moved after the admission");
+  expect(sentBack).toBe(true);
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  // Advanced again, the admission sees the rejection itself and holds the source.
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect(w.sent).toEqual([]);
+ });
 });
