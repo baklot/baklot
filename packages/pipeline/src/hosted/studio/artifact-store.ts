@@ -241,6 +241,14 @@ function documentSchemaVersion(content: Json): number {
   return version;
 }
 
+/** A stored document is read only while it still matches the schema this build reads it with. A document an older schema wrote is refused by name. */
+function checkStoredDocument(type: ArtifactType, content: Json | null): void {
+  const validator = studioDocumentValidator(type);
+  if (content === null || validator === undefined) return;
+  const checked = validator(content);
+  if (!checked.valid) refuse(`${type} does not match its schema`, checked.failures);
+}
+
 /** A routing record is stored under the artifact id its own scope names (SD7). */
 function checkRoutingScope(artifactId: string, content: Json): void {
   const parsed = validateRoutingRecord(content);
@@ -461,6 +469,7 @@ export async function readStudioArtifact(db: StateDatabase, address: StudioArtif
   }
   if (studioPointerRemoved(record)) return null;
   const content = studioDocumentValidator(record.type) === undefined ? null : await loadJsonValueByDigest(db, studioProductionScope(accountId, productionId), "studio-document", record.digest);
+  checkStoredDocument(record.type, content);
   return { pointer, revision: record, content };
 }
 
@@ -495,6 +504,7 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
         throw new StateValueIntegrityError("artifact revision record missing or mismatched");
       }
       const content = valueOf(contentResult);
+      checkStoredDocument(type, content);
       const boardIndex = type === "board" && artifactId === "board" ? await readStudioBoardIndex(db, address, entry.revision, entry.digest) : null;
       if (record.author.kind === "system" && record.author.component === "studio-records" && type === "board" && boardIndex === null) {
         throw new StateValueIntegrityError("board index sidecar is missing");

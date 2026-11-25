@@ -3,6 +3,8 @@ import { createServer, constants, type IncomingHttpHeaders, type Http2Stream, ty
 import type { AssemblyRequest } from "../../core/src/ports.ts";
 import { ASSEMBLY_METADATA_LIMIT, ASSEMBLY_TIMEOUT_MS, confinedSandboxSession } from "../src/sandbox-launch.ts";
 import { launcherSucceeded, SandboxRun } from "../src/sandbox-session.ts";
+import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { decodeProgramHeader, ffmpegVersionOf, PROGRAM_INPUT_COUNT, PROGRAM_RENDER_MS, PROGRAM_RESPONSE_BYTES, programOutcome, programOutcomeFrame } from "../src/program-framing.ts";
 
 // Deploy as a dedicated IAM-authenticated second-generation Cloud Run service
 // with HTTP/2 end-to-end and sandboxLauncher. Runs untrusted execution inside
@@ -246,9 +248,162 @@ async function handleAssemble(
   }
 }
 
+const PROGRAM_CHILD = "/app/packages/bridge/assembly-worker/program.ts";
+const MAX_DISCARD = 1024 * 1024;
+
+/** Timing for POST /program. The child stops its own render at `renderMs`; the worker ends the whole request at `requestMs`. */
+export interface ProgramTiming {
+  readonly renderMs?: number;
+  readonly requestMs?: number;
+}
+
+function answerFramed(stream: ServerHttp2Stream, frame: Buffer): void {
+  stream.respond({ ":status": 200, "content-type": "application/octet-stream", "cache-control": "no-store" });
+  stream.end(frame);
+}
+
+/** Drops an unread request body. Past MAX_DISCARD bytes the request is cut off rather than read to its end. */
+function discardRequest(stream: ServerHttp2Stream): void {
+  let dropped = 0;
+  stream.on("data", (chunk: Buffer) => {
+    dropped += chunk.length;
+    if (dropped > MAX_DISCARD) stream.destroy();
+  });
+  stream.resume();
+}
+
+async function handleProgram(
+  stream: ServerHttp2Stream,
+  headers: IncomingHttpHeaders,
+  spawnChild: typeof spawn,
+  onRemovalFailure: () => void,
+  timing: ProgramTiming,
+): Promise<void> {
+  if (headers[":method"] !== "POST" || headers[":path"] !== "/program") {
+    stream.respond({ ":status": 404 });
+    stream.end();
+    return;
+  }
+  const encoded = headers["x-backlot-program"];
+  const header = decodeProgramHeader(encoded);
+  if (!header || typeof encoded !== "string") {
+    stream.respond({ ":status": 400 });
+    stream.end("Invalid x-backlot-program header");
+    return;
+  }
+  if (header.inputCount > PROGRAM_INPUT_COUNT) {
+    // Refused on its header alone: no child starts, and the upload is dropped.
+    const ffmpegVersion = ffmpegVersionOf(loadStudioToolRegistry());
+    const detail = `the request names ${header.inputCount} inputs, and at most ${PROGRAM_INPUT_COUNT} are allowed`;
+    answerFramed(stream, programOutcomeFrame(programOutcome({ status: "refused", reason: "too_large", detail, ffmpegVersion, wallMs: 0 })));
+    discardRequest(stream);
+    return;
+  }
+  stream.pause();
+  const renderMs = timing.renderMs ?? PROGRAM_RENDER_MS;
+  const requestMs = timing.requestMs ?? ASSEMBLY_TIMEOUT_MS;
+  const session = confinedSandboxSession(
+    "assembler",
+    ["/usr/local/bin/bun", "run", PROGRAM_CHILD, encoded, String(renderMs)],
+    { timeoutMs: requestMs, writeOverlay: true },
+  );
+  const run = new SandboxRun(session, spawnChild);
+  let removed = false;
+  let removalFailed = false;
+  const remove = async (): Promise<void> => {
+    if (removed) return;
+    try {
+      await run.close();
+      removed = true;
+    } catch (error) {
+      if (!removalFailed) {
+        removalFailed = true;
+        onRemovalFailure();
+      }
+      throw error;
+    }
+  };
+  let settled = false;
+  const answer = (status: number, text: string): void => {
+    if (settled || stream.closed || stream.destroyed) return;
+    settled = true;
+    if (stream.headersSent) stream.close(constants.NGHTTP2_INTERNAL_ERROR);
+    else {
+      stream.respond({ ":status": status, "cache-control": "no-store" });
+      stream.end(text);
+    }
+  };
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    void remove().then(() => answer(504, "Program deadline expired"), () => answer(500, "Program failed"));
+  }, requestMs);
+  stream.on("aborted", () => { void remove().catch(() => { }); });
+  stream.on("error", () => { void remove().catch(() => { }); });
+  let responded = false;
+  let output = 0;
+  try {
+    await run.start();
+    if (timedOut || stream.closed || stream.destroyed) return;
+    const child = run.exec();
+    child.stdin.on("error", () => { });
+    child.stderr.on("data", () => { });
+    const exited = Promise.withResolvers<{ code: number | null; signal: NodeJS.Signals | null }>();
+    child.once("error", () => exited.resolve({ code: null, signal: "SIGKILL" }));
+    child.once("close", (code, signal) => exited.resolve({ code, signal }));
+    const stdoutEnded = Promise.withResolvers<void>();
+    child.stdout.once("end", () => stdoutEnded.resolve());
+    child.stdout.once("close", () => stdoutEnded.resolve());
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled || stream.closed || stream.destroyed) return;
+      output += chunk.length;
+      if (output > PROGRAM_RESPONSE_BYTES) {
+        answer(500, "Program output exceeds its limit");
+        void remove().catch(() => { });
+        return;
+      }
+      if (!responded) {
+        responded = true;
+        stream.respond({ ":status": 200, "content-type": "application/octet-stream", "cache-control": "no-store" }, { waitForTrailers: true });
+      }
+      if (!stream.write(chunk)) child.stdout.pause();
+    });
+    stream.on("drain", () => child.stdout.resume());
+    stream.pipe(child.stdin);
+    const [status] = await Promise.all([exited.promise, stdoutEnded.promise]);
+    stream.unpipe(child.stdin);
+    stream.resume();
+    if (timedOut) return;
+    if (!launcherSucceeded(status.code, status.signal)) {
+      await remove().catch(() => { });
+      answer(500, "Program failed");
+      return;
+    }
+    if (!responded) {
+      await remove();
+      answer(500, "Program produced no output");
+      return;
+    }
+    await remove();
+    if (!settled && !stream.closed && !stream.destroyed) {
+      settled = true;
+      stream.once("wantTrailers", () => {
+        try { stream.sendTrailers({ "x-backlot-status": "ok" }); } catch { }
+      });
+      stream.end();
+    }
+  } catch {
+    if (!timedOut) answer(500, "Program failed");
+  } finally {
+    clearTimeout(timer);
+    await remove().catch(() => { });
+  }
+}
+
 export function createAssemblyServer(
   spawnChild: typeof spawn = spawn,
   onRemovalFailure: () => void = () => process.exit(1),
+  timing: ProgramTiming = {},
 ) {
   const server = createServer();
   server.on("stream", (stream: Http2Stream, headers: IncomingHttpHeaders) => {
@@ -256,7 +411,10 @@ export function createAssemblyServer(
       stream.close(constants.NGHTTP2_INTERNAL_ERROR);
       return;
     }
-    handleAssemble(stream, headers, spawnChild, onRemovalFailure).catch(() => {
+    const handled = headers[":path"] === "/program"
+      ? handleProgram(stream, headers, spawnChild, onRemovalFailure, timing)
+      : handleAssemble(stream, headers, spawnChild, onRemovalFailure);
+    handled.catch(() => {
       if (!stream.closed && !stream.destroyed) {
         if (stream.headersSent) stream.close(constants.NGHTTP2_INTERNAL_ERROR);
         else {

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "program": {
+    "targetLufs": -23,
+    "toleranceLu": 0.2,
+    "maxLoudnessRangeLu": null,
+    "maxTruePeakDbfs": -1
+  },
+  "rule": "normalize",
+  "stems": {
+    "voice": {
+      "gainDb": 0
+    },
+    "score": {
+      "gainDb": 0
+    },
+    "bed": {
+      "gainDb": 0
+    },
+    "effect": {
+      "gainDb": 0
+    }
+  }
+}

@@ -23,6 +23,7 @@ import { stageRoutes } from "./routes/stages.ts";
 import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
+import { editorialRoutes } from "./routes/editorial.ts";
 import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { studioSharedRoutes } from "./routes/shared.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
@@ -99,6 +100,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     agentReadiness: providersAgentReadiness,
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     ...(tools === undefined ? {} : { tools }),
+    ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
   };
 }
 
@@ -135,6 +137,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     archiveRoutes(runtime),
     studioReviewRoutes(runtime),
     studioMediaRoutes(runtime),
+    editorialRoutes(runtime),
     studioInvitationRoutes(runtime),
     studioSharedRoutes(runtime),
     oauthRoutes,

@@ -22,6 +22,7 @@ import type { StudioClock, StudioMail, StudioProviderIo, StudioSecretReader, Stu
 import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
 import { deployedStudioMediaRuntime, STUDIO_ARTIFACT_CACHE } from "./media-runtime.ts";
+import { deployedEditorialRuntime } from "./editorial-jobs.ts";
 
 /** The vault master is 32 bytes (L68). */
 const VAULT_MASTER_BYTES = 32;
@@ -126,10 +127,15 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
       };
     }
   }
-  const deps: StudioServerDeps = mediaSettings === undefined ? baseDeps : {
+  const mediaDeps: StudioServerDeps = mediaSettings === undefined ? baseDeps : {
     ...baseDeps,
     media: deployedStudioMediaRuntime(baseDeps, mediaSettings, { project: environment.gcpProject, ...(injected.mediaToken === undefined ? {} : { token: injected.mediaToken }), ...(injected.mediaDriver === undefined ? {} : { driver: injected.mediaDriver }) }),
     ...(providerIo === undefined ? {} : { providerIo }),
+  };
+  const editorialSettings = environment.editorial;
+  const deps: StudioServerDeps = editorialSettings === undefined ? mediaDeps : {
+    ...mediaDeps,
+    editorial: deployedEditorialRuntime({ project: environment.gcpProject, ...editorialSettings }, { fetch: baseDeps.vendorFetch }),
   };
   const server = createStudioServer(deps, [studioAssetRoutes(bundle)], [studioShellRoutes(bundle)]);
   const bound = await listen(server, environment.port, environment.bindHost);

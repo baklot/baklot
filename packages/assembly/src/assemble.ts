@@ -20,7 +20,7 @@ import type {
   ArtifactStore,
   TimelineBundleReference,
 } from "../../core/src/ports.ts";
-import { applyFilmLook, type FilmLookOptions } from "./film-look.ts";
+import { AssemblyJob, applyFilmLook, jobOutputName, type CommandRun, type FilmLookOptions } from "./film-look.ts";
 import {
   COMPOSITION_ID,
 } from "./remotion/Root.tsx";
@@ -50,35 +50,42 @@ import { packTimelineArchive, unpackTimelineArchive, verifyTimelineArchive } fro
 import { serializeOtio } from "./otio/convert.ts";
 import type { ResolvedAssembly } from "./otio/schema.ts";
 
+/** Runs one declared command on one file, in a job of its own. */
+async function runOnFile(tool: "ffmpeg" | "ffprobe", id: string, filePath: string): Promise<CommandRun> {
+  const job = await AssemblyJob.open();
+  try {
+    const input = await job.bind(filePath, "input");
+    return await job.run(tool, id, { input });
+  } finally {
+    await job.close();
+  }
+}
+
+/** Runs a declared conform from `inputPath` to `outputPath`. The output is published even when ffmpeg failed, as it always was. */
+async function conformFile(
+  id: "assembly-conform-audio" | "assembly-conform-linear",
+  inputPath: string,
+  outputPath: string,
+  filter: string,
+): Promise<CommandRun> {
+  const job = await AssemblyJob.open();
+  const output = jobOutputName(outputPath);
+  try {
+    const input = await job.bind(inputPath, "input");
+    return await job.run("ffmpeg", id, { input, filter, output });
+  } finally {
+    await job.publish(output, outputPath);
+    await job.close();
+  }
+}
+
 
 /**
  * Probe actual video frame count using ffprobe.
  * Fails if ffprobe exits non-zero or outputs invalid packet/frame counts.
  */
 export async function probeFrameCount(filePath: string): Promise<number> {
-  const proc = Bun.spawn(
-    [
-      "ffprobe",
-      "-v",
-      "error",
-      "-select_streams",
-      "v:0",
-      "-count_packets",
-      "-show_entries",
-      "stream=nb_read_packets",
-      "-of",
-      "csv=p=0",
-      filePath,
-    ],
-    {
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
+  const { exitCode, stdout, stderr } = await runOnFile("ffprobe", "assembly-frame-count", filePath);
 
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed with exit code ${exitCode}: ${stderr}`);
@@ -95,26 +102,7 @@ export async function probeFrameCount(filePath: string): Promise<number> {
  * Probe audio duration in seconds using ffprobe.
  */
 export async function probeAudioDurationSeconds(filePath: string): Promise<number> {
-  const proc = Bun.spawn(
-    [
-      "ffprobe",
-      "-v",
-      "error",
-      "-show_entries",
-      "format=duration",
-      "-of",
-      "csv=p=0",
-      filePath,
-    ],
-    {
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
+  const { exitCode, stdout, stderr } = await runOnFile("ffprobe", "assembly-audio-duration", filePath);
 
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed to probe audio duration: ${stderr}`);
@@ -132,28 +120,7 @@ export async function probeAudioDurationSeconds(filePath: string): Promise<numbe
  * Returns null when the file has no video stream or an invalid video duration.
  */
 async function probeVideoDurationSeconds(filePath: string): Promise<number | null> {
-  const proc = Bun.spawn(
-    [
-      "ffprobe",
-      "-v",
-      "error",
-      "-select_streams",
-      "v:0",
-      "-show_entries",
-      "stream=duration,time_base,duration_ts",
-      "-of",
-      "json",
-      filePath,
-    ],
-    {
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
+  const { exitCode, stdout, stderr } = await runOnFile("ffprobe", "assembly-video-duration", filePath);
 
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed to probe video duration: ${stderr}`);
@@ -221,29 +188,9 @@ interface FfprobeReport {
   readonly packets?: readonly FfprobePacket[];
 }
 
-const TIMING_ENTRIES =
-  "stream=index,codec_type,time_base,start_time,avg_frame_rate,r_frame_rate,duration_ts:packet=stream_index,pts";
-
-/** Reads ffprobe JSON for the named entries. Packets are read only when asked, since a film has many. */
-async function ffprobeReport(filePath: string, entries: string, withPackets: boolean): Promise<FfprobeReport> {
-  const proc = Bun.spawn(
-    [
-      "ffprobe",
-      "-v",
-      "error",
-      "-show_streams",
-      ...(withPackets ? ["-show_packets"] : []),
-      "-show_entries",
-      entries,
-      "-of",
-      "json",
-      filePath,
-    ],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const stdout = await new Response(proc.stdout).text();
-  const stderr = await new Response(proc.stderr).text();
-  const exitCode = await proc.exited;
+/** Reads ffprobe JSON for one declared report. Only the timing report reads packets, since a film has many. */
+async function ffprobeReport(filePath: string, command: "assembly-timing-packets" | "assembly-wav-streams"): Promise<FfprobeReport> {
+  const { exitCode, stdout, stderr } = await runOnFile("ffprobe", command, filePath);
   if (exitCode !== 0) {
     throw new Error(`ffprobe failed on ${filePath} with exit code ${exitCode}: ${stderr}`);
   }
@@ -267,7 +214,7 @@ export async function assertStrictTiming(filePath: string, fps: number, frames: 
   if (!Number.isInteger(frames) || frames <= 0) {
     throw new Error(`strict timing needs a positive frame count, got ${frames}`);
   }
-  const report = await ffprobeReport(filePath, TIMING_ENTRIES, true);
+  const report = await ffprobeReport(filePath, "assembly-timing-packets");
   const streams = report.streams ?? [];
   const video = streams.find((stream) => stream.codec_type === "video");
   if (!video) {
@@ -483,11 +430,7 @@ interface WavFacts {
 }
 
 async function probeWavFacts(filePath: string): Promise<WavFacts> {
-  const report = await ffprobeReport(
-    filePath,
-    "stream=codec_type,codec_name,sample_rate,channels,time_base,duration_ts",
-    false,
-  );
+  const report = await ffprobeReport(filePath, "assembly-wav-streams");
   const stream = (report.streams ?? []).find((item) => item.codec_type === "audio");
   const sampleRate = Number(stream?.sample_rate);
   if (!stream || !(sampleRate > 0) || stream.time_base !== `1/${sampleRate}` || typeof stream.duration_ts !== "number") {
@@ -599,25 +542,24 @@ export async function stitchChunkRenders(options: StitchChunkRendersOptions): Pr
       .join(""),
     "utf8",
   );
-  const args = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", videoListPath];
+  let audioListPath: string | null = null;
   if (withAudio) {
-    const audioListPath = path.join(outputDir, "audio_list.txt");
+    audioListPath = path.join(outputDir, "audio_list.txt");
     const audioPaths = chunks.flatMap((chunk) => (chunk.audioOutputFilePath ? [chunk.audioOutputFilePath] : []));
     await fs.writeFile(audioListPath, audioPaths.map((file) => `${concatListEntry(file)}\n`).join(""), "utf8");
-    args.push("-f", "concat", "-safe", "0", "-i", audioListPath, "-map", "0:v:0", "-map", "1:a:0");
-  } else {
-    args.push("-map", "0:v:0");
   }
-  args.push("-c:v", "copy", "-r", String(fps));
-  if (withAudio) {
-    args.push("-c:a", "aac", "-b:a", "320k", "-cutoff", "18000");
-  }
-  args.push("-movflags", "+faststart", outputFilePath);
 
-  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-  const stderr = await new Response(proc.stderr).text();
-  if ((await proc.exited) !== 0) {
-    throw new Error(`chunk stitch failed: ${stderr}`);
+  const job = await AssemblyJob.open();
+  const output = jobOutputName(outputFilePath);
+  try {
+    const video = await job.bind(videoListPath, "video-list.txt");
+    const run = audioListPath === null
+      ? await job.run("ffmpeg", "assembly-stitch-picture", { video, fps, output })
+      : await job.run("ffmpeg", "assembly-stitch-program", { video, audio: await job.bind(audioListPath, "audio-list.txt"), fps, output });
+    if (run.exitCode !== 0) throw new Error(`chunk stitch failed: ${run.stderr}`);
+  } finally {
+    await job.publish(output, outputFilePath);
+    await job.close();
   }
   const totalFrames = chunks[chunks.length - 1]!.endFrame + 1;
   return assertStrictTiming(outputFilePath, fps, totalFrames);
@@ -633,6 +575,22 @@ export function deliveryConformFilter(want: LoudnessExpectation): string {
     "acompressor=threshold=-28dB:ratio=8:attack=5:release=100:makeup=4",
     `dynaudnorm=f=300:g=11:p=0.95:m=6`,
     `loudnorm=I=${want.targetLufs}:LRA=${want.maxLoudnessRangeLu}:TP=${peakCeiling}`,
+  ].join(",");
+}
+
+/** The filter a delivered mix is conformed with: the delivery chain, with the picture's end pinned. */
+export function conformAudioFilter(want: LoudnessExpectation, pictureDuration: number): string {
+  return `${deliveryConformFilter(want)},atrim=end=${pictureDuration}`;
+}
+
+/** The linear conform chain: one gain, a true-peak limiter at the ceiling, then the delivery rate. */
+export function linearConformFilter(gainDb: number, ceilingDb: number): string {
+  const ceiling = Math.pow(10, ceilingDb / 20);
+  return [
+    `volume=${gainDb.toFixed(3)}dB`,
+    "aresample=192000",
+    `alimiter=limit=${ceiling.toFixed(6)}:attack=1:release=60:level=false:latency=true`,
+    "aresample=48000",
   ].join(",");
 }
 
@@ -660,16 +618,9 @@ export async function conformDeliveryLoudness(
     throw new Error(`delivery mix conformance failed: cannot preserve picture: no video stream found in ${inputPath}`);
   }
 
-  const conformFilter = deliveryConformFilter(want);
-  const filter = `${conformFilter},atrim=end=${pictureDuration}`;
-
-  const proc = Bun.spawn(
-    ["ffmpeg", "-y", "-i", inputPath, "-c:v", "copy", "-af", filter, "-c:a", "aac", outputPath],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const stderr = await new Response(proc.stderr).text();
-  if ((await proc.exited) !== 0) {
-    throw new Error(`delivery mix conformance failed: ${stderr}`);
+  const run = await conformFile("assembly-conform-audio", inputPath, outputPath, conformAudioFilter(want, pictureDuration));
+  if (run.exitCode !== 0) {
+    throw new Error(`delivery mix conformance failed: ${run.stderr}`);
   }
 
   const measured = await measureIntegratedLoudness(outputPath);
@@ -727,26 +678,9 @@ export async function conformDeliveryLoudnessLinear(
   let last: { integratedLufs: number; truePeakDbfs: number } | null = null;
 
   for (let attempt = 0; attempt < 4; attempt++) {
-    const ceiling = Math.pow(10, ceilingDb / 20);
-    const filter = [
-      `volume=${gainDb.toFixed(3)}dB`,
-      "aresample=192000",
-      `alimiter=limit=${ceiling.toFixed(6)}:attack=1:release=60:level=false:latency=true`,
-      "aresample=48000",
-    ].join(",");
-    const proc = Bun.spawn(
-      [
-        "ffmpeg", "-y", "-v", "error", "-i", inputPath,
-        "-map", "0:v?", "-map", "0:a",
-        "-c:v", "copy", "-af", filter,
-        "-c:a", "aac", "-b:a", "256k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart", outputPath,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const stderr = await new Response(proc.stderr).text();
-    if ((await proc.exited) !== 0) {
-      throw new Error(`linear delivery conform failed: ${stderr}`);
+    const run = await conformFile("assembly-conform-linear", inputPath, outputPath, linearConformFilter(gainDb, ceilingDb));
+    if (run.exitCode !== 0) {
+      throw new Error(`linear delivery conform failed: ${run.stderr}`);
     }
     const after = await measureIntegratedLoudness(outputPath);
     if (!after) {
@@ -766,24 +700,14 @@ export async function conformDeliveryLoudnessLinear(
 }
 
 async function hasAudioStream(filePath: string): Promise<boolean> {
-  const proc = Bun.spawn(
-    ["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", filePath],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const out = await new Response(proc.stdout).text();
-  await proc.exited;
-  return out.trim().length > 0;
+  const { stdout } = await runOnFile("ffprobe", "assembly-audio-present", filePath);
+  return stdout.trim().length > 0;
 }
 
 export async function measureIntegratedLoudness(
   filePath: string,
 ): Promise<{ integratedLufs: number; loudnessRangeLu: number; truePeakDbfs: number } | null> {
-  const proc = Bun.spawn(
-    ["ffmpeg", "-nostats", "-i", filePath, "-filter_complex", "ebur128=peak=true", "-f", "null", "-"],
-    { stdout: "pipe", stderr: "pipe" },
-  );
-  const stderr = await new Response(proc.stderr).text();
-  await proc.exited;
+  const { stderr } = await runOnFile("ffmpeg", "assembly-loudness", filePath);
   const idx = stderr.lastIndexOf("Integrated loudness:");
   if (idx === -1) return null;
   const tail = stderr.slice(idx);
