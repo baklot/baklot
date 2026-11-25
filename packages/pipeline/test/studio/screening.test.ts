@@ -175,7 +175,8 @@ describe("the screening decision", () => {
     const definition = loadStudioStageRegistry().byId.screening;
     expect(definition.maker).toEqual({ kind: "none" });
     expect(definition.decision).toMatchObject({ humanStage: "screening", gate: "screening", handler: "screening" });
-    expect(handler().id).toBe(definition.decision?.handler);
+    expect(definition.decision?.handler).toBe("screening");
+    expect(handler().id).toBe("screening");
     const f = await fixture();
     await expect(openStudioScreening(f.rt, ADDRESS)).rejects.toMatchObject({ code: "not_ready" });
     expect((await loadStudioReviewState(f.db, ADDRESS)).versions).toEqual([]);
