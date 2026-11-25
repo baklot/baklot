@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { createServer } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { Readable } from "node:stream";
 import type { Storage } from "@google-cloud/storage";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { createStudioServer } from "../server/app.ts";
+import { createStudioServer, studioRuntimeOf } from "../server/app.ts";
 import { readDeployedConfig } from "../server/config.ts";
 import type { StudioSecretReader } from "../server/deps.ts";
 import { studioCookieName, type StudioRouteModule } from "../server/http.ts";
@@ -244,6 +245,22 @@ describe("studio deployed entry", () => {
       expect(firestore.opened).toEqual([{ projectId: "backlot-studio", databaseId: "studio" }]);
     } finally {
       await studio.close();
+    }
+  });
+
+  test("the deployed runtime names its store, the revision it serves and the operator's attestation key, and with no key it accepts no attestation", async () => {
+    const holdKey = String(generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
+    const keyed = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const bare = await deployedWith(deployedEnv({ PORT: String(await freePort()) }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    try {
+      const database = studioDatabaseIdentity("backlot-studio", "studio");
+      expect(studioRuntimeOf(keyed.deps).identity).toEqual({ database, sourceRevision: REVISION, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(bare.deps).identity).toEqual({ database, sourceRevision: REVISION });
+      // No deployed environment variable sets the in-memory seam, so neither can open a hold through it.
+      expect(studioRuntimeOf(keyed.deps).testOnlySimulatedHoldWriterCutover).toBeUndefined();
+    } finally {
+      await keyed.close();
+      await bare.close();
     }
   });
 

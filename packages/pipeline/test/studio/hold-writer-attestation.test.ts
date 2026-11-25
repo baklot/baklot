@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createPrivateKey, generateKeyPairSync, sign } from "node:crypto";
 import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
@@ -6,7 +7,7 @@ import { postCutoverCreateReceipt, studioChangeSendReadinessPath } from "../../s
 import type { StudioPerson, StudioRuntime, StudioStoreIdentity } from "../../src/hosted/studio/contract.ts";
 import {
   buildStudioWriterAttestation, hasStudioHoldWriterCutover, parseStudioWriterAttestation, STUDIO_WRITER_ATTESTATION_FORMAT,
-  STUDIO_WRITER_ATTESTATION_PATH, studioDatabaseIdentity, studioWriterAttestationHolds,
+  STUDIO_WRITER_ATTESTATION_PATH, studioDatabaseIdentity, studioWriterAttestationHolds, studioWriterAttestationMessage,
 } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS } from "../../src/hosted/studio/hold-writers.ts";
 import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
@@ -20,7 +21,12 @@ const ACCOUNT = "attestation-owner";
 const ADDRESS = { accountId: ACCOUNT, productionId: "film-a" };
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const REVISION = "b".repeat(40);
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION };
+/** The operator's key pair and the key pair of anyone else who can write the store, generated for this run and never stored. */
+const keyPair = () => generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+const OPERATOR = keyPair();
+const FORGER = keyPair();
+const P256 = generateKeyPairSync("ec", { namedCurve: "P-256", publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, attestationPublicKey: OPERATOR.publicKey.trim() };
 const DIGEST = `sha256:${"c".repeat(64)}`;
 
 const input = (over: { readonly database?: string } = {}) => ({
@@ -30,9 +36,15 @@ const input = (over: { readonly database?: string } = {}) => ({
   writtenBy: "github-actions:jwaldrip/backlot:studio-hold-readiness/9000000003 by jwaldrip",
   at: new Date(NOW).toISOString(),
 });
-const attestation = (over: { readonly database?: string } = {}) => buildStudioWriterAttestation(input(over));
+const attestation = (over: { readonly database?: string } = {}) => buildStudioWriterAttestation(input(over), OPERATOR.privateKey);
 /** A mutable plain copy of a valid document, to break one member at a time. */
 const plain = (): Record<string, unknown> => structuredClone(attestation()) as unknown as Record<string, unknown>;
+type MessageBody = Parameters<typeof studioWriterAttestationMessage>[0];
+/** The document signed again by the given key over whatever its members now say: what any writer of the store can do with a key of its own. */
+const resigned = (value: Record<string, unknown>, privateKey: string): Record<string, unknown> => {
+  const { signature: _old, ...body } = value;
+  return { ...body, signature: sign(null, studioWriterAttestationMessage(body as unknown as MessageBody), createPrivateKey(privateKey)).toString("base64url") };
+};
 
 /** `null` is a runtime that does not say which store it is. */
 function runtime(db: StateDatabase, identity: StudioStoreIdentity | null = IDENTITY): StudioRuntime {
@@ -124,7 +136,7 @@ describe("the writer attestation document", () => {
   test("any doubt is false: each member broken on its own", () => {
     const writers = STUDIO_HOLD_WRITER_IDS;
     const broken: readonly (readonly [string, (value: Record<string, unknown>) => void])[] = [
-      ["another format", (v) => { v.format = "studio-hold-writer-attestation-v2"; }],
+      ["another format", (v) => { v.format = "studio-hold-writer-attestation-v1"; }],
       ["no format", (v) => { delete v.format; }],
       ["another protocol", (v) => { v.holdProtocol = "studio-hold-protocol-v0"; }],
       ["no protocol", (v) => { delete v.holdProtocol; }],
@@ -160,6 +172,10 @@ describe("the writer attestation document", () => {
       ["a time that is not an instant", (v) => { v.at = "yesterday"; }],
       ["a time that is not written canonically", (v) => { v.at = "2026-11-18 12:00:00"; }],
       ["no time", (v) => { delete v.at; }],
+      ["no signature", (v) => { delete v.signature; }],
+      ["a signature that is not text", (v) => { v.signature = 7; }],
+      ["a short signature", (v) => { v.signature = (v.signature as string).slice(1); }],
+      ["a signature that is not base64url", (v) => { v.signature = "+".repeat(86); }],
       ["an extra top-level member", (v) => { v.revokedAt = null; }],
     ];
     for (const [name, change] of broken) {
@@ -188,15 +204,84 @@ describe("the writer attestation document", () => {
       expect({ sourceRevision, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, sourceRevision }) }).toEqual({ sourceRevision, holds: false });
     }
     // The same shape drained by the newer deployment holds for the newer runtime and no longer for the older one.
-    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } });
+    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }, OPERATOR.privateKey);
     expect(studioWriterAttestationHolds(drainedNewer, { ...IDENTITY, sourceRevision: newer })).toBe(true);
     expect(studioWriterAttestationHolds(drainedNewer, IDENTITY)).toBe(false);
   });
 
   test("the builder refuses input the reader would refuse, so no operator writes a document that never opens", () => {
-    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION } })).toThrow("not valid");
-    expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } })).toThrow("not valid");
-    expect(() => buildStudioWriterAttestation({ ...input(), at: "now" })).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION } }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), at: "now" }, OPERATOR.privateKey)).toThrow("not valid");
+  });
+});
+
+describe("the writer attestation is signed by the operator's key", () => {
+  test("a document the operator's key signed holds, and the same document signed by any other key does not", () => {
+    expect(studioWriterAttestationHolds(attestation(), IDENTITY)).toBe(true);
+    // A writer of the store can build every member, the operator's public key included, and sign with a key of its own.
+    const forged = resigned(plain(), FORGER.privateKey);
+    expect(parseStudioWriterAttestation(forged)).not.toBeNull();
+    expect(studioWriterAttestationHolds(forged, IDENTITY)).toBe(false);
+    // A runtime configured with another key does not accept the operator's document either.
+    expect(studioWriterAttestationHolds(attestation(), { ...IDENTITY, attestationPublicKey: FORGER.publicKey.trim() })).toBe(false);
+  });
+
+  test("a runtime with no public key, or one that is not an Ed25519 public key, accepts nothing", () => {
+    const { attestationPublicKey: _none, ...bare } = IDENTITY;
+    expect(studioWriterAttestationHolds(attestation(), bare)).toBe(false);
+    for (const attestationPublicKey of ["", "not a key", OPERATOR.privateKey, "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----", P256.publicKey]) {
+      expect({ attestationPublicKey, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, attestationPublicKey }) }).toEqual({ attestationPublicKey, holds: false });
+    }
+  });
+
+  test("every member is under the signature: edited after signing, even into the runtime's own values, a document is refused", () => {
+    const elsewhere = attestation({ database: studioDatabaseIdentity("another-project", "studio") }) as unknown as Record<string, unknown>;
+    expect(studioWriterAttestationHolds({ ...elsewhere, database: IDENTITY.database }, IDENTITY)).toBe(false);
+    const older = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: "a".repeat(40) } }, OPERATOR.privateKey) as unknown as Record<string, unknown>;
+    expect(studioWriterAttestationHolds({ ...older, drain: { ...(older.drain as object), revision: REVISION } }, IDENTITY)).toBe(false);
+    const edits: readonly (readonly [string, (value: Record<string, unknown>) => void])[] = [
+      ["the deploy run", (v) => { (v.drain as Record<string, unknown>).deployRunId = "9000000099"; }],
+      ["the inventory run", (v) => { (v.inventory as Record<string, unknown>).runId = "9000000099"; }],
+      ["the inventory digest", (v) => { (v.inventory as Record<string, unknown>).digest = `sha256:${"d".repeat(64)}`; }],
+      ["the production count", (v) => { (v.inventory as Record<string, unknown>).productions = 4; }],
+      ["who wrote it", (v) => { v.writtenBy = "someone else"; }],
+      ["when it was written", (v) => { v.at = new Date(NOW + 1000).toISOString(); }],
+    ];
+    for (const [name, edit] of edits) {
+      const value = plain();
+      edit(value);
+      expect({ name, parsed: parseStudioWriterAttestation(value) !== null, holds: studioWriterAttestationHolds(value, IDENTITY) }).toEqual({ name, parsed: true, holds: false });
+    }
+  });
+
+  test("the writers are under the signature: a signature over fewer writers does not vouch for all of them", () => {
+    const { signature: _signature, ...body } = plain();
+    const fewer = resigned({ ...body, writers: STUDIO_HOLD_WRITER_IDS.slice(1) }, OPERATOR.privateKey);
+    const spliced = { ...body, signature: fewer.signature };
+    expect(parseStudioWriterAttestation(spliced)).not.toBeNull();
+    expect(studioWriterAttestationHolds(spliced, IDENTITY)).toBe(false);
+  });
+
+  test("a signature belongs to the document it signed: one copied from another attestation does not carry over", () => {
+    const first = attestation();
+    const second = buildStudioWriterAttestation({ ...input(), at: new Date(NOW + 1000).toISOString() }, OPERATOR.privateKey);
+    expect(second.signature).not.toBe(first.signature);
+    expect(studioWriterAttestationHolds(second, IDENTITY)).toBe(true);
+    expect(studioWriterAttestationHolds({ ...second, signature: first.signature }, IDENTITY)).toBe(false);
+  });
+
+  test("a signature of the right shape and the wrong bytes is refused", () => {
+    const value = plain();
+    value.signature = "A".repeat(86);
+    expect(parseStudioWriterAttestation(value)).not.toBeNull();
+    expect(studioWriterAttestationHolds(value, IDENTITY)).toBe(false);
+  });
+
+  test("the builder refuses a signing key that is not an Ed25519 private key", () => {
+    expect(() => buildStudioWriterAttestation(input(), "not a key")).toThrow();
+    expect(() => buildStudioWriterAttestation(input(), OPERATOR.publicKey)).toThrow();
+    expect(() => buildStudioWriterAttestation(input(), P256.privateKey)).toThrow("Ed25519");
   });
 });
 
@@ -251,6 +336,34 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
     }
   });
 
+  test("a document a writer of the store forged opens nothing: signed by another key, unsigned, or edited after it was signed", async () => {
+    const unsigned = plain();
+    delete unsigned.signature;
+    for (const [name, value] of [
+      ["signed by another key", resigned(plain(), FORGER.privateKey)],
+      ["unsigned", unsigned],
+      ["edited after it was signed", { ...plain(), writtenBy: "someone else" }],
+    ] as const) {
+      for (const kind of ACTS) {
+        const db = await stored(kind);
+        await attest(db, value);
+        const before = snapshot(db);
+        const watched = observed(db);
+        await expect(act(kind, runtime(watched.db))).rejects.toMatchObject({ code: "not_ready" });
+        expect({ name, kind, writes: watched.writes, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ name, kind, writes: [], unchanged: true });
+      }
+    }
+  });
+
+  test("a runtime that was given no operator key refuses a document the operator signed", async () => {
+    const { attestationPublicKey: _none, ...unkeyed } = IDENTITY;
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      await expect(act(kind, runtime(db, unkeyed))).rejects.toMatchObject({ code: "not_ready" });
+    }
+  });
+
   test("a deploy leaves the attestation stale: each act refuses, and writes nothing, until that deploy is attested", async () => {
     const newer = "c".repeat(40);
     for (const kind of ACTS) {
@@ -260,7 +373,7 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
       const rt = runtime(db, { ...IDENTITY, sourceRevision: newer });
       await expect(act(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
       expect({ kind, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, unchanged: true });
-      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }));
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }, OPERATOR.privateKey));
       expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
     }
   });

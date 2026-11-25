@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { generateKeyPairSync } from "node:crypto";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
@@ -15,7 +16,8 @@ const ACCOUNT = "acct_receipt_owner";
 const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const CLOCK = Date.UTC(2026, 10, 16, 12);
 const REVISION = "a".repeat(40);
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION };
+const OPERATOR = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, attestationPublicKey: OPERATOR.publicKey.trim() };
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 const FORMS = [
   { form: "film", medium: "picture", story: "scripted fiction" },
@@ -178,7 +180,7 @@ describe("a new production's readiness receipt", () => {
         database: IDENTITY.database, drain: { deployRunId: "9000000001", revision: REVISION },
         inventory: { runId: "9000000002", digest: `sha256:${"c".repeat(64)}`, productions: 1 },
         writtenBy: "github-actions:test", at: new Date(CLOCK).toISOString(),
-      }));
+      }, OPERATOR.privateKey));
     });
     expect(await archiveStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });
     expect(await restoreStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });

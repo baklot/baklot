@@ -359,6 +359,19 @@ describe("the studio's own writers", () => {
     expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
   });
 
+  test("the in-memory simulation seam is not reachable from a deployed process: only the runtime assembly, its types and the local stack name it", () => {
+    const named = sourceFiles(REPOSITORY, ["apps/studio/server", "packages/pipeline/src"]).filter((file) => readFileSync(join(REPOSITORY, file), "utf8").includes("testOnlySimulatedHoldWriterCutover"));
+    expect(named).toEqual([
+      "apps/studio/server/app.ts", "apps/studio/server/deps.ts", "apps/studio/server/local-stack.ts",
+      "packages/pipeline/src/hosted/studio/contract.ts", "packages/pipeline/src/hosted/studio/hold-writer-cutover.ts",
+    ]);
+    // The seam is set only through the local stack's options. No deployed entry reads it from configuration, and none reaches the local stack.
+    for (const entry of STUDIO_HOLD_WRITERS.filter((writer) => writer.kind !== "operator").map((writer) => writer.entry)) {
+      expect({ entry, local: closureOf(REPOSITORY, entry).includes("apps/studio/server/local-stack.ts") }).toEqual({ entry, local: false });
+    }
+    expect(readFileSync(join(REPOSITORY, "apps/studio/server/config.ts"), "utf8")).not.toMatch(/SIMULAT|HOLD_WRITER_CUTOVER/);
+  });
+
   test("the service accounts with a datastore grant in Terraform are exactly the identities the inventory's services and jobs run as", () => {
     const directory = join(REPOSITORY, "infra/studio");
     const modules = readdirSync(directory).filter((name) => name.endsWith(".tf")).map((name) => ({ text: readFileSync(join(directory, name), "utf8") }));

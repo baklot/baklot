@@ -803,6 +803,11 @@ export interface StudioStoreIdentity {
   readonly database: string;
   /** The 40-character commit this process serves. */
   readonly sourceRevision: string;
+  /**
+   * The operator's Ed25519 public key (SPKI PEM) a writer attestation must be signed with. The runtime and media identities can
+   * write this store, so a document there is evidence only when a key they do not hold signed it. Absent means no attestation is accepted.
+   */
+  readonly attestationPublicKey?: string;
 }
 
 /** What the front door is built over. `interpreter` null means Change is unavailable for the account. */

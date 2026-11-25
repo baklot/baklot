@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from "node:crypto";
 import { buildStudioWriterAttestation, type StudioWriterAttestation } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 
 /** Test input only. This value is not a rollout receipt and must never be written outside local memory. */
@@ -9,17 +10,25 @@ export const TEST_READINESS = {
   evidence: { kind: "legacy_inventory", writerDrain: "test-only-drain", inventory: "test-only-inventory" },
 };
 
+/** A key pair made for this process alone and written nowhere: the local proof's stand-in for the operator's key, and for another writer's. */
+const keyPair = () => generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
+const PROOF_OPERATOR = keyPair();
+const PROOF_OTHER = keyPair();
+
+/** What the local stack under proof is configured with, as a deployed runtime is by STUDIO_HOLD_ATTESTATION_PUBLIC_KEY. */
+export const PROOF_ATTESTATION_PUBLIC_KEY = PROOF_OPERATOR.publicKey.trim();
+
 /**
  * Test input only. The document the real attestation reader accepts for the named store and the revision the runtime
- * serves, built by the real builder, with placeholder evidence: no deploy drained and no inventory was run. It is not an
- * attestation of anything and must never be written outside local memory.
+ * serves, built by the real builder and signed with the proof's own key, with placeholder evidence: no deploy drained and no
+ * inventory was run. It is not an attestation of anything and must never be written outside local memory.
  */
-export function simulatedWriterAttestation(database: string, revision: string): StudioWriterAttestation {
+export function simulatedWriterAttestation(database: string, revision: string, signedBy: "the proof's operator key" | "another key" = "the proof's operator key"): StudioWriterAttestation {
   return buildStudioWriterAttestation({
     database,
     drain: { deployRunId: "1", revision },
     inventory: { runId: "2", digest: `sha256:${"b".repeat(64)}`, productions: 0 },
     writtenBy: "simulated attestation for a local proof; nothing was drained or inventoried",
     at: "2026-11-18T00:00:00.000Z",
-  });
+  }, (signedBy === "another key" ? PROOF_OTHER : PROOF_OPERATOR).privateKey);
 }

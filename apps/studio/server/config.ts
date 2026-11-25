@@ -65,6 +65,8 @@ export interface DeployedJobEnvironment {
   readonly sweeperEmail?: string;
   readonly pricing: StudioPricing;
   readonly mediaFetchUrl?: string;
+  /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with (STUDIO_HOLD_ATTESTATION_PUBLIC_KEY). Absent: the hold stays inert. */
+  readonly holdAttestationPublicKey?: string;
 }
 
 /** The deployed service's validated settings, including the address it listens on. */
@@ -170,6 +172,16 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       throw new Error("STUDIO_TARIFF_PUBLIC_KEY must be an Ed25519 PEM public key (SPKI)");
     }
   }
+  const holdKeyValue = optional(env, "STUDIO_HOLD_ATTESTATION_PUBLIC_KEY");
+  let holdAttestationPublicKey: string | undefined;
+  if (holdKeyValue !== undefined) {
+    try {
+      holdAttestationPublicKey = parsePublicKey(holdKeyValue);
+      if (createPublicKey(holdAttestationPublicKey).asymmetricKeyType !== "ed25519") throw new Error("not Ed25519");
+    } catch {
+      throw new Error("STUDIO_HOLD_ATTESTATION_PUBLIC_KEY must be an Ed25519 PEM public key (SPKI)");
+    }
+  }
   const pricing: StudioPricing = {
     trustedTariffKeys: tariffKey === undefined ? {} : { "baklot-operator-1": tariffKey },
     quoteMaxAgeMs,
@@ -205,6 +217,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     ...(sweeperEmail === undefined ? {} : { sweeperEmail }),
     pricing,
     ...(mediaFetchUrl === undefined ? {} : { mediaFetchUrl }),
+    ...(holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey }),
   };
 }
 

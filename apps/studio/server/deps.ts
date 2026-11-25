@@ -38,6 +38,8 @@ export interface StudioServerDeps {
   readonly databaseIdentity?: string;
   /** In-memory test simulation only; never evidence of a deployed writer cutover. */
   readonly testOnlySimulatedHoldWriterCutover?: NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]>;
+  /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with. Without it no attestation is accepted. */
+  readonly holdAttestationPublicKey?: string;
   readonly clock: StudioClock;
   /** The only fetch a vendor client may use. */
   readonly vendorFetch: VendorFetch;
