@@ -502,13 +502,14 @@ describe("streams are bounded and end when access does", () => {
     expect(stream.frames.map((frame) => frame.event)).toEqual(["ready", "end"]);
   });
 
-  test("a session signed out while its stream is being opened is refused and is sent no frame", async () => {
-    const reader = await anotherSession(approver);
+  /**
+   * Signs `reader` out while the log is being read: the route has authenticated the person and read their access, and answers only
+   * after. Only the read of the log waits for the sign-out; the sign-out's own reads must not.
+   */
+  async function signedOutWhileTheLogIsRead<T>(reader: Session, run: () => Promise<T>): Promise<T> {
     const headPath = studioLiveHeadPath(ownerAddress());
     const get = db.get.bind(db);
     const hook: { signedOut: Promise<{ readonly status: number }> | null } = { signedOut: null };
-    // The sign-out commits while the open route is reading the log, after it has authenticated and read the person's access. Only that
-    // read waits for it: the sign-out's own reads must not.
     db.get = (async (path: string) => {
       if (path === headPath && hook.signedOut === null) {
         hook.signedOut = call("POST", "/auth/sign-out", reader, {});
@@ -517,13 +518,28 @@ describe("streams are bounded and end when access does", () => {
       return get(path);
     }) as typeof db.get;
     try {
-      const response = await openRaw(events(), reader);
-      expect(response.status).toBe(401);
-      expect(response.frames).toEqual([]);
+      const result = await run();
       expect((await hook.signedOut)?.status).toBe(200);
+      return result;
     } finally {
       db.get = get;
     }
+  }
+
+  test("a session signed out while its stream is being opened is refused and is sent no frame", async () => {
+    const reader = await anotherSession(approver);
+    const response = await signedOutWhileTheLogIsRead(reader, () => openRaw(events(), reader));
+    expect(response.status).toBe(401);
+    expect(response.frames).toEqual([]);
+  });
+
+  test("a session signed out while its poll is being answered is refused, and is sent no events and no presence", async () => {
+    const reader = await anotherSession(approver);
+    const baseline = await poll(reader);
+    // Something it may see is written after its cursor: the poll would have sent it.
+    await bump(["storyboard"], ["artifact"]);
+    const response = await signedOutWhileTheLogIsRead(reader, () => call("GET", `${changes()}?after=${encodeURIComponent(baseline.seq)}`, reader));
+    expect([response.status, json(response)]).toEqual([401, { error: "unauthenticated" }]);
   });
 
   test("a stream whose session has expired is sent nothing more and ends with access", async () => {

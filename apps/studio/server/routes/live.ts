@@ -384,6 +384,8 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx, { members: true });
         const who: Who = { accountId: session.accountId, email: session.email };
+        const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
+        if (token === undefined) throw new HttpError(401, "unauthenticated");
         // Who they are and what they may see are read after the log, so what is sent is cut to a scope at least as new as the entries.
         const early = await accessOf(rt, ctx, who);
         const cursor = cursorOf(ctx, false);
@@ -392,11 +394,15 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
         const visible = await visibleOnRequest(access);
         const key = liveCursorKey(ctx.deps.vaultMaster, access.address.accountId, access.address.productionId, who.accountId);
         const read = studioLiveRead(head, positionOfCursor(key, cursor, head.seq), visible);
+        const presence = await namesOf(rt, access, who.accountId, visible, viewers);
+        // Everything above awaited: the session may have been signed out meanwhile. Nothing is answered for one that has, and nothing is
+        // awaited between this check and the answer.
+        if (!(await stillSignedIn(ctx.deps, token, who))) throw new HttpError(401, "unauthenticated");
         ctx.json(200, {
           seq: sealLiveCursor(key, read.position),
           events: read.events.map((event) => wireOf(key, event)),
           reset: read.reset,
-          presence: await namesOf(rt, access, who.accountId, visible, viewers),
+          presence,
         });
       },
     },
