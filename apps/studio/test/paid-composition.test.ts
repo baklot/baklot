@@ -230,11 +230,11 @@ describe("a run that would pass its limit is refused by the run, before any send
 });
 
 describe("the checked-in fetch-policy table", () => {
- test("refuses the whole run before any send, because ten of the routes it sends have no result route, and pays for nothing", async () => {
+ test("refuses the whole run before any send, because ten of its routes and the two stills its shots send first have no result route, and pays for nothing", async () => {
   const run = await open();
   try {
    expect(run.plan.lines.filter((line) => line.status === "send" && line.resultRoute === "no_row")).toHaveLength(10);
-   await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(/would refuse 10 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
+   await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(/would refuse 12 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
    expect(run.fakes.sent()).toBe(0);
    expect(run.memory.settlements).toEqual([]);
    expect(run.memory.outputs.size).toBe(0);

@@ -189,6 +189,7 @@ describe("the run's own admission", () => {
 
 describe("admission and the result routes", () => {
  const SENDS_WITHOUT_ROWS = ["fal-still", "atlas-still", "kie-shot", "atlas-shot", "atlas-still-edit", "atlas-shot-edit", "atlas-speech", "kie-lip-sync", "kie-music", "atlas-music"];
+ const STILLS_WITHOUT_ROWS = ["kie-shot", "atlas-shot"];
  const directories: string[] = [];
  afterAll(() => { for (const made of directories) rmSync(made, { recursive: true, force: true }); });
  const entry = async (mode: string) => {
@@ -199,13 +200,33 @@ describe("admission and the result routes", () => {
   return { code, lines, dir };
  };
 
- test("the checked-in policy table leaves ten sends without a result route, which admission refuses by name and the plan's other routes never block", () => {
+ test("the checked-in policy table leaves ten sends and the two stills the shots send first without a result route, which admission refuses by name", () => {
   const plan = buildPaidQuotePlan();
   const blockers = paidAdmissionBlockers(plan);
-  expect(blockers).toHaveLength(SENDS_WITHOUT_ROWS.length);
+  expect(blockers).toHaveLength(SENDS_WITHOUT_ROWS.length + STILLS_WITHOUT_ROWS.length);
   for (const step of SENDS_WITHOUT_ROWS) expect(blockers.some((item) => item.startsWith(`${step} (`))).toBe(true);
-  expect(() => paidRunAdmission({ plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 })).toThrow(/would refuse 10 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
+  for (const step of STILLS_WITHOUT_ROWS) expect(blockers.some((item) => item.startsWith(`${step} still (`))).toBe(true);
+  expect(() => paidRunAdmission({ plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 })).toThrow(/would refuse 12 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
   for (const line of plan.lines) if (line.status !== "send" || line.resultRoute !== "no_row") expect(blockers.some((item) => item.startsWith(`${line.step} (`))).toBe(false);
+ });
+
+ test("every primary route having its row is not enough: a shot whose own still has none is refused, naming the still, and no other route blocks", () => {
+  const restore = injectPaidFetchPolicies();
+  try {
+   const table = fetchPolicies as unknown as { readonly routes: { readonly operationClass: string }[] };
+   const kept = table.routes.filter((route) => route.operationClass !== "shot-still");
+   table.routes.length = 0;
+   table.routes.push(...kept);
+   const plan = buildPaidQuotePlan();
+   expect(plan.lines.filter((line) => line.status === "send" && line.resultRoute === "no_row")).toEqual([]);
+   const blockers = paidAdmissionBlockers(plan);
+   expect(blockers).toHaveLength(2);
+   expect(blockers[0]).toMatch(/^kie-shot still \(fal shot-still on [a-z.]+\)$/);
+   expect(blockers[1]).toMatch(/^atlas-shot still \(atlasCloud shot-still on [a-z.]+\)$/);
+   expect(() => paidRunAdmission({ plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 })).toThrow(/would refuse 2 of the routes the plan sends before any send, for want of a result route \(kie-shot still .*; atlas-shot still .*\); nothing was sent/);
+  } finally {
+   restore();
+  }
  });
 
  test("once every route has its row nothing blocks and a run is admitted", () => {
@@ -223,11 +244,12 @@ describe("admission and the result routes", () => {
   const dry = await entry("dry-run");
   expect(dry.code).toBe(0);
   expect(existsSync(join(dry.dir, "dry-run.json"))).toBe(true);
-  const line = dry.lines.find((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 10 of the routes"));
+  const line = dry.lines.find((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 12 of the routes"));
   for (const step of SENDS_WITHOUT_ROWS) expect(line).toContain(`${step} (`);
+  for (const step of STILLS_WITHOUT_ROWS) expect(line).toContain(`${step} still (`);
   const admit = await entry("admit");
   expect(admit.code).toBe(1);
-  expect(admit.lines.some((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 10"))).toBe(true);
+  expect(admit.lines.some((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 12"))).toBe(true);
   expect(existsSync(join(admit.dir, "dry-run.json"))).toBe(false);
   const restore = injectPaidFetchPolicies();
   try {
