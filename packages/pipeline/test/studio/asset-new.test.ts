@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { createOwnedArtifactStore, type ArtifactWriteGuard } from "../../src/hosted/artifact-registry-v2.ts";
@@ -16,6 +20,7 @@ import { ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "../.
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 import { normalizeStudioRaster } from "../../src/hosted/studio/raster-upload.ts";
@@ -326,6 +331,70 @@ describe("an upload is fenced by the owner's live standing", () => {
     await expect(upload(rt)).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(pointerPath)).not.toBeNull();
     expect(await w.db.get(recordPath)).toBeNull();
+  });
+});
+
+describe("an upload publishes no bytes before the owner's fence passes", () => {
+  const BUCKET = "asset-upload-fence";
+  const hex = digestOf(CLEAN_PNG).slice("sha256:".length);
+  const objectName = `${STUDIO_MEDIA_PREFIX}/sha256/${hex.slice(0, 2)}/${hex}`;
+  const artifactId = `source/library/${hex.slice(0, 24)}`;
+  const kept = [hostedArtifactPath(ACCOUNT, digestOf(CLEAN_PNG)), hostedArtifactProductionGrantPath(ACCOUNT, digestOf(CLEAN_PNG), ADDRESS.productionId), studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, artifactId), studioLibraryFilePath(ACCOUNT, artifactId)];
+  const revoke = (db: MemoryStateDatabase) => db.transaction(async (tx) => tx.set("fixture/owner", { accountId: ACCOUNT, active: false }));
+  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  /** The real media store over an in-memory bucket, so what an upload published is read back from the storage driver itself. */
+  async function realStore() {
+    const w = await world();
+    const driver = new MemoryGcsStorageDriver();
+    const directory = await mkdtemp(join(tmpdir(), "asset-upload-fence-"));
+    const store = createStudioMediaStore({ db: w.db, bucket: BUCKET, driver, cacheDir: directory, probe: async () => ({ durationSeconds: 1 }), clock: () => NOW });
+    const rt = { ...w.rt, media: { store, tool: null, jobs: { start: async () => false }, notify: async () => {} } } as unknown as StudioRuntime;
+    return {
+      db: w.db, driver, store, rt,
+      published: async () => (await driver.list(BUCKET, { prefix: "", limit: 1000 })).map((object) => object.name),
+      done: async () => { await store.dispose?.(); await rm(directory, { recursive: true, force: true }); },
+    };
+  }
+
+  test("an owner revoked after the library check and before the object is written publishes nothing: the bucket holds no object", async () => {
+    const s = await realStore();
+    try {
+      const put = s.store.put.bind(s.store);
+      s.store.put = async (...args: Parameters<typeof put>) => { await revoke(s.db); return put(...args); };
+      await expect(upload(s.rt)).rejects.toMatchObject({ code: "not_found" });
+      expect(await s.published()).toEqual([]);
+      for (const path of kept) expect(await s.db.get(path)).toBeNull();
+    } finally { await s.done(); }
+  });
+
+  test("an owner revoked after the send permit is armed and before the wire is refused at the send edge, and the bucket holds no object", async () => {
+    const s = await realStore();
+    try {
+      const guardedUpload = s.driver.guardedUpload.bind(s.driver);
+      let reached = false;
+      s.driver.guardedUpload = async (...args: Parameters<typeof guardedUpload>) => { reached = true; await revoke(s.db); return guardedUpload(...args); };
+      await expect(upload(s.rt)).rejects.toMatchObject({ code: "not_found" });
+      expect(reached).toBe(true);
+      expect(await s.published()).toEqual([]);
+      for (const path of kept) expect(await s.db.get(path)).toBeNull();
+    } finally { await s.done(); }
+  });
+
+  test("an owner who stands has the cleaned picture written once through the guarded write, and the same picture again writes nothing", async () => {
+    const s = await realStore();
+    try {
+      const guardedUpload = s.driver.guardedUpload.bind(s.driver);
+      let writes = 0;
+      s.driver.guardedUpload = async (...args: Parameters<typeof guardedUpload>) => { writes++; return guardedUpload(...args); };
+      const first = await upload(s.rt);
+      expect(first).toMatchObject({ digest: digestOf(CLEAN_PNG), mediaType: "image/png", bytes: CLEAN_PNG.length });
+      expect(await s.published()).toEqual([objectName, `${objectName}.meta.json`]);
+      expect(Buffer.from((await s.driver.download(BUCKET, objectName))!.bytes).equals(Buffer.from(CLEAN_PNG))).toBe(true);
+      expect(writes).toBe(1);
+      expect(await upload(s.rt)).toEqual(first);
+      expect(await s.published()).toEqual([objectName, `${objectName}.meta.json`]);
+      expect(writes).toBe(1);
+    } finally { await s.done(); }
   });
 });
 

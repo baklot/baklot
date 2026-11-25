@@ -144,7 +144,8 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
     const { productionId } = studioLibraryAddress(accountId);
     const now = (rt.clock ?? Date.now)();
     const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
-    const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, clean.bytes, "image/png", fence));
+    // The object is written under a send permit for the library's work epoch (the library has no hold, so none). The owner fence runs when the permit is armed and again at the wire, so a demotion that lands after the library check publishes no bytes.
+    const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, clean.bytes, "image/png", fence, undefined, null));
     // The id follows the content, so the same bytes uploaded twice name one artifact.
     const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
     if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
