@@ -8,8 +8,8 @@ import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { EgressRefused, type VendorFetch } from "../server/deps.ts";
 import { A1_SETTLEMENT_FORMAT, parseA1Settlement } from "../proof/a1-ledger.ts";
 import {
- buildPaidQuotePlan, PAID_DRY_RUN_FORMAT, PAID_REQUEST_CAP_FLOOR_MICROS, PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidCapOf, paidDryRunArtifact, paidPlanDigest,
- paidRequestCapMicros, PaidRoutesRefused, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
+ buildPaidQuotePlan, PAID_DRY_RUN_FORMAT, PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidCapOf, paidDryRunArtifact, paidPlanDigest,
+ paidRequestCapMicros, PaidRoutesRefused, paidStep, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
 } from "../proof/paid-plan.ts";
 import { PAID_KEY_ENV_NAMES, paidRoutesMain, paidRunAdmission } from "../proof/paid-routes.ts";
 import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
@@ -28,21 +28,32 @@ describe("the offline quote plan", () => {
   expect(plan.runCapMicros).toBe(PAID_ROUTE_PLAN_MAX_MICROS);
  });
 
- test("holds each request to twice its quote and at least ten cents, a shot's own still included, and the worst case inside the run's cap", () => {
+ test("holds each request to exactly twice its quote, a shot's own still included, with no floor under a small quote, and the worst case inside the run's cap", () => {
   const plan = buildPaidQuotePlan();
   for (const line of plan.lines) {
    const basis = line.quoteMicros ?? line.expectedMicros;
-   expect({ step: line.step, cap: line.capMicros }).toEqual({ step: line.step, cap: Math.max(2 * basis, PAID_REQUEST_CAP_FLOOR_MICROS) });
-   if (line.still !== null) expect({ step: line.step, cap: line.still.capMicros }).toEqual({ step: line.step, cap: Math.max(2 * (line.still.quoteMicros ?? 10_000), PAID_REQUEST_CAP_FLOOR_MICROS) });
+   expect({ step: line.step, cap: line.capMicros }).toEqual({ step: line.step, cap: 2 * basis });
+   if (line.still !== null) {
+    const listed = paidStep(line.still.provider === "fal" ? "fal-still" : "atlas-still").expectedMicros;
+    expect({ step: line.step, cap: line.still.capMicros }).toEqual({ step: line.step, cap: 2 * (line.still.quoteMicros ?? listed) });
+   }
   }
   const kie = paidCapOf(plan, "kie-shot");
   expect(kie.quoteMicros).not.toBeNull();
   expect(kie.quoteSource).toBe("sourced_rate");
   expect(kie.capMicros).toBe(2 * (kie.quoteMicros ?? 0));
-  expect(paidRequestCapMicros(40_000)).toBe(PAID_REQUEST_CAP_FLOOR_MICROS);
+  expect(paidRequestCapMicros(40_000)).toBe(80_000);
   expect(paidRequestCapMicros(60_000)).toBe(120_000);
+  expect(paidRequestCapMicros(1)).toBe(2);
   expect(plan.totalCapMicros).toBeLessThanOrEqual(PAID_ROUTE_PLAN_MAX_MICROS);
-  expect(plan.requestCapFloorMicros).toBe(PAID_REQUEST_CAP_FLOOR_MICROS);
+  expect(plan).not.toHaveProperty("requestCapFloorMicros");
+ });
+
+ test("caps ElevenLabs' speech at twice its $0.00664 quote, $0.01328, and not at ten cents", () => {
+  const speech = paidCapOf(buildPaidQuotePlan(), "elevenlabs-speech");
+  expect(speech.quoteMicros).toBe(6_640);
+  expect(speech.capMicros).toBe(13_280);
+  expect(speech.capMicros).toBeLessThan(100_000);
  });
 
  test("sends fifteen routes, holds five the studio cannot send, and only lists Oxen.ai", () => {
@@ -91,7 +102,7 @@ describe("the offline quote plan", () => {
  test("prints one header and one line per route", () => {
   const rendered = renderPaidQuotePlan(buildPaidQuotePlan());
   expect(rendered).toHaveLength(22);
-  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote and at least \$0\.10$/);
+  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote$/);
   expect(rendered.filter((line) => line.includes("its result route has no fetch-policy row"))).not.toHaveLength(0);
   expect(rendered.some((line) => line.includes("deferred: decision D5 (a)"))).toBe(true);
  });
