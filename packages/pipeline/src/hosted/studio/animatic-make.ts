@@ -19,7 +19,7 @@ import { studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { requestStudioReviewMedia, type StudioReviewMediaRequestResult } from "./review-media.ts";
-import { StudioRoundRefused, studioRoundView } from "./rounds.ts";
+import { StudioRoundRefused, studioEligibleReviewers, studioRoundView } from "./rounds.ts";
 import { openStudioScreening, SCREENING_ROUND } from "./screening.ts";
 
 /** How long the timeline file may take to reach the store: the same bound a render's own files have. */
@@ -250,6 +250,8 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
   if (!current) return makeStudioAnimatic(rt, address, options);
   const view = await studioRoundView(rt, address, { kind: "person", accountId: address.accountId }, SCREENING_ROUND, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
   if (view.version !== null) return { kind: "screening", version: view.version.version };
+  // A review version shows itself to the people named when it opens, so it waits until someone is invited to screen.
+  if ((studioEligibleReviewers(state.policy, "screening", address.accountId).screener ?? []).length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
   try { return { kind: "screening", version: (await openStudioScreening(rt, address)).version }; }
   catch (error) {
     if (error instanceof StudioRoundRefused && error.code === "not_ready") return { kind: "waiting", detail: "The review copy is still being prepared." };

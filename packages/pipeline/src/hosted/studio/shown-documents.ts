@@ -7,7 +7,7 @@ export const STUDIO_SHOWN_DOCUMENTS: {
   readonly stages: Readonly<Partial<Record<HumanStage, readonly string[]>>>;
 } = {
   common: ["audience", "premise", "synopsis", "treatment", "episode-arc"],
-  stages: { board: ["script"], still: ["direction-book"], cut: ["script"] },
+  stages: { board: ["script"], still: ["direction-book"], cut: ["script"], screening: ["animatic"] },
 };
 
 /** Current document revisions shown with this stage, in artifact ID order. */
