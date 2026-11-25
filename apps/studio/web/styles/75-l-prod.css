@@ -1,0 +1,62 @@
+/* ---- Production stages (L-PROD 7.3): Sources' still round, Shot review's aside, the escalation's choices ---------------- */
+
+/* A shot's contract, as the mock draws it (full-studio.css .shot-contract). */
+.shot-contract { display: grid; grid-template-columns: minmax(7rem, 10rem) minmax(0, 1fr); gap: 0 20px; margin: 10px 0 0; }
+.shot-contract dt, .shot-contract dd { padding: 12px 0; border-top: 1px solid var(--hair); }
+.shot-contract dt { color: var(--ink-2); font-weight: 650; }
+.shot-contract dd { margin: 0; overflow-wrap: anywhere; }
+.shot-contract .contract-lines { margin: 0; padding-left: 1.1em; }
+.shot-contract .contract-lines li + li { margin-top: 4px; }
+
+/* The still round: its line, then one card to a shot. */
+.still-round > * + * { margin-top: 16px; }
+.still-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 20px; }
+.still-card { min-width: 0; padding: 20px 22px 22px; border-radius: var(--r-control); overflow-wrap: anywhere; }
+.still-card > * + * { margin-top: 12px; }
+.still-card h3 { font-size: var(--size-h3); }
+
+/* A still is judged in the neutral surround, as every picture is; the sketch beside it carries its tag. */
+.still-pair { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; align-items: start; }
+.still-pair:has(> .still-frame:only-child) { grid-template-columns: minmax(0, 1fr); }
+.still-frame { margin: 0; padding: 10px; color: var(--surround-ink); background: var(--surround); box-shadow: 0 0 0 1px var(--surround-edge); }
+.still-frame img { display: block; width: 100%; height: auto; }
+.still-frame .tag, .still-frame .viewer-caption { display: block; margin-top: 8px; font-size: var(--size-meta); color: var(--surround-ink-2); }
+
+.shot-state { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+.shot-state .stamp { flex: none; }
+.shot-state-line { flex: 1 1 24ch; min-width: 0; }
+
+.still-earlier summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; }
+.still-earlier-list { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 12px; }
+.still-earlier-list img { display: block; width: min(100%, 240px); height: auto; box-shadow: 0 0 0 1px var(--surround-edge); }
+.still-earlier-list p { margin-top: 6px; }
+
+/* Shot review's states while the reel is put together. */
+.shot-list-states { margin: 16px 0 0; padding: 0; list-style: none; display: grid; gap: 16px; }
+
+/* Shot review's aside (full-studio.css .shot-aside). The player's own shot panel says the same first sentence, so on this
+   stage the aside, which carries the shot's contract and checks, is the one shown. */
+.stage-page[data-stage="shot-review"] .player .player-shot-details { display: none; }
+.shot-aside { margin-top: 20px; padding: 20px 24px 22px; overflow-wrap: anywhere; }
+.shot-aside > * + * { margin-top: 12px; }
+.shot-aside h3 { font-size: var(--size-h3); }
+.shot-aside h4 { margin-top: 18px; }
+.shot-aside .still-frame { max-width: 480px; }
+.shot-checks { margin: 0; padding-left: 1.1em; }
+.shot-checks li + li { margin-top: 4px; }
+
+/* The escalation's choices (L-PROD 7.4): each choice's button, then its line and why. */
+.stage-call .choices { display: grid; gap: 12px; margin-top: 14px; }
+.stage-call .choices > div { display: grid; gap: 4px; padding: 12px 14px; border-radius: var(--r-control); box-shadow: inset 0 0 0 1px var(--hair); }
+.stage-call .choices > div > button { justify-self: start; }
+.stage-call .choices > div > p { color: var(--ink-2); font-size: var(--size-meta); overflow-wrap: anywhere; }
+.stage-call .call-heading { font-size: var(--size-h3); }
+
+@media (max-width: 700px) {
+  .shot-contract { grid-template-columns: minmax(0, 1fr); }
+  .shot-contract dt { padding-bottom: 0; }
+  .shot-contract dd { border-top: 0; padding-top: 4px; }
+  .still-card { padding: 16px; }
+  .still-pair { grid-template-columns: minmax(0, 1fr); }
+  .shot-aside { padding: 18px 16px 20px; }
+}
