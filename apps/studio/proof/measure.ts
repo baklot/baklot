@@ -1,4 +1,5 @@
 import type { Page } from "playwright";
+import { settleStudioPage } from "./settle.ts";
 
 /**
  * 13-architecture section 7, measured on the rendered page in an isolated headless browser. A miss is a failure, and a
@@ -51,18 +52,13 @@ interface PageMeasurement {
   readonly geometry: Record<string, { top: number; bottom: number; viewportHeight: number }>;
 }
 
-/** Measures the page as it is now. The caller has navigated and waited for the screen to be ready. */
+/**
+ * Measures the page as it is now. The caller has navigated and waited for the screen to be ready. The page is settled
+ * first (settle.ts): fonts, styles, images, animations, the window's size and the page's own frame work are all done, so
+ * the layout read is the one a person sees and does not depend on how fast the machine draws frames.
+ */
 export async function measureStudioPage(page: Page, options: MeasureOptions = {}): Promise<MeasureResult> {
-  await page.evaluate(async () => {
-    await document.fonts.ready;
-    const timeout = Promise.withResolvers<void>();
-    setTimeout(timeout.resolve, 3000);
-    await Promise.race([
-      Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => undefined))),
-      timeout.promise,
-    ]);
-    window.scrollTo(0, 0);
-  });
+  await settleStudioPage(page);
   const measured = (await page.evaluate(measureInPage, options)) as PageMeasurement;
   const failures = [...measured.failures];
   if (options.keyboard === true) failures.push(...(await checkKeyboard(page)));
