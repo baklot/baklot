@@ -257,21 +257,26 @@ describe("refused review decisions are kept as owner history", () => {
     expect((await readStudioReviewRefusals(db, ADDRESS)).refusals.map(({ code }) => code)).toEqual(["version_superseded"]);
   });
 
-  test("past the cap a refusal sets one overflow flag and every later one writes nothing", async () => {
+  test("past the cap two distinct stale challenges submitted together write the overflow flag once and nothing else", async () => {
     const db = await commissioned();
     await openBoard(db, "first board");
-    const [one, two] = [await prepareApproval(db, APPROVER, 1), await prepareApproval(db, APPROVER, 1)];
+    // A challenge id is a digest of the person, the version, the signed choice and the clock, so the second challenge signs another choice.
+    const one = await prepareApproval(db, APPROVER, 1);
+    const two = await prepareStudioDecision(db, ADDRESS, { actor: APPROVER, version: 1, decision: { value: "reject", reason: "Needs another cut." } }, { clock });
+    expect(two.challengeId).not.toBe(one.challengeId);
     await openBoard(db, "second board");
     const ids = Array.from({ length: STUDIO_REVIEW_REFUSAL_LIMIT }, (_, index) => `refusal-${index.toString(16).padStart(64, "0")}`);
     await db.transaction(async (tx) => tx.set(refusalHeadPath, { format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: false }));
     const observed = countingWrites(db);
     const keep = (challengeId: string) => recordStaleDecisionRefusal({ db: observed.db, clock }, ADDRESS, { challengeId, actor: APPROVER, error: typed("version_superseded") });
-    await keep(one.challengeId);
+    // Both are submitted against a full head that is not flagged yet. The database runs their transactions one after the other,
+    // so one sets the flag and the other finds it set: exactly one write.
+    await Promise.all([keep(one.challengeId), keep(two.challengeId)]);
     expect(observed.writes).toEqual([refusalHeadPath]);
     expect(await db.get(refusalHeadPath)).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: true });
-    // The same challenge again and another stale one: nothing is written, so no read of the history can be invalidated by them.
+    // Retries of either, singly and together, write nothing, so no read of the history can be invalidated by them.
     observed.writes.length = 0;
-    await keep(one.challengeId);
+    await Promise.all([keep(one.challengeId), keep(two.challengeId), keep(one.challengeId)]);
     await keep(two.challengeId);
     expect(observed.writes).toEqual([]);
     expect(await db.get(refusalHeadPath)).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: true });
