@@ -50,6 +50,19 @@ export function studioPresencePath(address: StudioAddress): string {
 }
 
 const PRODUCTION_PATH = /^hostedAccounts\/([A-Za-z0-9_-]+)\/productions\/([A-Za-z0-9_-]+)(?:\/(.+))?$/;
+const PRESENCE_PATH = /^studioPresence\/[0-9a-f]{64}$/;
+
+/**
+ * Whether `path` is one of the feed's own records: a production's change log (`<production>/live/head`) or who is on its stages
+ * (`studioPresence/<hash>`). They are written after, and apart from, what a person or the engine did, nothing reads them but the
+ * pages, and they are no part of what the engine holds: a proof that names the engine's writes, or says the engine's records did not
+ * change, leaves them out.
+ */
+export function isStudioLiveRecord(path: string): boolean {
+  if (PRESENCE_PATH.test(path)) return true;
+  const match = PRODUCTION_PATH.exec(path);
+  return match !== null && match[3] === "live/head";
+}
 
 function decodeKey(key: string): string | null {
   const text = Buffer.from(key, "base64url").toString("utf8");

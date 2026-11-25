@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
-import { readStudioLiveHead, studioLiveHeadPath } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { isStudioLiveRecord, readStudioLiveHead } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { readStudioReviewRefusals, studioReviewRefusalHeadPath, studioReviewRefusalPath } from "../../../packages/pipeline/src/hosted/studio/review-refusals.ts";
 import { studioPolicyPath, studioReviewChallengePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
@@ -40,8 +40,7 @@ async function productionSnapshot(db: MemoryStateDatabase, accountId: string, pr
  * record, which it writes after any committed write to the production, is not one of the engine's: nothing reads it but the pages.
  */
 async function productionRecords(db: MemoryStateDatabase, accountId: string, productionId: string): Promise<ReadonlyMap<string, string>> {
-  const feed = studioLiveHeadPath({ accountId, productionId });
-  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).filter((path) => path !== feed).sort();
+  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).filter((path) => !isStudioLiveRecord(path)).sort();
   return new Map(await Promise.all(paths.map(async (path) => [path, JSON.stringify(await db.get<Json>(path))] as const)));
 }
 
