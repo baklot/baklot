@@ -16,7 +16,8 @@
  * the engine that admits and sends stays off the front door's import closure.
  */
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
-import { StateConflict } from "../production-state.ts";
+import { validateStudioSourceLedger } from "../../../../core/src/studio/source-ledger.ts";
+import { hostedProductionPath, StateConflict } from "../production-state.ts";
 import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope } from "./agent-context.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
@@ -31,6 +32,8 @@ import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
 import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
+import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
+import { makeStudioTransformTake, type StudioEscalationTransform } from "./production-transforms.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { openStudioRound, StudioRoundRefused } from "./rounds.ts";
@@ -48,7 +51,26 @@ export interface StudioProductionDeps {
    * outstanding instrument action of the production. A test that has no registered check for a gate stands in here.
    */
   readonly runGates?: (rt: StudioRuntime, address: StudioAddress, epoch: string | null) => Promise<void>;
+  /** Makes the take of a held still or licensed footage. The default runs the tool commands through the render port. */
+  readonly transform?: StudioEscalationTransform;
+  /** What makes a stage's reel, its review copy and the source ledger. The default runs the render commands in this process. */
+  readonly reels?: StudioProductionReels;
 }
+
+/** The three things step 8 asks of the render worker, apart so a test can stand in for the worker. */
+export interface StudioProductionReels {
+  /** Renders the stage's reel when its inputs moved. `current` says a reel that holds the current media already exists. */
+  readonly render: (rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, epoch: string | null) => Promise<{ readonly kind: "made" | "current" }>;
+  /** Queues the stage's review copy. `started` is false when it was queued before. */
+  readonly review: (rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, epoch: string | null) => Promise<{ readonly started: boolean }>;
+  readonly ledger: (rt: StudioRuntime, address: StudioAddress, epoch: string | null) => Promise<void>;
+}
+
+const RENDER_IN_PROCESS: StudioProductionReels = {
+  render: async (rt, address, stage, epoch) => ({ kind: (await renderStudioReel(rt, address, stage, epoch)).kind }),
+  review: async (rt, address, stage, epoch) => ({ started: (await requestStudioReelReviewMedia(rt, address, stage, epoch)).started }),
+  ledger: async (rt, address, epoch) => { await buildStudioSourceLedger(rt, address, epoch); },
+};
 
 const MAX_STEPS = 32;
 
@@ -221,7 +243,7 @@ async function stepOutcomes(ctx: Context, read: StudioProductionRead): Promise<b
       if (head?.current[studioSubjectKey("escalation", decision.subject)] !== decision.version) continue;
       if (await readStudioEscalationApplied(ctx.rt.db, ctx.address, decision.id) !== null) continue;
       try {
-        await applyStudioEscalationOutcome(ctx.rt, ctx.address, decision.id, { reads: ctx.reads, assertApprovedChoice: studioEscalationConsentAuthority(ctx.address) }, ctx.epoch);
+        await applyStudioEscalationOutcome(ctx.rt, ctx.address, decision.id, { reads: ctx.reads, assertApprovedChoice: studioEscalationConsentAuthority(ctx.address), transform: ctx.deps.transform ?? makeStudioTransformTake }, ctx.epoch);
         ctx.result.opened.push(`applied:${decision.id}`);
         applied = true;
       } catch (error) {
@@ -269,6 +291,8 @@ function nextTake(ctx: Context, read: StudioProductionRead, item: StudioProducti
   const unit = shotUnit(item.shot.id).id;
   if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) return null;
   if (item.attempts.escalation.required) {
+    // A held still or licensed footage a person chose is a take like any other: it waits for its checks and its round, and asks nothing more of them.
+    if (item.transform?.state === "in_flight") return null;
     hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
     return null;
   }
@@ -395,6 +419,46 @@ async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<
   return true;
 }
 
+/** The artifacts a ledger lists and the artifacts the production holds as media, by id, revision and digest. */
+function sameMedia(listed: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[], held: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[]): boolean {
+  const key = (item: { readonly artifactId: string; readonly revision: number; readonly digest: string }) => `${item.artifactId}@${item.revision}:${item.digest}`;
+  const left = new Set(listed.map(key));
+  return left.size === listed.length && left.size === held.length && held.every((item) => left.has(key(item)));
+}
+
+/**
+ * Step 8: the takes reel and the source ledger, when the media they show moved. Rendering takes minutes and needs the render
+ * worker, so only finished work does it, in a process that holds the worker's tools: a person's call never waits on a render.
+ * The review copy a round of takes needs is queued with the reel, and a reel that already holds the current takes costs a read.
+ */
+async function stepReels(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const { rt, address } = ctx;
+  if (ctx.act.kind !== "work_finished" || rt.tools === undefined || rt.media === undefined) return false;
+  const reels = ctx.deps.reels ?? RENDER_IN_PROCESS;
+  try {
+    if (read.shots.some((item) => item.take.ok && item.take.current)) {
+      const made = await reels.render(rt, address, "takes", ctx.epoch);
+      const review = await reels.review(rt, address, "takes", ctx.epoch);
+      if (made.kind === "made") ctx.result.opened.push("reel:takes");
+      if (made.kind === "made" || review.started) return true;
+    }
+    const media = [...read.view.state.artifacts.values()].filter((item) => item.content === null);
+    if (media.length === 0) return false;
+    const stored = await rt.db.get<unknown>(`${hostedProductionPath(address.accountId, address.productionId)}/sourceLedger/current`);
+    const ledger = stored === null ? null : validateStudioSourceLedger(stored);
+    if (ledger !== null && ledger.valid && sameMedia(ledger.value.files, media)) return false;
+    await reels.ledger(rt, address, ctx.epoch);
+    ctx.result.opened.push("ledger");
+    return true;
+  } catch (error) {
+    if (error instanceof StudioReelUnavailable || error instanceof StateConflict) {
+      hold(ctx, "takes", "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
   if (await stepLock(ctx, read)) return "progressed";
   if (await stepOutcomes(ctx, read)) return "progressed";
@@ -402,6 +466,7 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
   const before = ctx.result.enqueued.length;
   if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
   if (await stepRounds(ctx, read)) return "progressed";
+  if (await stepReels(ctx, read)) return "progressed";
   if (await stepTakeRound(ctx, read)) return "progressed";
   return "idle";
 }

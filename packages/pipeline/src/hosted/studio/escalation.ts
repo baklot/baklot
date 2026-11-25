@@ -21,6 +21,7 @@ import { studioRequestShape } from "./request-shape.ts";
 import { challengeIdOf, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "./review.ts";
 import { readStudioReviewVersion, type StudioReviewHead } from "./review-records.ts";
 import type { StudioReads } from "./views.ts";
+import { studioTransformClosed, studioTransformFacts, type StudioEscalationTransform, type StudioTransformFacts } from "./production-transforms.ts";
 
 export interface StudioEscalationChoice {
  readonly id: string;
@@ -45,6 +46,8 @@ interface Snapshot {
  readonly fence: StudioCommitFence;
  readonly productionRevision: number;
  readonly headDigest: string;
+ /** What only the media store knows about the transforms, read once with the shot. */
+ readonly transform: StudioTransformFacts;
 }
 
 export class StudioEscalationRefused extends Error {
@@ -113,9 +116,10 @@ async function snapshotOf(rt: StudioRuntime, address: StudioAddress, shotId: str
  const failedModel = operation !== null && operation.id === operationId && operation.productionId === address.productionId
   && operation.logicalStepId.startsWith(`shot/${shotId}/${context}/`) && typeof operation.provider === "string" && typeof operation.model === "string"
   ? { provider: operation.provider, model: operation.model } : null;
+ const transform = await studioTransformFacts(rt, address, view.state, shotId);
  const after = await studioCommitFence(rt.db, address);
  if (!sameStudioCommitFence(before, after) || (view.review.head?.sequence ?? null) !== after.reviewSequence) throw new StudioEscalationRefused("view_changed", "The shot changed while its choices were read.");
- const snapshot: Snapshot = { view, shotId, context, afterAttempt: studioEscalationAttemptBoundary(shotId, context, view.run.attempts ?? [], view.state.artifacts.keys()), failedModel, failedOperationId: operationId, fence: after, productionRevision: view.production.revision, headDigest: view.head.runRef.digest };
+ const snapshot: Snapshot = { view, shotId, context, afterAttempt: studioEscalationAttemptBoundary(shotId, context, view.run.attempts ?? [], view.state.artifacts.keys()), failedModel, failedOperationId: operationId, fence: after, productionRevision: view.production.revision, headDigest: view.head.runRef.digest, transform };
  await rt.db.transaction((tx) => assertSnapshot(tx, address, snapshot));
  return snapshot;
 }
@@ -204,14 +208,10 @@ async function choicesFrom(rt: StudioRuntime, reader: Reader, address: StudioAdd
   const left = modelOfChoice(a.id)!, right = modelOfChoice(b.id)!;
   return left.model.localeCompare(right.model) || left.provider.localeCompare(right.provider);
  });
- const stillPermitted = shot.permittedSubstitutions.some((item) => item.kind === "still_frame");
- const stockPermitted = shot.permittedSubstitutions.some((item) => item.kind === "stock");
- // The shared runner has no guarded still-hold or source-conform contract. Keep both closed rather than claim a transform happened.
- const stillWhy = !stillPermitted ? "The shot list does not allow this shot to be a held still." : "unavailable" in approved ? "There is no approved still for this shot." : "The still-hold tool is unavailable.";
- const stockWhy = !stockPermitted ? "The shot list names no licensed footage for this shot." : "The licensed footage transform is unavailable.";
- return [...models,
- { id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: false, why: stillWhy, link: null, maximumMicros: null },
- { id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: false, why: stockWhy, link: null, maximumMicros: null },
+const closed = await studioTransformClosed(rt, reader, address, state, snapshot.shotId, snapshot.transform, now);
+return [...models,
+{ id: "still_frame", label: "Hold the approved still for the shot's length", line: "No cost.", enabled: closed.still_frame === null, why: closed.still_frame, link: null, maximumMicros: null },
+{ id: "stock", label: "Use the licensed footage the shot list names", line: "No cost.", enabled: closed.stock === null, why: closed.stock, link: null, maximumMicros: null },
  { id: "amend_contract", label: "Change the shot on Shot list", line: "No cost. The shot's still and takes are made again after the change.", enabled: true, why: null, link: { href: `/studio/${encodeURIComponent(address.productionId)}/shot-plan`, label: "Shot list" }, maximumMicros: null },
  { id: "stop_shot", label: "Stop this shot", line: "Nothing more is made for this shot until the shot list changes.", enabled: true, why: null, link: null, maximumMicros: null },
  ];
@@ -356,6 +356,8 @@ export interface StudioEscalationApplyOptions {
  readonly reads: StudioReads;
  /** Required for models. Checks the durable, challenge-bound approved ceiling inside this transaction. */
  readonly assertApprovedChoice?: (tx: StateTransaction, decision: StudioReviewDecision, choice: StudioEscalationChoice) => Promise<void>;
+ /** Required for a held still or licensed footage. Makes the take the choice asks for, beside the record that applies it. */
+ readonly transform?: StudioEscalationTransform;
 }
 /** Install routing and its create-only application together. This function never enqueues or sends a generation. */
 export async function applyStudioEscalationOutcome(input: StudioRuntime, address: StudioAddress, decisionId: string, options: StudioEscalationApplyOptions, expectedEpoch: string | null): Promise<void> {
@@ -372,8 +374,26 @@ export async function applyStudioEscalationOutcome(input: StudioRuntime, address
  if (model !== undefined && options.assertApprovedChoice === undefined) throw new StudioEscalationRefused("choice_unavailable", "The approved model ceiling is unavailable.");
  const at = new Date((rt.clock ?? Date.now)()).toISOString();
  const markerPath = studioEscalationAppliedPath(address, decisionId);
- if (model === undefined) {
-  if (outcome.kind === "execute_substitution") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
+if (model === undefined && outcome.kind === "execute_substitution") {
+ const kind = outcome.substitution;
+ if (options.transform === undefined || (kind !== "still_frame" && kind !== "stock") || snapshot.context !== "take") throw new StudioEscalationRefused("choice_unavailable", "This transform is unavailable.");
+ const made = await options.transform(rt, address, { shotId, kind, decisionId, afterAttempt: snapshot.afterAttempt, expectedEpoch });
+ const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();
+ const prepared = await prepareStudioArtifactWrite(rt.db, { ...address, artifactId: made.artifactId, type: "take", baseRevision: null, content: null, digest: made.digest, inputDigest: made.inputDigest, inputs: made.inputs, author: { kind: "system", component: made.component }, origin: "transform", summary: made.summary });
+ const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: madeAt };
+ const checked = validateStudioEscalationApplied(candidate);
+ if (!checked.valid) throw new StateConflict("invalid escalation application");
+ await rt.db.transaction(async (tx) => {
+  if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
+  if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
+  await selection.guard(tx);
+  await made.guard(tx);
+  const revision = await prepareStudioArtifactRevision(tx, prepared, madeAt, expectedEpoch);
+  writePreparedStudioArtifactRevisions(tx, [revision], [{ path: markerPath, value: checked.value, create: true }]);
+ });
+ return;
+}
+if (model === undefined) {
   const candidate = { schemaVersion: 1, format: "studio-escalation-applied-v1", decisionId, shotId, outcome, context: snapshot.context, afterAttempt: snapshot.afterAttempt, appliedAt: at };
   const checked = validateStudioEscalationApplied(candidate);
   if (!checked.valid) throw new StateConflict("invalid escalation application");

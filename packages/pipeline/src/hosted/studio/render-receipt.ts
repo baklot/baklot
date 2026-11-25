@@ -9,7 +9,7 @@ import { assertStudioWorkActive } from "./resume-hold.ts";
 
 const GRAPH_COMMANDS: Readonly<Record<string, true>> = {
   "reel-picture-segment": true, "reel-picture-join": true, "reel-audio-segment": true, "reel-audio-join": true,
-  "loop-palindrome": true, "loop-seam": true, "audio-envelope": true,
+  "loop-palindrome": true, "loop-seam": true, "audio-envelope": true, "still-hold": true, "source-conform": true,
 };
 
 /** Accept only the receipt for the exact profiled job sent to the owner-scoped port. */

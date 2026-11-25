@@ -47,8 +47,12 @@ async function escalationOwed(rt: StudioRuntime, address: StudioAddress, review:
   const decision = current?.decisions.at(-1);
   if (current === null || decision === undefined || decision.outcome === undefined) return true;
   if (decision.outcome.kind === "stop_shot" || decision.outcome.kind === "amend_contract") return false;
-  // A model choice that is not applied yet is the driver's to apply. One that was applied and is used up again is owed anew.
-  return await readStudioEscalationApplied(rt.db, address, decision.id) !== null;
+  // A choice that is not applied yet is the driver's to apply.
+  if (await readStudioEscalationApplied(rt.db, address, decision.id) === null) return false;
+  // A held still or licensed footage made a take, which waits for its checks and its round: the shot is owed a call again only once that take failed or is gone.
+  if (!("model" in decision.outcome)) return !(item.transform?.decisionId === decision.id && item.transform.state === "in_flight");
+  // A model choice that was applied and is used up again is owed anew.
+  return true;
 }
 
 function openTakeItems(review: StudioReviewState, record: StudioReviewVersionRecord): number {
