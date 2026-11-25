@@ -1,11 +1,11 @@
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
-import { STUDIO_LIVE_CURSOR, type StudioLiveEvent, type StudioLiveWireEvent } from "../../../../packages/core/src/studio/live.ts";
+import { STUDIO_LIVE_CURSOR, type StudioLiveWireEvent } from "../../../../packages/core/src/studio/live.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { liveCursorKey, openLiveCursor, sealLiveCursor, type LiveCursorKey } from "../../../../packages/pipeline/src/hosted/studio/live-cursor.ts";
-import { readStudioLiveHead, readStudioPresence, studioLiveRead, writeStudioPresence, type StudioLiveVisible } from "../../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { readStudioLiveHead, readStudioPresence, studioLiveRead, writeStudioPresence, type StudioLiveSeen, type StudioLiveVisible } from "../../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioFrame } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -19,7 +19,7 @@ const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TICK_MS = 1000;
 /** A comment goes down a quiet stream this often, so nothing between the page and the studio closes it for being idle. */
 const KEEP_MS = 25_000;
-/** Who may see which stages is read again this often, and at once when the team changed. */
+/** Who may see which stages is read again this often when nothing was written, and before anything that was written is sent. */
 const RECHECK_MS = 60_000;
 /** A stream ends after this long and the page opens another, so a long-lived one never outlasts a sign-out for long. */
 const RENEW_MS = 20 * 60_000;
@@ -55,6 +55,14 @@ export interface StudioLiveRouteOptions {
   readonly stallMs?: number;
   /** A test shortens how long an ended stream is given to close. Production keeps 5 seconds. */
   readonly endGraceMs?: number;
+  /** A test stands in for the read of which stages a person may see, for the streams it opens. Production reads them from the person's own frame. */
+  readonly visible?: (access: StudioAccess) => Promise<StudioLiveVisible>;
+}
+
+/** Whether `token` is still a signed-in session of the person a request was authenticated as. */
+async function stillSignedIn(deps: StudioServerDeps, token: string, who: Who): Promise<boolean> {
+  const session = await loadSession(deps, token, deps.clock.now());
+  return session !== null && session.accountId === who.accountId && session.email === who.email;
 }
 
 async function accessOf(rt: StudioRuntime, ctx: StudioContext, who: Who): Promise<StudioAccess> {
@@ -183,7 +191,7 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
   let open = 0;
 
   const seal = (client: Pick<Client, "key">, position: number): string => sealLiveCursor(client.key, position);
-  const wireOf = (key: LiveCursorKey, event: StudioLiveEvent): StudioLiveWireEvent => ({ ...event, seq: sealLiveCursor(key, event.seq) });
+  const wireOf = (key: LiveCursorKey, event: StudioLiveSeen): StudioLiveWireEvent => ({ ...event, seq: sealLiveCursor(key, event.seq) });
 
   /** Lets a client go now. What it missed is replayed from its last cursor if it comes back. */
   const drop = (client: Client): void => {
@@ -225,10 +233,8 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
     return true;
   };
   /** Whether the session the stream was opened with is still signed in, for the same person. */
-  const signedIn = async (client: Client): Promise<boolean> => {
-    const session = await loadSession(client.deps, client.token, client.deps.clock.now());
-    return session !== null && session.accountId === client.who.accountId && session.email === client.who.email;
-  };
+  const signedIn = (client: Client): Promise<boolean> => stillSignedIn(client.deps, client.token, client.who);
+  const visibleFor = options.visible ?? ((access: StudioAccess) => visibleOf(rt, access, inStream));
 
   /** Brings one client up to the feed: what concerns it after its position, then who is on the stages. */
   async function serve(client: Client, head: Awaited<ReturnType<typeof readStudioLiveHead>>, viewers: Awaited<ReturnType<typeof readStudioPresence>>, at: number): Promise<void> {
@@ -238,19 +244,21 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
       return;
     }
     if (!reading(client, at)) return;
-    let read = studioLiveRead(head, client.cursor, client.visible);
-    if (read.events.some((event) => event.kinds.includes("team")) || at - client.checkedAt >= RECHECK_MS) {
+    // What a person may see can change with any write, not only a team one: a review replaced takes a working document out of a
+    // member's scope, and a stage is no longer theirs. So it is read again before anything written since is sent, and every minute
+    // otherwise, and an entry is never sent to someone for a stage they no longer see.
+    if (head.seq > client.cursor || at - client.checkedAt >= RECHECK_MS) {
       try {
         client.access = await studioAccessOf(rt.db, client.who, client.productionId);
-        client.visible = await visibleOf(rt, client.access, inStream);
+        client.visible = await visibleFor(client.access);
         client.checkedAt = at;
       } catch (error) {
         if (!(error instanceof StudioAccessRefused)) throw error;
         finish(client, "access");
         return;
       }
-      read = studioLiveRead(head, client.cursor, client.visible);
     }
+    const read = studioLiveRead(head, client.cursor, client.visible);
     if (client.ended) return;
     const named = JSON.stringify(await namesOf(rt, client.access, client.who.accountId, client.visible, viewers));
     const told = read.reset || read.events.length > 0;
@@ -331,10 +339,13 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
         let hub: Hub | undefined;
         let client: Client | undefined;
         try {
-          const visible = await visibleOf(rt, access, inStream);
+          const visible = await visibleFor(access);
           const key = liveCursorKey(ctx.deps.vaultMaster, access.address.accountId, access.address.productionId, who.accountId);
           const head = await readStudioLiveHead(rt.db, access.address);
           if (ctx.signal.aborted) return;
+          // Everything above awaited: the session may have been signed out meanwhile. Nothing is opened or sent for one that has,
+          // and nothing is awaited between this check and the first frame.
+          if (!(await stillSignedIn(ctx.deps, token, who))) throw new HttpError(401, "unauthenticated");
           const from = positionOfCursor(key, cursor, head.seq);
           const read = studioLiveRead(head, from, visible);
           const stream = ctx.stream(200, STREAM_HEADERS);

@@ -23,22 +23,36 @@ function expectAgreement(value: unknown, target: string | undefined, valid: bool
 }
 
 describe("the live feed contract", () => {
-  test("a head's events are ascending, the last one's seq is the head's seq, and what left the log is older than what is in it", () => {
+  test("a head's events are ascending, the last one's seq is the head's seq, and a position is never ahead of the log or of twenty held changes", () => {
     const head = fixture("valid-head.json");
     const events = head["events"] as Obj[];
+    const none = { all: 0, owner: 0, stages: {} };
     expectAgreement(head, undefined, true);
-    expectAgreement({ ...head, seq: 0, evicted: { all: 0, stages: {} }, events: [] }, undefined, true);
+    expectAgreement({ ...head, seq: 0, evicted: none, events: [] }, undefined, true);
     const result = validateStudioLiveHead({ ...head, events: [events[1], events[0]] });
     expect(result.valid).toBe(false);
     if (result.valid) throw new Error("descending events were accepted");
     expect(result.failures.some((failure) => failure.field === "events[1].seq")).toBe(true);
     expect(validateStudioLiveHead({ ...head, seq: 4 }).valid).toBe(false);
-    // An empty log has left nothing newer than its own end.
-    expectAgreement({ ...head, seq: 7, evicted: { all: 7, stages: { brief: 7 } }, events: [] }, undefined, true);
-    for (const evicted of [{ all: 8, stages: {} }, { all: 0, stages: { brief: 8 } }]) expect(validateStudioLiveHead({ ...head, seq: 7, evicted, events: [] }).valid).toBe(false);
-    for (const evicted of [{ all: 2, stages: {} }, { all: 0, stages: { brief: 2 } }]) expect(validateStudioLiveHead({ ...head, evicted }).valid).toBe(false);
-    expectAgreement({ ...head, evicted: { all: 1, stages: { brief: 1, sources: 1 } } }, undefined, true);
-    for (const evicted of [{ all: -1, stages: {} }, { all: 0, stages: { "not-a-stage": 1 } }, { all: 0, stages: { brief: 0 } }, { all: 0 }, { all: 0, stages: {}, more: 1 }]) {
+
+    // A change leaves the log from a place only when the twenty newer ones that name it are in it: until then no position is recorded.
+    const held = (stages: unknown, from: number, count: number): Obj[] => Array.from({ length: count }, (_, index) => (
+      { seq: from + index, at: "2026-11-20T10:00:00.000Z", stages, kinds: ["note"] }));
+    const log = (stages: unknown, evicted: Obj, count: number): Obj => ({ ...head, seq: count + 1, evicted, events: held(stages, 2, count) });
+    expectAgreement(log(["brief"], { ...none, stages: { brief: 1 } }, 20), undefined, true);
+    expectAgreement(log("all", { ...none, all: 1 }, 20), undefined, true);
+    expectAgreement(log("owner", { ...none, owner: 1 }, 20), undefined, true);
+    for (const [stages, evicted] of [[["brief"], { ...none, stages: { brief: 2 } }], ["all", { ...none, all: 2 }], ["owner", { ...none, owner: 2 }]] as const) {
+      // One position later, only nineteen of them follow it.
+      expect(validateStudioLiveHead(log(stages, evicted, 20)).valid).toBe(false);
+    }
+    // The changes held for another place do not count for this one.
+    expect(validateStudioLiveHead(log(["sources"], { ...none, stages: { brief: 1 } }, 20)).valid).toBe(false);
+    expect(validateStudioLiveHead({ ...head, evicted: { ...none, stages: { brief: 1 } } }).valid).toBe(false);
+    // A position is never ahead of the log's own end, and an empty log has left nothing.
+    for (const evicted of [{ ...none, all: 4 }, { ...none, owner: 4 }, { ...none, stages: { brief: 4 } }]) expect(validateStudioLiveHead({ ...head, evicted }).valid).toBe(false);
+    expect(validateStudioLiveHead({ ...head, seq: 7, evicted: { ...none, stages: { brief: 7 } }, events: [] }).valid).toBe(false);
+    for (const evicted of [{ all: -1, owner: 0, stages: {} }, { all: 0, owner: 0, stages: { "not-a-stage": 1 } }, { all: 0, owner: 0, stages: { brief: 0 } }, { all: 0, stages: {} }, { all: 0, owner: 0 }, { all: 0, owner: 0, stages: {}, more: 1 }]) {
       expectAgreement({ ...head, evicted }, undefined, false);
     }
     const { evicted: _evicted, ...withoutEvicted } = head;
@@ -49,6 +63,7 @@ describe("the live feed contract", () => {
     const event = (fixture("valid-head.json")["events"] as Obj[])[0]!;
     expectAgreement(event, "#/$defs/event", true);
     expectAgreement({ ...event, stages: "all" }, "#/$defs/event", true);
+    expectAgreement({ ...event, stages: "owner" }, "#/$defs/event", true);
     for (const stages of [[], ["storyboard", "storyboard"], ["not-a-stage"], "some"]) expectAgreement({ ...event, stages }, "#/$defs/event", false);
     for (const kinds of [[], ["artifact", "artifact"], ["unknown"], ["artifact", "call", "note", "team", "work", "import", "artifact"]]) expectAgreement({ ...event, kinds }, "#/$defs/event", false);
     expectAgreement({ ...event, seq: 0 }, "#/$defs/event", false);
@@ -75,6 +90,8 @@ describe("the live feed contract", () => {
     expectAgreement(wire, "#/$defs/wireEvent", true);
     expectAgreement({ ...wire, seq: 2 }, "#/$defs/wireEvent", false);
     expectAgreement({ ...wire, stages: [] }, "#/$defs/wireEvent", false);
+    // An entry for the owner alone is stored, and is told as one that names every stage: the wire never says "owner".
+    expectAgreement({ ...wire, stages: "owner" }, "#/$defs/wireEvent", false);
     expectAgreement({ ...wire, kinds: ["unknown"] }, "#/$defs/wireEvent", false);
   });
 

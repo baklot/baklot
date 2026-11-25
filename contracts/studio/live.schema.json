@@ -27,7 +27,7 @@
     },
     "events": {
       "type": "array",
-      "maxItems": 100,
+      "maxItems": 920,
       "items": {
         "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/event"
       }
@@ -35,15 +35,19 @@
   },
   "$defs": {
     "positions": {
-      "description": "The newest event that has left the log, for events that name every stage (all) and for each stage an event named. A person's log is whole after a position when none of the positions that concern them is later than it.",
+      "description": "The newest change that has left the log from each place it is kept: from the changes that name every stage (all), from the ones for the owner alone (owner), and for each stage a change named. A change leaves a place only when the 20 newer ones that name it are held, so what a person who may see some stages is sent depends on those stages alone.",
       "type": "object",
       "additionalProperties": false,
       "required": [
         "all",
+        "owner",
         "stages"
       ],
       "properties": {
         "all": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        },
+        "owner": {
           "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
         },
         "stages": {
@@ -78,6 +82,9 @@
           "oneOf": [
             {
               "const": "all"
+            },
+            {
+              "const": "owner"
             },
             {
               "type": "array",
@@ -232,7 +239,7 @@
         },
         "events": {
           "type": "array",
-          "maxItems": 100,
+          "maxItems": 20,
           "items": {
             "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/wireEvent"
           }

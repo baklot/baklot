@@ -4,9 +4,8 @@
   "seq": 3,
   "evicted": {
     "all": 0,
-    "stages": {
-      "brief": 1
-    }
+    "owner": 0,
+    "stages": {}
   },
   "events": [
     {

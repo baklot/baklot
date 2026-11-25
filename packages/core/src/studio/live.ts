@@ -3,12 +3,18 @@ import { creativeStationSchema, nonNegativeIntegerSchema, opaqueAccountIdSchema,
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 of contracts/studio/live.schema.json. */
-export const STUDIO_LIVE_SCHEMA_SHA256 = "f8595be012faafe7306a3c362953a6bb0ef45f02726c90670a9726eae262bc65";
+export const STUDIO_LIVE_SCHEMA_SHA256 = "66f8c59c957f8987c5d4446fab2bae13555ed11b0bed94e6926accb04e7047db";
 
 export const STUDIO_LIVE_KINDS = ["artifact", "call", "note", "team", "work", "import"] as const;
 export type StudioLiveKind = (typeof STUDIO_LIVE_KINDS)[number];
-/** A production keeps its last 100 changes. A page that was away longer reads the production afresh. */
-export const STUDIO_LIVE_RING = 100;
+/**
+ * A production keeps the last 20 changes that name each stage, the last 20 that name every stage, and the last 20 for its
+ * owner alone. A change stays while it is among the newest 20 of any place it names, so what a person who may see some stages is
+ * still sent depends on those stages alone, and a page that missed more than 20 changes that concern it reads afresh.
+ */
+export const STUDIO_LIVE_RING = 20;
+/** The places a change is kept: each of the 44 stages, every stage, and the owner alone. */
+export const STUDIO_LIVE_RINGS = 46;
 /** A person stays on a stage this long after the last time their page said so. */
 export const STUDIO_PRESENCE_MS = 75_000;
 /** A production keeps at most this many people on its stages. */
@@ -18,13 +24,21 @@ export const STUDIO_LIVE_CURSOR = /^[A-Za-z0-9_-]{48}$/;
 
 const unique = (values: readonly unknown[]): boolean => new Set(values).size === values.length;
 const stagesSchema = z.union([z.literal("all"), z.array(creativeStationSchema).min(1).max(44).refine(unique, "stages must be unique")]);
+/** A stored change also names the owner alone: it is told only to people who may see every stage, as an entry that names them all. */
+const storedStagesSchema = z.union([z.literal("all"), z.literal("owner"), z.array(creativeStationSchema).min(1).max(44).refine(unique, "stages must be unique")]);
 const kindsSchema = z.array(z.enum(STUDIO_LIVE_KINDS)).min(1).max(6).refine(unique, "kinds must be unique");
 
-export const studioLiveEventSchema = z.object({ seq: positiveIntegerSchema, at: timestampSchema, stages: stagesSchema, kinds: kindsSchema }).strict();
+export const studioLiveEventSchema = z.object({ seq: positiveIntegerSchema, at: timestampSchema, stages: storedStagesSchema, kinds: kindsSchema }).strict();
 
-/** The newest event that left the log, for events that name every stage and for each stage an event named. */
+/** The places a stored change is kept: the stages it names, or every stage, or the owner alone. */
+export function studioLiveRingsOf(event: { readonly stages: "all" | "owner" | readonly string[] }): readonly string[] {
+  return event.stages === "all" ? ["@all"] : event.stages === "owner" ? ["@owner"] : event.stages;
+}
+
+/** The newest change that left the log from each place: from those that name every stage, from the owner's alone, and from each stage. */
 export const studioLivePositionsSchema = z.object({
   all: nonNegativeIntegerSchema,
+  owner: nonNegativeIntegerSchema,
   stages: z.record(creativeStationSchema, positiveIntegerSchema),
 }).strict();
 
@@ -33,7 +47,7 @@ export const studioLiveHeadSchema = z.object({
   format: z.literal("studio-live-head-v1"),
   seq: nonNegativeIntegerSchema,
   evicted: studioLivePositionsSchema,
-  events: z.array(studioLiveEventSchema).max(STUDIO_LIVE_RING),
+  events: z.array(studioLiveEventSchema).max(STUDIO_LIVE_RING * STUDIO_LIVE_RINGS),
 }).strict().superRefine((head, ctx) => {
   head.events.forEach((event, index) => {
     const previous = head.events[index - 1];
@@ -41,16 +55,23 @@ export const studioLiveHeadSchema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["events", index, "seq"], message: "events must be in ascending order" });
     }
   });
-  const first = head.events[0];
   const last = head.events.at(-1);
   if (last !== undefined && last.seq !== head.seq) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["seq"], message: "seq must equal the seq of the last event" });
   }
-  // What left the log is older than what is in it, and no later than the log's own end.
-  const bound = first === undefined ? head.seq : first.seq - 1;
-  if (head.evicted.all > bound) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["evicted", "all"], message: "an event that left the log is older than the ones in it" });
-  for (const [stage, position] of Object.entries(head.evicted.stages)) {
-    if (position > bound) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["evicted", "stages", stage], message: "an event that left the log is older than the ones in it" });
+  // A change leaves the log from a place only when the 20 newer ones that name that place are in it, so a position is never ahead of
+  // the log's end and is always followed by that many held changes. An older change may still be held for another place it names.
+  const places: ReadonlyArray<readonly [string, ReadonlyArray<string>, number]> = [
+    ["@all", ["evicted", "all"], head.evicted.all],
+    ["@owner", ["evicted", "owner"], head.evicted.owner],
+    ...Object.entries(head.evicted.stages).map(([stage, position]) => [stage, ["evicted", "stages", stage], position] as const),
+  ];
+  for (const [place, path, position] of places) {
+    if (position > head.seq) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...path], message: "a change that left the log cannot be newer than the log's end" });
+    } else if (position > 0 && head.events.filter((event) => event.seq > position && studioLiveRingsOf(event).includes(place)).length < STUDIO_LIVE_RING) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...path], message: `a change leaves the log only when ${STUDIO_LIVE_RING} newer ones that name the same place are in it` });
+    }
   }
 });
 
@@ -84,7 +105,7 @@ export const studioLiveChangesSchema = z.object({
 export type StudioLiveEvent = z.infer<typeof studioLiveEventSchema>;
 export type StudioLiveWireEvent = z.infer<typeof studioLiveWireEventSchema>;
 export type StudioLiveHead = z.infer<typeof studioLiveHeadSchema>;
-export type StudioLivePositions = { readonly all: number; readonly stages: Readonly<Partial<Record<CreativeStation, number>>> };
+export type StudioLivePositions = { readonly all: number; readonly owner: number; readonly stages: Readonly<Partial<Record<CreativeStation, number>>> };
 export type StudioPresence = z.infer<typeof studioPresenceSchema>;
 export type StudioLiveChanges = z.infer<typeof studioLiveChangesSchema>;
 

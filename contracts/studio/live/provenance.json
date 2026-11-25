@@ -7,7 +7,7 @@
         "contracts/studio/live.schema.json"
       ],
       "assumptions": [
-        "The times, stage ids and positions are synthetic."
+        "The times, stage ids and positions are synthetic. One entry is for the owner alone."
       ],
       "dropped": []
     },
@@ -53,7 +53,7 @@
         "contracts/studio/live.schema.json"
       ],
       "assumptions": [
-        "A position says an event left the log that is newer than the oldest one still in it."
+        "A position says a change left the log from a stage while fewer than twenty newer changes that name that stage are in it."
       ],
       "dropped": [],
       "rejects": {

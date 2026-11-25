@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { bumpStudioLive } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { bumpStudioLive, studioLiveHeadPath, withStudioLiveFeed, type StudioLiveVisible } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { writeImportedProduction, type ImportedProductionInput, type ImportedRecordInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { createStudioRequestListener, studioRuntimeOf, type StudioRequestListener } from "../server/app.ts";
@@ -333,6 +333,48 @@ describe("what a person is told is what they may see", () => {
     expect(after.seq).toBe(seen.id as string);
   });
 
+  test("a cursor before one visible entry still returns it after two hundred writes the member may not see, on the poll and the stream, with no reset", async () => {
+    const baseline = await poll(approver);
+    const ownerBaseline = await poll(owner);
+    await bump(["storyboard"], ["artifact"]);
+    for (let index = 0; index < 200; index++) await bump(["brief"], ["note"]);
+    const polled = await poll(approver, baseline.seq);
+    expect(polled.reset).toBe(false);
+    expect(polled.events.map((entry) => [entry.stages, entry.kinds])).toEqual([[["storyboard"], ["artifact"]]]);
+    const stream = await open(`${events()}?after=${encodeURIComponent(baseline.seq)}`, approver);
+    const told = await stream.waitFor((frame) => frame.event === "change");
+    expect(eventOf(told).stages).toEqual(["storyboard"]);
+    expect(stream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
+    expect(JSON.stringify(stream.frames)).not.toContain("brief");
+    // The owner sees every stage: two hundred and one entries concern them, so what they missed is more than the log holds, and they read afresh.
+    expect((await poll(owner, ownerBaseline.seq)).reset).toBe(true);
+  });
+
+  test("an agent claim on a stage the member cannot see tells the owner and moves nothing the member is sent", async () => {
+    const live = withStudioLiveFeed(db, { clock: () => Date.now() });
+    const baseline = await poll(approver);
+    const ownerStream = await open(events(), owner);
+    const memberStream = await open(events(), approver);
+    await ownerStream.waitFor((frame) => frame.event === "ready");
+    await memberStream.waitFor((frame) => frame.event === "ready");
+    // What a claim on the brief writes (agent-records.ts): the work record, which names its stage, and the index of open work.
+    const production = hostedProductionPath(owner.accountId, productionId);
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/agentWork/${Buffer.from("work_claim", "utf8").toString("base64url")}`, { stageId: "brief", state: "claimed" });
+      tx.set(`${production}/agentWorkIndex/current`, { open: [{ stageId: "brief" }] });
+    });
+    await live.flushLive();
+    const toOwner = await ownerStream.waitFor((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"]));
+    expect(eventOf(toOwner).kinds).toEqual(["work"]);
+    expect(await poll(approver, baseline.seq)).toEqual({ seq: baseline.seq, events: [], reset: false, presence: [] });
+    expect(await poll(approver)).toEqual(baseline);
+    await bump(["storyboard"], ["artifact"]);
+    const seen = await memberStream.waitFor((frame) => frame.event === "change");
+    expect(eventOf(seen).stages).toEqual(["storyboard"]);
+    expect(memberStream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
+    expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
+  });
+
   test("a stage the member cannot see is never named to them, in a change or in a poll, and the owner is told of it", async () => {
     const baseline = await poll(approver);
     const ownerBefore = await poll(owner);
@@ -460,6 +502,30 @@ describe("streams are bounded and end when access does", () => {
     expect(stream.frames.map((frame) => frame.event)).toEqual(["ready", "end"]);
   });
 
+  test("a session signed out while its stream is being opened is refused and is sent no frame", async () => {
+    const reader = await anotherSession(approver);
+    const headPath = studioLiveHeadPath(ownerAddress());
+    const get = db.get.bind(db);
+    const hook: { signedOut: Promise<{ readonly status: number }> | null } = { signedOut: null };
+    // The sign-out commits while the open route is reading the log, after it has authenticated and read the person's access. Only that
+    // read waits for it: the sign-out's own reads must not.
+    db.get = (async (path: string) => {
+      if (path === headPath && hook.signedOut === null) {
+        hook.signedOut = call("POST", "/auth/sign-out", reader, {});
+        await hook.signedOut;
+      }
+      return get(path);
+    }) as typeof db.get;
+    try {
+      const response = await openRaw(events(), reader);
+      expect(response.status).toBe(401);
+      expect(response.frames).toEqual([]);
+      expect((await hook.signedOut)?.status).toBe(200);
+    } finally {
+      db.get = get;
+    }
+  });
+
   test("a stream whose session has expired is sent nothing more and ends with access", async () => {
     const reader = await anotherSession(screener);
     const stream = await open(events(), reader);
@@ -573,6 +639,36 @@ describe("a stream that stops accepting writes is let go", () => {
     expect(stream.chunks.at(-1)).toBe('event: end\ndata: {"reason":"renew"}\n\n');
     expect(stream.ended).toBe(true);
     expect(stream.destroyed).toBe(true);
+  });
+
+  /** The stream's reads of who may see which stages are counted, and answer what the test says: a stage leaves a member's scope with no team write. */
+  test("what a member may see is read again before anything written since is sent, not only when the team changed", async () => {
+    let shown: StudioLiveVisible = new Set(["storyboard", "brief"]);
+    let reads = 0;
+    // The approver's invitation was withdrawn by an earlier test; the screener is a member whose access stands. The test says what they may see.
+    const { stream, done } = streaming(screener, { visible: async () => { reads++; return shown; } });
+    const told = (from: number): string => stream.chunks.slice(from).join("");
+    const until = async (condition: () => boolean): Promise<void> => {
+      for (let turns = 0; !condition(); turns++) {
+        if (turns > 20_000) throw new Error("the stream was never told");
+        await turn();
+      }
+    };
+    await ready(stream);
+    const opened = reads;
+    await bump(["brief"], ["note"]);
+    await until(() => told(0).includes("event: change"));
+    expect(told(0)).toContain('"stages":["brief"]');
+    // A review is replaced: the brief is no longer theirs. Nothing about the team is written.
+    shown = new Set(["storyboard"]);
+    const mark = stream.chunks.length;
+    await bump(["brief"], ["note"]);
+    await bump(["storyboard"], ["artifact"]);
+    await until(() => told(mark).includes('"stages":["storyboard"]'));
+    expect(told(mark)).not.toContain("brief");
+    expect(reads).toBeGreaterThan(opened);
+    stream.destroy();
+    await done;
   });
 });
 

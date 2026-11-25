@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { STUDIO_LIVE_RING, validateStudioLiveHead } from "../../../core/src/studio/live.ts";
@@ -8,7 +10,7 @@ import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
 import { hasStudioHoldWriterCutover } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import {
-  bumpStudioLive, cutStudioLiveEvent, readStudioLiveChanges, readStudioLiveHead, readStudioPresence, studioLiveHeadPath, studioLiveInner,
+  bumpStudioLive, cutStudioLiveEvent, readStudioLiveChanges, readStudioLiveHead, readStudioPresence, STUDIO_LIVE_FAMILIES, studioLiveHeadPath, studioLiveInner,
   studioLiveLastVisible, studioLiveRead, studioLiveTouchOf, studioPresencePath, withStudioLiveFeed, writeStudioPresence, type StudioLiveVisible,
 } from "../../src/hosted/studio/live-feed.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -33,32 +35,65 @@ const seeing = (...stages: StageId[]): StudioLiveVisible => new Set(stages);
 describe("which stages a write touches", () => {
   const primary = loadStudioStageRegistry().byId["storyboard"].artifacts.primary;
 
-  test("an artifact touches the stages whose patterns claim it, and an unclaimed one touches every stage", () => {
+  test("an artifact touches the stages whose patterns claim it, and one nobody claims is the owner's alone", () => {
     expect(typeof primary).toBe("string");
     const touched = studioLiveTouchOf(`${production}/artifacts/${b64(String(primary))}`);
     expect(touched?.kind).toBe("artifact");
     expect(touched?.production).toEqual(address);
     expect(touched?.stages).not.toBe("all");
     expect(touched?.stages).toContain("storyboard");
-    expect(studioLiveTouchOf(`${production}/artifacts/${b64("nothing/claims-this/at-all")}`)).toEqual({ production: address, stages: "all", kind: "artifact" });
+    expect(studioLiveTouchOf(`${production}/artifacts/${b64("nothing/claims-this/at-all")}`)).toEqual({ production: address, stages: "owner", kind: "artifact" });
   });
 
-  test("calls, notes and the records whose path names a stage touch that stage, and a stage nobody knows names every stage", () => {
+  test("calls, notes and the records whose path names a stage touch that stage, and a stage nobody knows is the owner's alone", () => {
     expect(studioLiveTouchOf(`${production}/stageCalls/storyboard`)).toEqual({ production: address, stages: ["storyboard"], kind: "call" });
     expect(studioLiveTouchOf(`${production}/stageNotes/storyboard`)).toEqual({ production: address, stages: ["storyboard"], kind: "note" });
     for (const family of ["studyRequests", "agentCandidateHeads", "agentReadHeads"]) {
       expect(studioLiveTouchOf(`${production}/${family}/sources`)).toEqual({ production: address, stages: ["sources"], kind: "work" });
-      expect(studioLiveTouchOf(`${production}/${family}/not-a-stage`)).toEqual({ production: address, stages: "all", kind: "work" });
+      expect(studioLiveTouchOf(`${production}/${family}/not-a-stage`)).toEqual({ production: address, stages: "owner", kind: "work" });
     }
-    expect(studioLiveTouchOf(`${production}/stageCalls/not-a-stage`)).toEqual({ production: address, stages: "all", kind: "call" });
+    expect(studioLiveTouchOf(`${production}/stageCalls/not-a-stage`)).toEqual({ production: address, stages: "owner", kind: "call" });
   });
 
-  test("policy is the team, an import is an import, and any other record under the production is work", () => {
+  test("a record that names its stage touches that stage, and one that names none, or an unknown one, is the owner's alone", () => {
+    for (const family of ["agentWork", "agentCandidates", "agentReads"]) {
+      expect(studioLiveTouchOf(`${production}/${family}/${b64("one")}`, { stageId: "brief", state: "claimed" })).toEqual({ production: address, stages: ["brief"], kind: "work" });
+      for (const value of [{ stageId: "not-a-stage" }, { state: "claimed" }, null, "brief", undefined]) {
+        expect(studioLiveTouchOf(`${production}/${family}/${b64("one")}`, value)).toEqual({ production: address, stages: "owner", kind: "work" });
+      }
+    }
+    // The index of open work is bookkeeping: its changes come with the work records, which name their stages.
+    expect(studioLiveTouchOf(`${production}/agentWorkIndex/current`, { open: [{ stageId: "brief" }] })).toBeNull();
+  });
+
+  test("policy is the team, an import is an import, the title and the review decide what everyone sees, and anything else is the owner's alone", () => {
     expect(studioLiveTouchOf(`${production}/policy/00000000000000000002`)).toEqual({ production: address, stages: "all", kind: "team" });
     expect(studioLiveTouchOf(`${production}/imported/index`)).toEqual({ production: address, stages: "all", kind: "import" });
-    expect(studioLiveTouchOf(`${production}/invitations/inv_one`)).toEqual({ production: address, stages: "all", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/title/current`)).toEqual({ production: address, stages: "all", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/reviewVersions/00000000000000000002`)).toEqual({ production: address, stages: "all", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/invitations/inv_one`)).toEqual({ production: address, stages: "owner", kind: "team" });
+    expect(studioLiveTouchOf(`${production}/changeRequests/${b64("one")}`)).toEqual({ production: address, stages: "owner", kind: "work" });
     expect(studioLiveTouchOf(`${production}/controller/current`)).toEqual({ production: address, stages: "all", kind: "work" });
-    expect(studioLiveTouchOf(production)).toEqual({ production: address, stages: "all", kind: "work" });
+    // Fail closed: a family nobody listed, or a path that names none, tells the owner alone.
+    expect(studioLiveTouchOf(`${production}/a-new-family/one`)).toEqual({ production: address, stages: "owner", kind: "work" });
+    expect(studioLiveTouchOf(production)).toEqual({ production: address, stages: "owner", kind: "work" });
+  });
+
+  test("every family of record that studio source writes under a production says who is told of it, and says why", () => {
+    const repository = join(import.meta.dir, "../../../..");
+    const files = (dir: string): string[] => readdirSync(join(repository, dir), { withFileTypes: true }).flatMap((entry) => {
+      const path = `${dir}/${entry.name}`;
+      return entry.isDirectory() ? files(path) : entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts") ? [path] : [];
+    });
+    const named = /\$\{\s*(?:hostedProductionPath\([^)]*\)|[A-Za-z_.]*(?:roduction|ProductionPath|base|root)[A-Za-z_]*(?:\([^)]*\))?)\s*\}\/([A-Za-z]+)/g;
+    const found = new Map<string, string>();
+    for (const file of [...files("packages/pipeline/src/hosted/studio"), ...files("apps/studio/server")]) {
+      for (const match of readFileSync(join(repository, file), "utf8").matchAll(named)) found.set(match[1]!, file);
+    }
+    // The scan reads the source: it must see the families that are known to be there, or it proves nothing.
+    for (const known of ["stageCalls", "stageNotes", "agentWork", "agentWorkIndex", "artifacts", "policy", "reviewVersions", "title"]) expect(found.has(known)).toBe(true);
+    expect([...found].filter(([family]) => !Object.hasOwn(STUDIO_LIVE_FAMILIES, family)).map(([family, file]) => `${family} (${file})`)).toEqual([]);
+    for (const [family, listed] of Object.entries(STUDIO_LIVE_FAMILIES)) expect([family, listed.reason.length > 20]).toEqual([family, true]);
   });
 
   test("the production's internal bookkeeping touches nothing, but the pause that a page shows is work", () => {
@@ -123,6 +158,32 @@ describe("the live feed around a database", () => {
     expect(await entries(db)).toEqual([{ seq: 1, at: AT, stages: ["brief"], kinds: ["call"] }]);
   });
 
+  test("an agent claim on one stage is one entry for that stage and its index leaves none, and a record nobody understands is the owner's alone", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    // What a claim writes (agent-work.ts): the work record, which names its stage, and the index of open work.
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/agentWork/${b64("work_one")}`, { stageId: "brief", state: "claimed" });
+      tx.set(`${production}/agentWorkIndex/current`, { open: [{ stageId: "brief" }] });
+    });
+    await live.transaction(async (tx) => {
+      tx.set(`${production}/stageNotes/storyboard`, { note: 1 });
+      tx.set(`${production}/invitations/inv_one`, { invited: 1 });
+      tx.set(`${production}/a-new-family/one`, { anything: 1 });
+    });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([
+      { seq: 1, at: AT, stages: ["brief"], kinds: ["work"] },
+      { seq: 2, at: AT, stages: ["storyboard"], kinds: ["note"] },
+      { seq: 3, at: AT, stages: "owner", kinds: ["team", "work"] },
+    ]);
+    // A person who sees storyboard and not brief is told of the note on storyboard, and of nothing the claim or the owner's own did.
+    expect(studioLiveRead(head, 0, seeing("storyboard"))).toEqual({ events: [{ seq: 2, at: AT, stages: ["storyboard"], kinds: ["note"] }], position: 2, reset: false });
+    expect(studioLiveRead(head, null, seeing("sources"))).toEqual({ events: [], position: 0, reset: false });
+    expect(studioLiveRead(head, 0, "all").events.map((event) => [event.stages, event.kinds])).toEqual([[["brief"], ["work"]], [["storyboard"], ["note"]], ["all", ["team", "work"]]]);
+  });
+
   test("kinds that changed different stages are different entries, so a person is never told a kind that only a stage they may not see changed", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });
@@ -179,26 +240,36 @@ describe("the live feed around a database", () => {
     expect((await readStudioLiveHead(db, other)).events.map((event) => event.stages)).toEqual([["sources"]]);
   });
 
-  test("the ring keeps the last hundred, and records the newest entry that left it for every stage and for all", async () => {
+  test("an entry stays while it is among the newest twenty of any place it names, and the newest that left each place is recorded", async () => {
     const db = new MemoryStateDatabase();
-    for (let index = 0; index < STUDIO_LIVE_RING + 5; index++) await bumpStudioLive(db, address, { stages: index % 2 === 0 ? ["storyboard"] : ["brief"], kinds: ["note"] }, { clock });
-    await bumpStudioLive(db, address, { stages: "all", kinds: ["team"] }, { clock });
+    for (let index = 0; index < STUDIO_LIVE_RING + 5; index++) await bumpStudioLive(db, address, { stages: ["storyboard"], kinds: ["note"] }, { clock });
+    await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
+    await bumpStudioLive(db, address, { stages: ["storyboard", "sources"], kinds: ["artifact"] }, { clock });
     const head = await readStudioLiveHead(db, address);
-    expect(head.seq).toBe(STUDIO_LIVE_RING + 6);
-    expect(head.events.length).toBe(STUDIO_LIVE_RING);
-    expect(head.events[0]?.seq).toBe(7);
+    expect(head.seq).toBe(STUDIO_LIVE_RING + 7);
+    // Storyboard was named by entries 1 to 25 and by 27: the newest twenty are 7 to 25 and 27, so 1 to 6 left. Brief and sources hold theirs.
+    expect(head.events.map((event) => event.seq)).toEqual(Array.from({ length: STUDIO_LIVE_RING + 1 }, (_, index) => index + 7));
+    expect(head.evicted).toEqual({ all: 0, owner: 0, stages: { storyboard: 6 } });
     expect(validateStudioLiveHead(head).valid).toBe(true);
-    // Entries 1 to 6 left: the odd ones named storyboard (1, 3, 5), the even ones brief (2, 4, 6); none named all.
-    expect(head.evicted).toEqual({ all: 0, stages: { storyboard: 5, brief: 6 } });
-    await bumpStudioLive(db, address, { stages: "all", kinds: ["team"] }, { clock });
-    await bumpStudioLive(db, address, { stages: "all", kinds: ["team"] }, { clock });
-    // Entry 7 (storyboard) and 8 (brief) have left now; entry 106 was the team change, and nothing named all has left yet.
-    expect((await readStudioLiveHead(db, address)).evicted).toEqual({ all: 0, stages: { storyboard: 7, brief: 8 } });
+  });
+
+  test("an entry that names two places stays for the quieter one, and a head that records that is still valid", async () => {
+    const db = new MemoryStateDatabase();
+    await bumpStudioLive(db, address, { stages: ["storyboard", "sources"], kinds: ["artifact"] }, { clock });
+    for (let index = 0; index < STUDIO_LIVE_RING + 5; index++) await bumpStudioLive(db, address, { stages: ["storyboard"], kinds: ["note"] }, { clock });
+    const head = await readStudioLiveHead(db, address);
+    // Entries 2 to 6 left storyboard, so storyboard's position is 6; entry 1 is older than that and is still held, for sources.
+    expect(head.events[0]!.seq).toBe(1);
+    expect(head.evicted).toEqual({ all: 0, owner: 0, stages: { storyboard: 6 } });
+    expect(validateStudioLiveHead(head).valid).toBe(true);
+    expect(studioLiveRead(head, 0, seeing("sources"))).toEqual({ events: [{ seq: 1, at: AT, stages: ["sources"], kinds: ["artifact"] }], position: 1, reset: false });
+    // Someone who sees storyboard, and has missed more than twenty entries of it, reads afresh; that the oldest is still held changes nothing.
+    expect(studioLiveRead(head, 0, seeing("storyboard")).reset).toBe(true);
   });
 
   test("a head that is not valid is an error, never an empty ring", async () => {
     const db = new MemoryStateDatabase();
-    const head = { schemaVersion: 1, format: "studio-live-head-v1", seq: 3, evicted: { all: 0, stages: {} }, events: [] };
+    const head = { schemaVersion: 1, format: "studio-live-head-v1", seq: 3, evicted: { all: 0, owner: 0, stages: {} }, events: [] };
     await db.transaction(async (tx) => { tx.set(studioLiveHeadPath(address), { ...head, events: [{ seq: 3, at: AT, stages: "all", kinds: ["work"] }] }); });
     await expect(readStudioLiveHead(db, address)).resolves.toMatchObject({ seq: 3 });
     await db.transaction(async (tx) => { tx.set(studioLiveHeadPath(address), { ...head, seq: 4, events: [{ seq: 3, at: AT, stages: "all", kinds: ["work"] }] }); });
@@ -267,7 +338,7 @@ describe("the live feed around a database", () => {
 
 describe("what a person is told of the log", () => {
   /** A production whose log has seen these entries, in order. `brief` is a stage the person under test may not see. */
-  async function logged(changes: readonly { readonly stages: "all" | readonly StageId[]; readonly kinds: readonly ("artifact" | "call" | "note" | "team" | "work" | "import")[] }[]) {
+  async function logged(changes: readonly { readonly stages: "all" | "owner" | readonly StageId[]; readonly kinds: readonly ("artifact" | "call" | "note" | "team" | "work" | "import")[] }[]) {
     const db = new MemoryStateDatabase();
     for (const change of changes) await bumpStudioLive(db, address, change, { clock });
     return db;
@@ -282,16 +353,63 @@ describe("what a person is told of the log", () => {
     expect(await readStudioLiveChanges(db, address, null, seeing("sources"))).toEqual({ events: [], position: 0, reset: false });
   });
 
-  test("a write the person may not see moves nothing they are sent: not their position, not an entry, not a reset", async () => {
+  test("a write the person may not see moves nothing they are sent: not their position, not an entry, not a reset, however many there are", async () => {
     const db = await logged([{ stages: ["storyboard"], kinds: ["artifact"] }]);
     const before = await readStudioLiveChanges(db, address, 1, quiet);
     expect(before).toEqual({ events: [], position: 1, reset: false });
     const baseline = await readStudioLiveChanges(db, address, null, quiet);
-    for (let index = 0; index < STUDIO_LIVE_RING * 3; index++) await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
-    // Three rings of writes they cannot see have gone by, the entry they were told long since left the ring, and nothing changed for them.
-    expect((await readStudioLiveHead(db, address)).events.every((event) => event.stages !== "all" && event.stages[0] === "brief")).toBe(true);
+    const unread = await readStudioLiveChanges(db, address, 0, quiet);
+    expect(unread).toEqual({ events: [{ seq: 1, at: AT, stages: ["storyboard"], kinds: ["artifact"] }], position: 1, reset: false });
+    for (let index = 0; index < STUDIO_LIVE_RING * 10; index++) await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
+    // Two hundred writes they cannot see have gone by: the log holds twenty of them, and their entry is still held and still sent.
+    expect((await readStudioLiveHead(db, address)).events.filter((event) => event.stages !== "all" && event.stages[0] === "brief").length).toBe(STUDIO_LIVE_RING);
     expect(await readStudioLiveChanges(db, address, 1, quiet)).toEqual(before);
     expect(await readStudioLiveChanges(db, address, null, quiet)).toEqual(baseline);
+    expect(await readStudioLiveChanges(db, address, 0, quiet)).toEqual(unread);
+  });
+
+  test("what a person is told, and whether they are told to read afresh, is the same with or without the writes they may not see", async () => {
+    const plain = new MemoryStateDatabase();
+    const noisy = new MemoryStateDatabase();
+    const writes = STUDIO_LIVE_RING + 10;
+    const hidden = 7;
+    for (let index = 0; index < writes; index++) {
+      await bumpStudioLive(plain, address, { stages: ["storyboard"], kinds: ["note"] }, { clock });
+      await bumpStudioLive(noisy, address, { stages: ["storyboard"], kinds: ["note"] }, { clock });
+      for (let extra = 0; extra < hidden; extra++) await bumpStudioLive(noisy, address, { stages: ["brief"], kinds: ["note"] }, { clock });
+    }
+    const [plainHead, noisyHead] = [await readStudioLiveHead(plain, address), await readStudioLiveHead(noisy, address)];
+    // The person was last told the entry for the k-th write they may see, whose number in each log is theirs to have.
+    const lastToldAfter = (log: "plain" | "noisy", written: number): number => (written === 0 ? 0 : log === "plain" ? written : (written - 1) * (hidden + 1) + 1);
+    const outcomes: string[] = [];
+    for (const missed of [0, 1, 5, STUDIO_LIVE_RING - 1, STUDIO_LIVE_RING, STUDIO_LIVE_RING + 1, writes]) {
+      const asPlain = studioLiveRead(plainHead, lastToldAfter("plain", writes - missed), seeing("storyboard"));
+      const asNoisy = studioLiveRead(noisyHead, lastToldAfter("noisy", writes - missed), seeing("storyboard"));
+      expect([missed, asNoisy.reset, asNoisy.events.map((event) => [event.stages, event.kinds])])
+        .toEqual([missed, asPlain.reset, asPlain.events.map((event) => [event.stages, event.kinds])]);
+      // And what they are told is exactly what concerns them: twenty missed are sent, twenty-one are a reset.
+      expect(asPlain.reset).toBe(missed > STUDIO_LIVE_RING);
+      expect(asPlain.events.length).toBe(asPlain.reset ? 0 : missed);
+      outcomes.push(`${missed}:${asPlain.reset}`);
+    }
+    expect(outcomes.length).toBe(7);
+  });
+
+  test("an entry for the owner alone is told, as one that names every stage, to a person who may see every stage and to nobody else", async () => {
+    const db = await logged([{ stages: ["storyboard"], kinds: ["artifact"] }, { stages: "owner", kinds: ["work"] }]);
+    for (let index = 0; index < STUDIO_LIVE_RING * 3; index++) await bumpStudioLive(db, address, { stages: "owner", kinds: ["team"] }, { clock });
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events.filter((event) => event.stages === "owner").length).toBe(STUDIO_LIVE_RING);
+    expect(head.evicted.owner).toBeGreaterThan(0);
+    expect(validateStudioLiveHead(head).valid).toBe(true);
+    // The member's position and what they are sent are those of the one entry that concerns them, however many the owner's own are.
+    expect(studioLiveRead(head, 0, quiet)).toEqual({ events: [{ seq: 1, at: AT, stages: ["storyboard"], kinds: ["artifact"] }], position: 1, reset: false });
+    expect(studioLiveRead(head, 1, quiet)).toEqual({ events: [], position: 1, reset: false });
+    expect(JSON.stringify(studioLiveRead(head, 0, quiet))).not.toContain("owner");
+    // The owner is told the ones that are held, as entries for every stage, and told to read afresh for the ones that left.
+    const told = studioLiveRead(head, head.seq - 3, "all");
+    expect(told.events.map((event) => [event.stages, event.kinds])).toEqual([["all", ["team"]], ["all", ["team"]], ["all", ["team"]]]);
+    expect(studioLiveRead(head, 1, "all").reset).toBe(true);
   });
 
   test("the next entry they may see arrives as an entry, not a reset, however many they may not see came between", async () => {
@@ -299,23 +417,24 @@ describe("what a person is told of the log", () => {
     for (let index = 0; index < STUDIO_LIVE_RING * 2; index++) await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
     await bumpStudioLive(db, address, { stages: ["sources"], kinds: ["call"] }, { clock });
     const head = await readStudioLiveHead(db, address);
-    expect(head.events[0]!.seq).toBeGreaterThan(2);
     expect(studioLiveRead(head, 1, quiet)).toEqual({ events: [{ seq: head.seq, at: AT, stages: ["sources"], kinds: ["call"] }], position: head.seq, reset: false });
   });
 
-  test("an entry they had not been told is a reset once it has left the ring, and only then", async () => {
+  test("an entry they had not been told is a reset once more than twenty that concern them came after it, and only then", async () => {
     const db = await logged([{ stages: ["storyboard"], kinds: ["artifact"] }, { stages: ["sources"], kinds: ["call"] }]);
-    for (let index = 0; index < STUDIO_LIVE_RING; index++) await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
+    for (let index = 0; index < STUDIO_LIVE_RING; index++) await bumpStudioLive(db, address, { stages: ["storyboard"], kinds: ["note"] }, { clock });
     const head = await readStudioLiveHead(db, address);
-    // Entry 1 has left the ring, entry 2 (sources) has too: the person at 0 missed both, the person at 1 missed one, the person at 2 missed none.
-    expect(head.events[0]!.seq).toBe(3);
-    expect(head.evicted).toEqual({ all: 0, stages: { storyboard: 1, sources: 2 } });
-    expect(studioLiveRead(head, 0, quiet)).toEqual({ events: [], position: 2, reset: true });
-    expect(studioLiveRead(head, 1, quiet)).toEqual({ events: [], position: 2, reset: true });
-    expect(studioLiveRead(head, 2, quiet)).toEqual({ events: [], position: 2, reset: false });
-    // The one who sees only storyboard missed only entry 1: at 1 they are whole.
-    expect(studioLiveRead(head, 1, seeing("storyboard"))).toEqual({ events: [], position: 1, reset: false });
-    expect(studioLiveRead(head, 0, seeing("storyboard"))).toEqual({ events: [], position: 1, reset: true });
+    // Storyboard was named by entry 1 and by 3 to 22: twenty-one, so entry 1 has left. Sources holds entry 2.
+    expect(head.events[0]!.seq).toBe(2);
+    expect(head.evicted).toEqual({ all: 0, owner: 0, stages: { storyboard: 1 } });
+    // The person at 0 missed entry 1, which is gone. The person at 1 missed twenty-one that are held: more than twenty. The person at 2 missed twenty.
+    expect(studioLiveRead(head, 0, quiet)).toEqual({ events: [], position: 22, reset: true });
+    expect(studioLiveRead(head, 1, quiet)).toEqual({ events: [], position: 22, reset: true });
+    expect(studioLiveRead(head, 2, quiet).events.length).toBe(STUDIO_LIVE_RING);
+    expect(studioLiveRead(head, 2, quiet).reset).toBe(false);
+    // The one who sees only storyboard missed twenty at 1, and lost entry 1 at 0.
+    expect(studioLiveRead(head, 1, seeing("storyboard")).events.length).toBe(STUDIO_LIVE_RING);
+    expect(studioLiveRead(head, 0, seeing("storyboard")).reset).toBe(true);
   });
 
   test("a cursor ahead of the log, such as one made up, is a reset", async () => {
@@ -337,13 +456,15 @@ describe("what a person is told of the log", () => {
     expect(studioLiveLastVisible(head, seeing("sources"))).toBe(1);
     expect(cutStudioLiveEvent({ seq: 2, at: AT, stages: ["brief"], kinds: ["note"] }, quiet)).toBeNull();
     expect(cutStudioLiveEvent({ seq: 2, at: AT, stages: "all", kinds: ["team"] }, quiet)).toEqual({ seq: 2, at: AT, stages: "all", kinds: ["team"] });
+    // An entry for the owner alone is told to nobody who may not see every stage, and to those who may, as one that names them all.
+    expect(cutStudioLiveEvent({ seq: 3, at: AT, stages: "owner", kinds: ["work"] }, quiet)).toBeNull();
+    expect(cutStudioLiveEvent({ seq: 3, at: AT, stages: "owner", kinds: ["work"] }, "all")).toEqual({ seq: 3, at: AT, stages: "all", kinds: ["work"] });
   });
 
-  test("the newest entry a person has been told stays known after it leaves the ring, through what left", async () => {
+  test("the position of a person who has been told nothing is the newest entry that concerns them, whatever else was written", async () => {
     const db = await logged([{ stages: ["sources"], kinds: ["call"] }]);
     for (let index = 0; index < STUDIO_LIVE_RING + 1; index++) await bumpStudioLive(db, address, { stages: ["brief"], kinds: ["note"] }, { clock });
     const head = await readStudioLiveHead(db, address);
-    expect(head.events.some((event) => event.stages !== "all" && event.stages.includes("sources"))).toBe(false);
     expect(studioLiveLastVisible(head, seeing("sources"))).toBe(1);
     expect(studioLiveLastVisible(head, "all")).toBe(head.seq);
     expect(studioLiveRead(head, 1, seeing("sources"))).toEqual({ events: [], position: 1, reset: false });
@@ -374,7 +495,7 @@ describe("a call recorded by the engine", () => {
     // A person who may not see the brief is told nothing, and stands where they stood.
     expect(studioLiveRead(head, 0, seeing("storyboard"))).toEqual({ events: [], position: 0, reset: false });
     expect(studioLiveRead(head, null, seeing("storyboard"))).toEqual({ events: [], position: 0, reset: false });
-    expect(studioLiveRead(head, 0, seeing("brief")).events).toEqual(head.events);
+    expect(studioLiveRead(head, 0, seeing("brief")).events).toEqual([{ seq: 1, at: AT, stages: ["brief"], kinds: ["call"] }]);
   });
 });
 
