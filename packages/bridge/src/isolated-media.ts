@@ -19,6 +19,7 @@ import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome,
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
 import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, unaccountedChecks, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
+import { skipAllowed } from "../../pipeline/src/hosted/studio/instruments/media/measure-skips.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
@@ -633,7 +634,7 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   if (!outcome.success) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a measure request with an invalid outcome");
   if (outcome.data.operation !== request.operation) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered another operation");
   if (outcome.data.kind === "measure") {
-   const problem = unaccountedChecks(request.checks, outcome.data);
+   const problem = unaccountedChecks(request.checks, outcome.data, (check, reason) => skipAllowed(request.operation, request.input, check, reason));
    if (problem !== null) throw new IsolatedMeasureError("invalid_outcome", `The isolated decoder did not answer exactly the checks that were asked for: ${problem}`);
   }
   return outcome.data;
