@@ -9,6 +9,7 @@ import { NOT_AN_OWNER } from "./refusals.ts";
 import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
+import { MAKING_POLL, pollUntilChanged } from "./poll.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
@@ -20,6 +21,7 @@ import { limitsScreen } from "./screens/limits.ts";
 import { modelScreen } from "./screens/model.ts";
 import { newProductionScreen } from "./screens/new-production.ts";
 import { passkeyScreen } from "./screens/passkey.ts";
+import type { AssetScreenActions } from "./screens/asset.ts";
 import type { ProjectScreenActions } from "./screens/project.ts";
 import { providerScreen, type KeyNotice } from "./screens/provider.ts";
 import { providersScreen } from "./screens/providers.ts";
@@ -509,9 +511,6 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
   })]);
 }
 
-/** How often an asset page asks again while its make is being priced or made. */
-const MAKING_POLL_MS = 2000;
-
 /**
  * A shared asset's page: its one address, whichever production refers to it, so every inherited line opens it. Each call
  * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
@@ -521,7 +520,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
-  const read = await api.asset(address, signedIn.csrfToken).then((view) => ({ view }), (error: unknown) => {
+  const read = await api.asset(address, signedIn.csrfToken, context.signal).then((view) => ({ view }), (error: unknown) => {
     if (error instanceof ApiError) {
       if (error.status === 404) return { missing: sharedRefusal(error) };
       if (error.status === 401 || (error.status === 403 && error.code === "csrf_refused")) return { sessionChanged: true };
@@ -543,7 +542,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   if (screens === null || session !== signedIn) return;
   const asset = view.asset;
   drawChrome({ place: null });
-  show("asset", `${view.name} · ${view.holder.placeName}`, [screens.assetScreen(view, {
+  const actions: AssetScreenActions = {
     call: async (viewDigest, call) => {
       const shown = view.call;
       await sent(api.callAsset(signedIn.csrfToken, asset, call === "accept" && shown.kind === "decide"
@@ -569,22 +568,24 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
     makeAgain: async (again) => (await sent(api.makeSharedAsset(signedIn.csrfToken, { token: crypto.randomUUID(), ...again }))).asset,
     go: (path) => router.navigate(path, { replace: path === location.pathname }),
     reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
-  }, null, kept)], { keepScroll: reloaded });
-  // A make in progress moves on without a reload: the page reads the asset again every couple of seconds and draws it again
-  // once what it says has changed, which is the quote arriving or the version being made. It stops with the page or the session.
+  };
+  const draw = (stalled: boolean): void => show("asset", `${view.name} · ${view.holder.placeName}`, [screens.assetScreen(view, actions, null, stalled ? "" : kept, stalled)], { keepScroll: reloaded || stalled });
+  draw(false);
+  // A make in progress moves on without a reload: the page reads the asset again, after a wait that grows, and draws it again
+  // once what it says has changed, which is the quote arriving or the version being made. It stops with the page or the
+  // session, and cancels the read it has in flight when it does. A make that is still going at the deadline is not read
+  // again on the page's own: the page says it is still working and offers Refresh.
   const making = view.making;
   if (making !== null && (making.status === "pricing" || making.status === "approved")) {
-    let timer = 0;
-    const tick = async (): Promise<void> => {
-      if (context.signal.aborted || session !== signedIn) return;
-      const next = await api.asset(address, signedIn.csrfToken).catch(() => null);
-      if (context.signal.aborted || session !== signedIn) return;
+    pollUntilChanged(MAKING_POLL, context.signal, async (signal) => {
+      const next = await api.asset(address, signedIn.csrfToken, signal);
+      if (session !== signedIn) throw new ApiError(401, "unauthenticated", {});
+      return next.viewDigest === view.viewDigest;
+    }, {
       // A changed page, or a read that failed, is drawn by the page's own read, which words every refusal.
-      if (next === null || next.viewDigest !== view.viewDigest) return renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal));
-      timer = window.setTimeout(() => void tick(), MAKING_POLL_MS);
-    };
-    timer = window.setTimeout(() => void tick(), MAKING_POLL_MS);
-    context.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+      changed: () => void renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+      timedOut: () => { if (session === signedIn) draw(true); },
+    });
   }
 }
 

@@ -251,7 +251,8 @@ export const api = {
   /** A client's shared library under its Kind and Where filters; a null filter is All. */
   sharedLibrary: (projectId: string, filter: { readonly kind: string | null; readonly where: string | null }) =>
     getJson<SharedLibraryView>(withFilters(`${projectPath(projectId)}/shared`, filter)),
-  asset: (asset: SharedAssetAddress, csrfToken: string) => getJson<AssetScreenView>(sharedAssetPath(asset), csrfToken),
+  /** An asset page's read. The signal cancels the read when the page that asked has gone. */
+  asset: (asset: SharedAssetAddress, csrfToken: string, signal?: AbortSignal) => getJson<AssetScreenView>(sharedAssetPath(asset), csrfToken, signal),
   /** Accept the version that waits, bound to the proposal and impact the page showed, or send it back on the page's state. */
   callAsset: (csrfToken: string, asset: SharedAssetAddress, call: SharedAssetCallRequest) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/calls`, call, csrfToken),
@@ -357,10 +358,10 @@ function withFilters(path: string, filters: Readonly<Record<string, string | nul
   return search === "" ? path : `${path}?${search}`;
 }
 
-export async function getJson<T>(path: string, csrfToken?: string): Promise<T> {
+export async function getJson<T>(path: string, csrfToken?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (csrfToken !== undefined) headers["x-csrf-token"] = csrfToken;
-  const response = await fetch(path, { headers, credentials: "same-origin" });
+  const response = await fetch(path, { headers, credentials: "same-origin", ...(signal === undefined ? {} : { signal }) });
   return answer<T>(response);
 }
 
