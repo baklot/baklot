@@ -469,6 +469,24 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await refused.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
   });
 
+  test("the identical request after the character is accepted returns the same make, with its original base, and makes nothing new", async () => {
+    const w = await world();
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const input = { token: "make-host-finish", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file };
+    const made = await finishedMake(w);
+    await settleBilled(w, made.actionId);
+    const before = await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId));
+    expect(before).toMatchObject({ status: "made", base: null, assetRef: { version: 1 } });
+    await acceptOwnerProposal(w, (await readStudioAssetState(w.db, ACCOUNT, CAST)).pending!.proposalId);
+    // The cast now has a revision. A request built from it binds version 2 and a base, which the stored request does not have.
+    const replay = await makeStudioFreeformAsset(w.rt, ACCOUNT, input, OWNER, ownerFence);
+    expect(replay).toEqual(made);
+    expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toEqual(before);
+    expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
+    // A different request under the same token is still refused.
+    await expect(makeStudioFreeformAsset(w.rt, ACCOUNT, { ...input, words: "Someone else entirely." }, OWNER, ownerFence)).rejects.toMatchObject({ code: "view_changed" });
+  });
+
   test("a second character in a project is quoted at version 2, the cast's next revision, and the page names that version", async () => {
     const w = await world();
     const first = await finishedMake(w);

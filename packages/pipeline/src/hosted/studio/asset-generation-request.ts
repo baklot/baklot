@@ -127,15 +127,18 @@ function inputDigestOf(request: Pick<StudioAssetGenerationRequest, "requestId" |
  return studioDigest({ requestId: request.requestId, assetRef: request.assetRef, mode: request.mode, base: request.base, content: request.content, logicalStepId: request.logicalStepId, resultArtifactId: request.resultArtifactId, attempt: request.attempt });
 }
 /**
- * What a token binds for good: the request's identity, its target, its content and its action. The lifecycle moves after
- * the token is spent (its status, when it ended, the proposal a made request produced and its refusal count), so a replay
- * of the same input never compares it.
+ * What a create token binds for good is what the caller asked for: who, which asset in which project, whether to create or
+ * revise it, the content and the attempt, with the ids those alone derive. The cast the request read when it was first made (its
+ * base, the version that base binds, and the input digest over them) and the lifecycle (status, end, proposal, refusal count) move
+ * after the token is spent. A replay builds its candidate from the cast as it stands now, so it never compares them: after the
+ * character is accepted, the same input still names the same request, and the original base and action are reused.
  */
-function immutableOf(request: StudioAssetGenerationRequest) {
+function askedOf(request: StudioAssetGenerationRequest) {
  return {
-  format: request.format, accountId: request.accountId, actor: request.actor, requestId: request.requestId, assetRef: request.assetRef, mode: request.mode,
-  base: request.base, layerArtifactId: request.layerArtifactId, content: request.content, actionId: request.actionId, logicalStepId: request.logicalStepId,
-  inputDigest: request.inputDigest, resultArtifactId: request.resultArtifactId, attempt: request.attempt,
+  format: request.format, accountId: request.accountId, actor: request.actor, requestId: request.requestId,
+  asset: { projectId: request.assetRef.projectId, type: request.assetRef.type, key: request.assetRef.key }, mode: request.mode,
+  layerArtifactId: request.layerArtifactId, content: request.content, actionId: request.actionId, logicalStepId: request.logicalStepId,
+  resultArtifactId: request.resultArtifactId, attempt: request.attempt,
  };
 }
 async function requireOwner(tx: StateTransaction, accountId: string, actor: Extract<Principal, { kind: "person" }>, fence: StudioAssetGenerationOwnerFence): Promise<void> {
@@ -213,7 +216,7 @@ export async function prepareStudioAssetGenerationRequestInTransaction(tx: State
  const candidate: StudioAssetGenerationRequest = { format: "studio-asset-generation-request-v1", accountId, actor: input.actor, ...binding, layerArtifactId: "cast", actionId, inputDigest: inputDigestOf(binding), createdAtMs: input.nowMs, status: "active", endedAtMs: null };
  if (previousRaw !== null) {
   const previous = checkedRequest(previousRaw, accountId, requestId);
-  if (!same(immutableOf(previous), immutableOf(candidate))) throw new StateConflict("asset generation token names a different request");
+  if (!same(askedOf(previous), askedOf(candidate))) throw new StateConflict("asset generation token names a different request");
   if (previous.status === "active") await checkedSlot(tx, accountId, previous);
   return { request: previous, created: false, commit() {} };
  }
