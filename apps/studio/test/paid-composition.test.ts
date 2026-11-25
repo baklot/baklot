@@ -230,16 +230,15 @@ describe("a run that would pass its limit is refused by the run, before any send
 });
 
 describe("the checked-in fetch-policy table", () => {
- test("refuses every route with no result row before any send, and sends the routes that need none", async () => {
+ test("refuses the whole run before any send, because ten of the routes it sends have no result route, and pays for nothing", async () => {
   const run = await open();
   try {
-   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink });
-   expect(report.complete).toBe(false);
-   expect(run.fakes.fal.jobs.length + run.fakes.kie.jobs().length + run.fakes.atlas.jobs.length).toBe(0);
-   const refused = report.outcomes.filter((outcome) => outcome.status === "refused").map((outcome) => outcome.step);
-   for (const step of ["fal-still", "atlas-still", "kie-shot", "atlas-shot", "kie-music", "atlas-music", "kie-lip-sync"]) expect(refused).toContain(step);
-   expect(report.outcomes.find((outcome) => outcome.step === "elevenlabs-speech")).toMatchObject({ status: expect.stringMatching(/settled|awaiting_settlement/) });
-   expect(run.plan.lines.filter((line) => line.resultRoute === "no_row").length).toBeGreaterThan(10);
+   expect(run.plan.lines.filter((line) => line.status === "send" && line.resultRoute === "no_row")).toHaveLength(10);
+   await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(/would refuse 10 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
+   expect(run.fakes.sent()).toBe(0);
+   expect(run.memory.settlements).toEqual([]);
+   expect(run.memory.outputs.size).toBe(0);
+   expect(run.receipts.matched).toBe(0);
   } finally {
    await close(run);
   }

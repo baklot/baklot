@@ -11,6 +11,7 @@ import {
  buildPaidQuotePlan, PAID_DRY_RUN_FORMAT, PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidCapOf, paidDryRunArtifact, paidPlanDigest,
  paidRequestCapMicros, PaidRoutesRefused, paidStep, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
 } from "../proof/paid-plan.ts";
+import { paidAdmissionBlockers } from "../proof/paid-plan.ts";
 import { PAID_KEY_ENV_NAMES, paidRoutesMain, paidRunAdmission } from "../proof/paid-routes.ts";
 import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
@@ -146,8 +147,16 @@ describe("the dry run's artifact", () => {
 });
 
 describe("the run's own admission", () => {
- const plan = buildPaidQuotePlan();
- const own = { plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 };
+ // A plan is admitted only when every route it sends has its result route, so these cases run on the table the sourced rows will make.
+ let restore: () => void = () => { };
+ let plan: PaidQuotePlan = buildPaidQuotePlan();
+ let own: Parameters<typeof paidRunAdmission>[0] = { plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 };
+ beforeAll(() => {
+  restore = injectPaidFetchPolicies();
+  plan = buildPaidQuotePlan();
+  own = { plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 };
+ });
+ afterAll(() => restore());
 
  test("admits a plan whose worst case fits the cap, under the reservation A1 made with room to spare", () => {
   expect(() => paidRunAdmission(own)).not.toThrow();
@@ -174,6 +183,59 @@ describe("the run's own admission", () => {
    try { paidRunAdmission(input); } catch (error) { caught = error; }
    expect({ name, refused: caught instanceof PaidRoutesRefused }).toEqual({ name, refused: true });
    expect({ name, message: caught instanceof Error ? message.test(caught.message) : false }).toEqual({ name, message: true });
+  }
+ });
+});
+
+describe("admission and the result routes", () => {
+ const SENDS_WITHOUT_ROWS = ["fal-still", "atlas-still", "kie-shot", "atlas-shot", "atlas-still-edit", "atlas-shot-edit", "atlas-speech", "kie-lip-sync", "kie-music", "atlas-music"];
+ const directories: string[] = [];
+ afterAll(() => { for (const made of directories) rmSync(made, { recursive: true, force: true }); });
+ const entry = async (mode: string) => {
+  const dir = mkdtempSync(join(tmpdir(), "paid-admit-"));
+  directories.push(dir);
+  const lines: string[] = [];
+  const code = await paidRoutesMain({ PAID_MODE: mode, PAID_OUT: dir, GITHUB_SHA: "b".repeat(40) }, { out: (line) => { lines.push(line); }, network: async (): Promise<Response> => { throw new Error("the network was reached"); } });
+  return { code, lines, dir };
+ };
+
+ test("the checked-in policy table leaves ten sends without a result route, which admission refuses by name and the plan's other routes never block", () => {
+  const plan = buildPaidQuotePlan();
+  const blockers = paidAdmissionBlockers(plan);
+  expect(blockers).toHaveLength(SENDS_WITHOUT_ROWS.length);
+  for (const step of SENDS_WITHOUT_ROWS) expect(blockers.some((item) => item.startsWith(`${step} (`))).toBe(true);
+  expect(() => paidRunAdmission({ plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 })).toThrow(/would refuse 10 of the routes the plan sends before any send, for want of a result route .*kie-shot.*; nothing was sent/);
+  for (const line of plan.lines) if (line.status !== "send" || line.resultRoute !== "no_row") expect(blockers.some((item) => item.startsWith(`${line.step} (`))).toBe(false);
+ });
+
+ test("once every route has its row nothing blocks and a run is admitted", () => {
+  const restore = injectPaidFetchPolicies();
+  try {
+   const plan = buildPaidQuotePlan();
+   expect(paidAdmissionBlockers(plan)).toEqual([]);
+   expect(() => paidRunAdmission({ plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 })).not.toThrow();
+  } finally {
+   restore();
+  }
+ });
+
+ test("the dry run still succeeds and lists the blocked routes, while the admit mode fails where a run would be refused and writes nothing", async () => {
+  const dry = await entry("dry-run");
+  expect(dry.code).toBe(0);
+  expect(existsSync(join(dry.dir, "dry-run.json"))).toBe(true);
+  const line = dry.lines.find((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 10 of the routes"));
+  for (const step of SENDS_WITHOUT_ROWS) expect(line).toContain(`${step} (`);
+  const admit = await entry("admit");
+  expect(admit.code).toBe(1);
+  expect(admit.lines.some((item) => item.startsWith("STUDIO PAID ROUTES ADMISSION REFUSED 10"))).toBe(true);
+  expect(existsSync(join(admit.dir, "dry-run.json"))).toBe(false);
+  const restore = injectPaidFetchPolicies();
+  try {
+   const open = await entry("admit");
+   expect(open.code).toBe(0);
+   expect(open.lines.at(-1)).toContain("a run would be admitted");
+  } finally {
+   restore();
   }
  });
 });
@@ -362,7 +424,7 @@ describe("the entry", () => {
  });
 
  test("a mode that is not dry-run or run is refused", async () => {
-  for (const env of [{}, { PAID_MODE: "" }, { PAID_MODE: "RUN" }, { PAID_MODE: "apply" }]) await expect(paidRoutesMain({ ...env, PAID_OUT: dir }, io().io)).rejects.toThrow("PAID_MODE must be dry-run or run");
+  for (const env of [{}, { PAID_MODE: "" }, { PAID_MODE: "RUN" }, { PAID_MODE: "apply" }]) await expect(paidRoutesMain({ ...env, PAID_OUT: dir }, io().io)).rejects.toThrow("PAID_MODE must be dry-run, admit or run");
  });
 
  test("a run is refused before any request unless it is the protected dispatch, at a revision, with a reviewed dry run of this plan and A1's facts", async () => {
