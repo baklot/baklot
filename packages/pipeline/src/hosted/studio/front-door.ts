@@ -30,6 +30,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
+import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
  studioAgentsViewOf,
  studioProductionOf,
@@ -372,7 +373,20 @@ export interface StudioRecordStageDecisionInput {
  readonly person: StudioPerson; readonly stageId: StageId; readonly challengeId: string; readonly response: Json; readonly access?: StudioAccess;
  readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
 }
+/**
+ * Records a decision. A call that is refused because the version it was prepared on is no longer current is kept as history
+ * for the owner (08 section 8 row 1); the refusal is rethrown unchanged and never gives the call any authority.
+ */
 export async function studioRecordStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioRecordStageDecisionInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
+ try {
+  return await recordStageDecision(rt, address, input, options);
+ } catch (error) {
+  await recordStaleDecisionRefusal(rt, address, { challengeId: input.challengeId, actor: input.person, error });
+  throw error;
+ }
+}
+
+async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioRecordStageDecisionInput, options: { readonly verifier: StudioAssertionVerifier }): Promise<{ readonly decisionIds: readonly string[] }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
  const handler = decisionHandler(input.stageId);

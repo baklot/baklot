@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Readable } from "node:stream";
+import { PassThrough, pipeline, Readable } from "node:stream";
 import type { ReadableStream as WebReadableStream } from "node:stream/web";
 import { fileURLToPath } from "node:url";
 import { GoogleAuth } from "google-auth-library";
@@ -133,6 +133,23 @@ function requestBody(frames: AsyncGenerator<Uint8Array>): ReadableStream<Uint8Ar
   });
 }
 
+/** Each side of the reply stream holds this many bytes for the reader. When both are full, the pipe holds the child back. */
+const REPLY_BUFFER_BYTES = 1024 * 1024;
+
+/**
+ * The child's stdout as a stream of our own. Take it in the tick that spawns the child. Bun resumes a child's stdout when the
+ * child exits, and a stream that is resumed while nothing listens for its data drops the bytes it has not delivered. The
+ * reader does not listen between its reads, so a reply the child had finished writing could end early: the run failed with
+ * exit 0 and "Stream ended prematurely". Piping stdout from the start leaves a listener on it for its whole life, so that
+ * resume changes nothing, and the reply is read from the stream the pipe fills. A reader that stops must destroy this
+ * stream, or a child held back by a full pipe never closes.
+ */
+export function replyStream(stdout: Readable): Readable {
+  const reply = new PassThrough({ highWaterMark: REPLY_BUFFER_BYTES });
+  pipeline(stdout, reply, () => { });
+  return reply;
+}
+
 /** Reads the reply into `directory`: the outcome, then each output. Every output is checked against its declared digest and size as it is written. */
 async function receiveReply(source: Readable, directory: string): Promise<Received> {
   const parser = new FramedMediaStreamParser(source);
@@ -231,6 +248,7 @@ export function localProgramRunner(options: LocalProgramOptions = {}): StudioPro
         }
       });
       child.stdin.on("error", () => { });
+      const reply = replyStream(child.stdout);
       // The child stops itself at its budget. This kill is the backstop for a child that stops answering.
       const backstop = setTimeout(() => child.kill("SIGKILL"), budgetMs + 60_000);
       let requestError: Error | undefined;
@@ -241,11 +259,13 @@ export function localProgramRunner(options: LocalProgramOptions = {}): StudioPro
           child.kill("SIGKILL");
         });
         frames.pipe(child.stdin);
-        const received = await receiveReply(child.stdout, directory);
+        const received = await receiveReply(reply, directory);
         const code = await exited.promise;
         if (code !== 0) throw new Error(`program child exited with ${code}`);
         return { outcome: received.outcome, outputs: received.outputs, release: () => rm(directory, { recursive: true, force: true }) };
       } catch (error) {
+        // The reader has stopped. A child held back by the full stream would never close.
+        reply.destroy();
         child.kill("SIGKILL");
         const code = await exited.promise.catch(() => null);
         await rm(directory, { recursive: true, force: true });
