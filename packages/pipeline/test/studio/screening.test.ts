@@ -9,13 +9,14 @@ import { hostedProductionPath, type StateDatabase } from "../../src/hosted/produ
 import { studioAccessOf } from "../../src/hosted/studio/access.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, studioPolicyPath, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { loadStudioBindingState, openStudioIntentReview } from "../../src/hosted/studio/controller.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
-import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
-import { openStudioScreening } from "../../src/hosted/studio/screening.ts";
+import { loadStudioReviewState, type StudioDecisionWritePreparation } from "../../src/hosted/studio/review.ts";
+import { openStudioScreening, SCREENING_ROUND } from "../../src/hosted/studio/screening.ts";
+import { studioRoundRosterChanged } from "../../src/hosted/studio/rounds.ts";
 import { assertStudioMemberDecisionCurrent, readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { studioStageNotePath, studioStageNotesHeadPath, type StudioStageNotesHead } from "../../src/hosted/studio/stage-calls.ts";
@@ -23,6 +24,7 @@ import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, seedF3 } from "./fixtures/produce-production.ts";
+import { decide } from "./fixtures/produce-flow.ts";
 
 const ADDRESS = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
 const NOW = Date.UTC(2026, 10, 12, 9);
@@ -170,6 +172,33 @@ async function opened(): Promise<Fixture> {
   return f;
 }
 
+/** The people a production names and the records that let them in, as the invitation page leaves them. */
+async function invite(f: Fixture, person: StudioPerson, role: "approver" | "screener", id: string): Promise<void> {
+  const policy = await readStudioPolicy(f.db, ADDRESS);
+  const later = new Date(NOW + 1000).toISOString();
+  const email = `${person.accountId}@example.test`;
+  await f.db.transaction(async (tx) => {
+    tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, policy.version), {
+      ...policy, memberships: [...policy.memberships, { schemaVersion: 1, scope: "production", scopeId: ADDRESS.productionId, principal: person, role, grantedBy: OWNER, grantedAt: later }],
+    });
+    tx.set(`studioAccounts/${person.accountId}`, { format: "studio-account-v1", email });
+    tx.set(`studioMembers/${person.accountId}`, { format: "studio-member-v1", productions: [{ ownerAccountId: ADDRESS.accountId, productionId: ADDRESS.productionId, invitationId: id, role }] });
+    tx.create(`${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/invitations/${id}`, {
+      schemaVersion: 1, id, productionId: ADDRESS.productionId, email, role, accountId: person.accountId, invitedBy: OWNER, createdAt: later,
+    });
+  });
+}
+
+/** The approver's grant is revoked, as a withdrawn invitation leaves it. */
+async function withdrawApprover(f: Fixture): Promise<void> {
+  const policy = await readStudioPolicy(f.db, ADDRESS);
+  await f.db.transaction(async (tx) => {
+    tx.set(studioPolicyPath(ADDRESS.accountId, ADDRESS.productionId, policy.version), {
+      ...policy, memberships: policy.memberships.map((membership) => membership.principal.kind === "person" && membership.principal.accountId === APPROVER.accountId ? { ...membership, revokedAt: AT } : membership),
+    });
+  });
+}
+
 describe("the screening decision", () => {
   test("is the registered handler of a stage that has no maker, and nothing opens before the review copy is finished", async () => {
     const definition = loadStudioStageRegistry().byId.screening;
@@ -297,5 +326,45 @@ describe("the screening decision", () => {
     expect(await assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants)).toBe(shown.viewDigest);
     await reviseAnimatic(f);
     await expect(assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants)).rejects.toMatchObject({ code: "view_changed" });
+  });
+
+  test("hands the decisions it records to the front door's write preparation, which delivers the signed call", async () => {
+    const f = await opened();
+    const view = await handler().view(f.rt, ADDRESS, SCREENER, f.reads);
+    const prepared = await handler().prepare(f.rt, ADDRESS, { person: SCREENER, viewDigest: view.viewDigest, call: "accept", reason: null });
+    const seen: string[][] = [];
+    const prepareWrites: StudioDecisionWritePreparation = async (_reader, decisions) => { seen.push(decisions.map((item) => item.id)); return []; };
+    const result = await handler().record(f.rt, ADDRESS, { person: SCREENER, challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId } }, { verifier: verifier().verifier, prepareWrites });
+    expect(result.decisionIds).toHaveLength(1);
+    expect(seen).toEqual([[...result.decisionIds]]);
+  });
+
+  test("an approver who approved, was withdrawn and was invited again as a screener is not one: the version does not name them, and they cannot decide it", async () => {
+    const f = await fixture();
+    const board = await openStudioIntentReview(f.db, ADDRESS, "board", { release: f.rt.release!, eligibleReviewersByRole: { approver: [APPROVER] }, viewingDigests: [studioDigest({ viewed: "screening-fixture" })], workingDocumentsShown: [] }, { clock });
+    await decide(f.db, f.rt.release!, { kind: "person", accountId: APPROVER.accountId }, board.version, { decision: { value: "approve" } });
+    await withdrawApprover(f);
+    await invite(f, APPROVER, "screener", "inv_approver_again");
+    await finishedCopy(f);
+    const version = await openStudioScreening(f.rt, ADDRESS);
+    expect(version.eligibleReviewersByRole.screener?.map((person) => person.accountId)).toEqual([SCREENER.accountId]);
+    const again = await handler().view(f.rt, ADDRESS, APPROVER, f.reads);
+    expect(again).toMatchObject({ ready: false, why: "You are not asked to make this call." });
+    await expect(handler().prepare(f.rt, ADDRESS, { person: APPROVER, viewDigest: again.viewDigest, call: "accept", reason: null })).rejects.toMatchObject({ code: "not_found" });
+    expect(await handler().view(f.rt, ADDRESS, SCREENER, f.reads)).toMatchObject({ ready: true });
+  });
+
+  test("a screener invited after the screening opened is not named by it and cannot decide it, until it opens again for both", async () => {
+    const f = await opened();
+    const late: StudioPerson = { kind: "person", accountId: "screening-late-screener" };
+    await invite(f, late, "screener", "inv_late");
+    expect(await studioRoundRosterChanged(f.rt, ADDRESS, SCREENING_ROUND, f.reads)).toBe(true);
+    const stale = await handler().view(f.rt, ADDRESS, late, f.reads);
+    expect(stale).toMatchObject({ ready: false, why: "You are not asked to make this call." });
+    await expect(handler().prepare(f.rt, ADDRESS, { person: late, viewDigest: stale.viewDigest, call: "accept", reason: null })).rejects.toMatchObject({ code: "not_found" });
+    const reopened = await openStudioScreening(f.rt, ADDRESS);
+    expect(reopened.eligibleReviewersByRole.screener?.map((person) => person.accountId).sort()).toEqual([late.accountId, SCREENER.accountId]);
+    expect(await studioRoundRosterChanged(f.rt, ADDRESS, SCREENING_ROUND, f.reads)).toBe(false);
+    expect(await handler().view(f.rt, ADDRESS, late, f.reads)).toMatchObject({ ready: true });
   });
 });

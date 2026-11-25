@@ -41,7 +41,9 @@ export const decision: StudioStageDecisionHandler = {
     return { call: challenge.challenge.decision === "approve" ? "accept" : "send_back" };
   },
   record(rt, address, input, options) {
-    return recordStudioRoundCall(rt, address, SCREENING_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, { verifier: options.verifier });
+    return recordStudioRoundCall(rt, address, SCREENING_ROUND, { person: input.person, challengeId: input.challengeId, response: input.response }, {
+      verifier: options.verifier, ...(options.prepareWrites === undefined ? {} : { prepareWrites: options.prepareWrites }),
+    });
   },
 };
 

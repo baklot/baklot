@@ -43,6 +43,7 @@ import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioA
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
@@ -2223,5 +2224,32 @@ describe("studio media jobs", () => {
   expect(long.expiresAtMs - NOW).toBeGreaterThanOrEqual(day);
   expect(short.url).not.toBe(long.url);
   expect(short.expiresAtMs - NOW).toBe(15 * 60_000);
+ });
+
+ test("the animatic's temporary score and scratch narration are recorded under the graph's input digest: the first result is current and the sources queue nothing again", async () => {
+  for (const [operationClass, provider, artifactId] of [["temp-score", "kie", "temp-score"], ["scratch-narration", "atlasCloud", "scratch-narration/l1"]] as const) {
+   const w = await world(operationClass, [provider]);
+   await placeStudioProduction(w.db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+   for (const doc of f3Documents()) await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
+   const graph = studioArtifactInputDigest(await loadStudioBindingState(w.db, ADDRESS), artifactId);
+   if (!graph.ok) throw new Error(`the graph has no input digest for ${artifactId}: ${graph.reasons.join("; ")}`);
+   const base = await inputFor(w, operationClass);
+   const input: StudioMediaJobInput = { ...base, unit: { kind: operationClass === "temp-score" ? "score" : "narration", id: "source-1" }, result: { artifactId, type: operationClass, summary: `${operationClass} for the animatic`, inputs: [] } };
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+   const action = await w.db.get<{ readonly payload?: { readonly artifactInputDigest?: string; readonly inputDigest?: string } }>(hostedActionPath(ACCOUNT, queued.actionId));
+   // The payload carries the graph's digest beside the request's own, and they differ: the artifact is recorded under the graph's.
+   expect(action?.payload?.artifactInputDigest).toBe(graph.digest);
+   expect(action?.payload?.inputDigest).not.toBe(graph.digest);
+   // Speech runs through a direct-audio spool this harness does not model, so the narration is checked at enqueue; the score runs to its result.
+   if (operationClass !== "temp-score") continue;
+   await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+   const recorded = await readStudioArtifact(w.db, { ...ADDRESS, artifactId });
+   expect(recorded?.revision.inputDigest).toBe(graph.digest);
+   expect(studioArtifactCurrency(await loadStudioBindingState(w.db, ADDRESS), artifactId).current).toBe(true);
+   // The same step asked for again is the same action: nothing is queued a second time.
+   const again = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+   expect(again.actionId).toBe(queued.actionId);
+   expect(await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).toMatchObject({ outcome: { outcome: "result", artifactId } });
+  }
  });
 });

@@ -220,6 +220,23 @@ async function boardStudyBinding(db: StateDatabase, address: StudioAddress, resu
  return { digest: binding.digest, inputs: [shot, constraints].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
 }
 
+/**
+ * The artifact input digest a job's result is recorded under, from the dependency graph, with the inputs the result names.
+ * A storyboard study binds to its shot and picture constraints. The animatic's scratch narration and temporary score (the
+ * artifacts `scratch-narration/<line>` and `temp-score`) bind to what the graph says they were made from, so the result
+ * stands as current and the next advance does not queue the same source again. Null for any other result, which is
+ * recorded under the request's own digest.
+ */
+async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
+ if (operationClass === "board-study") return boardStudyBinding(db, address, result);
+ const animaticSource = (operationClass === "temp-score" && result.type === "temp-score" && result.artifactId === "temp-score")
+  || (operationClass === "scratch-narration" && result.type === "scratch-narration" && /^scratch-narration\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(result.artifactId));
+ if (!animaticSource) return null;
+ const binding = studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
+ if (!binding.ok) throw new StudioAdmissionHeld("prohibition", "The animatic inputs are unavailable. Nothing was sent or reserved.");
+ return { digest: binding.digest, inputs: [] };
+}
+
 /** The accepted call cannot move between scheduling, admission, and dispatch. */
 async function assertStudyAuthorization(reader: Pick<StateTransaction, "get">, address: StudioAddress, auth: StudioStudyAuthorization, includeProduction: boolean): Promise<void> {
  const head = await readStageCallsHead(reader, address, auth.stageId);
@@ -265,7 +282,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
 }> {
  const logicalStepId = `media/${value.unit.kind}/${value.unit.id}/${value.operationClass}/${value.attempt}`;
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
- const boardBinding = value.operationClass === "board-study" ? await boardStudyBinding(db, address, value.result) : null;
+ const boardBinding = await graphBinding(db, address, value.operationClass, value.result);
  const normalized = { ...value, requiredCapabilities: value.requiredCapabilities ?? [] };
  const { priorOutcome: _priorOutcome, studyAuthorization, ...bindingInput } = normalized;
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
@@ -530,9 +547,9 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   }
  }
  const fence = await studioCommitFence(db, address);
- if (payload.operationClass === "board-study") {
-  const binding = await boardStudyBinding(db, address, payload.result);
-  if (payload.artifactInputDigest !== binding.digest || studioDigest(payload.result.inputs) !== studioDigest(binding.inputs)) throw new StudioAdmissionHeld("prohibition", "The storyboard inputs changed. Nothing was sent or reserved.");
+ const bound = await graphBinding(db, address, payload.operationClass, payload.result);
+ if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) {
+  throw new StudioAdmissionHeld("prohibition", payload.operationClass === "board-study" ? "The storyboard inputs changed. Nothing was sent or reserved." : "The animatic inputs changed. Nothing was sent or reserved.");
  }
  const result = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
  if (result !== null && result.pointer.type !== payload.result.type) throw new StudioAdmissionHeld("prohibition", "The requested output already belongs to a different kind of artifact. Nothing was sent or reserved.");
@@ -1143,10 +1160,8 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
    }
    let rebuilt: MediaDispatchable | null = null;
    try {
-    if (payload.operationClass === "board-study") {
-     const binding = await boardStudyBinding(db, address, payload.result);
-     if (payload.artifactInputDigest !== binding.digest || studioDigest(payload.result.inputs) !== studioDigest(binding.inputs)) throw new StateConflict("storyboard inputs moved");
-    }
+    const bound = await graphBinding(db, address, payload.operationClass, payload.result);
+    if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) throw new StateConflict("graph-bound inputs moved");
     const draft = await trustedDraft(db, address, payload, runtime);
     const request: StudioMediaRequest = { ...draft, schemaVersion: 1, operationClass: payload.operationClass, provider: operation.provider, model: operation.model };
     const requestDigest = operationInputDigest(request as unknown as Json);

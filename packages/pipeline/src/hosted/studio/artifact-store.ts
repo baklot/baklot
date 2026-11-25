@@ -41,7 +41,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { readStudioBoardIndex } from "./board-index-record.ts";
-import { readStudioAnimaticEvidence } from "./animatic-record.ts";
+import { readStudioAnimaticEvidence, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
@@ -54,6 +54,25 @@ import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
 export type StudioFailure = { readonly field: string; readonly reason: string };
+
+/** A file this production holds: the store's ownership record has the digest and the size, and this production has the grant. */
+async function productionHoldsFile(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, file: { readonly digest: string; readonly bytes: number }): Promise<boolean> {
+  const owned = await reader.get<unknown>(hostedArtifactPath(address.accountId, file.digest));
+  if (owned === null || typeof owned !== "object" || !("digest" in owned) || owned.digest !== file.digest || !("bytes" in owned) || owned.bytes !== file.bytes) return false;
+  if ("productionId" in owned && owned.productionId !== undefined && owned.productionId !== address.productionId) return false;
+  return hasArtifactProductionGrant(reader, address.accountId, file.digest, address.productionId);
+}
+
+/**
+ * The sidecar's file declarations, kept only where this production holds the file. The instrument reads a declaration as
+ * evidence that the store has the file, so one nothing backs (another production's, one never granted, one of another
+ * size) is left out and the bundle check reads it as missing.
+ */
+async function heldAnimaticEvidence(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, record: StudioAnimaticEvidenceRecord): Promise<StudioAnimaticEvidenceRecord> {
+  const entries = Object.entries(record.media);
+  const held = await Promise.all(entries.map(([, file]) => productionHoldsFile(reader, address, file)));
+  return { ...record, media: Object.fromEntries(entries.filter((_entry, index) => held[index])) };
+}
 
 /** The write was refused by a mirror or a store rule. Nothing was written. */
 export class StudioArtifactRefused extends Error {
@@ -510,10 +529,11 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
       if (record.author.kind === "system" && record.author.component === "studio-records" && type === "board" && boardIndex === null) {
         throw new StateValueIntegrityError("board index sidecar is missing");
       }
-      const animatic = type === "animatic" && artifactId === "animatic" ? await readStudioAnimaticEvidence(db, address, entry.revision, entry.digest) : null;
-      if (record.author.kind === "system" && record.author.component === "studio.animatic" && type === "animatic" && animatic === null) {
+      const recorded = type === "animatic" && artifactId === "animatic" ? await readStudioAnimaticEvidence(db, address, entry.revision, entry.digest) : null;
+      if (record.author.kind === "system" && record.author.component === "studio.animatic" && type === "animatic" && recorded === null) {
         throw new StateValueIntegrityError("animatic evidence sidecar is missing");
       }
+      const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
       return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }) };
     }));
     return artifacts.map((result) => valueOf(result));
