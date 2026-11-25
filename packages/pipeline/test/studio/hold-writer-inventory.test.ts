@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { STUDIO_WRITER_ATTESTATION_PATH } from "../../src/hosted/studio/hold-writer-cutover.ts";
-import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUDIO_SHARED_STORE_MUTATORS, STUDIO_STORE_READERS, type StudioHoldWriter, type StudioStoreReader } from "../../src/hosted/studio/hold-writers.ts";
+import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUDIO_SHARED_STORE_WRITE_SITES, STUDIO_STORE_READERS, type StudioHoldWriter, type StudioReviewedWriteSite, type StudioStoreReader } from "../../src/hosted/studio/hold-writers.ts";
 
 /**
  * The hold writer inventory. Pause, Archive and Restore are safe only while every process that can write the studio store
@@ -290,24 +290,49 @@ describe("the inventory analyzer", () => {
     ]);
   });
 
-  test("a route, MCP tool or sweep helper that uses the database its process already opened is a shared-store writer: reported until it fences or is reviewed", () => {
+  test("a route, MCP tool or sweep helper that writes the database its process already opened is reported until it fences that write or is reviewed", () => {
     const variants = [
-      ["apps/studio/server/routes/rogue.ts", `export function handler(rt) { return rt.db.transaction(async (tx) => { tx.set("studioWork/x", { ok: true }); }); }\n`],
-      ["apps/studio/server/mcp-rogue.ts", `export function tool(rt) { return rt.db.transaction(async () => 1); }\n`],
-      ["apps/studio/server/sweep-helper.ts", `export function write(tx) { tx.create("studioWork/y", 1); }\n`],
+      ["apps/studio/server/routes/rogue.ts", "handler", `export function handler(rt) { return rt.db.transaction(async (tx) => { tx.set("studioWork/x", { ok: true }); }); }\n`],
+      ["apps/studio/server/sweep-helper.ts", "write", `export function write(tx) { tx.create("studioWork/y", 1); }\n`],
+      ["apps/studio/server/mcp-rogue.ts", "tool", `export const tool = (rt) => rt.db.transaction(async (handle) => { handle.delete("studioWork/z"); });\n`],
     ] as const;
     const files = (extra: Record<string, string>) => repo({ "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD, ...extra });
     const entry = [writer({ id: "service", entry: "apps/studio/server/main.ts" })];
-    for (const [path, handler] of variants) {
+    const review = (file: string, site: string): StudioReviewedWriteSite => ({ file, site, writes: 1, reason: "Writes one document that no work reads, and starts nothing of its own." });
+    for (const [path, site, handler] of variants) {
       const root = files({ [path]: handler });
       // It constructs nothing, so the opener scan passes it however the process itself is fenced.
       expect({ path, openers: inventoryProblems(root, entry, []) }).toEqual({ path, openers: [] });
-      expect(sharedStoreProblems(root, [])).toEqual([`${path} mutates the shared store, calls no work fence and is not in the shared-store inventory`]);
-      expect(sharedStoreProblems(files({ [path]: `${handler}export const guarded = () => assertStudioWorkActive(tx, address);\n` }), [])).toEqual([]);
-      expect(sharedStoreProblems(root, [path])).toEqual([]);
+      expect(sharedStoreProblems(root, [])).toEqual([`${path} writes the shared store in ${site} outside the work fence, and that write site is not reviewed`]);
+      expect(sharedStoreProblems(root, [review(path, site)])).toEqual([]);
     }
-    expect(sharedStoreProblems(files({}), ["apps/studio/server/routes/gone.ts"])).toEqual(["shared-store inventory: apps/studio/server/routes/gone.ts no longer mutates the store, or is gone"]);
-    expect(sharedStoreProblems(files({ "apps/studio/server/routes/reader.ts": `const seen = new Map(); seen.set("a", 1); export const read = (rt) => rt.db.get("x");\n` }), [])).toEqual([]);
+    expect(sharedStoreProblems(files({}), [review("apps/studio/server/routes/gone.ts", "handler")])).toEqual(["shared-store inventory: apps/studio/server/routes/gone.ts handler no longer writes outside the fence, or is gone"]);
+    // A transaction that only reads, and a Map that happens to have a set method, are not store writes.
+    expect(sharedStoreProblems(files({ "apps/studio/server/routes/reader.ts": `const seen = new Map(); seen.set("a", 1); export const read = (rt) => rt.db.transaction(async (tx) => tx.get("x"));\n` }), [])).toEqual([]);
+  });
+
+  test("only the write's own transaction can fence it: a fence elsewhere in the function or the file covers nothing", () => {
+    const files = (text: string) => repo({ "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD, "apps/studio/server/routes/r.ts": text });
+    const own = `export function handler(rt) { return rt.db.transaction(async (tx) => { await assertStudioWorkActive(tx, address); tx.set("studioWork/x", 1); }); }\n`;
+    expect(sharedStoreProblems(files(own), [])).toEqual([]);
+    const outside = `export async function handler(rt) { await assertStudioWorkActive(rt.db, address); return rt.db.transaction(async (tx) => { tx.set("studioWork/x", 1); }); }\n`;
+    expect(sharedStoreProblems(files(outside), [])).toEqual(["apps/studio/server/routes/r.ts writes the shared store in handler outside the work fence, and that write site is not reviewed"]);
+    const unrelated = `${own}export function other(rt) { return rt.db.transaction(async (tx) => { tx.set("studioWork/y", 1); }); }\n`;
+    expect(sharedStoreProblems(files(unrelated), [])).toEqual(["apps/studio/server/routes/r.ts writes the shared store in other outside the work fence, and that write site is not reviewed"]);
+    const helper = `${own}export function helper(tx) { tx.create("b", 1); }\n`;
+    expect(sharedStoreProblems(files(helper), [])).toEqual(["apps/studio/server/routes/r.ts writes the shared store in helper outside the work fence, and that write site is not reviewed"]);
+    expect(sharedStoreProblems(files(`${own}export function fenced(tx) { assertStudioWorkActive(tx, address); tx.create("b", 1); }\n`), [])).toEqual([]);
+  });
+
+  test("a new write in a reviewed function, a new writing function in a reviewed file, and a review without a reason are each reported", () => {
+    const base = `export function issue(tx) { tx.create("a", 1); }\n`;
+    const files = (text: string) => repo({ "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD, "apps/studio/server/session.ts": text });
+    const reviewed: StudioReviewedWriteSite[] = [{ file: "apps/studio/server/session.ts", site: "issue", writes: 1, reason: "Creates a session record: sign-in state, no production document." }];
+    expect(sharedStoreProblems(files(base), reviewed)).toEqual([]);
+    expect(sharedStoreProblems(files(`export function issue(tx) { tx.create("a", 1); tx.set("b", 2); }\n`), reviewed)).toEqual(["apps/studio/server/session.ts: issue has 2 unfenced writes and the review covers 1"]);
+    expect(sharedStoreProblems(files(`${base}export function drop(tx) { tx.delete("a"); }\n`), reviewed)).toEqual(["apps/studio/server/session.ts writes the shared store in drop outside the work fence, and that write site is not reviewed"]);
+    expect(sharedStoreProblems(files(base), [{ ...reviewed[0]!, reason: "ok" }])).toEqual(["shared-store inventory: apps/studio/server/session.ts issue gives no reason"]);
+    expect(sharedStoreProblems(files(base), [...reviewed, ...reviewed])).toEqual(["shared-store inventory: apps/studio/server/session.ts issue is reviewed twice"]);
   });
   test("reads the datastore grants of a Terraform module by the account each service account declares", () => {
     const grants = datastoreGrants([{
@@ -353,8 +378,8 @@ describe("the studio's own writers", () => {
     expect(STUDIO_WRITER_ATTESTATION_PATH).toBe("studioHold/writerAttestation");
   });
 
-  test("the server files that mutate the shared store are fenced or reviewed, and the fence names are the inventory's", () => {
-    expect(sharedStoreProblems(REPOSITORY, STUDIO_SHARED_STORE_MUTATORS)).toEqual([]);
+  test("the server write sites outside the work fence are exactly the reviewed ones, each with its reason, and the fence names are the inventory's", () => {
+    expect(sharedStoreProblems(REPOSITORY, STUDIO_SHARED_STORE_WRITE_SITES)).toEqual([]);
     const service = STUDIO_HOLD_WRITERS.find((entry) => entry.hold.kind === "fence");
     expect([...SHARED_STORE_FENCES].sort()).toEqual([...(service?.hold.kind === "fence" ? service.hold.reaches : [])].sort());
   });
@@ -395,32 +420,94 @@ describe("the studio's own writers", () => {
 /** The calls that read the work fence; the same names the inventory's fence writers must reach. */
 const SHARED_STORE_FENCES: readonly string[] = ["assertStudioWorkActive", "fenceStudioWorkDatabase", "readStudioWorkFence"];
 
-/** Whether the file mutates the store directly: a transaction of its own, or a write through a transaction handle named tx. */
-export function mutatesStore(file: string, text: string): boolean {
-  let mutates = false;
-  const visit = (node: ts.Node): void => {
-    if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
-      const name = node.expression.name.text, receiver = node.expression.expression;
-      if (name === "transaction" || (["set", "create", "delete"].includes(name) && ts.isIdentifier(receiver) && receiver.text === "tx")) mutates = true;
+/** The name of the nearest named function around a node: a declaration, a method, or the variable or property a function expression is bound to. */
+function siteOf(node: ts.Node): string {
+  for (let parent: ts.Node | undefined = node.parent; parent !== undefined; parent = parent.parent) {
+    if ((ts.isFunctionDeclaration(parent) || ts.isMethodDeclaration(parent)) && parent.name !== undefined) {
+      const owner = ts.isMethodDeclaration(parent) && ts.isClassLike(parent.parent) && parent.parent.name !== undefined ? `${parent.parent.name.text}.` : "";
+      return `${owner}${parent.name.getText()}`;
     }
-    ts.forEachChild(node, visit);
+    if ((ts.isArrowFunction(parent) || ts.isFunctionExpression(parent)) && (ts.isVariableDeclaration(parent.parent) || ts.isPropertyAssignment(parent.parent))) return parent.parent.name.getText();
+  }
+  return "<module>";
+}
+
+/** Whether the node contains a call of the work fence, as a function or as the member of an object. */
+function callsFence(node: ts.Node): boolean {
+  let found = false;
+  const visit = (child: ts.Node): void => {
+    if (ts.isCallExpression(child)) {
+      const callee = child.expression;
+      const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+      if (SHARED_STORE_FENCES.includes(name)) found = true;
+    }
+    ts.forEachChild(child, visit);
   };
-  visit(sourceOf(file, text));
-  return mutates;
+  visit(node);
+  return found;
+}
+
+export interface StoreWriteSite { readonly file: string; readonly site: string; readonly writes: number }
+
+/**
+ * The direct writes of a server file (`set`, `create` or `delete` on a transaction handle) that the work fence does not cover, counted by
+ * the named function they sit in. A write inside a transaction callback is covered only when that callback calls the fence, and a write in
+ * a helper that is handed the transaction (named tx) only when the helper does: a fence elsewhere in the function or in the file covers
+ * nothing. Every handler, MCP tool and sweep helper of a process reaches the store through the database that process opened, so none of
+ * them is an opener and nothing else would notice a new one.
+ */
+export function unfencedWriteSites(file: string, text: string): StoreWriteSite[] {
+  const source = sourceOf(file, text);
+  const callbacks: ts.FunctionLikeDeclaration[] = [];
+  const calls: ts.CallExpression[] = [];
+  const collect = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) {
+      calls.push(node);
+      if (ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "transaction") {
+        for (const argument of node.arguments) if (ts.isArrowFunction(argument) || ts.isFunctionExpression(argument)) callbacks.push(argument);
+      }
+    }
+    ts.forEachChild(node, collect);
+  };
+  collect(source);
+  const handleOf = (callback: ts.FunctionLikeDeclaration): string | undefined => {
+    const parameter = callback.parameters[0];
+    return parameter !== undefined && ts.isIdentifier(parameter.name) ? parameter.name.text : undefined;
+  };
+  const counts = new Map<string, number>();
+  for (const call of calls) {
+    if (!ts.isPropertyAccessExpression(call.expression) || !["set", "create", "delete"].includes(call.expression.name.text) || !ts.isIdentifier(call.expression.expression)) continue;
+    const handle = call.expression.expression.text;
+    const callback = callbacks
+      .filter((candidate) => handleOf(candidate) === handle && candidate.pos <= call.pos && call.end <= candidate.end)
+      .sort((a, b) => (a.end - a.pos) - (b.end - b.pos))[0];
+    if (callback === undefined && handle !== "tx") continue;
+    let scope: ts.Node = source;
+    if (callback !== undefined) scope = callback;
+    else for (let parent: ts.Node | undefined = call.parent; parent !== undefined; parent = parent.parent) if (ts.isFunctionLike(parent)) { scope = parent; break; }
+    if (callsFence(scope)) continue;
+    const site = siteOf(call);
+    counts.set(site, (counts.get(site) ?? 0) + 1);
+  }
+  return [...counts].map(([site, writes]) => ({ file, site, writes }));
 }
 
 /**
- * Server files that mutate the shared store, which every handler, MCP tool and sweep helper of a process reaches through the database
- * that process opened, so none of them is an opener. Each must call the work fence itself or be in the reviewed baseline, and each
- * baseline entry must still mutate the store.
+ * What is wrong with the server's unfenced write sites against the reviewed list: a site that is not reviewed, one whose number of writes
+ * is not the number reviewed, a review whose site no longer writes outside the fence, one given twice, or one without a reason.
  */
-export function sharedStoreProblems(root: string, mutators: readonly string[]): string[] {
+export function sharedStoreProblems(root: string, reviewed: readonly StudioReviewedWriteSite[]): string[] {
   const problems: string[] = [];
-  const found = sourceFiles(root, ["apps/studio/server"]).filter((file) => mutatesStore(file, readFileSync(join(root, file), "utf8")));
-  for (const file of found) {
-    const calls = callsOf(file, readFileSync(join(root, file), "utf8"));
-    if (!SHARED_STORE_FENCES.some((name) => calls.has(name)) && !mutators.includes(file)) problems.push(`${file} mutates the shared store, calls no work fence and is not in the shared-store inventory`);
+  const found = sourceFiles(root, ["apps/studio/server"]).flatMap((file) => unfencedWriteSites(file, readFileSync(join(root, file), "utf8")));
+  for (const site of found) {
+    const entry = reviewed.find((candidate) => candidate.file === site.file && candidate.site === site.site);
+    if (entry === undefined) problems.push(`${site.file} writes the shared store in ${site.site} outside the work fence, and that write site is not reviewed`);
+    else if (entry.writes !== site.writes) problems.push(`${site.file}: ${site.site} has ${site.writes} unfenced write${site.writes === 1 ? "" : "s"} and the review covers ${entry.writes}`);
   }
-  for (const entry of mutators) if (!found.includes(entry)) problems.push(`shared-store inventory: ${entry} no longer mutates the store, or is gone`);
+  reviewed.forEach((entry, index) => {
+    if (!found.some((site) => site.file === entry.file && site.site === entry.site)) problems.push(`shared-store inventory: ${entry.file} ${entry.site} no longer writes outside the fence, or is gone`);
+    if (entry.reason.trim().length < 20) problems.push(`shared-store inventory: ${entry.file} ${entry.site} gives no reason`);
+    if (reviewed.findIndex((other) => other.file === entry.file && other.site === entry.site) !== index) problems.push(`shared-store inventory: ${entry.file} ${entry.site} is reviewed twice`);
+  });
   return problems;
 }
