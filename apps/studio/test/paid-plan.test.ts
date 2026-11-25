@@ -1,0 +1,443 @@
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
+import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
+import { EgressRefused, type VendorFetch } from "../server/deps.ts";
+import { A1_SETTLEMENT_FORMAT, parseA1Settlement } from "../proof/a1-ledger.ts";
+import {
+ buildPaidQuotePlan, PAID_DRY_RUN_FORMAT, PAID_REQUEST_CAP_FLOOR_MICROS, PAID_ROUTE_PLAN, PAID_ROUTE_PLAN_MAX_MICROS, paidCapOf, paidDryRunArtifact, paidPlanDigest,
+ paidRequestCapMicros, PaidRoutesRefused, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
+} from "../proof/paid-plan.ts";
+import { PAID_KEY_ENV_NAMES, paidRoutesMain, paidRunAdmission } from "../proof/paid-routes.ts";
+import { installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
+import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
+
+const SHA = "b".repeat(40);
+const A1 = { reservationId: "paid-routes-1-1", reservedMicros: PAID_ROUTE_PLAN_MAX_MICROS, remainingBeforeMicros: 100_000_000 } as const;
+
+describe("the offline quote plan", () => {
+ test("lists the 21 routes in the order the run sends them, each once, numbered as L-PROV 12 numbers them", () => {
+  const plan = buildPaidQuotePlan();
+  expect(plan.format).toBe("studio-paid-routes-plan-v1");
+  expect(plan.lines.map((line) => line.step)).toEqual(PAID_ROUTE_PLAN.map((step) => step.id));
+  expect(plan.lines.map((line) => line.n).sort((a, b) => a - b)).toEqual(Array.from({ length: 21 }, (_, index) => index + 1));
+  expect(plan.runCapMicros).toBe(PAID_ROUTE_PLAN_MAX_MICROS);
+ });
+
+ test("holds each request to twice its quote and at least ten cents, a shot's own still included, and the worst case inside the run's cap", () => {
+  const plan = buildPaidQuotePlan();
+  for (const line of plan.lines) {
+   const basis = line.quoteMicros ?? line.expectedMicros;
+   expect({ step: line.step, cap: line.capMicros }).toEqual({ step: line.step, cap: Math.max(2 * basis, PAID_REQUEST_CAP_FLOOR_MICROS) });
+   if (line.still !== null) expect({ step: line.step, cap: line.still.capMicros }).toEqual({ step: line.step, cap: Math.max(2 * (line.still.quoteMicros ?? 10_000), PAID_REQUEST_CAP_FLOOR_MICROS) });
+  }
+  const kie = paidCapOf(plan, "kie-shot");
+  expect(kie.quoteMicros).not.toBeNull();
+  expect(kie.quoteSource).toBe("sourced_rate");
+  expect(kie.capMicros).toBe(2 * (kie.quoteMicros ?? 0));
+  expect(paidRequestCapMicros(40_000)).toBe(PAID_REQUEST_CAP_FLOOR_MICROS);
+  expect(paidRequestCapMicros(60_000)).toBe(120_000);
+  expect(plan.totalCapMicros).toBeLessThanOrEqual(PAID_ROUTE_PLAN_MAX_MICROS);
+  expect(plan.requestCapFloorMicros).toBe(PAID_REQUEST_CAP_FLOOR_MICROS);
+ });
+
+ test("sends fifteen routes, holds five the studio cannot send, and only lists Oxen.ai", () => {
+  const plan = buildPaidQuotePlan();
+  const stepsOf = (status: string): string[] => plan.lines.filter((line) => line.status === status).map((line) => line.step).sort();
+  expect(stepsOf("deferred")).toEqual(["oxen-shot"]);
+  expect(stepsOf("held")).toEqual(["atlas-mesh", "elevenlabs-sound", "fal-mesh", "kie-shot-edit", "openai-image-read"]);
+  expect(stepsOf("send")).toHaveLength(15);
+  expect(paidCapOf(plan, "openai-image-read").reason).toContain("no sourced image input rate");
+  expect(paidCapOf(plan, "kie-shot-edit").reason).toContain("no sourced rate");
+  expect(paidCapOf(plan, "fal-mesh").reason).toBe("mesh_delivery");
+  expect(paidCapOf(plan, "oxen-shot").reason).toContain("D5");
+  for (const line of plan.lines.filter((candidate) => candidate.status === "send")) expect(line.reason).toBeNull();
+ });
+
+ test("names the routes whose result has no fetch-policy row, which the studio refuses before any send", () => {
+  const plan = buildPaidQuotePlan();
+  const lacking = plan.lines.filter((line) => line.resultRoute === "no_row").map((line) => line.step);
+  expect(lacking).toContain("kie-shot");
+  expect(lacking).toContain("atlas-still");
+  expect(plan.lines.find((line) => line.step === "elevenlabs-speech")?.resultRoute).toBe("direct");
+  expect(plan.lines.find((line) => line.step === "gemini-image-read")?.resultRoute).toBe("model");
+  const restore = injectPaidFetchPolicies();
+  try {
+   const injected = buildPaidQuotePlan();
+   expect(injected.lines.find((line) => line.step === "kie-shot")?.resultRoute).toBe("row");
+   expect(paidPlanDigest(injected)).not.toBe(paidPlanDigest(plan));
+  } finally {
+   restore();
+  }
+  expect(buildPaidQuotePlan().lines.find((line) => line.step === "kie-shot")?.resultRoute).toBe("no_row");
+ });
+
+ test("the digest names the plan: another run cap or another line is another digest", () => {
+  const plan = buildPaidQuotePlan();
+  expect(paidPlanDigest(plan)).toBe(paidPlanDigest(buildPaidQuotePlan()));
+  expect(paidPlanDigest(buildPaidQuotePlan(14_000_000))).not.toBe(paidPlanDigest(plan));
+  const changed: PaidQuotePlan = { ...plan, lines: plan.lines.map((line, index) => index === 0 ? { ...line, capMicros: line.capMicros + 1 } : line) };
+  expect(paidPlanDigest(changed)).not.toBe(paidPlanDigest(plan));
+ });
+
+ test("a run cap outside one micro-USD to $15.00, or not a whole number, is refused", () => {
+  for (const cap of [0, -1, 1.5, PAID_ROUTE_PLAN_MAX_MICROS + 1, Number.NaN]) expect(() => buildPaidQuotePlan(cap)).toThrow(PaidRoutesRefused);
+ });
+
+ test("prints one header and one line per route", () => {
+  const rendered = renderPaidQuotePlan(buildPaidQuotePlan());
+  expect(rendered).toHaveLength(22);
+  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote and at least \$0\.10$/);
+  expect(rendered.filter((line) => line.includes("its result route has no fetch-policy row"))).not.toHaveLength(0);
+  expect(rendered.some((line) => line.includes("deferred: decision D5 (a)"))).toBe(true);
+ });
+});
+
+describe("the dry run's artifact", () => {
+ test("names the revision and the plan it planned, and a run accepts only its own", () => {
+  const plan = buildPaidQuotePlan();
+  const artifact = paidDryRunArtifact(SHA, plan);
+  expect(artifact).toMatchObject({ format: PAID_DRY_RUN_FORMAT, headSha: SHA, planDigest: paidPlanDigest(plan) });
+  expect(verifyPaidDryRun(JSON.parse(JSON.stringify(artifact)) as unknown, { headSha: SHA, plan })).toEqual(artifact);
+ });
+
+ test("is refused for another revision, another plan, a doctored digest or plan, another format, a missing or extra field, and anything that is not a document", () => {
+  const plan = buildPaidQuotePlan();
+  const good = JSON.parse(JSON.stringify(paidDryRunArtifact(SHA, plan))) as Record<string, unknown>;
+  const { planDigest: _digest, ...withoutDigest } = good;
+  const own = { headSha: SHA, plan };
+  const cases: readonly (readonly [string, unknown, { readonly headSha: string; readonly plan: PaidQuotePlan }])[] = [
+   ["another revision", good, { headSha: "c".repeat(40), plan }],
+   ["a run that would plan differently", good, { headSha: SHA, plan: buildPaidQuotePlan(14_000_000) }],
+   ["a doctored digest", { ...good, planDigest: `sha256:${"0".repeat(64)}` }, own],
+   ["a doctored plan under the honest digest", { ...good, plan: { ...plan, lines: plan.lines.slice(1) } }, own],
+   ["another format", { ...good, format: "studio-paid-routes-dry-run-v0" }, own],
+   ["an extra field", { ...good, approved: true }, own],
+   ["a missing field", withoutDigest, own],
+   ["a string", "dry-run", own],
+   ["null", null, own],
+   ["an array", [good], own],
+  ];
+  for (const [name, raw, expected] of cases) {
+   let refused = false;
+   try { verifyPaidDryRun(raw, expected); } catch (error) { refused = error instanceof PaidRoutesRefused; }
+   expect({ name, refused }).toEqual({ name, refused: true });
+  }
+ });
+
+ test("is never written for a revision that is not a 40-character lowercase commit", () => {
+  for (const bad of ["", "abc", "B".repeat(40), "g".repeat(40), "b".repeat(41)]) expect(() => paidDryRunArtifact(bad, buildPaidQuotePlan())).toThrow(PaidRoutesRefused);
+ });
+});
+
+describe("the run's own admission", () => {
+ const plan = buildPaidQuotePlan();
+ const own = { plan, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS, a1: A1 };
+
+ test("admits a plan whose worst case fits the cap, under the reservation A1 made with room to spare", () => {
+  expect(() => paidRunAdmission(own)).not.toThrow();
+  expect(() => paidRunAdmission({ ...own, a1: { ...A1, remainingBeforeMicros: PAID_ROUTE_PLAN_MAX_MICROS } })).not.toThrow();
+ });
+
+ test("refuses a cap that is not the plan's or is above $15.00, a plan that could hold more than the cap, and every way A1 fails to cover it", () => {
+  const small = buildPaidQuotePlan(1_000_000);
+  const cases: readonly (readonly [string, Parameters<typeof paidRunAdmission>[0], RegExp])[] = [
+   ["a cap above $15.00", { ...own, runCapMicros: PAID_ROUTE_PLAN_MAX_MICROS + 1 }, /not the plan's cap, or is above \$15\.00/],
+   ["a cap that is not the plan's", { ...own, runCapMicros: 14_000_000, a1: { ...A1, reservedMicros: 14_000_000 } }, /not the plan's cap, or is above \$15\.00/],
+   ["a cap of nothing", { ...own, runCapMicros: 0 }, /not the plan's cap/],
+   ["a plan that could hold more than the cap", { plan: small, runCapMicros: 1_000_000, a1: { ...A1, reservedMicros: 1_000_000 } }, /could hold .* more than the run's cap of \$1\.00; nothing was sent/],
+   ["no reservation", { ...own, a1: { ...A1, reservationId: "" } }, /no A1 reservation/],
+   ["a reservation that is not an id", { ...own, a1: { ...A1, reservationId: "a b" } }, /no A1 reservation/],
+   ["a reservation of another amount", { ...own, a1: { ...A1, reservedMicros: 14_999_999 } }, /A1 reserved \$14\.99.* but the run's cap is \$15\.00/],
+   ["a reservation that is not a whole amount", { ...own, a1: { ...A1, reservedMicros: 1.5 } }, /A1 reserved an invalid amount/],
+   ["less room than the cap", { ...own, a1: { ...A1, remainingBeforeMicros: 14_999_999 } }, /A1 had \$14\.99.* left, which is less than the run's cap of \$15\.00; nothing was sent/],
+   ["a negative room", { ...own, a1: { ...A1, remainingBeforeMicros: -5 } }, /A1 had \$0\.00 left/],
+   ["room that is not a number", { ...own, a1: { ...A1, remainingBeforeMicros: Number.NaN } }, /A1 had \$0\.00 left/],
+  ];
+  for (const [name, input, message] of cases) {
+   let caught: unknown = null;
+   try { paidRunAdmission(input); } catch (error) { caught = error; }
+   expect({ name, refused: caught instanceof PaidRoutesRefused }).toEqual({ name, refused: true });
+   expect({ name, message: caught instanceof Error ? message.test(caught.message) : false }).toEqual({ name, message: true });
+  }
+ });
+});
+
+describe("the egress guard", () => {
+ const hosts = { api: new Set(["api.kie.ai", "api.fal.ai", "api.elevenlabs.io"]), result: ["v3.fal.media", "tempfile.aiquickdraw.com"] };
+ function guarded() {
+  const calls: { readonly url: string; readonly init: RequestInit | undefined }[] = [];
+  const egress = paidEgress(async (input, init) => { calls.push({ url: String(input), init }); return new Response("ok", { status: 200 }); }, hosts);
+  return { egress, calls };
+ }
+
+ test("lets an exact vendor or result host through over https, records it without its query, and forbids a redirect", async () => {
+  const { egress, calls } = guarded();
+  await egress.fetch("https://api.kie.ai/api/v1/jobs/createTask?secret=1", { method: "POST" });
+  await egress.fetch("https://v3.fal.media/files/out.png");
+  expect(egress.requests).toEqual([
+   { method: "POST", host: "api.kie.ai", path: "/api/v1/jobs/createTask", status: 200 },
+   { method: "GET", host: "v3.fal.media", path: "/files/out.png", status: 200 },
+  ]);
+  for (const call of calls) expect(call.init?.redirect).toBe("error");
+  expect(egress.refused()).toBe(0);
+ });
+
+ test("refuses everything else before the network: another host, a lookalike, a subdomain, http, a port, credentials, no URL, loopback, signed storage", async () => {
+  for (const url of [
+   "https://evil.example/x", "https://api.kie.ai.evil.example/x", "https://x.api.kie.ai/x", "https://v3.fal.media.evil.example/x", "http://api.kie.ai/x",
+   "https://api.kie.ai:8443/x", "https://user:pw@api.kie.ai/x", "not a url", "https://localhost/x", "https://127.0.0.1/x", "https://169.254.169.254/latest/meta-data",
+   "https://storage.googleapis.com/x",
+  ]) {
+   const { egress, calls } = guarded();
+   await expect(egress.fetch(url)).rejects.toBeInstanceOf(EgressRefused);
+   expect({ url, calls: calls.length, refused: egress.refused() }).toEqual({ url, calls: 0, refused: 1 });
+  }
+ });
+
+ test("fal's own API host answers only the two billing reads, by GET", async () => {
+  const { egress, calls } = guarded();
+  await egress.fetch("https://api.fal.ai/v1/models/billing-events?request_id=r1", { method: "GET" });
+  await egress.fetch("https://api.fal.ai/v1/models/pricing?endpoint_id=e");
+  expect(calls).toHaveLength(2);
+  for (const [url, method] of [
+   ["https://api.fal.ai/v1/models/billing-events", "POST"], ["https://api.fal.ai/v1/keys", "GET"], ["https://api.fal.ai/v1/models/pricing/x", "GET"], ["https://api.fal.ai/", "DELETE"],
+  ] as const) {
+   await expect(egress.fetch(url, { method })).rejects.toBeInstanceOf(EgressRefused);
+  }
+  expect(calls).toHaveLength(2);
+  expect(egress.refused()).toBe(4);
+ });
+
+ test("points the process's own fetch at the guard for the run, and puts it back", async () => {
+  const original = globalThis.fetch;
+  const { egress, calls } = guarded();
+  const restore = installGlobalVendorFetch(egress.fetch);
+  try {
+   expect(globalThis.fetch).not.toBe(original);
+   await expect(fetch("https://evil.example/")).rejects.toBeInstanceOf(EgressRefused);
+   expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+   expect(calls).toHaveLength(1);
+  } finally {
+   restore();
+  }
+  expect(globalThis.fetch).toBe(original);
+ });
+
+ test("the allowed hosts are the sendable routes' endpoint hosts and the sourced result hosts, and nothing for Oxen.ai", () => {
+  const api = paidApiHosts();
+  for (const host of ["fal.run", "queue.fal.run", "api.fal.ai", "api.kie.ai", "api.atlascloud.ai", "api.elevenlabs.io", "api.openai.com", "generativelanguage.googleapis.com"]) expect(api.has(host)).toBe(true);
+  expect(api.has("hub.oxen.ai")).toBe(false);
+  expect(paidResultHosts()).toEqual([...paidResultHosts()].sort());
+  expect(paidResultHosts()).toContain("v3.fal.media");
+ });
+});
+
+describe("the provider I/O", () => {
+ const clock = steppedPaidClock(1_000);
+ const live = (): void => { };
+ const content: ArtifactStore = { async put() { throw new Error("not used"); }, async get() { return null; }, async verify() { return false; } };
+ function ioOver(base: VendorFetch) {
+  const egress = paidEgress(base, { api: new Set(), result: paidResultHosts() });
+  const results = new Map<string, PaidResultRecord>();
+  return { io: paidProviderIo({ content, egress, results, clock }), results, egress };
+ }
+ const png = (body: Uint8Array = new Uint8Array([1, 2, 3]), headers: Record<string, string> = {}): Response => new Response(new Uint8Array(body), { status: 200, headers: { "content-type": "image/png", ...headers } });
+
+ test("fetches a result only from a host its route's policy names, and remembers where it came from so a later route can be fed it", async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  const { io, results } = ioOver(async () => png(bytes));
+  const got = await io.fetch("studio.fal", "https://v3.fal.media/files/a.png", ["image/png"], live);
+  expect([...got.bytes]).toEqual([1, 2, 3]);
+  expect(got.mediaType).toBe("image/png");
+  // The digest of the bytes just fetched, in the branded form the store's own records carry.
+  const digest = `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
+  expect(results.get(digest)).toEqual({ url: "https://v3.fal.media/files/a.png", host: "v3.fal.media", mediaType: "image/png", bytes: 3 });
+  expect(await io.sign({ digest, bytes: 3, mediaType: "image/png" }, 600_000, live)).toEqual({ url: "https://v3.fal.media/files/a.png", expiresAtMs: 1_000 + 600_000 });
+ });
+
+ test("signs nothing it did not fetch from a vendor: this run uploads nothing", async () => {
+  const { io } = ioOver(async () => png());
+  const unfetched = `sha256:${"1".repeat(64)}` as ArtifactDigest;
+  await expect(io.sign({ digest: unfetched, bytes: 1, mediaType: "image/png" }, 600_000, live)).rejects.toThrow(PaidRoutesRefused);
+ });
+
+ test("refuses a result from a host the policy does not name, over http, from no policy, of another type, with a bad status, empty or declared too large, with no request made for the first three", async () => {
+  const refusals: readonly (readonly [string, string, string, readonly string[], Response | null])[] = [
+   ["a host the policy does not name", "studio.fal", "https://evil.example/a.png", ["image/png"], null],
+   ["http", "studio.fal", "http://v3.fal.media/a.png", ["image/png"], null],
+   ["no such policy", "studio.nope", "https://v3.fal.media/a.png", ["image/png"], null],
+   ["a response of another type", "studio.fal", "https://v3.fal.media/a.png", ["image/png"], new Response("<html>", { status: 200, headers: { "content-type": "text/html" } })],
+   ["a type the caller did not allow", "studio.fal", "https://v3.fal.media/a.png", ["image/jpeg"], png()],
+   ["a bad status", "studio.fal", "https://v3.fal.media/a.png", ["image/png"], new Response("no", { status: 404, headers: { "content-type": "image/png" } })],
+   ["an empty body", "studio.fal", "https://v3.fal.media/a.png", ["image/png"], png(new Uint8Array(0))],
+   ["a result declared above the policy's size", "studio.fal", "https://v3.fal.media/a.png", ["image/png"], png(new Uint8Array(1), { "content-length": "536870913" })],
+  ];
+  for (const [name, policy, url, types, response] of refusals) {
+   let requests = 0;
+   const { io, results } = ioOver(async () => { requests++; return response ?? png(); });
+   await expect(io.fetch(policy, url, types, live)).rejects.toThrow(PaidRoutesRefused);
+   expect({ name, remembered: results.size }).toEqual({ name, remembered: 0 });
+   if (response === null) expect({ name, requests }).toEqual({ name, requests: 0 });
+  }
+ });
+
+ test("stops when the lease is no longer active, before and after the download", async () => {
+  const { io } = ioOver(async () => png());
+  await expect(io.fetch("studio.fal", "https://v3.fal.media/a.png", ["image/png"], () => { throw new Error("lease expired"); })).rejects.toThrow("lease expired");
+  let calls = 0;
+  await expect(io.fetch("studio.fal", "https://v3.fal.media/a.png", ["image/png"], () => { if (++calls === 2) throw new Error("lease expired after"); })).rejects.toThrow("lease expired after");
+ });
+});
+
+describe("the entry", () => {
+ const CI = { CI: "true", GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REF: "refs/heads/main", GITHUB_SHA: SHA };
+ const directories: string[] = [];
+ let dir: string;
+ beforeEach(() => { dir = mkdtempSync(join(tmpdir(), "paid-entry-")); directories.push(dir); });
+ afterAll(() => { for (const made of directories) rmSync(made, { recursive: true, force: true }); });
+
+ function io() {
+  const lines: string[] = [];
+  let network = 0;
+  return { lines, reached: () => network, io: { out: (line: string) => { lines.push(line); }, network: async (): Promise<Response> => { network++; throw new Error("the network was reached"); } } };
+ }
+ const reviewed = (name: string, sha: string = SHA, plan: PaidQuotePlan = buildPaidQuotePlan()): string => {
+  const file = join(dir, name);
+  writeFileSync(file, JSON.stringify(paidDryRunArtifact(sha, plan)));
+  return file;
+ };
+
+ test("a dry run is offline: it prints the plan, writes its artifact for the revision, reads no key and makes no request", async () => {
+  const probe = io();
+  const code = await paidRoutesMain({ PAID_MODE: "dry-run", GITHUB_SHA: SHA, PAID_OUT: dir, STUDIO_PROOF_FAL_KEY: "must-not-be-read" }, probe.io);
+  expect(code).toBe(0);
+  expect(probe.lines[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: /);
+  expect(probe.lines.at(-1)).toBe(`STUDIO PAID ROUTES DRY RUN wrote dry-run.json for ${SHA}; no key was read and no request was made`);
+  expect(verifyPaidDryRun(JSON.parse(readFileSync(join(dir, "dry-run.json"), "utf8")) as unknown, { headSha: SHA, plan: buildPaidQuotePlan() }).headSha).toBe(SHA);
+  expect(probe.reached()).toBe(0);
+  expect(probe.lines.join("\n")).not.toContain("must-not-be-read");
+  expect(readFileSync(join(dir, "dry-run.json"), "utf8")).not.toContain("must-not-be-read");
+ });
+
+ test("a dry run that names no revision writes no artifact and says so", async () => {
+  const probe = io();
+  expect(await paidRoutesMain({ PAID_MODE: "dry-run", PAID_OUT: dir }, probe.io)).toBe(0);
+  expect(existsSync(join(dir, "dry-run.json"))).toBe(false);
+  expect(probe.lines.at(-1)).toContain("named no revision, so no artifact was written");
+ });
+
+ test("a mode that is not dry-run or run is refused", async () => {
+  for (const env of [{}, { PAID_MODE: "" }, { PAID_MODE: "RUN" }, { PAID_MODE: "apply" }]) await expect(paidRoutesMain({ ...env, PAID_OUT: dir }, io().io)).rejects.toThrow("PAID_MODE must be dry-run or run");
+ });
+
+ test("a run is refused before any request unless it is the protected dispatch, at a revision, with a reviewed dry run of this plan and A1's facts", async () => {
+  const facts = { A1_RESERVATION_ID: "paid-routes-1-1", A1_CAP_MICROS: "15000000", A1_REMAINING_MICROS: "100000000" };
+  const ok = { ...CI, PAID_MODE: "run", PAID_OUT: dir, PAID_DRY_RUN_FILE: reviewed("reviewed.json"), ...facts };
+  const other = join(dir, "doctored.json");
+  const doctored = { ...paidDryRunArtifact(SHA, buildPaidQuotePlan()), planDigest: `sha256:${"0".repeat(64)}` };
+  writeFileSync(other, JSON.stringify(doctored));
+  const notJson = join(dir, "not-json.json");
+  writeFileSync(notJson, "{");
+  const cases: readonly (readonly [string, Record<string, string | undefined>, RegExp | null])[] = [
+   ["outside CI", { ...ok, CI: undefined }, /only in the protected/],
+   ["a push", { ...ok, GITHUB_EVENT_NAME: "push" }, /only in the protected/],
+   ["another branch", { ...ok, GITHUB_REF: "refs/heads/feature" }, /only in the protected/],
+   ["no revision", { ...ok, GITHUB_SHA: "" }, /40-character revision/],
+   ["no reviewed dry run named", { ...ok, PAID_DRY_RUN_FILE: undefined }, /needs the reviewed dry run's artifact/],
+   ["a reviewed dry run of another revision", { ...ok, PAID_DRY_RUN_FILE: reviewed("other-revision.json", "e".repeat(40)) }, /another revision/],
+   ["a reviewed dry run with a doctored digest", { ...ok, PAID_DRY_RUN_FILE: other }, /not the plan this run would make/],
+   ["a reviewed dry run that is not there", { ...ok, PAID_DRY_RUN_FILE: join(dir, "missing.json") }, null],
+   ["a reviewed dry run that is not JSON", { ...ok, PAID_DRY_RUN_FILE: notJson }, null],
+   ["no cap from A1", { ...ok, A1_CAP_MICROS: undefined }, /A1_CAP_MICROS is not set to a whole number/],
+   ["a cap that is not a number", { ...ok, A1_CAP_MICROS: "15e6" }, /A1_CAP_MICROS is not set to a whole number/],
+   ["no room reading from A1", { ...ok, A1_REMAINING_MICROS: undefined }, /A1_REMAINING_MICROS is not set to a whole number/],
+  ];
+  for (const [name, env, message] of cases) {
+   const probe = io();
+   const outcome = await paidRoutesMain(env, probe.io).then(() => "ran", (error: unknown) => error);
+   expect({ name, ran: outcome === "ran" }).toEqual({ name, ran: false });
+   if (message !== null) expect({ name, matched: outcome instanceof Error && message.test(outcome.message) }).toEqual({ name, matched: true });
+   expect({ name, reached: probe.reached(), outputs: existsSync(join(dir, "outputs")), settlement: existsSync(join(dir, "a1-settlement.json")) }).toEqual({ name, reached: 0, outputs: false, settlement: false });
+  }
+ });
+
+ test("a run that A1 did not leave room for is refused by the run itself, after the keys are scrubbed and before anything is sent or written", async () => {
+  const original = globalThis.fetch;
+  process.env["STUDIO_PROOF_FAL_KEY"] = "scrub-me";
+  try {
+   const probe = io();
+   const env = { ...CI, PAID_MODE: "run", PAID_OUT: dir, PAID_DRY_RUN_FILE: reviewed("reviewed.json"), A1_RESERVATION_ID: "paid-routes-1-1", A1_CAP_MICROS: "15000000", A1_REMAINING_MICROS: "14999999", STUDIO_PROOF_FAL_KEY: "scrub-me" };
+   await expect(paidRoutesMain(env, probe.io)).rejects.toThrow(/A1 had \$14\.99.* left, which is less than the run's cap of \$15\.00/);
+   expect(probe.reached()).toBe(0);
+   expect(process.env["STUDIO_PROOF_FAL_KEY"]).toBeUndefined();
+   expect(globalThis.fetch).toBe(original);
+   expect(existsSync(join(dir, "outputs"))).toBe(false);
+   expect(existsSync(join(dir, "a1-settlement.json"))).toBe(false);
+  } finally {
+   delete process.env["STUDIO_PROOF_FAL_KEY"];
+  }
+ }, 120_000);
+
+ describe("a whole run on the fakes", () => {
+  let restore: () => void = () => { };
+  beforeAll(() => { restore = injectPaidFetchPolicies(); });
+  afterAll(() => { restore(); });
+  afterEach(() => { for (const name of PAID_KEY_ENV_NAMES) delete process.env[name]; });
+
+  test("is released by its own dry run, scrubs the keys, prints no key, and leaves a settlement summary A1 reads strictly, over the evidence it kept", async () => {
+   const dryDirectory = mkdtempSync(join(tmpdir(), "paid-dry-"));
+   directories.push(dryDirectory);
+   await paidRoutesMain({ PAID_MODE: "dry-run", GITHUB_SHA: SHA, PAID_OUT: dryDirectory }, io().io);
+   const keys: Record<string, string> = {
+    STUDIO_PROOF_FAL_KEY: FAKE_KEYS.fal, STUDIO_PROOF_ATLAS_CLOUD_KEY: FAKE_KEYS.atlasCloud, STUDIO_PROOF_KIE_KEY: FAKE_KEYS.kie,
+    STUDIO_PROOF_ELEVENLABS_KEY: FAKE_KEYS.elevenLabs, STUDIO_PROOF_OPENAI_KEY: FAKE_KEYS.openai, STUDIO_PROOF_GEMINI_KEY: FAKE_KEYS.gemini,
+   };
+   expect(Object.keys(keys).sort()).toEqual([...PAID_KEY_ENV_NAMES].sort());
+   Object.assign(process.env, keys);
+   const fakes = await createPaidFakes();
+   try {
+    const lines: string[] = [];
+    const env = { ...CI, PAID_MODE: "run", PAID_OUT: dir, PAID_DRY_RUN_FILE: join(dryDirectory, "dry-run.json"), A1_RESERVATION_ID: "paid-routes-4410-1", A1_CAP_MICROS: "15000000", A1_REMAINING_MICROS: "100000000", ...keys };
+    const code = await paidRoutesMain(env, { out: (line) => { lines.push(line); }, network: fakes.network, clock: steppedPaidClock(Date.now() + 3_600_000) });
+    expect(code).toBe(0);
+    for (const name of PAID_KEY_ENV_NAMES) expect(process.env[name]).toBeUndefined();
+
+    expect(lines.filter((line) => line.startsWith("STUDIO PAID ROUTES PROGRESS step "))).toHaveLength(21);
+    expect(lines.at(-2)).toMatch(/^STUDIO PAID ROUTES TOTAL settled \$.*, still held \$.*, of the \$15\.00 cap: 15 sent, 5 refused, 1 deferred, 0 stopped$/);
+
+    const settlement = parseA1Settlement(JSON.parse(readFileSync(join(dir, "a1-settlement.json"), "utf8")) as unknown, "paid-routes-4410-1");
+    expect(settlement.format).toBe(A1_SETTLEMENT_FORMAT);
+    expect(settlement.spentMicros + settlement.heldMicros).toBeLessThanOrEqual(PAID_ROUTE_PLAN_MAX_MICROS);
+    const evidenceBytes = readFileSync(join(dir, "paid-route-evidence.json"));
+    expect(settlement.evidence).toBe(`sha256:${createHash("sha256").update(evidenceBytes).digest("hex")}`);
+    const evidence = JSON.parse(evidenceBytes.toString("utf8")) as { readonly headSha: string; readonly planDigest: string; readonly spentMicros: number; readonly heldMicros: number; readonly refusedRequests: number };
+    expect(evidence).toMatchObject({ headSha: SHA, spentMicros: settlement.spentMicros, heldMicros: settlement.heldMicros, refusedRequests: 0 });
+    expect(evidence.planDigest).toBe((JSON.parse(readFileSync(join(dryDirectory, "dry-run.json"), "utf8")) as { readonly planDigest: string }).planDigest);
+
+    const outputs = readdirSync(join(dir, "outputs"));
+    for (const expected of ["07-kie-shot-take.mp4", "08-atlas-shot-take.mp4", "13-elevenlabs-speech.mp3", "18-kie-music.mp3"]) expect(outputs).toContain(expected);
+
+    const everything = [lines.join("\n"), ...readdirSync(dir, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile()).map((entry) => readFileSync(join(entry.parentPath, entry.name)).toString("latin1"))].join("\n");
+    for (const key of Object.values(keys)) expect({ key: key.slice(0, 4), printed: everything.includes(key) }).toEqual({ key: key.slice(0, 4), printed: false });
+   } finally {
+    await fakes.close();
+   }
+  }, 300_000);
+
+  test("is refused when the dry run it was released by planned another fetch-policy table than the one it would run against", async () => {
+   const dryDirectory = mkdtempSync(join(tmpdir(), "paid-dry-"));
+   directories.push(dryDirectory);
+   restore();
+   await paidRoutesMain({ PAID_MODE: "dry-run", GITHUB_SHA: SHA, PAID_OUT: dryDirectory }, io().io);
+   restore = injectPaidFetchPolicies();
+   const probe = io();
+   const env = { ...CI, PAID_MODE: "run", PAID_OUT: dir, PAID_DRY_RUN_FILE: join(dryDirectory, "dry-run.json"), A1_RESERVATION_ID: "paid-routes-1-1", A1_CAP_MICROS: "15000000", A1_REMAINING_MICROS: "100000000" };
+   await expect(paidRoutesMain(env, probe.io)).rejects.toThrow(/not the plan this run would make/);
+   expect(probe.reached()).toBe(0);
+  });
+ });
+});

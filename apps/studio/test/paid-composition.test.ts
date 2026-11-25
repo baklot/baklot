@@ -1,0 +1,211 @@
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { enqueueStudioMediaJob, readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { buildPaidQuotePlan, paidCapOf, paidJobOf, paidStep, type PaidQuotePlan } from "../proof/paid-plan.ts";
+import { runPaidRoutes, type PaidRunEvidence, type PaidRunReport, type PaidRunSink } from "../proof/paid-routes.ts";
+import { createPaidWorld, paidApiHosts, paidResultHosts, setPaidClassCap, steppedPaidClock, type PaidWorld } from "../proof/paid-world.ts";
+import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies, type PaidFakes } from "./paid-fakes.ts";
+
+/** Ahead of real time: the studio's direct-audio spool compares its deadline with the process clock, so a stepped clock in the past would expire it. */
+const START = Date.now() + 3_600_000;
+const HEAD = "a".repeat(40);
+const A1 = { reservationId: "paid-routes-1-1", reservedMicros: 15_000_000, remainingBeforeMicros: 100_000_000 } as const;
+
+interface MemorySink {
+ readonly sink: PaidRunSink;
+ readonly settlements: { readonly spentMicros: number; readonly heldMicros: number }[];
+ readonly outputs: Map<string, number>;
+ evidence(): PaidRunEvidence | null;
+}
+function memorySink(): MemorySink {
+ const settlements: { spentMicros: number; heldMicros: number }[] = [];
+ const outputs = new Map<string, number>();
+ let evidence: PaidRunEvidence | null = null;
+ return {
+  settlements, outputs, evidence: () => evidence,
+  sink: {
+   async writeSettlement(totals) { settlements.push({ ...totals }); },
+   async writeEvidence(next) { evidence = next; },
+   async writeOutput(name, bytes) { outputs.set(name, bytes.byteLength); },
+  },
+ };
+}
+
+interface Run {
+ readonly fakes: PaidFakes;
+ readonly world: PaidWorld;
+ readonly plan: PaidQuotePlan;
+ readonly memory: MemorySink;
+ report: PaidRunReport | null;
+}
+async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number } = {}): Promise<Run> {
+ const fakes = await createPaidFakes(options.video === undefined ? {} : { video: options.video });
+ const world = await createPaidWorld({ clock: steppedPaidClock(START), network: fakes.network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
+ return { fakes, world, plan: buildPaidQuotePlan(options.runCapMicros), memory: memorySink(), report: null };
+}
+const close = async (run: Run): Promise<void> => { await run.world.dispose(); await run.fakes.close(); };
+const posts = (run: Run): number => run.fakes.fal.requests.length + run.fakes.kie.requests.length + run.fakes.atlas.requests.length;
+
+describe("the whole composition on fakes", () => {
+ let restore: () => void = () => { };
+ let run: Run;
+ const reportOf = (): PaidRunReport => { if (run.report === null) throw new Error("the run did not finish"); return run.report; };
+
+ beforeAll(async () => {
+  restore = injectPaidFetchPolicies();
+  run = await open();
+  run.report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, settleWaitMs: 300_000 });
+ }, 600_000);
+ afterAll(async () => { await close(run); restore(); });
+
+ test("runs every launch route once, in process: the sendable ones are sent, the held ones are refused before any send, Oxen.ai is only listed", () => {
+  const report = reportOf();
+  expect(report.outcomes.map((outcome) => outcome.step)).toEqual(["fal-still", "atlas-still", "openai-image-read", "gemini-image-read", "kie-shot", "atlas-shot", "oxen-shot", "fal-still-edit", "atlas-still-edit", "gemini-video-read", "kie-shot-edit", "atlas-shot-edit", "elevenlabs-speech", "atlas-speech", "gemini-audio-read", "kie-lip-sync", "elevenlabs-sound", "kie-music", "atlas-music", "fal-mesh", "atlas-mesh"]);
+  const held = new Map(report.outcomes.flatMap((outcome) => "reason" in outcome && outcome.status === "refused" ? [[outcome.step, outcome.reason] as const] : []));
+  expect([...held.keys()].sort()).toEqual(["atlas-mesh", "elevenlabs-sound", "fal-mesh", "kie-shot-edit", "openai-image-read"]);
+  expect(held.get("openai-image-read")).toContain("no model on your keys can read pictures");
+  expect(held.get("kie-shot-edit")).toContain("quote_unavailable");
+  expect(held.get("elevenlabs-sound")).toContain("quote_unavailable");
+  expect(held.get("fal-mesh")).toBe("mesh_delivery");
+  expect(report.outcomes.find((outcome) => outcome.step === "oxen-shot")).toMatchObject({ status: "deferred" });
+  expect(report.outcomes.filter((outcome) => "evidence" in outcome)).toHaveLength(15);
+  expect(report.complete).toBe(true);
+  expect(run.plan.lines.filter((line) => line.status === "held").map((line) => line.step).sort()).toEqual([...held.keys()].sort());
+  expect(run.fakes.kie.jobs().every((job) => job.model !== "kling-video-v4-0-image-to-video")).toBe(true);
+ });
+
+ test("holds each request to twice its quote and the run to its cap, and the plan's own worst case fits the cap", () => {
+  const report = reportOf();
+  expect(run.plan.totalCapMicros).toBeLessThanOrEqual(run.world.runCapMicros);
+  for (const outcome of report.outcomes) {
+   if (!("evidence" in outcome)) continue;
+   const line = paidCapOf(run.plan, outcome.step);
+   expect({ step: outcome.step, held: outcome.evidence.maximumMicros <= line.capMicros }).toEqual({ step: outcome.step, held: true });
+  }
+  for (const row of report.evidence.ledger) expect(row.maximumMicros).toBeLessThanOrEqual(run.plan.lines.reduce((most, line) => Math.max(most, line.capMicros, line.still?.capMicros ?? 0), 0));
+  expect(report.evidence.spentMicros + report.evidence.heldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
+  expect(report.evidence.ledger.length).toBeGreaterThanOrEqual(17);
+ });
+
+ test("prints each run's quote and settlement, its result host and the first-frame match of each take", () => {
+  const lines = reportOf().lines;
+  expect(lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: kling-3\.0\/video quoted \$1\.8875, settled \$/.test(line))).toBe(true);
+  expect(lines.some((line) => /^STUDIO PAID ROUTE 5 fal still-edit: fal-ai\/flux-pro\/kontext quoted .*settled \$0\.0120 \(actual\)$/.test(line))).toBe(true);
+  expect(lines).toContain("STUDIO PAID ROUTE 7 result host tempfile.aiquickdraw.com");
+  expect(lines.filter((line) => /first frame: ssim .*matches the approved still$/.test(line))).toHaveLength(2);
+  expect(lines.some((line) => /^STUDIO PAID ROUTE 9 oxen shot-video: .* deferred: decision D5 \(a\)/.test(line))).toBe(true);
+  expect(lines.filter((line) => line.startsWith("STUDIO PAID ROUTES STAND-IN "))).toHaveLength(3);
+  expect(lines.some((line) => /^STUDIO PAID ROUTES TOTAL settled \$.*of the \$15\.00 cap: 15 sent, 5 refused, 1 deferred, 0 stopped$/.test(line))).toBe(true);
+ });
+
+ test("sends only to the vendors' own hosts, fetches results only from sourced result hosts, and feeds a later route only a vendor's own result URL", () => {
+  const { evidence } = reportOf();
+  expect(run.world.egress.refused()).toBe(0);
+  const allowed = new Set([...paidApiHosts(), ...paidResultHosts()]);
+  for (const request of run.world.egress.requests) expect(allowed.has(request.host)).toBe(true);
+  expect(evidence.resultHosts.length).toBeGreaterThan(0);
+  for (const host of evidence.resultHosts) expect(paidResultHosts()).toContain(host);
+  expect(run.world.deps.providerInputHosts).toEqual(paidResultHosts());
+  expect(new Set([...run.world.results.values()].map((record) => record.host)).size).toBeGreaterThan(1);
+  for (const record of run.world.results.values()) expect(record.url.startsWith(`https://${record.host}/`)).toBe(true);
+  expect(run.fakes.kie.jobs().some((job) => JSON.stringify(job.input).includes("v3.fal.media"))).toBe(true);
+ });
+
+ test("writes its settlement summary ahead of every send, never over the cap, and ends it at what the ledger says", () => {
+  const { settlements } = run.memory;
+  const { evidence } = reportOf();
+  expect(settlements[0]).toEqual({ spentMicros: 0, heldMicros: 0 });
+  for (const total of settlements) expect(total.spentMicros + total.heldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
+  expect(settlements.some((total) => total.heldMicros >= paidCapOf(run.plan, "kie-shot").capMicros)).toBe(true);
+  expect(settlements.at(-1)).toEqual({ spentMicros: evidence.spentMicros, heldMicros: evidence.heldMicros });
+  expect(run.memory.evidence()?.planDigest).toBe(evidence.planDigest);
+ });
+
+ test("keeps every result as an output; a still the fakes draw twice is kept once, under its first name", () => {
+  const names = [...run.memory.outputs.keys()];
+  for (const expected of ["01-fal-still.png", "02-atlas-still.png", "07-kie-shot-take.mp4", "08-atlas-shot-take.mp4", "05-fal-still-edit.png", "13-elevenlabs-speech.mp3", "14-atlas-speech.mp3", "18-kie-music.mp3"]) expect(names).toContain(expected);
+ });
+
+ test("an input URL on a host no policy names is refused by the studio with nothing sent", async () => {
+  const kieShot = reportOf().outcomes.find((outcome) => outcome.step === "kie-shot");
+  if (kieShot === undefined || !("evidence" in kieShot) || kieShot.evidence.still === undefined) throw new Error("the shot made no still");
+  const still = kieShot.evidence.still;
+  run.world.results.set(still.digest, { url: "https://evil.example/still.png", host: "evil.example", mediaType: "image/png", bytes: 1 });
+  const before = posts(run);
+  const base = paidJobOf(paidStep("fal-still-edit"), { "kie-shot#still": still });
+  const job = { ...base, unit: { kind: "proof", id: "tamper" }, result: { ...base.result, artifactId: "poc-study/paid-routes-tamper/1" } };
+  await setPaidClassCap(run.world.db, run.world.address.accountId, "still-edit", 100_000);
+  const queued = await enqueueStudioMediaJob(run.world.db, run.world.address, job, { clock: () => run.world.clock.now() });
+  for (let sweep = 0; sweep < 6; sweep++) await nudgeStudioWork(run.world.work, run.world.address, { budgetMs: 45_000 });
+  const view = await readStudioMediaJob(run.world.db, run.world.address, queued.actionId);
+  expect(view.outcome?.outcome).not.toBe("result");
+  expect(posts(run)).toBe(before);
+ });
+});
+
+describe("a run that would pass its limit is refused by the run, before any send", () => {
+ test("A1 had less room than the run's cap, reserved another amount, or reserved nothing: nothing is sent, held or written", async () => {
+  const run = await open();
+  try {
+   const refusals = [
+    [{ ...A1, remainingBeforeMicros: 14_999_999 }, /A1 had .* left, which is less than the run's cap/],
+    [{ ...A1, reservedMicros: 14_000_000 }, /A1 reserved .* but the run's cap is/],
+    [{ ...A1, reservationId: "" }, /no A1 reservation/],
+   ] as const;
+   for (const [a1, message] of refusals) {
+    await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(message);
+   }
+   expect(run.fakes.sent()).toBe(0);
+   expect((await run.world.db.listActions("hostedAccounts/placeholder", "none")).length).toBe(0);
+   expect(run.memory.settlements).toEqual([]);
+   expect(run.memory.outputs.size).toBe(0);
+  } finally {
+   await close(run);
+  }
+ });
+
+ test("a plan whose requests could hold more than the run's cap is refused before the studio is even locked", async () => {
+  const run = await open({ runCapMicros: 1_000_000 });
+  try {
+   expect(run.plan.totalCapMicros).toBeGreaterThan(1_000_000);
+   await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1: { ...A1, reservedMicros: 1_000_000 }, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(/could hold .* more than the run's cap/);
+   expect(run.fakes.sent()).toBe(0);
+   expect(run.memory.settlements).toEqual([]);
+  } finally {
+   await close(run);
+  }
+ });
+});
+
+describe("the checked-in fetch-policy table", () => {
+ test("refuses every route with no result row before any send, and sends the routes that need none", async () => {
+  const run = await open();
+  try {
+   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink });
+   expect(report.complete).toBe(false);
+   expect(run.fakes.fal.jobs.length + run.fakes.kie.jobs().length + run.fakes.atlas.jobs.length).toBe(0);
+   const refused = report.outcomes.filter((outcome) => outcome.status === "refused").map((outcome) => outcome.step);
+   for (const step of ["fal-still", "atlas-still", "kie-shot", "atlas-shot", "kie-music", "atlas-music", "kie-lip-sync"]) expect(refused).toContain(step);
+   expect(report.outcomes.find((outcome) => outcome.step === "elevenlabs-speech")).toMatchObject({ status: expect.stringMatching(/settled|awaiting_settlement/) });
+   expect(run.plan.lines.filter((line) => line.resultRoute === "no_row").length).toBeGreaterThan(10);
+  } finally {
+   await close(run);
+  }
+ }, 300_000);
+});
+
+describe("the first-frame measurement", () => {
+ test("reports a take that does not open on its still, and the run still finishes the shot", async () => {
+  const restore = injectPaidFetchPolicies();
+  const run = await open({ video: "black" });
+  try {
+   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["kie-shot"] });
+   expect(report.outcomes).toHaveLength(1);
+   expect(report.outcomes[0]).toMatchObject({ step: "kie-shot" });
+   expect(report.lines.some((line) => /first frame: ssim .*does not match the approved still$/.test(line))).toBe(true);
+  } finally {
+   await close(run);
+   restore();
+  }
+ }, 300_000);
+});
