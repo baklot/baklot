@@ -70,7 +70,7 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
     inUse ? h("p", { class: "made-in-use" }, `Version ${view.version} is in use.`) : null,
   );
   // An imported production has no stage module: every stage of it is drawn with the generic blocks and its records.
-  const content = changeWork(view, session, actions, head, (view.imported === true ? genericStage : STUDIO_CLIENT_STAGE_MODULES[view.stage.id]).made({ view, session, actions }));
+  const content = changeWork(view, session, actions, head, ("imported" in view && view.imported === true ? genericStage : STUDIO_CLIENT_STAGE_MODULES[view.stage.id]).made({ view, session, actions }));
   return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);
 }
 

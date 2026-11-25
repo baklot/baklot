@@ -50,7 +50,7 @@ export function holdLive(page: LivePage): void {
   const setLine = (kind: "lost" | "back" | null): void => {
     const area = work();
     if (area === null) return;
-    for (const line of area.querySelectorAll(":scope > .live-lost, :scope > .live-back")) line.remove();
+    area.querySelectorAll(":scope > .live-lost, :scope > .live-back").forEach((line) => line.remove());
     if (kind !== null) area.prepend(h("p", { class: `live-${kind} glass-pane`, role: "status" }, kind === "lost" ? LOST : "Back online."));
   };
   const onState = (state: LiveState): void => {
@@ -64,7 +64,7 @@ export function holdLive(page: LivePage): void {
     backTimer = window.setTimeout(() => setLine(null), BACK_MS);
   };
   const onPresence = (viewers: readonly LiveViewer[]): void => {
-    for (const line of document.querySelectorAll('[data-screen="stage"] .stage-head > .presence')) line.remove();
+    document.querySelectorAll('[data-screen="stage"] .stage-head > .presence').forEach((line) => line.remove());
     const words = presenceWords(viewers, page.stageId);
     if (words !== null) document.querySelector('[data-screen="stage"] .stage-head > .stage-status')?.after(h("p", { class: "presence" }, words));
   };
