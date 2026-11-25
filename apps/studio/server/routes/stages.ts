@@ -1,6 +1,8 @@
 import { anchorSchema, creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import type { StageNoteAnchor } from "../../../../packages/core/src/studio/stage-note.ts";
-import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
+import { isStudioState } from "../../../../packages/pipeline/src/hosted/studio/kind.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
@@ -25,7 +27,7 @@ import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/
 import { assertStageCallReady, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
-import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
@@ -95,7 +97,9 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
   const productionId = ctx.params["id"] ?? "";
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
-  await studioProductionOf(rt.db, address);
+  // An import is read and reviewed by its owner: its calls and notes are recorded and start nothing.
+  const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+  if (production === null || !(isStudioState(production.state) || isImportedState(production.state))) throw new HttpError(404, "not_found");
   if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
   return address;
 }

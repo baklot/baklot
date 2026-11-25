@@ -10,6 +10,7 @@ import {
 } from "./access.ts";
 import { studioPolicyPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { amendStudioMemberships } from "./production.ts";
@@ -215,8 +216,7 @@ function requiredMembers(value: Json | null): readonly StudioMemberEntry[] {
 function invitationSnapshot(values: InvitationValues, address: StudioAddress, email: string, accountId: string | null): InvitationSnapshot {
   const production = values.get(hostedProductionPath(address.accountId, address.productionId)) as Production | null | undefined;
   const state = production?.state;
-  const imported = state !== null && typeof state === "object" && !Array.isArray(state)
-    && state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
+  const imported = isImportedState(state);
   if (production === null || production === undefined || production.id !== address.productionId
     || (!isStudioState(production.state) && !imported) || state === null || typeof state !== "object" || Array.isArray(state)
     || !Number.isSafeInteger(state.policyVersion) || (state.policyVersion as number) < 1) throw new StudioInvitationRefused("not_found");

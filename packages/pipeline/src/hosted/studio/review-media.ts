@@ -25,6 +25,7 @@ import { readStudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioReviewWorkIndex, STUDIO_REVIEW_WORK_FORMAT, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, syncStudioReviewWork, writeStudioReviewWorkIndex } from "./review-media-index.ts";
 import { buildStudioReviewTimeline, studioReviewTargetUrl } from "./review-timeline.ts";
 import type { StageId, StudioMadeBy, StudioMediaRef, StudioStageNote, StudioStageView } from "./stage-view.ts";
+import { isImportedState } from "./imported-kind.ts";
 
 export type StudioReviewMediaState = ReviewMediaState;
 export type StudioDerivedReviewMedia = ReviewMediaOutcome;
@@ -300,13 +301,9 @@ function proofMatches(file: StudioStagedReviewFile, proof: StudioReviewPromotion
     metadata.contentType === file.mediaType && fields !== undefined && Object.keys(fields).length === 3 &&
     fields.digest === file.digest && fields.bytes === String(file.bytes) && fields.mediaType === file.mediaType;
 }
-function imported(production: Production | null): boolean {
-  const value = production?.state;
-  return value !== null && typeof value === "object" && !Array.isArray(value) && value.hostedAdmission === "imported-v1" && value.stateFormat === "imported-state-v1";
-}
 function requireWritableProduction(production: Production | null, address: StudioAddress): void {
   if (production === null || production.id !== address.productionId) throw new StudioReviewMediaRefused("not_found", "Production not found");
-  if (imported(production)) throw new StudioReviewMediaRefused("read_only", "Imported productions are read only");
+  if (isImportedState(production.state)) throw new StudioReviewMediaRefused("read_only", "Imported productions are read only");
 }
 function clock(rt: Pick<StudioRuntime, "clock">): number {
   return (rt.clock ?? Date.now)();
@@ -1851,6 +1848,9 @@ export function studioViewMediaRefs(view: Pick<StudioStageView, "made">): readon
             add(card.sketch);
             for (const earlier of card.earlier) add(earlier.still);
           }
+          break;
+        case "records":
+          for (const record of block.records) add(record.media);
           break;
         case "shot-details":
           for (const shot of block.shots) add(shot.still);

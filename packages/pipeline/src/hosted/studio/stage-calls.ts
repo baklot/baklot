@@ -19,6 +19,7 @@ import { readStudioProductionView, type StudioProductionView } from "./controlle
 import { studioEvidenceNodes } from "./graph.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioPlacement } from "./projects.ts";
@@ -125,6 +126,8 @@ export interface StudioStageCallView {
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
  readonly fence: StudioStageCallFence;
+ /** True for a stage of an imported production (imported.ts): a plain call, never a decision, and it starts nothing. */
+ readonly imported?: true;
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
@@ -311,6 +314,8 @@ export async function readStageSourceFence(reader: StudioReader, address: Studio
   Promise.resolve().then(() => studioReviewSequence(reader, address)),
  ] as const);
  const production = settledValue(productionResult);
+ // An import has no controller, artifacts or reviews. Its record is the source: a re-import changes its digest.
+ if (production !== null && isImportedState(production.state)) return { artifacts: studioDigest(null), production: studioDigest(production), controller: studioDigest(null), reviewSequence: null, series: null };
  if (production === null || !isStudioState(production.state)) refuse("not_found", "studio production not found");
  const controller = settledValue(controllerResult);
  const seriesIndex = settledValue(seriesResult);
@@ -332,7 +337,8 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
  const keys: readonly (keyof WorkflowBinding)[] = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"];
  return keys.every((key) => a[key] === b[key]);
 }
-function bindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { readonly id: string; readonly inputDigest: string }[]): StudioStageBinding {
+/** One stage's binding: its artifact refs and evidence, sorted and unique by id, with their digest. */
+export function studioStageBindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { readonly id: string; readonly inputDigest: string }[]): StudioStageBinding {
  const refs = [...artifacts].sort((a, b) => a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0);
  const items = [...evidence].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
  if (new Set(refs.map((item) => item.artifactId)).size !== refs.length || new Set(items.map((item) => item.id)).size !== items.length) throw new StateValueIntegrityError("duplicate stage binding id");
@@ -433,7 +439,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   }));
   evidence.push(...items.flatMap((result) => settledValue(result)));
  }
- return bindingOf(artifacts, evidence);
+ return studioStageBindingOf(artifacts, evidence);
 }
 
 /** Refuses a shared source whose artifact, controller, review, production or series pointers moved. */
@@ -481,7 +487,8 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
  const commission = await readStudioCommission(reader, address);
  const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
  const stage = effectiveStageDefinition(loadStudioStageRegistry(), view.stageId, scope).definition;
- if ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage)) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
+ // An import's stages are never decisions, whatever the registry says of the stage in a studio production.
+ if (view.imported !== true && ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage))) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
  return stage;
 }
 function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[]): void {
@@ -546,7 +553,8 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
   const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
   const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  const study = studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+  // A call on an import records a review and starts nothing: no study, whatever the stage would start in a studio production.
+  const study = input.view.imported === true ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
   assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? [])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);

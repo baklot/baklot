@@ -21,6 +21,7 @@ import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { recoverDeclinedStudioAssetGeneration } from "./asset-generation-request.ts";
 import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
 import type { StudioAct } from "./act.ts";
@@ -258,7 +259,8 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
     }
     rt = { ...rt, db: scope === undefined ? fenced.db : fenceStudioReplayDatabase(fenced.db, address, epoch, scope) };
     const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-    if (production !== null && !isStudioState(production.state) && address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID) {
+    // Step 0 of the turn order (K19): an imported production is read-only. Nothing is advanced, queued or woken for it, whatever the act.
+    if (production !== null && (isImportedState(production.state) || (!isStudioState(production.state) && address.productionId !== STUDIO_LIBRARY_PRODUCTION_ID))) {
       await assertStudioWorkActive(rt.db, address, epoch);
       return "delivered";
     }

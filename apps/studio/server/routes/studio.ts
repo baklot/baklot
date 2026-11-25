@@ -10,6 +10,7 @@ import { hostedProductionPath, type Json, type Production } from "../../../../pa
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { isStudioProductionArchived, readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
 import { loadStudioProposal, StudioChangeRefused } from "../../../../packages/pipeline/src/hosted/studio/change.ts";
 import { quoteStudioChange, sendStudioChange, studioChangeRequestView } from "../../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import { StudioCommissionMismatch } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
@@ -260,6 +261,9 @@ async function studioAddressOf(rt: StudioRuntime, ctx: StudioContext, accountId:
  const productionId = ctx.params["id"] ?? "";
  if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
  const address: StudioAddress = { accountId, productionId };
+ // An imported production cannot be changed: its pages say so and so does the server.
+ const stored = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+ if (stored !== null && isImportedState(stored.state)) throw new HttpError(409, "read_only");
  await refusals(() => studioProductionOf(rt.db, address));
  if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
  return address;
