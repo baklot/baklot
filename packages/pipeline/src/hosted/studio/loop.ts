@@ -59,7 +59,7 @@ import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentReg
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
-import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
+import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
@@ -968,6 +968,14 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    parts.push([{
     instrument: node.instrument, check: "measure", result: "held", reasons: [subjects.unavailable],
     ...(node.decides !== "required" && (standing === null || ("decides" in standing && standing.decides === false)) ? { decides: false as const } : {})
+   }]);
+   continue;
+  }
+  if (subjects.subjects.length === 0 && node.decides === "required" && !studioEmptyMeansNotApplicable(registry, node.instrument)) {
+   // The evaluated view holds such a check (studioAuthorityUnarmed). The run records the same hold, never a pass that measured nothing.
+   parts.push([{
+    instrument: node.instrument, check: "measure", result: "held",
+    reasons: [`no_subject: ${node.instrument} found nothing to measure for this unit, and its entry does not say that means the check does not apply`]
    }]);
    continue;
   }

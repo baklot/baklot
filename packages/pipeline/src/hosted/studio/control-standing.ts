@@ -244,13 +244,17 @@ export function studioAuthorityUnarmed(input: {
   if (node.decides !== "required") return false;
   if (release === null) return true;
   const media = mediaOf?.(node) ?? node.media;
-  if (media.length === 0) return !emptyMeansNotApplicable(node, registry);
+  if (media.length === 0) return node.authority !== "instrument" || !studioEmptyMeansNotApplicable(registry, node.instrument);
   return media.some((medium) => "holds" in studioCheckStanding({ node, medium, release, confirmed, catalog, judgeModel: null, judged: false }));
  });
 }
 
-/** Whether the node's instrument declares that an empty subject list means its check does not apply to the unit. */
-function emptyMeansNotApplicable(node: StudioEvidenceNode, registry: StudioInstrumentRegistry | undefined): boolean {
- const entry = registry?.[node.instrument];
- return node.authority === "instrument" && entry?.kind === "media" && entry.emptyMeansNotApplicable === true;
+/**
+ * Whether an empty subject list means this instrument's check does not apply to the unit, which only the instrument's own registry
+ * entry can say. The evaluated view (studioAuthorityUnarmed) and the gate executor (instrumentOutcome) both ask it, so a required
+ * check with nothing to measure holds its unit in the view and records a hold in the run, never a pass that measured nothing.
+ */
+export function studioEmptyMeansNotApplicable(registry: StudioInstrumentRegistry | undefined, instrument: string): boolean {
+ const entry = registry?.[instrument];
+ return entry?.kind === "media" && entry.emptyMeansNotApplicable === true;
 }
