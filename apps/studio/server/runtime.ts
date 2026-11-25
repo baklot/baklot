@@ -870,7 +870,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   deliverJournalAct: (address, token, expectedEpoch) => deliverStudioJournalAct(studio, address, token, expectedEpoch),
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
-    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, clock, untilMs,
+    isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
     release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch,
    });
   },

@@ -32,6 +32,7 @@ import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 import { runDocumentControls, type ControlFileInput } from "../../packages/pipeline/src/hosted/studio/instruments/controls.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioMediaInstrumentEntry } from "../../packages/pipeline/src/hosted/studio/instruments/index.ts";
+import { assemblyEditJudge } from "../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const CONTROLS_DIR = "manifests/studio-controls";
@@ -72,7 +73,8 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
  "loudness-measured": `${INSTRUMENTS_DIR}/media/sound.ts`,
  // W2-MEASURE delivery slice and its finish.
  "claim-integrity": `${INSTRUMENTS_DIR}/claim-integrity.ts`,
- "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity.ts`,
+ // The digest is taken over the judge's closure: it imports the instrument and assembly's own build, so a byte of either moves it.
+ "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity-judge.ts`,
  "caption-timing-vs-narration-cues": `${INSTRUMENTS_DIR}/caption-timing.ts`,
  "conformance-to-locked-edit": `${INSTRUMENTS_DIR}/conformance.ts`,
  "archive-matches-request": `${INSTRUMENTS_DIR}/media/archive.ts`,
@@ -343,7 +345,7 @@ export function repoInput(): GateReleaseInput {
   mediaControls: manifests(MEDIA_CONTROLS_DIR),
   techniques: readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((name) => name.endsWith(".json")).sort().map((name) => `${TECHNIQUES_DIR}/${name}`),
   read: readRepo,
-  deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries },
+  deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries, editJudge: assemblyEditJudge },
  };
 }
 

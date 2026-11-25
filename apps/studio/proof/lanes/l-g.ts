@@ -259,7 +259,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     lines.push(`judged read: one ${operation.operationClass} operation at station ${operation.stationId ?? "none"}, ${operation.state}, parented to its gate action; spend settled against the production and nothing left reserved; the Gemini fake saw ${wire.length} requests (${[...new Set(wire.map((path) => path.replace(/^.*:/, "")))].join(", ")})`);
 
     // ---- the cut and package document checks, on their committed examples --------------------------------------------------
-    const deps: StudioInstrumentDeps = { isProven: runtime.isProven };
+    const deps: StudioInstrumentDeps = { isProven: runtime.isProven, editJudge: runtime.editJudge };
     const state = (await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE)).state;
     for (const instrument of ["conformance-to-locked-edit", "caption-timing-vs-narration-cues"]) {
       const entry = STUDIO_INSTRUMENTS[instrument];

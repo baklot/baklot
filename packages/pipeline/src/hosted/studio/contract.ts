@@ -22,6 +22,7 @@ import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHoste
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioProgramWorker } from "../../../../bridge/src/program-client.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
+import type { EditJudge } from "./edit-judge.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
 import {
@@ -822,6 +823,8 @@ export interface StudioRuntime {
   agentReviewSource?: StudioAgentReviewSourcePort;
   media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;
+  /** Assembly's build as the judge of a cut's edit validity. The engine never imports assembly, so the process supplies it; without it the check holds. */
+  editJudge?: EditJudge | undefined;
   tools?: StudioToolPort;
   production?: StudioProductionPort;
   /** Absent in a process with no editorial renders configured. */

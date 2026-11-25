@@ -225,7 +225,10 @@ export function studioAuthorityDecides(input: {
  });
 }
 
-/** A required agent node holds until its actual medium has an accepted confirmation. */
+/**
+ * A required agent node holds until its actual medium has an accepted confirmation. A required tool check that the unit gives
+ * nothing to measure (an empty subject list: a composite shot has no generated still) has nothing to arm and holds nothing.
+ */
 export function studioAuthorityUnarmed(input: {
  readonly nodes: readonly StudioEvidenceNode[];
  readonly release: StudioGateRelease | null;
@@ -238,7 +241,7 @@ export function studioAuthorityUnarmed(input: {
   if (node.decides !== "required") return false;
   if (release === null) return true;
   const media = mediaOf?.(node) ?? node.media;
-  if (media.length === 0) return true;
+  if (media.length === 0) return node.authority !== "instrument";
   return media.some((medium) => "holds" in studioCheckStanding({ node, medium, release, confirmed, catalog, judgeModel: null, judged: false }));
  });
 }

@@ -56,6 +56,7 @@ import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } fro
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
+import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { loadStudioCheckCalls, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, type StudioConfirmedChecks } from "./control-standing.ts";
 import { readStudioProduction } from "./production.ts";
@@ -83,6 +84,8 @@ export interface StudioAdvanceRuntime {
  readonly release?: StudioGateRelease | undefined;
  /** Free media measurements use the process's port; the engine never imports a worker. */
  readonly measure?: StudioMeasurePort | undefined;
+ /** Assembly's build as the judge of a cut's edit validity (the engine never imports assembly). Absent: the cut's edit validity holds. */
+ readonly editJudge?: EditJudge | undefined;
  readonly clock?: (() => number) | undefined;
  readonly leaseMs: number;
  /** Bind all advancement, including claims and publication, to this work epoch. */
@@ -146,7 +149,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
  const catalog = runtime.catalog ?? defaultCatalog;
  return {
   release: runtime.release ?? STUDIO_GATE_RELEASE,
-  deps: { isProven: runtime.isProven, catalog },
+  deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
   clock: runtime.clock ?? Date.now,
   leaseMs: runtime.leaseMs,
@@ -290,7 +293,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
       const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(db, address)]);
       const scope = studioAgentStageScope(source, view.state, commission);
       const tasks = loadStudioAgentTasks();
-      const resolved = resolve({ isProven: rt.isProven, catalog: rt.catalog, release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
+      const resolved = resolve({ isProven: rt.isProven, catalog: rt.catalog, editJudge: rt.editJudge, release, clock: rt.clock, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs });
       const confirmed = await loadStudioCheckCalls(db, release, resolved.deps.catalog ?? []);
       for (const gate of possible) {
        const nodes = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "agent");
