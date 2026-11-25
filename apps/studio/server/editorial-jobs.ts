@@ -44,13 +44,17 @@ export function cloudRunEditorialJobs(input: {
   };
 }
 
-/** Runs the render in this process on the local stack. The start does not wait for the render. */
-export function localEditorialJobs(rt: StudioEditorialRenderRuntime): StudioEditorialRuntime["jobs"] {
+/**
+ * Runs the render in this process on the local stack. The start does not wait for the render. `afterFinished` is the wake:
+ * it runs once the render has finished, so the stage that asked for it can record the result (the animatic does).
+ */
+export function localEditorialJobs(rt: StudioEditorialRenderRuntime, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
   return {
     async start(target) {
-      void withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 }, () =>
-        runStudioEditorialRender(rt, { accountId: target.accountId, productionId: target.productionId }, target.renderId, { runner: `local-${randomUUID()}` }))
-        .catch((error: unknown) => { console.error("Editorial render failed", error); });
+      void withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 }, async () => {
+        const run = await runStudioEditorialRender(rt, { accountId: target.accountId, productionId: target.productionId }, target.renderId, { runner: `local-${randomUUID()}` });
+        if (run.disposition === "finished") await afterFinished?.(target);
+      }).catch((error: unknown) => { console.error("Editorial render failed", error); });
       return true;
     },
   };
