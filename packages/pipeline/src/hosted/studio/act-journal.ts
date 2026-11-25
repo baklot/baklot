@@ -6,6 +6,7 @@ import type { StudioAddress } from "./controller-core.ts";
 import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope } from "./resume-hold.ts";
 import { readStudioActJournal, studioActJournalPath, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
+import { StudioFollowOnWaiting } from "./held-gates.ts";
 
 
 /**
@@ -35,6 +36,7 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       held = true;
     }
   } catch (error) {
+    if (error instanceof StudioFollowOnWaiting) return "stopped";
     const changed = await rt.db.transaction(async (tx) => {
       const [current, currentFence] = await Promise.all([readStudioActJournal(tx, address), readStudioWorkFence(tx, address)]);
       const saved = current?.entries[token.key];

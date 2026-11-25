@@ -35,7 +35,7 @@ import {
  type StudioGateFinished,
  type StudioProductionView,
 } from "./controller.ts";
-import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, type StudioAddress } from "./controller-core.ts";
+import { fenceStudioWorkDatabase, outstandingStudioActions, readStudioHead, readStudioPlanPointer, studioCommitFence, studioProduction, studioSerializingActions, type StudioAddress } from "./controller-core.ts";
 import {
  INTENT_UNIT,
  studioDigest,
@@ -53,6 +53,7 @@ import {
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode, type StudioProductionForm } from "./dependency-graph.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { StudioFollowOnWaiting, studioAuthorizedInFlight } from "./held-gates.ts";
 import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMediaSubjects, StudioMeasurePort } from "./instruments/media/port.ts";
@@ -371,6 +372,16 @@ async function reviewedGate(loop: Loop, action: Action): Promise<boolean> {
  return false;
 }
 
+/** A reviewed replan behind only the owner's own in-flight work waits for it. Any other blocker keeps the replan held for a later Resume. */
+async function reviewedReplanBlocked(loop: Loop): Promise<boolean> {
+ const blockers = await studioSerializingActions(loop.db, loop.address);
+ if (blockers.length === 0) return false;
+ for (const blocker of blockers) {
+  if (!studioAuthorizedInFlight(blocker, loop.epoch, blocker.kind === STUDIO_GATE_ACTION_KIND && await reviewedGate(loop, blocker))) return true;
+ }
+ throw new StudioFollowOnWaiting();
+}
+
 /** Do not treat independently accepted current-epoch gates as held follow-on. */
 async function gateNeedsReview(loop: Loop, action: Action): Promise<boolean> {
  if (loop.scope === undefined && (!loop.holdNewGates || studioReleaseScope(action, loop.epoch) === null)) return false;
@@ -454,7 +465,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  const unit = payload === null ? null : studioUnitOf(payload.unitId);
  const confirmed = freeOnly ? await loadStudioCheckCalls(loop.db, loop.rt.release, loop.rt.deps.catalog ?? []) : undefined;
  if (freeOnly && (unit === null || payload?.cost !== "free")) return false;
- if (freeOnly && (await outstandingStudioActions(loop.db, loop.address)).some((other) => other.id !== action.id
+ if (freeOnly && (await studioSerializingActions(loop.db, loop.address)).some((other) => other.id !== action.id
   && (other.status !== "pending" || payloadOf(other, loop.address.productionId)?.authority !== "agent"))) return false;
  if (!await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope, wake?.reviewed)) return false;
  const claimDb: StateDatabase = {
@@ -524,13 +535,13 @@ async function runOutstandingInstrumentActions(loop: Loop): Promise<boolean> {
  return changed;
 }
 
-/** Step: re-plan when the head binds an earlier plan revision and nothing is outstanding (L52, step 5). */
+/** Step: re-plan when the head binds an earlier plan revision and nothing that serializes work is outstanding: a held gate that never ran does not (L52, step 5; #283). */
 async function replanIfBehind(loop: Loop): Promise<boolean> {
  const pointer = await readStudioPlanPointer(loop.db, loop.address);
  const head = await readStudioHead(loop.db, loop.address);
  if (pointer === null || head === null) return false;
  if (head.planRevision === pointer.revision && head.planDigest === pointer.digest) return false;
- if ((await outstandingStudioActions(loop.db, loop.address)).length > 0) {
+ if ((await studioSerializingActions(loop.db, loop.address)).length > 0) {
   loop.waiting.push({ step: "replan", reasons: ["an action is outstanding for this production"] });
   return false;
  }
@@ -730,7 +741,7 @@ async function onePass(loop: Loop): Promise<boolean> {
    const approved = loop.scope.release.intent?.replan;
    if (!approved || approved.from.planRevision !== head.planRevision || approved.from.planDigest !== head.planDigest
     || approved.to.revision !== pointer.revision || approved.to.digest !== pointer.digest
-    || (await outstandingStudioActions(loop.db, loop.address)).length > 0) pendingIntent = true;
+    || await reviewedReplanBlocked(loop)) pendingIntent = true;
    else {
     try {
      if ((await replanStudioProduction(loop.db, loop.address, { clock: loop.rt.clock, expectedEpoch: loop.epoch, reviewedReplan: approved })).replanned) changed = true;

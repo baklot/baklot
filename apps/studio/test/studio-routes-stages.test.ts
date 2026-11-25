@@ -5,7 +5,7 @@ import { productionBudgetPath } from "../../../packages/pipeline/src/hosted/budg
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
-import { STUDIO_ARCHIVE_BUSY, STUDIO_ARCHIVE_NOT_READY } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
+import { STUDIO_ARCHIVE_BUSY, STUDIO_ARCHIVE_NOT_READY, STUDIO_RESTORE_NOT_READY } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import { studioPolicyPath, studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
@@ -169,7 +169,8 @@ describe("studio stage routes", () => {
     expect(storedText(db)).toBe(beforeRestoreRefusal);
     const restoreRefusal = await send(withoutCutover, "POST", `${root}/restore`, { ...withoutCutoverSession, json: {} });
     expect(restoreRefusal.status).toBe(409);
-    expect(jsonOf(restoreRefusal)).toEqual({ error: "not_ready", message: STUDIO_ARCHIVE_NOT_READY });
+    expect(jsonOf(restoreRefusal)).toEqual({ error: "not_ready", message: STUDIO_RESTORE_NOT_READY });
+    expect(STUDIO_RESTORE_NOT_READY).not.toBe(STUDIO_ARCHIVE_NOT_READY);
     expect(storedText(db)).toBe(beforeRestoreRefusal);
     const home = jsonOf(await send(stack, "GET", "/api/studio/home", { cookie: session.cookie })) as StudioHomeView;
     expect(home.archived).toBe(1);

@@ -27,6 +27,9 @@
 .resume-page .call-alert { margin: 0; }
 /* What Resume lets continue and what can still wait after it read as two paragraphs, at the list's own 16px. */
 .resume-page .resume-act > .meta { margin-top: 16px; }
+/* The compiler's findings on a plan that does not compile: one finding to a line, wrapping rather than widening the page. */
+.resume-page .plan-failures { display: grid; gap: 8px; margin: 12px 0 0; padding-left: 20px; }
+.resume-page .plan-failures > li { min-width: 0; overflow-wrap: anywhere; }
 
 /* ---- Narrow widths: the held table stacks as every ledger does at 640px ------------------------------------------------ */
 @media (max-width: 640px) {
