@@ -317,22 +317,42 @@ export interface A1ReserveInput {
   readonly capMicros: number;
   readonly now: number;
 }
+/** What a reservation came to: the ledger's standing, and whether this very reservation was already open as asked for, so that nothing was written. */
+export interface A1Reserved {
+  readonly standing: A1Standing;
+  readonly repeated: boolean;
+}
+
+/**
+ * The id of the reservation the first attempt of a dispatch makes: its label and the run's own number, which every job and every
+ * attempt of one dispatch shares. The reserve step makes the reservation under it and the settle step looks it up by deriving it,
+ * so settling never depends on what the reserve step managed to publish before its runner died.
+ */
+export function a1ReservationIdFor(label: string, runId: string, attempt = "1"): string {
+  if (!LABEL.test(label) || !/^[1-9][0-9]{0,19}$/.test(runId) || !/^[1-9][0-9]{0,4}$/.test(attempt)) throw new A1Refused("invalid", "a reservation id needs a label and the run and attempt numbers as whole numbers");
+  return `${label}-${runId}-${attempt}`;
+}
+
 /**
  * Reserves one run's cap before its first real call. The preflight and the write are one transaction, so a run that does not
- * fit writes nothing and a run that fits holds its room against every run that starts after it.
+ * fit writes nothing and a run that fits holds its room against every run that starts after it. Asking again for the reservation
+ * that is already open, with the same label, run and cap, is the same reservation: a step that committed and died before it could
+ * say so is repeated and writes nothing. Any other use of an id that was made is refused.
  */
-export async function reserveA1(db: StateDatabase, input: A1ReserveInput): Promise<A1Standing> {
+export async function reserveA1(db: StateDatabase, input: A1ReserveInput): Promise<A1Reserved> {
   if (!ID.test(input.id) || !LABEL.test(input.label) || !ID.test(input.runId) || !Number.isSafeInteger(input.now) || input.now < 0) throw new A1Refused("invalid", "a reservation needs an id, a label, the run and the time");
   return db.transaction(async (tx) => {
     const ledger = await readIn(tx);
     const before = a1Standing(ledger);
-    if (before.open.some((item) => item.id === input.id) || ledger.entries.some((entry) => entry.kind === "reserve" && entry.id === input.id)) {
+    const made = ledger.entries.find((entry): entry is A1ReserveEntry => entry.kind === "reserve" && entry.id === input.id);
+    if (made !== undefined) {
+      if (before.open.some((item) => item.id === input.id) && made.label === input.label && made.runId === input.runId && made.capMicros === input.capMicros) return { standing: before, repeated: true };
       throw new A1Refused("duplicate_reservation", `reservation ${input.id} already exists`);
     }
     a1Preflight(before, input.capMicros);
     const entry: A1ReserveEntry = { kind: "reserve", id: input.id, label: input.label, runId: input.runId, capMicros: input.capMicros, at: new Date(input.now).toISOString() };
     append(tx, ledger, entry);
-    return a1Standing({ ...ledger, entries: [...ledger.entries, entry] });
+    return { standing: a1Standing({ ...ledger, entries: [...ledger.entries, entry] }), repeated: false };
   });
 }
 
@@ -421,7 +441,9 @@ export function a1PinnedDatabase(env: Env): string {
 /**
  * One ledger step of the paid-routes workflow, from its environment. `standing` reads (and, given a cap, checks that it would
  * fit); `open` is the operator's grant; `reserve` runs before the vendor-key job; `settle` runs after it, from the run's
- * settlement summary when there is one and otherwise at the most the run could have cost.
+ * settlement summary when there is one and otherwise at the most the run could have cost. The reservation `settle` closes is the
+ * one named, or else the one the run's own number gives (a1ReservationIdFor): the reserve step may have committed and died before
+ * it published its id, so the settle job does not wait for it, and a run that reserved nothing leaves nothing to settle.
  */
 export async function runA1Mode(db: StateDatabase, mode: A1Mode, env: Env, now: number): Promise<A1Outcome> {
   const lines: string[] = [];
@@ -449,22 +471,31 @@ export async function runA1Mode(db: StateDatabase, mode: A1Mode, env: Env, now: 
     if (mode === "reserve") {
       const runId = required(env, "A1_RUN_ID");
       const attempt = required(env, "A1_RUN_ATTEMPT");
+      const label = required(env, "A1_LABEL");
       if (!/^[1-9][0-9]{0,19}$/.test(runId) || !/^[1-9][0-9]{0,4}$/.test(attempt)) throw new A1Refused("invalid", "the run and attempt numbers must be whole numbers");
       const cap = Number(required(env, "A1_CAP_MICROS"));
-      const id = `${required(env, "A1_LABEL")}-${runId}-${attempt}`;
-      const standing = await reserveA1(db, { id, label: required(env, "A1_LABEL"), runId, capMicros: cap, now });
-      lines.push(`A1 ledger: reserved ${a1Dollars(cap)} as ${id} before the first call`);
-      lines.push(standingLine(standing));
+      const id = a1ReservationIdFor(label, runId, attempt);
+      const reserved = await reserveA1(db, { id, label, runId, capMicros: cap, now });
+      lines.push(reserved.repeated ? `A1 ledger: ${a1Dollars(cap)} was already reserved as ${id} for this run; nothing was written` : `A1 ledger: reserved ${a1Dollars(cap)} as ${id} before the first call`);
+      lines.push(standingLine(reserved.standing));
       outputs["reservation_id"] = id;
       outputs["reserved_micros"] = String(cap);
       return { lines, outputs, refusal: null };
     }
-    const id = required(env, "A1_RESERVATION_ID");
-    const ledger = await readA1Ledger(db);
-    const reservation = ledger?.entries.find((entry): entry is A1ReserveEntry => entry.kind === "reserve" && entry.id === id);
-    if (reservation === undefined) throw new A1Refused("reservation_unknown", `reservation ${id} was never made`);
+    // A reservation is named by the caller, or, as the workflow's settle job does, by the run it was made for: the reserve step may
+    // have committed and died before it published its id, and a run that reserved nothing then has nothing to settle.
+    const named = env["A1_RESERVATION_ID"]?.trim() ?? "";
+    const id = named !== "" ? named : a1ReservationIdFor(required(env, "A1_LABEL"), required(env, "A1_RUN_ID"));
     const result = required(env, "A1_RUN_RESULT") as A1RunResult;
     if (result !== "success" && result !== "failure" && result !== "cancelled" && result !== "skipped") throw new A1Refused("invalid", "A1_RUN_RESULT must be success, failure, cancelled or skipped");
+    const ledger = await readA1Ledger(db);
+    const reservation = ledger?.entries.find((entry): entry is A1ReserveEntry => entry.kind === "reserve" && entry.id === id);
+    if (reservation === undefined) {
+      if (named !== "") throw new A1Refused("reservation_unknown", `reservation ${id} was never made`);
+      lines.push(`A1 ledger: no reservation ${id} was made for this run, so there is nothing to settle`);
+      return { lines, outputs, refusal: null };
+    }
+
     const file = env["A1_SETTLEMENT_FILE"]?.trim();
     let spent: number;
     let basis: A1SettleBasis;
