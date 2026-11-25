@@ -1,0 +1,331 @@
+/**
+ * The production driver (L-PROD P2, reconcile K19). After every act and every finished piece of work it reads the
+ * production once, decides what is due, and does the one thing that is due next: lock intent, check a still or a take,
+ * make a still or a take, or open a round for a person.
+ *
+ * Rules the driver keeps (04 section 4.2):
+ * - Nothing is written when nothing is due, so a repeated or concurrent call is harmless.
+ * - It never starts paid work no person's act covers. A still starts only once the stage's inputs are accepted (the
+ *   screening is one of them), a take only from a still a person approved, a repair or another take only inside the
+ *   attempts of its context, and a pinned model only from a decision with a passkey.
+ * - The engine is serial: it stops at the first step that writes an outbox action. The next finished action brings the next
+ *   call, so each step is made after the one before it has settled.
+ * - A step that cannot proceed writes nothing and says why.
+ *
+ * Imported by the server that installs the port and by tests. The front door reaches it only through `rt.production`, so
+ * the engine that admits and sends stays off the front door's import closure.
+ */
+import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { StateConflict } from "../production-state.ts";
+import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope } from "./agent-context.ts";
+import { readStudioCommission } from "./commission-store.ts";
+import { shotUnit, studioDigest, INTENT_UNIT, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
+import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
+import { outstandingStudioActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { enqueueStudioGeneration } from "./generation.ts";
+import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
+import { advanceStudio } from "./loop.ts";
+import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
+import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
+import { studioStillRoundStage } from "./production-rounds.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readStudioWorkFence } from "./resume-hold.ts";
+import { openStudioRound, StudioRoundRefused } from "./rounds.ts";
+import { studioCurrentVersion, type StudioReviewState } from "./review.ts";
+import { loadStageBindingSource, readStageCalls, stageBindingFrom } from "./stage-calls.ts";
+import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
+import type { StudioReads } from "./views.ts";
+
+/** What the process may replace. Nothing here widens what the driver may start. */
+export interface StudioProductionDeps {
+  /** The most steps one call may take before it yields. The next act or finished action continues. */
+  readonly maxSteps?: number;
+  /**
+   * Runs the free instrument actions the driver has just enqueued. The default is the studio loop, which runs every
+   * outstanding instrument action of the production. A test that has no registered check for a gate stands in here.
+   */
+  readonly runGates?: (rt: StudioRuntime, address: StudioAddress, epoch: string | null) => Promise<void>;
+}
+
+const MAX_STEPS = 32;
+
+type Held = StudioProductionStepResult["held"][number];
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type Result = Mutable<{ enqueued: string[]; opened: string[]; held: Held[] }>;
+
+interface Context {
+  readonly rt: StudioRuntime;
+  readonly address: StudioAddress;
+  readonly act: StudioProductionAct;
+  readonly deps: StudioProductionDeps;
+  readonly reads: StudioReads;
+  readonly epoch: string | null;
+  readonly result: Result;
+}
+
+/** The port a server installs on its runtime. */
+export function createStudioProductionPort(deps: StudioProductionDeps = {}): StudioProductionPort {
+  return { afterAct: (rt, address, act) => advanceStudioProduction(rt, address, act, deps) };
+}
+
+function hold(ctx: Context, unit: string, reason: StatusReasonCode, detail: string): void {
+  if (!ctx.result.held.some((item) => item.unit === unit && item.reason === reason && item.detail === detail)) ctx.result.held.push({ unit, reason, detail });
+}
+
+function leaseOptions(ctx: Context) {
+  return { release: ctx.reads.release, clock: ctx.rt.clock ?? Date.now, maxClockSkewMs: ctx.rt.maxClockSkewMs, expectedEpoch: ctx.epoch };
+}
+
+const hasArtifact = (entry: StudioProductionShotRead["approvedStill"]): boolean => entry !== null && "artifactId" in entry;
+
+/** The newest attempt of a shot's still or take, or null. A held or unsent attempt is never retried by finished work. */
+function lastAttempt(run: StudioRunValue, unitId: string, kind: "still" | "take") {
+  return (run.attempts ?? []).filter((item) => item.unitId === unitId && item.kind === kind).at(-1) ?? null;
+}
+
+/** Work that finished a held step must not start it again: only a person's act retries it. */
+function retryBlocked(ctx: Context, run: StudioRunValue, unitId: string, kind: "still" | "take"): boolean {
+  const last = lastAttempt(run, unitId, kind);
+  return last !== null && (last.outcome === "held" || last.outcome === "not_submitted") && ctx.act.kind === "work_finished";
+}
+
+/** The instrument groups of one gate that have no evidence on their live binding. Judged groups spend, so they are left out. */
+function missingFreeGroup(read: StudioProductionRead, unitId: string, gate: string): boolean {
+  const view = read.view;
+  const binding = view.evaluation?.units.find((item) => item.unit.id === unitId)?.instrumentBindings[gate]?.free;
+  if (binding === undefined || view.run === null) return false;
+  const key = studioDigest(binding);
+  return !view.run.evidence.some((item) => item.unitId === unitId && item.gate === gate && item.authority === "instrument" && (item.cost ?? "free") === "free" && studioDigest(item.binding) === key);
+}
+
+/** Whether every input stage of one stage is accepted under its current binding, as an agent read is claimed. */
+async function inputsAccepted(ctx: Context, read: StudioProductionRead, stageId: "sources" | "takes"): Promise<boolean> {
+  const { rt, address } = ctx;
+  const intent = read.view.evaluation === null ? undefined : unitViewOf(read.view.evaluation.graph, INTENT_UNIT.id);
+  try {
+    const registry = loadStudioStageRegistry();
+    const source = await loadStageBindingSource(rt.db, address, ctx.reads.release);
+    const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(rt.db, address)]);
+    const scope = studioAgentStageScope(source, view.state, commission);
+    const stage = effectiveStageDefinition(registry, stageId, scope).definition;
+    for (const id of studioAgentRequiredInputs(stage)) {
+      const input = effectiveStageDefinition(registry, id, scope);
+      if (input.notApplicable !== null) continue;
+      // The screening is decided on the intent gate's binding, so its acceptance is that gate having passed.
+      if (input.definition.decision?.gate === "screening") {
+        if (intent?.gates.find((gate) => gate.id === "screening")?.status !== "passed") return false;
+        continue;
+      }
+      const binding = await stageBindingFrom(rt.db, address, source, input.definition, scope);
+      const calls = await readStageCalls(rt.db, address, id);
+      if (!studioAgentInputAccepted(input.definition, binding, calls, view)) return false;
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof StateConflict || error instanceof StudioControllerRefused) return false;
+    throw error;
+  }
+}
+
+/** A round judged this still and holds a reject on the shot. */
+function stillRejectedByRound(review: StudioReviewState, shotId: string, stillDigest: string): boolean {
+  return review.versions.some((record) => {
+    const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
+    return judged && record.decisions.some((decision) => decision.decision === "reject" && decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+  });
+}
+
+/** The still is in a round that has no decision on it yet. */
+function stillInOpenRound(review: StudioReviewState, shotId: string, stillDigest: string): boolean {
+  const record = studioCurrentVersion(review, "still", { kind: "shot", shotId });
+  if (record === null) return false;
+  const judged = record.version.round?.items.some((item) => item.shotId === shotId && "stillDigest" in item && item.stillDigest === stillDigest) ?? false;
+  return judged && !record.decisions.some((decision) => decision.subject.kind === "shot" && decision.subject.shotId === shotId);
+}
+
+async function runGates(ctx: Context): Promise<void> {
+  if (ctx.deps.runGates !== undefined) return ctx.deps.runGates(ctx.rt, ctx.address, ctx.epoch);
+  const { rt } = ctx;
+  await advanceStudio(rt.db, ctx.address, {
+    isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: ctx.reads.release,
+    leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: ctx.epoch,
+  });
+}
+
+/** Step 1: lock intent once every intent gate has passed, and resolve the produce units whose gates have all passed. */
+async function stepLock(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const { view, plan } = read;
+  if (view.run === null || view.evaluation === null || plan === null) return false;
+  const graph = view.evaluation.graph;
+  const intent = unitViewOf(graph, INTENT_UNIT.id);
+  const gatesPassed = intent !== undefined && intent.gates.length > 0 && intent.gates.every((gate) => gate.status === "passed");
+  if (gatesPassed) {
+    const locked = graph.stations.find((station) => station.id === "intent")?.status === "passed" && intent.status === "passed";
+    const have = new Set((view.run.run.stations.find((station) => station.slug === "produce")?.units ?? []).map((unit) => unit.id));
+    const wanted = plan.shots.map((shot) => shotUnit(shot.id).id);
+    const reconciled = wanted.every((id) => have.has(id)) && [...have].every((id) => !id.startsWith("shot/") || wanted.includes(id));
+    if (!locked || !reconciled) {
+      try {
+        await lockStudioIntent(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) });
+        return true;
+      } catch (error) {
+        if (!(error instanceof StudioControllerRefused)) throw error;
+        hold(ctx, "intent", "not_started", error.message);
+        return false;
+      }
+    }
+  }
+  const resolvable = plan.shots.some((shot) => {
+    const judged = unitViewOf(graph, shotUnit(shot.id).id);
+    return judged !== undefined && judged.gates.length > 0 && judged.gates.every((gate) => gate.status === "passed") && judged.status !== "passed";
+  });
+  if (!resolvable) return false;
+  const resolved = await resolveStudioUnits(ctx.rt.db, ctx.address, { ...leaseOptions(ctx) });
+  return resolved.units.length > 0;
+}
+
+/** Step 3: enqueue and run each check a shot's current still or take has not had on its live binding. */
+async function stepGates(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  for (const item of read.shots) {
+    const unit: StudioUnitRef = shotUnit(item.shot.id);
+    const targets: readonly ("still" | "technical")[] = [
+      ...(item.still.ok && item.still.current && !hasArtifact(item.approvedStill) ? ["still" as const] : []),
+      ...(item.take.ok && item.take.current ? ["technical" as const] : []),
+    ];
+    for (const gate of targets) {
+      if (!missingFreeGroup(read, unit.id, gate)) continue;
+      try {
+        await enqueueStudioGateAction(ctx.rt.db, ctx.address, { unit, gate, authority: "instrument", cost: "free" }, leaseOptions(ctx));
+      } catch (error) {
+        if (!(error instanceof StudioControllerRefused)) throw error;
+        hold(ctx, unit.id, "binding_unavailable", error.message);
+        continue;
+      }
+      await runGates(ctx);
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Whether a take of this shot is due, and why a due take is not made. */
+function takeDue(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): boolean {
+  const unit = shotUnit(item.shot.id).id;
+  if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null) return false;
+  if (item.attempts.escalation.required) {
+    hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
+    return false;
+  }
+  if (item.attempts.take.exhausted) return false;
+  return !item.take.ok || !item.take.current;
+}
+
+/** Step 4: the first take of a shot whose still a person approved, one action at a time. */
+async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  if (!read.shots.some((item) => takeDue(ctx, read, item))) return false;
+  if (!await inputsAccepted(ctx, read, "takes")) return false;
+  for (const item of read.shots) {
+    const unit = shotUnit(item.shot.id).id;
+    if (!takeDue(ctx, read, item) || retryBlocked(ctx, read.view.run!, unit, "take")) continue;
+    if (await enqueue(ctx, item.shot.id, "take")) return true;
+  }
+  return false;
+}
+
+/** Whether a still of this shot is due. */
+function stillDue(ctx: Context, read: StudioProductionRead, item: StudioProductionShotRead): boolean {
+  const unit = shotUnit(item.shot.id).id;
+  if (hasArtifact(item.approvedStill) || item.attempts === null) return false;
+  if (item.attempts.escalation.required && item.attempts.escalation.stage === "still") {
+    hold(ctx, unit, "decision_required", "Its tries are used. The call is on Shot review.");
+    return false;
+  }
+  if (item.attempts.still.exhausted) return false;
+  if (!item.still.ok || !item.still.current) return true;
+  return stillRejectedByRound(read.view.review, item.shot.id, item.still.digest);
+}
+
+/** Step 5: a still for each shot that has none a person approved, one action at a time, in plan order. */
+async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  if (!read.shots.some((item) => stillDue(ctx, read, item))) return false;
+  if (!await inputsAccepted(ctx, read, "sources")) return false;
+  for (const item of read.shots) {
+    const unit = shotUnit(item.shot.id).id;
+    if (!stillDue(ctx, read, item) || retryBlocked(ctx, read.view.run!, unit, "still")) continue;
+    if (await enqueue(ctx, item.shot.id, "shot-still")) return true;
+  }
+  return false;
+}
+
+/** Enqueues one generation. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
+async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "take"): Promise<boolean> {
+  try {
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    ctx.result.enqueued.push(enqueued.actionId);
+    return true;
+  } catch (error) {
+    if (error instanceof StudioControllerRefused) {
+      hold(ctx, shotUnit(shotId).id, "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
+}
+
+/** Step 6: one round of stills, opened when every shot without an approved still has a checked one or cannot go on. */
+async function stepRounds(ctx: Context, read: StudioProductionRead): Promise<boolean> {
+  const ready: string[] = [];
+  let pending = 0;
+  for (const item of read.shots) {
+    if (hasArtifact(item.approvedStill) || item.attempts === null) continue;
+    const unit = shotUnit(item.shot.id).id;
+    const escalated = item.attempts.escalation.required && item.attempts.escalation.stage === "still";
+    const held = lastAttempt(read.view.run!, unit, "still")?.outcome === "held";
+    if (escalated || held) continue;
+    if (item.still.ok && item.still.current && stillInOpenRound(read.view.review, item.shot.id, item.still.digest)) continue;
+    if (item.still.ok && item.still.current && item.gates.still === "waiting_human" && !stillRejectedByRound(read.view.review, item.shot.id, item.still.digest)) ready.push(item.shot.id);
+    else pending++;
+  }
+  if (ready.length === 0 || pending > 0) return false;
+  if (!await inputsAccepted(ctx, read, "sources")) return false;
+  try {
+    await openStudioRound(ctx.rt, ctx.address, studioStillRoundStage(ready));
+  } catch (error) {
+    if (error instanceof StudioRoundRefused || error instanceof StudioControllerRefused) {
+      hold(ctx, "sources", "not_started", error.message);
+      return false;
+    }
+    throw error;
+  }
+  ctx.result.opened.push(`still:${ready.join(",")}`);
+  return true;
+}
+
+async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"progressed" | "action" | "idle"> {
+  if (await stepLock(ctx, read)) return "progressed";
+  if (await stepGates(ctx, read)) return "progressed";
+  const before = ctx.result.enqueued.length;
+  if (await stepTakes(ctx, read) || await stepStills(ctx, read)) return ctx.result.enqueued.length > before ? "action" : "progressed";
+  if (await stepRounds(ctx, read)) return "progressed";
+  return "idle";
+}
+
+/**
+ * Runs the driver's steps in order until one writes an outbox action or none is due. The `act` says what brought the call:
+ * a person's call or decision, or work that finished. It never widens what may start: only a person's act retries a step
+ * that ended held.
+ */
+export async function advanceStudioProduction(rt: StudioRuntime, address: StudioAddress, act: StudioProductionAct, deps: StudioProductionDeps = {}): Promise<StudioProductionStepResult> {
+  const result: Result = { enqueued: [], opened: [], held: [] };
+  const fence = await readStudioWorkFence(rt.db, address);
+  if (fence.state !== "active") return result;
+  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const ctx: Context = { rt, address, act, deps, reads: { release, agentGrants: [] }, epoch: fence.epoch, result };
+  for (let step = 0; step < (deps.maxSteps ?? MAX_STEPS); step++) {
+    if ((await outstandingStudioActions(rt.db, address)).length > 0) break;
+    const read = await readStudioProductionRead(rt, address, ctx.reads);
+    if (read.view.head === null || read.view.run === null || read.view.evaluation === null || read.plan === null) break;
+    if (await advanceOnce(ctx, read) !== "progressed") break;
+  }
+  return result;
+}

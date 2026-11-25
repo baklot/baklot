@@ -23,6 +23,7 @@ import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import type { StudioProductionAct } from "./production-ports.ts";
 import type { StudioAct } from "./act.ts";
 
 
@@ -237,11 +238,24 @@ async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: St
   // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
   if (pass.held) throw new StudioFollowOnHeld();
 }
+
+/**
+ * The production step: the driver behind `rt.production` makes what is due after a person's act or finished work. A
+ * retained continuation may derive only the work its release names, and the driver's work is never named there, so it
+ * does nothing under a scope. The port is installed by the process; a runtime without one starts no production.
+ */
+async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act: StudioAct, _expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (scope !== undefined || rt.production === undefined) return;
+  const production: StudioProductionAct = act.kind === "stage_call" ? { kind: "stage_call", stageId: act.stageId, callId: act.callId }
+    : act.kind === "decision" ? { kind: "decision", stageId: act.stageId, decisionIds: act.decisionIds } : { kind: "work_finished" };
+  await rt.production.afterAct(rt, address, production);
+}
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
   { name: "intent", run: advanceIntent },
   { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
+  { name: "production", run: advanceProduction },
 ];
 
 /** Advance each installed owner in order after the act's record has been written. */
