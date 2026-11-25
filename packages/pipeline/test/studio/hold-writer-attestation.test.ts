@@ -585,7 +585,7 @@ describe("the deploy generation", () => {
   const AT = new Date(NOW).toISOString();
   const RUN = "9000000001";
   const drain = (over: Partial<{ deployRunId: string; revision: string; rollout: string }> = {}) => ({ deployRunId: RUN, revision: REVISION, rollout: rolloutOf(REVISION, RUN, 2), ...over });
-  const valid = () => ({ format: STUDIO_DEPLOY_GENERATION_FORMAT, deployRunId: RUN, attempt: "2", at: AT });
+  const valid = () => ({ format: STUDIO_DEPLOY_GENERATION_FORMAT, deployRunId: RUN, attempt: "2", at: AT }) as const;
 
   test("the path is the one the inventory test keeps the revoke script alone writing", () => {
     expect(STUDIO_DEPLOY_GENERATION_PATH).toBe("studioHold/deployGeneration");
