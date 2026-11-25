@@ -69,8 +69,9 @@ describe("still_decode_dimensions", () => {
    .toEqual([["shape", "fail", "wrong_shape"], ["size", "pass"], ["decodes", "pass"]]);
  });
 
- test("a check this operation does not have is not reported", () => {
-  expect(summary(measure("still_decode_dimensions", { width: 64, height: 36 }, ["size", "text"], [still()]))).toEqual([["size", "pass"]]);
+ test("a check this operation does not have refuses the whole answer, naming it", () => {
+  expect(summary(measure("still_decode_dimensions", { width: 64, height: 36 }, ["size", "text"], [still()])))
+   .toEqual(["measure-unavailable", "the still_decode_dimensions operation did not answer exactly the checks that were asked for: text was asked for and not answered"]);
  });
 });
 

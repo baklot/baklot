@@ -23,7 +23,7 @@ async function stored(artifacts: FileSystemArtifactStore, role: string, bytes: s
 }
 
 const measured = (digest: string) => ({ command: ["ffprobe -v error"], input: ["still revision 1"], sha256: digest, values: { w: 1920 }, ran: "2026-11-24T00:00:00.000Z", tool: "ffprobe", toolVersion: "7.1", read: null });
-const answer = (digest: string, over: object = {}) => ({ kind: "measure", operation: "still_dimensions", checks: [{ check: "size", result: "pass", reasons: [], measured: measured(digest) }], ...over });
+const answer = (digest: string, over: object = {}) => ({ kind: "measure", operation: "still_dimensions", checks: [{ check: "size", result: "pass", reasons: [], measured: measured(digest) }], skipped: [], ...over });
 
 function request(files: IsolatedMeasureRequest["files"], over: Partial<IsolatedMeasureRequest> = {}): IsolatedMeasureRequest {
  return { operation: "still_dimensions", files, documents: ["shot-contract/a revision 2"], input: { w: 1920, h: 1080 }, checks: ["size"], ...over };
@@ -92,6 +92,32 @@ describe("the studio measure request at the client", () => {
    const client = new IsolatedMediaClient(artifacts, { localRunner: async () => Buffer.from(JSON.stringify(reply)) });
    await expect(client.measure(request([still.file]))).rejects.toMatchObject({ name: "IsolatedMeasureError", code: "invalid_outcome" });
   }
+ });
+
+ it("refuses an answer that leaves an asked-for check out, so a gate cannot pass on the rows it was given", async () => {
+  const artifacts = await store();
+  const still = await stored(artifacts, "still", "a still the request binds by digest", "image/png");
+  const size = answer(still.item.digest).checks[0]!;
+  for (const [reply, asked] of [
+   [answer(still.item.digest, { checks: [] }), ["size"]],
+   [answer(still.item.digest), ["size", "shape"]],
+   [answer(still.item.digest, { checks: [{ ...size, check: "shape" }] }), ["size", "shape"]],
+   [answer(still.item.digest, { checks: [], skipped: [{ check: "size", reason: "no_such_thing" }] }), ["size", "shape"]],
+  ] as const) {
+   const client = new IsolatedMediaClient(artifacts, { localRunner: async () => Buffer.from(JSON.stringify(reply)) });
+   await expect(client.measure(request([still.file], { checks: [...asked] })), JSON.stringify(reply.checks.map((item) => item.check))).rejects.toMatchObject({ name: "IsolatedMeasureError", code: "invalid_outcome" });
+  }
+ });
+
+ it("accepts a check the worker skipped on purpose as answered, once, and refuses one both measured and skipped", async () => {
+  const artifacts = await store();
+  const still = await stored(artifacts, "still", "a still the request binds by digest", "image/png");
+  const skipped = answer(still.item.digest, { skipped: [{ check: "words", reason: "no_expected_transcript" }] });
+  const client = new IsolatedMediaClient(artifacts, { localRunner: async () => Buffer.from(JSON.stringify(skipped)) });
+  expect(await client.measure(request([still.file], { checks: ["size", "words"] }))).toMatchObject({ kind: "measure", checks: [{ check: "size" }], skipped: [{ check: "words", reason: "no_expected_transcript" }] });
+  const both = answer(still.item.digest, { skipped: [{ check: "size", reason: "no_expected_transcript" }] });
+  const twice = new IsolatedMediaClient(artifacts, { localRunner: async () => Buffer.from(JSON.stringify(both)) });
+  await expect(twice.measure(request([still.file], { checks: ["size"] }))).rejects.toMatchObject({ name: "IsolatedMeasureError", code: "invalid_outcome" });
  });
 
  it("passes a worker refusal to measure through with its reason", async () => {

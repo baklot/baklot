@@ -18,7 +18,7 @@ import { ASSEMBLY_METADATA_LIMIT, DECODER_TIMEOUT_MS, REVIEW_MEDIA_TIMEOUT_MS, T
 import { ReviewMediaError, type ReviewMediaFailureCode, type ReviewMediaOutcome, type ReviewMediaRequest } from "./inspection/review-media.ts";
 import { readTranscriptionResponse, TRANSCRIBE_MAX_RESPONSE_BYTES, validMeasuredSourceDuration, validTranscribeRequest, TranscribeError, type MeasuredTranscribeRequest, type TranscribeOutcome, type Transcription } from "./inspection/transcribe.ts";
 import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_MAX_WINDOW_FRAMES, reviewKeyframeInterval } from "./review-profile.ts";
-import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
+import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, unaccountedChecks, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MeasuredTranscribeRequest, TranscribeOutcome, TranscribeRequest, Transcription, TranscribedWord } from "./inspection/transcribe.ts";
@@ -600,7 +600,9 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   * Measures digest-bound files with one registered worker operation (studio measure, wire.ts). Every file is read from this
   * client's store by its digest and verified before the request is framed, and the worker verifies each again against the
   * envelope. The production's grant over each digest is the caller's to check first, as it is for every other read here.
-  * The answer must name only checks that were asked for, and never a model read: a worker runs none.
+  * The answer must account for every check that was asked for, once each, as a result or an explicit skip, and never carry a
+  * model read: a worker runs none. A gate folds only the rows it is given, so an answer that leaves a requested check out
+  * would let it pass unmeasured; the whole answer is refused instead.
   */
  async measure(request: IsolatedMeasureRequest, boundary?: GcsSendBoundary): Promise<MeasureOutcome> {
   const envelope = measureEnvelopeSchema.safeParse({ format: MEASURE_FORMAT, operation: request.operation, files: request.files, documents: request.documents, input: request.input, checks: request.checks });
@@ -631,11 +633,8 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   if (!outcome.success) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a measure request with an invalid outcome");
   if (outcome.data.operation !== request.operation) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered another operation");
   if (outcome.data.kind === "measure") {
-   const asked = new Set(request.checks), seen = new Set<string>();
-   for (const check of outcome.data.checks) {
-    if (!asked.has(check.check) || seen.has(check.check)) throw new IsolatedMeasureError("invalid_outcome", "The isolated decoder answered a check that was not asked for, or one twice");
-    seen.add(check.check);
-   }
+   const problem = unaccountedChecks(request.checks, outcome.data);
+   if (problem !== null) throw new IsolatedMeasureError("invalid_outcome", `The isolated decoder did not answer exactly the checks that were asked for: ${problem}`);
   }
   return outcome.data;
  }
