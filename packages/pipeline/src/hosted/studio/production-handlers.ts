@@ -17,8 +17,8 @@ import { StudioAccessRefused } from "./access.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import {
-  prepareStudioEscalationChoice, recordStudioEscalationConsent, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationRecordGuard,
-  StudioEscalationRefused, type StudioEscalationChoice,
+  prepareStudioEscalationChoice, recordStudioEscalationConsent, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationConsentPath, studioEscalationRecordGuard,
+  StudioEscalationRefused, type StudioEscalationChoice, type StudioEscalationConsent,
 } from "./escalation.ts";
 import { candidateAwaitsReview, readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioEscalationRoundStage, studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
@@ -95,10 +95,12 @@ async function shownOf(rt: StudioRuntime, address: StudioAddress, person: Studio
     const roundView = await studioRoundView(rt, address, person, round, reads);
     return { round, roundView, choices: null, viewDigest: studioDigest({ mode: "take", round: roundView.viewDigest }), shotId: null };
   }
-  const round = studioEscalationRoundStage(mode.shotId);
-  const roundView = await studioRoundView(rt, address, person, round, reads);
+  // The choices and their ceilings are read first and bound into the round: the passkey's challenge covers what was shown.
   const choices = await studioEscalationChoices(rt, address, mode.shotId, reads);
-  return { round, roundView, choices, viewDigest: studioDigest({ mode: "escalation", shotId: mode.shotId, round: roundView.viewDigest, choices: studioEscalationChoicesDigest(choices) }), shotId: mode.shotId };
+  const choicesDigest = studioEscalationChoicesDigest(choices);
+  const round = studioEscalationRoundStage(mode.shotId, choicesDigest);
+  const roundView = await studioRoundView(rt, address, person, round, reads);
+  return { round, roundView, choices, viewDigest: studioDigest({ mode: "escalation", shotId: mode.shotId, round: roundView.viewDigest, choices: choicesDigest }), shotId: mode.shotId };
 }
 
 export const escalationDecision: StudioStageDecisionHandler = {
@@ -167,7 +169,10 @@ export const escalationDecision: StudioStageDecisionHandler = {
     else if (challenge.challenge.stage === "escalation") {
       const shotId = challenge.subjectKeys.map((key) => /^escalation\|shot:(.+)$/.exec(key)?.[1]).find((id): id is string => id !== undefined);
       if (shotId === undefined) throw new StudioStageCallRefused("not_found", "the challenge names no shot");
-      round = studioEscalationRoundStage(shotId);
+      // The round is the one the call was prepared on: the choices and ceilings the person was shown are in its digest.
+      const consent = await rt.db.get<StudioEscalationConsent>(studioEscalationConsentPath(address, input.challengeId));
+      if (consent === null || consent.shotId !== shotId) throw new StudioStageCallRefused("not_found", "this call has no recorded choice");
+      round = studioEscalationRoundStage(shotId, consent.choicesDigest);
     } else throw new StudioStageCallRefused("not_a_decision", "this stage decides escalations and take rounds");
     try {
       let recording = options;

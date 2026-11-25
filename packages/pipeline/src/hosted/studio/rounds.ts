@@ -32,6 +32,8 @@ export interface StudioRoundStage {
   readonly opensAtCall: boolean;
   /** When the page shows another stage's timed media, name its stage and current version artifact. */
   readonly reviewMedia?: { readonly stageId: StageId; readonly artifactId: string };
+  /** A digest of what the caller shows beside the round (the escalation's choices and their ceilings). The round's view digest covers it, so a call is prepared and recorded only on the same one. */
+  readonly binds?: string;
 }
 export interface StudioRoundView {
   readonly ready: boolean;
@@ -280,7 +282,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
     binding: version?.binding ?? null, liveInputs: liveRoundInputs(production, round, record, items),
     shownDocuments: !versionCurrent && round.opensAtCall ? studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) : version?.workingDocumentsShown ?? [],
     currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
-    openNoteIds, current: currentCall, ownDecision, decided });
+    openNoteIds, current: currentCall, ownDecision, decided, ...(round.binds === undefined ? {} : { binds: round.binds }) });
   const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media,
     fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
     view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite } };

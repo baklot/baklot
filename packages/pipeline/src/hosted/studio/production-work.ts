@@ -30,6 +30,7 @@ import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
+import { coverageKey, studioActCoverage } from "./production-authority.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
@@ -86,11 +87,32 @@ interface Context {
   readonly reads: StudioReads;
   readonly epoch: string | null;
   readonly result: Result;
+  /** What the act covers, read once for the read it was asked about. */
+  coverage?: { readonly read: StudioProductionRead; readonly covered: Promise<ReadonlySet<string>> };
 }
 
-/** The port a server installs on its runtime. */
+/** The most free checks one delivery runs through before it hands the production back to the next act or the sweep. */
+const MAX_CONTINUATIONS = 64;
+
+/**
+ * The port a server installs on its runtime. A call that ran a free check ends there (K19: one outbox write each), and a finished
+ * check is finished work: nothing else brings the next call in this process, so the port delivers it under the same act, one call at
+ * a time. The act that authorizes a retry is carried, so a check that comes first never strands the call a person made.
+ */
 export function createStudioProductionPort(deps: StudioProductionDeps = {}): StudioProductionPort {
-  return { afterAct: (rt, address, act) => advanceStudioProduction(rt, address, act, deps) };
+  return {
+    afterAct: async (rt, address, act) => {
+      let step = await advanceStudioProduction(rt, address, act, deps);
+      const total: Result = { enqueued: [...step.enqueued], opened: [...step.opened], held: [...step.held] };
+      for (let continuation = 0; continuation < MAX_CONTINUATIONS && step.enqueued.length === 0 && step.opened.at(-1)?.startsWith("gate:") === true; continuation += 1) {
+        step = await advanceStudioProduction(rt, address, act, deps);
+        total.enqueued.push(...step.enqueued);
+        total.opened.push(...step.opened);
+        for (const item of step.held) if (!total.held.some((seen) => seen.unit === item.unit && seen.reason === item.reason && seen.detail === item.detail)) total.held.push(item);
+      }
+      return total;
+    },
+  };
 }
 
 function hold(ctx: Context, unit: string, reason: StatusReasonCode, detail: string): void {
@@ -108,21 +130,18 @@ function lastAttempt(run: StudioRunValue, unitId: string, kind: "still" | "take"
   return (run.attempts ?? []).filter((item) => item.unitId === unitId && item.kind === kind).at(-1) ?? null;
 }
 
-/** The stages whose person's call or decision covers paying for another try of a still or a take that ended held or unsent. */
-const RETRY_STAGES: Readonly<Record<"still" | "take", readonly string[]>> = {
-  still: ["sources", "shot-review"],
-  take: ["sources", "takes", "shot-review"],
-};
-
 /**
- * A step that ended held or unsent is retried only by a person's call or decision on a stage that asks for that spend. Finished
- * work, an agent request and a call on any other stage never spend on it: nothing established consent for the retry.
+ * A step that ended held or unsent is retried only by an act whose call or decision names this shot and this kind of spend
+ * (production-authority.ts). Finished work, an agent request, and a call that starts no such spend cover nothing: nothing
+ * established consent for the retry.
  */
-function retryBlocked(ctx: Context, run: StudioRunValue, unitId: string, kind: "still" | "take"): boolean {
-  const last = lastAttempt(run, unitId, kind);
+async function retryBlocked(ctx: Context, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<boolean> {
+  const last = lastAttempt(read.view.run!, shotUnit(shotId).id, kind);
   if (last === null || (last.outcome !== "held" && last.outcome !== "not_submitted")) return false;
-  const act = ctx.act;
-  return !((act.kind === "stage_call" || act.kind === "decision") && RETRY_STAGES[kind].includes(act.stageId));
+  if (ctx.coverage?.read !== read) {
+    ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, read.shots.map((item) => item.shot.id), authorityOf(ctx.act)) };
+  }
+  return !(await ctx.coverage.covered).has(coverageKey(shotId, kind));
 }
 
 /** The act the driver ran under, as the generation it queues records it. */
@@ -334,9 +353,8 @@ async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<bool
   if (!read.shots.some((item) => nextTake(ctx, read, item) !== null)) return false;
   if (!await inputsAccepted(ctx, read, "takes")) return false;
   for (const item of read.shots) {
-    const unit = shotUnit(item.shot.id).id;
     const next = nextTake(ctx, read, item);
-    if (next === null || retryBlocked(ctx, read.view.run!, unit, "take")) continue;
+    if (next === null || await retryBlocked(ctx, read, item.shot.id, "take")) continue;
     if (await enqueue(ctx, item.shot.id, "take", next.steering)) return true;
   }
   return false;
@@ -371,8 +389,7 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!read.shots.some((item) => stillDue(ctx, read, item))) return false;
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   for (const item of read.shots) {
-    const unit = shotUnit(item.shot.id).id;
-    if (!stillDue(ctx, read, item) || retryBlocked(ctx, read.view.run!, unit, "still")) continue;
+    if (!stillDue(ctx, read, item) || await retryBlocked(ctx, read, item.shot.id, "still")) continue;
     if (await enqueue(ctx, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
   }
   return false;

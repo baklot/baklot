@@ -27,10 +27,14 @@ export function studioTakeRoundStage(shotIds: readonly string[]): StudioRoundSta
   };
 }
 
-/** The escalation of one shot that used its tries. It opens at the call, so the person always sees the choices first. */
-export function studioEscalationRoundStage(shotId: string): StudioRoundStage {
+/**
+ * The escalation of one shot that used its tries. It opens at the call, so the person always sees the choices first. `binds` is the
+ * digest of the choices and ceilings they were shown: the passkey's challenge covers it.
+ */
+export function studioEscalationRoundStage(shotId: string, binds?: string): StudioRoundStage {
   return {
     stageId: "shot-review", humanStage: "escalation", subject: { kind: "shot", shotId }, opensAtCall: true,
+    ...(binds === undefined ? {} : { binds }),
     open: (db, address, input, options) => openStudioEscalation(db, address, shotId, input, options),
   };
 }

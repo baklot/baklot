@@ -7,8 +7,6 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { readStudioStageView, type StudioProductionFrameView, type StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { ACCOUNT, ADDRESS, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { escalationDecision } from "../../../packages/pipeline/src/hosted/studio/production-handlers.ts";
-import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { studioStillCardWords } from "../../../packages/pipeline/src/hosted/studio/production-words.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { acceptedWorld, exhaustedStillWorld, stillRoundOpen } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
@@ -111,20 +109,8 @@ describe("production stages in the browser", () => {
     const stuck = await exhaustedStillWorld();
     const stuckRt = withPictures(stuck.rt);
     heldSourcesView = await readStudioStageView(stuckRt, ADDRESS, stuck.owner, "sources", options(stuck.world.release));
-    // Shot review's page reaches its call only once the takes are made and its gate waits on a person, which no fixture world
-    // reaches yet; the call is composed here from the escalation handler's own view the way the stage view's callOf does.
-    const shotReview = await readStudioStageView(stuckRt, ADDRESS, stuck.owner, "shot-review", options(stuck.world.release));
-    const shown = await escalationDecision.view(stuckRt, ADDRESS, stuck.owner, stuck.reads);
-    const definition = loadStudioStageRegistry().byId["shot-review"];
-    escalationView = {
-      ...shotReview,
-      call: {
-        kind: "decide", question: definition.question, starts: null, links: [], invite: shown.invite ?? null,
-        heading: shown.heading ?? null, note: shown.note ?? null, choices: shown.choices ?? null,
-        accept: { label: definition.accept, enabled: true, why: null, whyLinks: [], passkey: true, hasPasskey: true },
-        sendBack: { enabled: true, passkey: true },
-      },
-    };
+    // Shot review's own page: its call is the escalation's, offered because the decision is ready, whatever else the stage is doing. The view is read, never composed here.
+    escalationView = await readStudioStageView(stuckRt, ADDRESS, stuck.owner, "shot-review", options(stuck.world.release));
   }, BROWSER_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -308,6 +294,30 @@ describe("production stages in the browser", () => {
       expect(read.after.live).toBe("polite");
       expect(read.after.id).toBe("shot-aside");
       expect(read.cleared).toBe("Select a clip in the timeline to see what its shot has to show.");
+    });
+  }, BROWSER_TIMEOUT_MS);
+
+  test("the player's own shot panel stays where no aside is mounted (a scoped view) and gives way where the aside is", async () => {
+    await withBrowser([], async (session) => {
+      const read = await session.page.evaluate(() => {
+        const main = document.getElementById("main");
+        if (main === null) throw new Error("the page has no main");
+        const page = document.createElement("div");
+        page.className = "stage-page";
+        page.dataset["stage"] = "shot-review";
+        const panel = document.createElement("div");
+        panel.className = "player-shot-details";
+        panel.textContent = "The player's own shot panel";
+        page.append(panel);
+        main.replaceChildren(page);
+        const alone = getComputedStyle(panel).display;
+        const aside = document.createElement("div");
+        aside.className = "shot-aside";
+        page.append(aside);
+        return { alone, withAside: getComputedStyle(panel).display };
+      });
+      expect(read.alone).not.toBe("none");
+      expect(read.withAside).toBe("none");
     });
   }, BROWSER_TIMEOUT_MS);
 

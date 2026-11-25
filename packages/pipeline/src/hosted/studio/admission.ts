@@ -22,6 +22,7 @@ import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provide
 import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
+import { coverageKey, studioActCoverage } from "./production-authority.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
@@ -682,6 +683,14 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  };
  await assertCurrent();
 
+ // A step that ended held or unsent is spent on again only under an act whose call or decision covers this shot and this kind of spend.
+ const priorKind = payload.artifact === "shot-still" ? "still" : "take";
+ const prior = (context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === priorKind).at(-1);
+ if (payload.authority !== undefined && prior !== undefined && (prior.outcome === "held" || prior.outcome === "not_submitted")) {
+  const shotIds = context.state.plan.ok ? context.state.plan.plan.shots.map((item) => item.id) : [];
+  const covered = await studioActCoverage(db, { accountId, productionId }, context.review, shotIds, payload.authority);
+  if (!covered.has(coverageKey(payload.shotId, priorKind))) throw new StudioAdmissionHeld("spend_refused", "no call or decision of yours covers trying this step again");
+ }
  const facts = await loadStudioAdmissionFacts(db, { accountId, productionId }, operationClass, clock, input.catalog?.());
  const plan = studioSelectionInput({ state: context.state, shotId: payload.shotId, operationClass, accountId, facts });
  const currentId = await currentHostedOperationId(db, accountId, productionId, payload.logicalStepId);

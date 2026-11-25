@@ -348,7 +348,10 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   assertStageNotesCanSendBack(notes);
   reason = openNoteBodies(notes).join("\n\n");
  }
- const shownDigest = handlerDigest ?? (await handler.view(rt, address, input.person, options.reads)).viewDigest;
+ const freshDigest = (await handler.view(rt, address, input.person, options.reads)).viewDigest;
+ // What the person was shown is what the call is prepared on: a handler digest that moved since this view was read (a limit raised, a choice closed) is a different call, so the passkey never commits an amount they did not see.
+ if (member === undefined && view.decisionViewDigest != null && freshDigest !== view.decisionViewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
+ const shownDigest = handlerDigest ?? freshDigest;
  await assertDecisionFence(rt.db, address, view);
  if (member !== undefined && handler.id === "greenlight") {
   return prepareStudioGreenlight(fencedDb, address, {

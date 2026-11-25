@@ -6,8 +6,12 @@
  * production-starts.test.ts, the render claim's release in production-work.test.ts.
  */
 import { describe, expect, test } from "bun:test";
-import { studioReviewConsumedPath } from "../../src/hosted/studio/contract.ts";
+import { studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
+import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
+import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { studioSignedCeilingRemaining } from "../../src/hosted/studio/admission.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { readStudioEscalationApplied } from "../../src/hosted/studio/applied-escalations.ts";
@@ -15,11 +19,11 @@ import { studioEscalationChoices } from "../../src/hosted/studio/escalation.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { escalationDecision } from "../../src/hosted/studio/production-handlers.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
-import { advanceStudioProduction, stillRoundShots, takeRoundShots } from "../../src/hosted/studio/production-work.ts";
+import { advanceStudioProduction, createStudioProductionPort, stillRoundShots, takeRoundShots } from "../../src/hosted/studio/production-work.ts";
 import { ACCOUNT, ADDRESS, APPROVER, CREDENTIAL, OWNER, RoutedTransport, TAKE_PRICES, clock, decide, latestVersion, person, quotesOf, runtimeOf, seedWorld, verifier } from "./fixtures/produce-flow.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
 import {
-  DEPS, SIZE_LINE, WORK, acceptStage, acceptedWorld, driveStudioProduction, exhaustedStillWorld, failStill, failTechnical, makeAll, makeNext, passIntentGates, payloadOf, runAction,
+  DEPS, SIZE_LINE, WORK, acceptStage, acceptedWorld, driveStudioProduction, exhaustedStillWorld, failStill, failTechnical, makeAll, makeNext, passIntentGates, payloadOf, runAction, sendBackStage,
   setOperationCaps, spend, stillRounds, studioRuntime, takesMade, variedStills, type World,
 } from "./fixtures/l-prod-world.ts";
 
@@ -69,60 +73,97 @@ describe("K19: a call ends after its first outbox write", () => {
   });
 });
 
-describe("paid work is bound to the act that covers it", () => {
-  test("a held still is retried only by a call or decision on a stage that asks for it, and every generation records the act it ran under", async () => {
+describe("a deployed production is not stranded after a free check", () => {
+  test("the production port delivers the finished check as the next call, under the act it was delivered for", async () => {
     const world = await acceptedWorld();
     await acceptStage(world.db, "references");
-    const accepted = { kind: "stage_call", stageId: "references", callId: "call_references" } as const;
-    // The still cap is taken away. SH01's still is made from the board and costs nothing, so it is made; the generated shots' are held.
+    await makeNext(world);
+    const act = { kind: "stage_call", stageId: "references", callId: "call_references" } as const;
+    const delivered = await createStudioProductionPort(DEPS).afterAct(world.rt, ADDRESS, act);
+    // One delivery: the check on SH01's still, then the call it brings, which makes SH02's.
+    expect(delivered.opened).toEqual(["gate:shot/SH01/still"]);
+    expect(delivered.enqueued).toHaveLength(1);
+    expect(await payloadOf(world.db, delivered.enqueued[0]!)).toMatchObject({ shotId: "SH02", authority: act });
+  });
+});
+
+describe("paid work is bound to the act that covers it: this shot and this kind of spend", () => {
+  /** F3 with the still cap taken away: SH01's still is made from the board and costs nothing, the generated shots' are held. */
+  async function stillsHeld() {
+    const world = await acceptedWorld();
+    await acceptStage(world.db, "references");
     await setOperationCaps(world.db, { "shot-video": 8_000_000 }, 2);
+    const accepted = { kind: "stage_call", stageId: "references", callId: "call_references" } as const;
     const first = await runCalls(world, accepted, 12);
     expect(first.ended).toEqual({ "shot-still:SH01": "result", "shot-still:SH02": "held", "shot-still:SH03": "held", "shot-still:SH04": "held" });
     expect(first.under).toEqual({ "shot-still:SH01": accepted, "shot-still:SH02": WORK, "shot-still:SH03": WORK, "shot-still:SH04": WORK });
     await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
-    // Finished work, an agent, and a call or decision on a stage that makes no still never spend on a held one.
-    for (const other of [
-      WORK,
-      { kind: "stage_call", stageId: "brief", callId: "call_brief" },
-      { kind: "decision", stageId: "storyboard", decisionIds: ["decision-unrelated"] },
-      { kind: "stage_call", stageId: "takes", callId: "call_takes" },
-      { kind: "agent_request", stageId: "sources", candidateId: "candidate-1" },
-    ] as const) {
-      expect(await advanceStudioProduction(world.rt, ADDRESS, other, DEPS)).toMatchObject({ enqueued: [] });
-    }
-    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
-    // A call on Sources asks for exactly this spend: the first held shot is retried, and the request records the act.
-    const sources = { kind: "stage_call", stageId: "sources", callId: "call_sources" } as const;
-    const retried = await advanceStudioProduction(world.rt, ADDRESS, sources, DEPS);
-    expect(retried.enqueued).toHaveLength(1);
-    const payload = await payloadOf(world.db, retried.enqueued[0]!);
-    expect([payload.shotId, payload.artifact, payload.authority]).toEqual(["SH02", "shot-still", sources]);
-  });
-
-  test("a held take is retried only by a call or decision on a stage that asks for it", async () => {
+    return world;
+  }
+  /** F3 with every still approved and the take cap taken away: SH01's take is a composite and costs nothing, the generated shots' are held. */
+  async function takesHeld() {
     const world = await acceptedWorld();
     await acceptStage(world.db, "references");
     await acceptStage(world.db, "shot-plan");
     await makeAll(world, DEPS);
     await decide(world.db, world.release, APPROVER, await latestVersion(world.db), { vector: F3_SHOT_IDS.map((shotId) => ({ shotId, decision: "approve" as const })) });
-    // The take cap is taken away: SH01's take is a composite and costs nothing, the generated shots' takes are held.
     await setOperationCaps(world.db, { "shot-still": 1_000_000 }, 2);
-    const first = await runCalls(world, WORK, 12);
-    expect(first.ended).toEqual({ "take:SH01": "result", "take:SH02": "held", "take:SH03": "held", "take:SH04": "held" });
+    expect((await runCalls(world, WORK, 12)).ended).toEqual({ "take:SH01": "result", "take:SH02": "held", "take:SH03": "held", "take:SH04": "held" });
     await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
-    for (const other of [
-      WORK,
-      { kind: "stage_call", stageId: "brief", callId: "call_brief" },
-      { kind: "decision", stageId: "storyboard", decisionIds: ["decision-unrelated"] },
-      { kind: "agent_request", stageId: "takes", candidateId: "candidate-1" },
-    ] as const) {
+    return world;
+  }
+  const unrelated = [
+    WORK,
+    { kind: "stage_call", stageId: "brief", callId: "call_brief" },
+    { kind: "decision", stageId: "storyboard", decisionIds: ["decision-unrelated"] },
+    { kind: "agent_request", stageId: "sources", candidateId: "candidate-1" },
+  ] as const;
+
+  test("a held still is retried only by the call that names its shot, and the request records that act", async () => {
+    const world = await stillsHeld();
+    await acceptStage(world.db, "sources");
+    await acceptStage(world.db, "takes");
+    // Finished work, an agent, a call that names nothing, and Accepts that start takes or reads (not a still) spend on none of them.
+    for (const other of [...unrelated, { kind: "stage_call", stageId: "sources", callId: "call_sources" }, { kind: "stage_call", stageId: "takes", callId: "call_takes" }] as const) {
       expect(await advanceStudioProduction(world.rt, ADDRESS, other, DEPS)).toMatchObject({ enqueued: [] });
     }
-    const takes = { kind: "stage_call", stageId: "takes", callId: "call_takes" } as const;
-    const retried = await advanceStudioProduction(world.rt, ADDRESS, takes, DEPS);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    // Sources, Send back with a note on SH03 starts SH03's still and no other.
+    const act = { kind: "stage_call", stageId: "sources", callId: await sendBackStage(world.db, "sources", ["SH03"]) } as const;
+    const retried = await driveStudioProduction(world, DEPS, act);
     expect(retried.enqueued).toHaveLength(1);
     const payload = await payloadOf(world.db, retried.enqueued[0]!);
-    expect([payload.shotId, payload.artifact, payload.authority]).toEqual(["SH02", "take", takes]);
+    expect([payload.shotId, payload.artifact, payload.authority]).toEqual(["SH03", "shot-still", act]);
+  });
+
+  test("a held take is not retried by Accepting Takes, which reads takes and starts no video, but by the send back that names its shot and by Sources' Accept", async () => {
+    const world = await takesHeld();
+    await acceptStage(world.db, "takes");
+    for (const other of [...unrelated, { kind: "stage_call", stageId: "takes", callId: "call_takes" }] as const) {
+      expect(await advanceStudioProduction(world.rt, ADDRESS, other, DEPS)).toMatchObject({ enqueued: [] });
+    }
+    // Takes, Send back with a note on SH03 starts SH03's take and no other.
+    const back = { kind: "stage_call", stageId: "takes", callId: await sendBackStage(world.db, "takes", ["SH03"]) } as const;
+    const retried = await driveStudioProduction(world, DEPS, back);
+    expect(retried.enqueued).toHaveLength(1);
+    expect(await payloadOf(world.db, retried.enqueued[0]!)).toMatchObject({ shotId: "SH03", artifact: "take", authority: back });
+    expect((await runAction(world.db, world.runtime, retried.enqueued[0]!)).outcome.outcome).toBe("result");
+    // Sources, Accept starts a take for every shot: the first held shot's is retried.
+    await acceptStage(world.db, "sources");
+    const accept = { kind: "stage_call", stageId: "sources", callId: "call_sources" } as const;
+    const next = await driveStudioProduction(world, DEPS, accept);
+    expect(next.enqueued).toHaveLength(1);
+    expect(await payloadOf(world.db, next.enqueued[0]!)).toMatchObject({ shotId: "SH02", artifact: "take", authority: accept });
+  });
+
+  test("admission refuses a retry whose recorded act does not cover it, even when the driver did not queue it", async () => {
+    const world = await stillsHeld();
+    const queue = (authority: StudioGenerationAuthority) => enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH02", artifact: "shot-still", authority }, { release: world.release, clock });
+    const uncovered = await queue({ kind: "work_finished" });
+    expect((await runAction(world.db, world.runtime, uncovered.actionId)).outcome.outcome).toBe("held");
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+    const covered = await queue({ kind: "stage_call", stageId: "sources", callId: await sendBackStage(world.db, "sources", ["SH02"]) });
+    expect((await runAction(world.db, world.runtime, covered.actionId)).outcome.outcome).toBe("result");
   });
 });
 
@@ -240,7 +281,7 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     expect((await runAction(world.db, priced(left), again.enqueued[0]!)).outcome.outcome).toBe("result");
   });
 
-  test("a cap that moved between the call and the passkey refuses the passkey unspent, and the shot is owed a fresh call", async () => {
+  test("a cap that moved between the call and the passkey refuses the passkey unspent, and the shot is owed a fresh call at the ceiling now shown", async () => {
     const stuck = await exhaustedStillWorld();
     const { world, owner, rt } = stuck;
     const { model, prepared } = await chooseModel(stuck);
@@ -248,16 +289,76 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     await expect(escalationDecision.record(rt, ADDRESS, passkey(owner, prepared.challengeId), { verifier })).rejects.toMatchObject({ code: "view_changed" });
     // The passkey was not spent and nothing was decided: the shot is still owed a call, now at the new ceiling.
     expect(await world.db.get(studioReviewConsumedPath(ACCOUNT, ADDRESS.productionId, prepared.challengeId))).toBeNull();
-    const later = { ...rt, clock: () => clock() + 5_000 };
-    const fresh = await escalationDecision.view(later, ADDRESS, owner, stuck.reads);
+    const fresh = await escalationDecision.view(rt, ADDRESS, owner, stuck.reads);
     expect(fresh).toMatchObject({ ready: true });
-    expect((await studioEscalationChoices(later, ADDRESS, "SH03", stuck.reads)).find((choice) => choice.id === model.id)?.maximumMicros).toBe(200_000_000);
-    const again = await escalationDecision.prepare(later, ADDRESS, { person: owner, viewDigest: fresh.viewDigest, call: "accept", reason: null, choice: model.id });
-    const recorded = await escalationDecision.record(later, ADDRESS, passkey(owner, again.challengeId), { verifier });
+    expect((await studioEscalationChoices(rt, ADDRESS, "SH03", stuck.reads)).find((choice) => choice.id === model.id)?.maximumMicros).toBe(200_000_000);
+    const again = await escalationDecision.prepare(rt, ADDRESS, { person: owner, viewDigest: fresh.viewDigest, call: "accept", reason: null, choice: model.id });
+    // The challenge the passkey signs covers the ceiling: the same choice at another ceiling is another challenge, even at the same instant.
+    expect(again.challengeId).not.toBe(prepared.challengeId);
+    const recorded = await escalationDecision.record(rt, ADDRESS, passkey(owner, again.challengeId), { verifier });
     expect(recorded.decisionIds).toHaveLength(1);
     expect(await readStudioEscalationApplied(world.db, ADDRESS, recorded.decisionIds[0]!)).toBeNull();
-    const applied = await advanceStudioProduction(later, ADDRESS, { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds }, DEPS);
+    const applied = await advanceStudioProduction(rt, ADDRESS, { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds }, DEPS);
     expect(applied.opened).toEqual([`applied:${recorded.decisionIds[0]}`]);
     expect(await readStudioEscalationApplied(world.db, ADDRESS, recorded.decisionIds[0]!)).toMatchObject({ ceilingMicros: 200_000_000 });
+  });
+
+  test("a recorded choice is applied under the ceiling that was signed after the limit was raised, and does not spend the raised one", async () => {
+    const stuck = await exhaustedStillWorld();
+    const { world, owner, rt } = stuck;
+    const { prepared } = await chooseModel(stuck);
+    const recorded = await escalationDecision.record(rt, ADDRESS, passkey(owner, prepared.challengeId), { verifier });
+    // The limit is raised after the passkey and before the driver applies the choice, which is a later transaction.
+    await setOperationCaps(world.db, { "shot-still": 100_000_000, "shot-video": 8_000_000 }, 2);
+    const applied = await advanceStudioProduction(rt, ADDRESS, { kind: "decision", stageId: "shot-review", decisionIds: recorded.decisionIds }, DEPS);
+    expect(applied.held).toEqual([]);
+    expect(applied.opened).toEqual([`applied:${recorded.decisionIds[0]}`]);
+    expect(applied.enqueued).toHaveLength(1);
+    expect(await readStudioEscalationApplied(world.db, ADDRESS, recorded.decisionIds[0]!)).toMatchObject({ ceilingMicros: 2_000_000 });
+  });
+});
+
+describe("the passkey signs the ceiling the page displayed", () => {
+  test("a limit raised between the two reads of the choices refuses the call, so the passkey never commits an amount the page did not show", async () => {
+    const lookAt = async (raiseOn: number | null) => {
+      const stuck = await exhaustedStillWorld();
+      const { world, owner, rt, reads: shown } = stuck;
+      const options = { reads: shown, hasPasskey: true, timeZone: "UTC" };
+      const view = await readStudioStageCallView(rt, ADDRESS, owner, "shot-review", options);
+      const model = (await studioEscalationChoices(rt, ADDRESS, "SH03", shown)).find((choice) => choice.id.startsWith("model:atlasCloud/") && choice.enabled);
+      if (model === undefined) throw new Error("an eligible model of another provider is offered");
+      // The handler's view is read on the way to the call: the limit is raised just before the read the call is prepared on.
+      const module = STUDIO_STAGE_MODULES["shot-review"];
+      const descriptor = Object.getOwnPropertyDescriptor(module, "decision")!;
+      let seen = 0;
+      const watched = { ...escalationDecision, view: async (...args: Parameters<typeof escalationDecision.view>) => {
+        seen += 1;
+        if (seen === raiseOn) await setOperationCaps(world.db, { "shot-still": 100_000_000, "shot-video": 8_000_000 }, 2);
+        return escalationDecision.view(...args);
+      } };
+      Object.defineProperty(module, "decision", { configurable: true, get: () => watched });
+      try {
+        const outcome = await studioPrepareStageDecision(rt, ADDRESS, { person: owner, stageId: "shot-review", call: "choose", choice: model.id, viewDigest: view.viewDigest }, options).then((value) => ({ value }), (error: unknown) => ({ error }));
+        return { seen, outcome };
+      } finally {
+        Object.defineProperty(module, "decision", descriptor);
+      }
+    };
+    const calm = await lookAt(null);
+    expect("value" in calm.outcome).toBe(true);
+    const raced = await lookAt(calm.seen);
+    expect("error" in raced.outcome ? raced.outcome.error : null).toMatchObject({ code: "view_changed" });
+  });
+});
+
+describe("the escalation's choices are shown whenever the decision is ready", () => {
+  test("Shot review's call offers the choices of a shot whose tries are used, whatever else the stage is doing", async () => {
+    const stuck = await exhaustedStillWorld();
+    const view = await readStudioStageView(stuck.rt, ADDRESS, stuck.owner, "shot-review", { reads: stuck.reads, hasPasskey: true, timeZone: "UTC" });
+    // The stage's general status is not "waiting for a person" in this world, so the choices cannot ride on it.
+    expect(view.status.stamp).not.toBe("waiting_human");
+    expect(view.call).toMatchObject({ kind: "decide", heading: "SH03: its still was sent back 2 times." });
+    if (view.call.kind !== "decide") throw new Error("Shot review shows no decision");
+    expect(view.call.choices?.map((choice) => choice.id)).toContain("stop_shot");
   });
 });

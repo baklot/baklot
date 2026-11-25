@@ -867,6 +867,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
       binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins)
     }),
+    decisionViewDigest: stage.decisionView?.viewDigest ?? null,
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
     ...(made?.kind === "player" && made.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
@@ -1143,7 +1144,9 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
       go: stage.notApplicable.go === null ? null : link(projection, stage.notApplicable.go), next
     };
   }
-  if (stage.status.stamp === "waiting_human") {
+  // A shot that needs a choice is owed it whatever else the stage is doing: a failed or held engine gate, or a still whose tries are used before any take exists, never hides the choices.
+  const choicesOwed = stage.decisionStage && stage.decisionView?.ready === true && stage.decisionView.choices != null;
+  if (stage.status.stamp === "waiting_human" || choicesOwed) {
     const notesOpen = stage.notes.some((note) => note.state === "open" || note.state === "sent");
     const missingHandler = stage.decisionStage && STUDIO_STAGE_MODULES[definition.id].decision === undefined;
     const needsPasskey = !notesOpen && !missingHandler && stage.decisionStage && !options.hasPasskey;

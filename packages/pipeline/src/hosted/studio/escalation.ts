@@ -262,7 +262,7 @@ export interface StudioEscalationSelection {
  /** Invoke inside the same transaction that prepares or records the passkey decision. */
  readonly guard: (tx: StateTransaction) => Promise<void>;
 }
-async function selectionFrom(rt: StudioRuntime, address: StudioAddress, snapshot: Snapshot, outcome: StudioReviewOutcome, expectedDigest: string): Promise<StudioEscalationSelection> {
+async function selectionFrom(rt: StudioRuntime, address: StudioAddress, snapshot: Snapshot, outcome: StudioReviewOutcome, expectedDigest: string, strict = true): Promise<StudioEscalationSelection> {
  const choices = await choicesFrom(rt, rt.db, address, snapshot);
  const choicesDigest = studioEscalationChoicesDigest(choices);
  if (choicesDigest !== expectedDigest) throw new StudioEscalationRefused("view_changed", "The displayed choices changed.");
@@ -274,7 +274,7 @@ async function selectionFrom(rt: StudioRuntime, address: StudioAddress, snapshot
   outcome: expected, choice, choicesDigest, guard: async (tx) => {
    await assertSnapshot(tx, address, snapshot);
    const fresh = await choicesFrom(rt, tx, address, snapshot);
-   if (studioEscalationChoicesDigest(fresh) !== choicesDigest) throw new StudioEscalationRefused("view_changed", "The choices or their ceilings changed.");
+   if (strict && studioEscalationChoicesDigest(fresh) !== choicesDigest) throw new StudioEscalationRefused("view_changed", "The choices or their ceilings changed.");
    const current = studioEscalationOutcomeOf(id, fresh, snapshot.failedModel, catalogOf(rt));
    if (studioDigest(current) !== studioDigest(expected)) throw new StudioEscalationRefused("model_not_eligible", "That model cannot make this shot on your keys.");
   }
@@ -324,14 +324,15 @@ export async function recordStudioEscalationConsent(db: StateDatabase, address: 
 }
 
 /**
- * The authority `applyStudioEscalationOutcome` needs for a model: the decision's own challenge consented to this choice, at no lower
- * a ceiling. It answers the ceiling the person allowed, which the application records and admission then keeps to.
+ * The authority `applyStudioEscalationOutcome` needs for a model: the decision's own challenge consented to this choice. It answers
+ * the ceiling the person signed, which the application records and admission then keeps to. A limit raised after the passkey does not
+ * refuse a signed choice (the application is a later transaction) and does not raise what it may spend: the signed ceiling stays.
  */
 export function studioEscalationConsentAuthority(address: StudioAddress): NonNullable<StudioEscalationApplyOptions["assertApprovedChoice"]> {
  return async (tx, decision, choice) => {
   const consent = await tx.get<StudioEscalationConsent>(studioEscalationConsentPath(address, decision.challengeId));
   if (consent === null || consent.challengeId !== decision.challengeId || decision.subject.kind !== "shot" || consent.shotId !== decision.subject.shotId
-   || consent.choiceId !== choice.id || consent.maximumMicros === null || choice.maximumMicros === null || choice.maximumMicros > consent.maximumMicros) {
+   || consent.choiceId !== choice.id || consent.maximumMicros === null || choice.maximumMicros === null) {
    throw new StudioEscalationRefused("choice_unavailable", "The ceiling you approved is not the one this choice would spend.");
   }
   return consent.maximumMicros;
@@ -357,7 +358,8 @@ export async function studioEscalationRecordGuard(rt: StudioRuntime, address: St
  };
 }
 
-const TRANSFORM_CLAIM_MS = 15 * 60 * 1000;
+/** The transform makes two tool calls in turn, each with its own ten minute deadline: a claim outlives both. */
+const TRANSFORM_CLAIM_MS = 25 * 60 * 1000;
 interface TransformClaim { readonly format: "studio-escalation-claim-v1"; readonly decisionId: string; readonly token: string; readonly claimedAtMs: number }
 
 /**
@@ -430,7 +432,7 @@ export async function applyStudioEscalationOutcome(input: StudioRuntime, address
  const outcome = decision.outcome;
  const snapshot = await snapshotOf(rt, address, shotId, options.reads, decisionId);
  const choices = await choicesFrom(rt, rt.db, address, snapshot);
- const selection = await selectionFrom(rt, address, snapshot, outcome, studioEscalationChoicesDigest(choices));
+ const selection = await selectionFrom(rt, address, snapshot, outcome, studioEscalationChoicesDigest(choices), false);
  const model = outcome.kind === "execute_substitution" && "model" in outcome ? outcome.model : undefined;
  if (model !== undefined && options.assertApprovedChoice === undefined) throw new StudioEscalationRefused("choice_unavailable", "The approved model ceiling is unavailable.");
  const at = new Date((rt.clock ?? Date.now)()).toISOString();
@@ -451,6 +453,9 @@ if (model === undefined && outcome.kind === "execute_substitution") {
   if (!checked.valid) throw new StateConflict("invalid escalation application");
   await rt.db.transaction(async (tx) => {
    if (await readStudioEscalationApplied(tx, address, decisionId) !== null) return;
+   // A call whose claim was taken over made its take beside another: only the holder of the claim publishes.
+   const held = await tx.get<TransformClaim>(studioEscalationClaimPath(address, decisionId));
+   if (held === null || held.token !== claim.token) throw new StudioEscalationInFlight(decisionId);
    if (studioDigest(await signedDecision(tx, address, decisionId)) !== studioDigest(decision)) throw new StateConflict("the escalation decision moved");
    await selection.guard(tx);
    await made.guard(tx);

@@ -312,26 +312,27 @@ describe("applied escalation loader", () => {
  });
 });
 
-describe("escalation consent: a model is applied only under the ceiling the person's call consented to", () => {
+describe("escalation consent: a model is applied under the ceiling the person's call consented to", () => {
  // Only the challenge id and the subject are read; the rest of a recorded decision is not this authority's business.
  const decisionOf = (challengeId: string, shotId = "SH03") => ({ challengeId, subject: { kind: "shot", shotId } }) as unknown as StudioReviewDecision;
  const consent = (over: Partial<StudioEscalationConsent> = {}): StudioEscalationConsent => ({ challengeId: "ch1", shotId: "SH03", choiceId: "model:atlasCloud/other", maximumMicros: 2_000_000, choicesDigest: studioDigest("shown"), ...over });
  const readerOf = (record: StudioEscalationConsent | null) => ({ get: async <T>(path: string) => (record !== null && path === studioEscalationConsentPath(ADDRESS, "ch1") ? record : null) as T | null });
  const run = (record: StudioEscalationConsent | null, decision: StudioReviewDecision, chosen: StudioEscalationChoice) => studioEscalationConsentAuthority(ADDRESS)(readerOf(record) as never, decision, chosen);
 
- test("the same choice at the same or a lower ceiling than was consented to passes", async () => {
-  await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 2_000_000));
-  await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 1_500_000));
+ test("the same choice applies under the signed ceiling whatever the limit is by then: a limit raised or lowered after the passkey changes nothing", async () => {
+  expect(await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 2_000_000))).toBe(2_000_000);
+  expect(await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 1_500_000))).toBe(2_000_000);
+  // The limit was raised after the passkey: the choice is applied at what was signed, never at what is offered now.
+  expect(await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 200_000_000))).toBe(2_000_000);
  });
 
- test("no consent, another challenge, another shot, another choice, or a higher ceiling is refused", async () => {
+ test("no consent, another challenge, another shot, another choice, or a choice with no ceiling is refused", async () => {
   const chosen = choice("model:atlasCloud/other", true, 2_000_000);
   for (const [record, decision, current] of [
    [null, decisionOf("ch1"), chosen],
    [consent(), decisionOf("ch2"), chosen],
    [consent({ shotId: "SH04" }), decisionOf("ch1"), chosen],
    [consent({ choiceId: "model:atlasCloud/another" }), decisionOf("ch1"), chosen],
-   [consent({ maximumMicros: 1_000_000 }), decisionOf("ch1"), chosen],
    [consent({ maximumMicros: null }), decisionOf("ch1"), chosen],
    [consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, null)],
   ] as const) {
