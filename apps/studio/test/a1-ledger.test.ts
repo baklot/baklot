@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { Action, StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { STUDIO_PROOF_ACCOUNT_CEILING_MICROS } from "../../../packages/pipeline/src/hosted/studio/proof-policy.ts";
@@ -14,6 +16,7 @@ import {
   A1Refused,
   a1Dollars,
   a1ModeFrom,
+  a1PinnedDatabase,
   a1Preflight,
   a1Standing,
   openA1Ledger,
@@ -24,6 +27,7 @@ import {
   reserveA1,
   runA1Mode,
   settleA1,
+  studioDeployedDatabase,
   type A1Ledger,
 } from "../proof/a1-ledger.ts";
 import { PROOF_TOTAL_MICROS } from "../proof/deployed.ts";
@@ -131,9 +135,15 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
     expect(db.writes).toEqual([A1_LEDGER_PATH, A1_LEDGER_PATH]);
   });
 
+  /** A run that reserved its cap and was settled at what it cost: the room it used is spent, and nothing of it is left open. */
+  async function ran(db: StateDatabase, id: string, spentMicros: number): Promise<void> {
+    await reserve(db, id, 15_000_000);
+    await settleA1(db, { id, spentMicros, basis: "run", evidence: DIGEST, now: NOW });
+  }
+
   test("a cap that does not fit is refused before anything is written, and one micro-USD makes the difference", async () => {
     const db = await opened();
-    await reserve(db, "paid-routes-4410-1", 60_000_000);
+    await ran(db, "paid-routes-4410-1", 60_000_000);
     const before = await stored(db);
     db.writes.length = 0;
     const over = await refusal(reserve(db, "paid-routes-4411-1", 40_000_001));
@@ -144,27 +154,48 @@ describe("A1 ledger: reserve before the first call, settle afterwards", () => {
     expect(db.writes).toEqual([]);
     const exact = await reserve(db, "paid-routes-4411-1", 40_000_000);
     expect(exact.remainingMicros).toBe(0);
+    await settleA1(db, { id: "paid-routes-4411-1", spentMicros: 40_000_000, basis: "run", evidence: DIGEST, now: NOW });
     expect((await refusal(reserve(db, "paid-routes-4412-1", 1))).code).toBe("over_limit");
   });
 
-  test("an open reservation from a run that died keeps counting until it is settled", async () => {
+  test("an open reservation from a run that died keeps counting, and no other run reserves until it is settled", async () => {
     const db = await opened();
     await reserve(db, "paid-routes-4410-1", 15_000_000);
-    await reserve(db, "paid-routes-4411-1", 15_000_000);
-    expect((await readA1Standing(db)).remainingMicros).toBe(70_000_000);
-    await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 0, basis: "run-not-started", evidence: null, now: NOW });
+    const before = await stored(db);
+    db.writes.length = 0;
+    for (const cap of [15_000_000, 1]) {
+      const refused = await refusal(reserve(db, "paid-routes-4411-1", cap));
+      expect(refused.code).toBe("reservation_open");
+      expect(refused.message).toContain("paid-routes-4410-1");
+      expect(refused.message).toContain("settle");
+    }
+    expect(await stored(db)).toEqual(before);
+    expect(db.writes).toEqual([]);
     expect((await readA1Standing(db)).remainingMicros).toBe(85_000_000);
+    await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 0, basis: "run-not-started", evidence: null, now: NOW });
+    expect((await readA1Standing(db)).remainingMicros).toBe(100_000_000);
+    await reserve(db, "paid-routes-4411-1", 15_000_000);
     expect((await readA1Standing(db)).open.map((item) => item.id)).toEqual(["paid-routes-4411-1"]);
   });
 
-  test("two runs that start together cannot both fit into the same room", async () => {
+  test("the preflight a standing step makes refuses an open reservation as the reservation does", () => {
+    const open = [{ id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, at: new Date(NOW).toISOString() }];
+    const standing = { limitMicros: 100_000_000, spentMicros: 0, openMicros: 15_000_000, remainingMicros: 85_000_000, open, entries: 2 };
+    let caught: unknown = null;
+    try { a1Preflight(standing, 1_000_000); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(A1Refused);
+    expect((caught as A1Refused).code).toBe("reservation_open");
+    expect(() => a1Preflight({ ...standing, openMicros: 0, remainingMicros: 100_000_000, open: [] }, 1_000_000)).not.toThrow();
+  });
+
+  test("two runs that start together cannot both reserve: the second finds the first's reservation open", async () => {
     const db = await opened();
-    const results = await Promise.allSettled([reserve(db, "paid-routes-4410-1", 60_000_000), reserve(db, "paid-routes-4411-1", 60_000_000)]);
+    const results = await Promise.allSettled([reserve(db, "paid-routes-4410-1", 15_000_000), reserve(db, "paid-routes-4411-1", 15_000_000)]);
     expect(results.filter((item) => item.status === "fulfilled")).toHaveLength(1);
     const rejected = results.find((item): item is PromiseRejectedResult => item.status === "rejected");
     expect(rejected?.reason).toBeInstanceOf(A1Refused);
-    expect((rejected?.reason as A1Refused).code).toBe("over_limit");
-    expect((await readA1Standing(db)).openMicros).toBe(60_000_000);
+    expect((rejected?.reason as A1Refused).code).toBe("reservation_open");
+    expect((await readA1Standing(db)).openMicros).toBe(15_000_000);
   });
 
   test("a reservation id is used once, and a settlement names a reservation that exists and is still open", async () => {
@@ -332,7 +363,7 @@ describe("the workflow's ledger steps", () => {
   test("modes are named, and a bare run only reads", () => {
     expect(a1ModeFrom(undefined)).toBe("standing");
     expect(a1ModeFrom("")).toBe("standing");
-    for (const mode of ["standing", "open", "reserve", "settle"] as const) expect(a1ModeFrom(mode)).toBe(mode);
+    for (const mode of ["standing", "open", "reserve", "settle", "database"] as const) expect(a1ModeFrom(mode)).toBe(mode);
     expect(() => a1ModeFrom("write")).toThrow(A1Refused);
   });
 
@@ -401,5 +432,185 @@ describe("the workflow's ledger steps", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+/** The Firestore client's surface the production state database drives, over a map: the studio's own codec runs for real on it. */
+interface FakeSnapshot { readonly exists: boolean; data(): unknown }
+interface FakeRef { readonly path: string; get(): Promise<FakeSnapshot> }
+class FakeFirestore {
+  readonly documents = new Map<string, unknown>();
+  private snapshot(path: string): FakeSnapshot {
+    const present = this.documents.has(path);
+    // Firestore hands back plain objects, whatever the writer's prototypes were.
+    return { exists: present, data: () => (present ? structuredClone(this.documents.get(path)) : undefined) };
+  }
+  doc(path: string): FakeRef { return { path, get: async () => this.snapshot(path) }; }
+  async runTransaction<T>(body: (transaction: {
+    get(ref: FakeRef): Promise<FakeSnapshot>;
+    create(ref: FakeRef, value: unknown): void;
+    set(ref: FakeRef, value: unknown): void;
+    delete(ref: FakeRef): void;
+  }) => Promise<T>): Promise<T> {
+    const staged = new Map<string, { readonly value: unknown } | null>();
+    const result = await body({
+      get: async (ref) => this.snapshot(ref.path),
+      create: (ref, value) => {
+        if (this.documents.has(ref.path) || staged.has(ref.path)) throw new Error("6 ALREADY_EXISTS");
+        staged.set(ref.path, { value: structuredClone(value) });
+      },
+      set: (ref, value) => { staged.set(ref.path, { value: structuredClone(value) }); },
+      delete: (ref) => { staged.set(ref.path, null); },
+    });
+    for (const [path, change] of staged) {
+      if (change === null) this.documents.delete(path);
+      else this.documents.set(path, change.value);
+    }
+    return result;
+  }
+}
+function productionDatabase(): { readonly db: StateDatabase; readonly firestore: FakeFirestore } {
+  const firestore = new FakeFirestore();
+  return { firestore, db: new FirestoreStateDatabase(firestore as unknown as ConstructorParameters<typeof FirestoreStateDatabase>[0]) };
+}
+const nullPrototype = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(nullPrototype);
+  if (value === null || typeof value !== "object") return value;
+  return Object.assign(Object.create(null) as Record<string, unknown>, Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, nullPrototype(entry)])));
+};
+
+describe("A1 ledger: read through the production Firestore codec", () => {
+  const env = { A1_ACTOR: "github-actions[bot]", A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: "1", A1_CAP_MICROS: "15000000" } as const;
+
+  test("the maps the codec reads back have no prototype, and the ledger reads them", async () => {
+    const { db, firestore } = productionDatabase();
+    await openA1Ledger(db, { database: "studio", by: "github-actions[bot]", now: NOW });
+    // What the store holds is the codec's encoding; what the codec returns is null-prototype maps, the document and each entry.
+    expect(firestore.documents.get(A1_LEDGER_PATH)).toMatchObject({ backlot_codec_v1: 1, format: "studio-proof-a1-v1" });
+    const raw = await db.get<{ readonly entries: readonly unknown[] }>(A1_LEDGER_PATH);
+    expect(Object.getPrototypeOf(raw)).toBeNull();
+    expect(Object.getPrototypeOf(raw?.entries[0])).toBeNull();
+    expect(await readA1Standing(db)).toMatchObject({ spentMicros: 0, openMicros: 0, remainingMicros: 100_000_000 });
+  });
+
+  test("open, standing, reserve, settle and open again each read what the one before wrote", async () => {
+    const { db } = productionDatabase();
+    expect((await openA1Ledger(db, { database: "studio", by: "github-actions[bot]", now: NOW })).outcome).toBe("opened");
+    expect((await openA1Ledger(db, { database: "studio", by: "someone-else", now: NOW + 1 })).outcome).toBe("already_open");
+    expect(await readA1Standing(db)).toMatchObject({ openMicros: 0, entries: 1 });
+    await reserve(db, "paid-routes-4410-1", 15_000_000);
+    expect(await readA1Standing(db)).toMatchObject({ openMicros: 15_000_000, remainingMicros: 85_000_000, entries: 2 });
+    const settled = await settleA1(db, { id: "paid-routes-4410-1", spentMicros: 4_490_000, basis: "run", evidence: DIGEST, now: NOW + 2 });
+    expect(settled.standing).toMatchObject({ spentMicros: 4_490_000, openMicros: 0, remainingMicros: 95_510_000, entries: 3 });
+    await reserve(db, "paid-routes-4411-1", 15_000_000);
+    expect((await readA1Ledger(db))?.entries.map((entry) => entry.kind)).toEqual(["open", "reserve", "settle", "reserve"]);
+  });
+
+  test("the workflow's four modes run on it from the first open to a second run's settlement", async () => {
+    const { db } = productionDatabase();
+    expect((await runA1Mode(db, "open", env, NOW)).refusal).toBeNull();
+    expect((await runA1Mode(db, "open", env, NOW)).lines[0]).toBe("A1 ledger: already open, nothing changed");
+    expect((await runA1Mode(db, "standing", env, NOW)).refusal).toBeNull();
+    const reserved = await runA1Mode(db, "reserve", env, NOW);
+    expect(reserved.refusal).toBeNull();
+    const settled = await runA1Mode(db, "settle", { A1_RESERVATION_ID: "paid-routes-4410-1", A1_RUN_RESULT: "failure" }, NOW);
+    expect(settled.refusal).toBeNull();
+    expect(settled.lines[0]).toBe("A1 ledger: settled paid-routes-4410-1 at $15.00 (no-run-evidence)");
+    expect((await runA1Mode(db, "reserve", { ...env, A1_RUN_ID: "4411" }, NOW)).refusal).toBeNull();
+  });
+
+  test("a document and a settlement as null-prototype maps parse as their plain twins, and a class instance does not", () => {
+    const entries = [
+      { kind: "open", database: "studio", by: "github-actions[bot]", at: new Date(NOW).toISOString() },
+      { kind: "reserve", id: "paid-routes-1-1", label: "paid-routes", runId: "1", capMicros: 15_000_000, at: new Date(NOW).toISOString() },
+    ];
+    const ledger = { format: "studio-proof-a1-v1", limitMicros: 100_000_000, entries };
+    expect(parseA1Ledger(nullPrototype(ledger))).toEqual(parseA1Ledger(ledger));
+    const settlement = { format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-1-1", spentMicros: 10, heldMicros: 5, evidence: DIGEST };
+    expect(parseA1Settlement(nullPrototype(settlement), "paid-routes-1-1")).toEqual(settlement);
+    class Entry { readonly kind = "open"; readonly database = "studio"; readonly by = "x"; readonly at = new Date(NOW).toISOString(); }
+    expect(() => parseA1Ledger({ ...ledger, entries: [new Entry(), entries[1]] })).toThrow(A1Refused);
+    expect(() => parseA1Ledger(new Map())).toThrow(A1Refused);
+  });
+});
+
+describe("A1 ledger: its database is the deployment's, never an input", () => {
+  const REPO = resolve(import.meta.dir, "../../..");
+  const block = (body: string): string => `resource "google_firestore_database" "studio" {\n${body}\n}\n`;
+  const ledgerIn = (database: string): A1Ledger => ({
+    format: "studio-proof-a1-v1",
+    limitMicros: 100_000_000,
+    entries: [{ kind: "open", database, by: "github-actions[bot]", at: new Date(NOW).toISOString() }],
+  });
+  const codeOf = async (promise: Promise<unknown>): Promise<string> => (await refusal(promise)).code;
+
+  test("the studio's database is the one Terraform declares for it", () => {
+    expect(studioDeployedDatabase()).toBe("studio");
+  });
+
+  test("it is read at the resource's own depth, and a file with no single valid name for it refuses", () => {
+    expect(studioDeployedDatabase(() => block('  name = "studio-two"\n  lifecycle {\n    name = "nested"\n  }'))).toBe("studio-two");
+    expect(studioDeployedDatabase(() => `resource "google_firestore_database" "other" {\n  name = "other"\n}\n${block('  name = "studio" # the deployed one')}`)).toBe("studio");
+    const refused: readonly string[] = [
+      "",
+      'resource "google_firestore_database" "other" {\n  name = "other"\n}\n',
+      block(""),
+      block('  name = "a-first"\n  name = "b-second"'),
+      block('  name = "UPPER"'),
+      block('  lifecycle {\n    name = "nested"\n  }'),
+    ];
+    for (const text of refused) {
+      let caught: unknown = null;
+      try { studioDeployedDatabase(() => text); } catch (error) { caught = error; }
+      expect({ text, code: caught instanceof A1Refused ? caught.code : null }).toEqual({ text, code: "wrong_database" });
+    }
+  });
+
+  test("a ledger is opened in the deployed database only, and none is created by the refusal", async () => {
+    const db = new RecordingDatabase();
+    expect(await codeOf(openA1Ledger(db, { database: "studio-copy", by: "github-actions[bot]", now: NOW }))).toBe("wrong_database");
+    expect(await codeOf(openA1Ledger(db, { database: "(default)", by: "github-actions[bot]", now: NOW }))).toBe("wrong_database");
+    expect(await stored(db)).toBeNull();
+    expect(db.writes).toEqual([]);
+  });
+
+  test("a ledger that was opened in another database is refused by every operation, however it got there", async () => {
+    const db = new RecordingDatabase();
+    await db.transaction(async (tx) => { tx.create(A1_LEDGER_PATH, ledgerIn("studio-copy")); });
+    db.writes.length = 0;
+    expect(await codeOf(readA1Standing(db))).toBe("wrong_database");
+    expect(await codeOf(readA1Ledger(db))).toBe("wrong_database");
+    expect(await codeOf(reserve(db, "paid-routes-1-1", 15_000_000))).toBe("wrong_database");
+    expect(await codeOf(settleA1(db, { id: "paid-routes-1-1", spentMicros: 0, basis: "run-not-started", evidence: null, now: NOW }))).toBe("wrong_database");
+    expect(await codeOf(openA1Ledger(db, { database: "studio", by: "github-actions[bot]", now: NOW }))).toBe("wrong_database");
+    expect(db.writes).toEqual([]);
+    expect(() => parseA1Ledger(ledgerIn("studio"), "studio")).not.toThrow();
+    expect(() => parseA1Ledger(ledgerIn("studio"), "other")).toThrow(A1Refused);
+  });
+
+  test("an environment that names another database is refused in every mode, and the deployed one is accepted", async () => {
+    expect(a1PinnedDatabase({})).toBe("studio");
+    expect(a1PinnedDatabase({ STUDIO_FIRESTORE_DATABASE: "" })).toBe("studio");
+    expect(a1PinnedDatabase({ STUDIO_FIRESTORE_DATABASE: " studio " })).toBe("studio");
+    expect(() => a1PinnedDatabase({ STUDIO_FIRESTORE_DATABASE: "studio-copy" })).toThrow(A1Refused);
+    const base = { A1_ACTOR: "github-actions[bot]", A1_LABEL: "paid-routes", A1_RUN_ID: "4410", A1_RUN_ATTEMPT: "1", A1_CAP_MICROS: "15000000", A1_RESERVATION_ID: "paid-routes-4410-1", A1_RUN_RESULT: "failure" };
+    const db = await opened();
+    const before = await stored(db);
+    for (const mode of ["open", "standing", "reserve", "settle"] as const) {
+      const outcome = await runA1Mode(db, mode, { ...base, STUDIO_FIRESTORE_DATABASE: "studio-copy" }, NOW);
+      expect({ mode, refused: outcome.refusal?.code ?? null }).toEqual({ mode, refused: "wrong_database" });
+    }
+    expect(await stored(db)).toEqual(before);
+  });
+
+  test("the command names the deployed database before any identity is used, touches no store, and refuses another", () => {
+    const run = (env: Record<string, string>) => spawnSync(process.execPath, [join(REPO, "apps/studio/proof/a1-ledger.ts")], { encoding: "utf8", env: { PATH: process.env["PATH"] ?? "", A1_MODE: "database", ...env } });
+    const named = run({});
+    expect({ status: named.status, stdout: named.stdout.trim() }).toEqual({ status: 0, stdout: "A1 ledger: the studio's deployed database is studio" });
+    const other = run({ STUDIO_FIRESTORE_DATABASE: "studio-copy" });
+    expect(other.status).toBe(1);
+    expect(other.stderr).toContain("A1 ledger REFUSED");
+    expect(other.stderr).toContain("studio-copy");
+    expect(run({ STUDIO_FIRESTORE_DATABASE: "studio" }).status).toBe(0);
   });
 });

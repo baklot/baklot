@@ -9,9 +9,14 @@ import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/fi
  *
  * The ledger is one document, `studioProof/a1`, in the deployed studio's database: `{ format, limitMicros, entries }`. Its
  * limit is code, not a setting: a document whose limit is not A1_LIMIT_MICROS is refused, so no edit of the document raises
- * what a run may reserve. Every paid proof run reserves its cap here before its first real call and settles afterwards. A
- * reservation that was never settled (a run that died) stays open and keeps counting against the limit: the preflight refuses
- * when spent plus open reservations plus the new cap exceed the limit.
+ * what a run may reserve. Its database is deployment configuration, not input: the one `google_firestore_database` Terraform
+ * names `studio`, read by studioDeployedDatabase. A dispatcher cannot choose another database in the project and be granted a
+ * second $100, and a ledger whose open entry names another database is refused wherever it is read.
+ *
+ * Every paid proof run reserves its cap here before its first real call and settles afterwards. One reservation is open at a
+ * time: a run that died leaves its reservation open and counting against the limit, and no other run reserves until it is
+ * settled (the workflow's settle job, re-run). The preflight refuses an open reservation first, and then refuses when spent
+ * plus the new cap exceed the limit.
  *
  * Reserving and settling are one transaction each over the whole document, so two runs cannot both fit into the same room.
  * The document is append-only: entries are only ever added. Nothing here ever creates the document by accident: `openA1Ledger`
@@ -42,6 +47,8 @@ export type A1RefusalCode =
   | "not_open"
   | "limit_mismatch"
   | "over_limit"
+  | "reservation_open"
+  | "wrong_database"
   | "duplicate_reservation"
   | "reservation_unknown"
   | "already_settled"
@@ -110,7 +117,12 @@ export interface A1Standing {
 }
 
 const money = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-const plain = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value) && Object.getPrototypeOf(value) === Object.prototype;
+/** A plain map as the document comes back: an object literal or JSON's, or the null-prototype map the Firestore codec reads. */
+const plain = (value: unknown): value is Record<string, unknown> => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+};
 const instant = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 
 function invalid(reason: string): never {
@@ -120,6 +132,37 @@ function exactKeys(value: Record<string, unknown>, keys: readonly string[], what
   const names = Object.keys(value).sort();
   const wanted = [...keys].sort();
   if (names.length !== wanted.length || names.some((name, index) => name !== wanted[index])) invalid(`${what} has fields ${names.join(", ")} instead of ${wanted.join(", ")}`);
+}
+
+/** The deployment's own configuration of the studio's database: where Terraform declares it. */
+const DEPLOYMENT_FILE = new URL("../../../infra/studio/firestore.tf", import.meta.url);
+const STUDIO_DATABASE_RESOURCE = /resource\s+"google_firestore_database"\s+"studio"\s*\{/;
+
+/**
+ * The studio's deployed database, from the Terraform that creates it: the `name` of its one `google_firestore_database "studio"`
+ * resource, read at the block's own depth. A1's $100 is an allowance in this database and no other, so the name is never an
+ * input: the workflow takes none, and this answer is what every ledger step opens, reads and settles. A file that declares no
+ * such resource, or no single name for it, refuses.
+ */
+export function studioDeployedDatabase(read: () => string = () => readFileSync(DEPLOYMENT_FILE, "utf8")): string {
+  const text = read();
+  const head = STUDIO_DATABASE_RESOURCE.exec(text);
+  if (head === null) throw new A1Refused("wrong_database", "the deployment configuration declares no studio database for A1");
+  const names: string[] = [];
+  let depth = 1;
+  for (const line of text.slice(head.index + head[0].length).split("\n")) {
+    const here = depth;
+    for (const character of line) {
+      if (character === "{") depth++;
+      else if (character === "}") depth--;
+    }
+    const named = here === 1 ? /^\s*name\s*=\s*"([^"]*)"\s*(?:#.*)?$/.exec(line) : null;
+    if (named !== null) names.push(named[1]!);
+    if (depth < 1) break;
+  }
+  const [only] = names;
+  if (names.length !== 1 || only === undefined || !DATABASE.test(only)) throw new A1Refused("wrong_database", "the deployment configuration names no single valid database for the studio");
+  return only;
 }
 
 /** Micro-USD as dollars: at least cents, and every digit of a smaller amount. 15000000 is $15.00 and 6100 is $0.0061. */
@@ -136,7 +179,7 @@ export function a1Dollars(micros: number): string {
  * Reads the document strictly. Anything this does not recognise refuses the whole ledger: a ledger that cannot be read cannot
  * say how much room is left, so nothing may reserve against it.
  */
-export function parseA1Ledger(value: unknown): A1Ledger {
+export function parseA1Ledger(value: unknown, deployed: string = studioDeployedDatabase()): A1Ledger {
   if (!plain(value)) invalid("it is not an object");
   exactKeys(value, ["format", "limitMicros", "entries"], "the document");
   if (value["format"] !== A1_LEDGER_FORMAT) invalid(`its format is not ${A1_LEDGER_FORMAT}`);
@@ -154,6 +197,7 @@ export function parseA1Ledger(value: unknown): A1Ledger {
       if (index !== 0) invalid("an open entry that is not the first");
       exactKeys(item, ["kind", "database", "by", "at"], "the open entry");
       if (typeof item["database"] !== "string" || !DATABASE.test(item["database"]) || typeof item["by"] !== "string" || !ACTOR.test(item["by"]) || !instant(item["at"])) invalid("the open entry names no database, actor and time");
+      if (item["database"] !== deployed) throw new A1Refused("wrong_database", `the A1 ledger was opened in ${item["database"]}, and the studio's deployed database is ${deployed}`);
       entries.push({ kind: "open", database: item["database"], by: item["by"], at: item["at"] });
       return;
     }
@@ -204,11 +248,16 @@ export function a1Standing(ledger: A1Ledger): A1Standing {
 }
 
 /**
- * The preflight: the cap fits only when spent plus open reservations plus the cap stay within the limit. It reads the standing
- * it is given and writes nothing, so a dry run and a reservation use the same arithmetic.
+ * The preflight: no other run's reservation is still open, and the cap fits when spent plus the cap stay within the limit. It
+ * reads the standing it is given and writes nothing, so a dry run and a reservation use the same arithmetic. An open
+ * reservation is refused before the arithmetic: a run that died left money unaccounted, and settling it comes first.
  */
 export function a1Preflight(standing: A1Standing, capMicros: number): void {
   if (!money(capMicros) || capMicros < 1) throw new A1Refused("invalid", "the cap to reserve must be a positive whole number of micro-USD");
+  const [first] = standing.open;
+  if (first !== undefined) {
+    throw new A1Refused("reservation_open", `reservation ${first.id} (${a1Dollars(first.capMicros)}, reserved ${first.at}) is still open: settle it, by re-running its settle job, before another run reserves`);
+  }
   if (standing.spentMicros + standing.openMicros + capMicros > standing.limitMicros) {
     throw new A1Refused("over_limit", `A1 has ${a1Dollars(Math.max(standing.remainingMicros, 0))} left (${a1Dollars(standing.spentMicros)} spent and ${a1Dollars(standing.openMicros)} reserved of ${a1Dollars(standing.limitMicros)}), which is less than this run's cap of ${a1Dollars(capMicros)}`);
   }
@@ -250,9 +299,11 @@ export interface A1OpenInput {
  */
 export async function openA1Ledger(db: StateDatabase, input: A1OpenInput): Promise<{ readonly outcome: "opened" | "already_open"; readonly standing: A1Standing }> {
   if (!DATABASE.test(input.database) || !ACTOR.test(input.by) || !Number.isSafeInteger(input.now) || input.now < 0) throw new A1Refused("invalid", "opening the ledger needs a database, the actor and the time");
+  const deployed = studioDeployedDatabase();
+  if (input.database !== deployed) throw new A1Refused("wrong_database", `the A1 ledger opens in the studio's deployed database ${deployed}, not ${input.database}`);
   return db.transaction(async (tx) => {
     const stored = await tx.get<unknown>(A1_LEDGER_PATH);
-    if (stored !== null) return { outcome: "already_open" as const, standing: a1Standing(parseA1Ledger(stored)) };
+    if (stored !== null) return { outcome: "already_open" as const, standing: a1Standing(parseA1Ledger(stored, deployed)) };
     const ledger: A1Ledger = { format: A1_LEDGER_FORMAT, limitMicros: A1_LIMIT_MICROS, entries: [{ kind: "open", database: input.database, by: input.by, at: new Date(input.now).toISOString() }] };
     tx.create<A1Ledger>(A1_LEDGER_PATH, ledger);
     return { outcome: "opened" as const, standing: a1Standing(ledger) };
@@ -336,6 +387,8 @@ export function parseA1Settlement(raw: unknown, expectedReservation: string): A1
 }
 
 export type A1Mode = "standing" | "open" | "reserve" | "settle";
+/** The modes the command takes: `database` only names the deployed database, before any identity is used, and touches no store. */
+export type A1CliMode = A1Mode | "database";
 export type A1RunResult = "success" | "failure" | "cancelled" | "skipped";
 type Env = Readonly<Record<string, string | undefined>>;
 
@@ -357,6 +410,14 @@ function standingLine(standing: A1Standing): string {
   return `A1 ledger: limit ${a1Dollars(standing.limitMicros)}, spent ${a1Dollars(standing.spentMicros)}, reserved ${a1Dollars(standing.openMicros)} in ${standing.open.length} open, remaining ${a1Dollars(standing.remainingMicros)}`;
 }
 
+/** The studio's deployed database. An environment that names another database is refused, never followed. */
+export function a1PinnedDatabase(env: Env): string {
+  const deployed = studioDeployedDatabase();
+  const named = env["STUDIO_FIRESTORE_DATABASE"]?.trim();
+  if (named !== undefined && named !== "" && named !== deployed) throw new A1Refused("wrong_database", `STUDIO_FIRESTORE_DATABASE names ${named}, and A1 lives in the studio's deployed database ${deployed} and no other`);
+  return deployed;
+}
+
 /**
  * One ledger step of the paid-routes workflow, from its environment. `standing` reads (and, given a cap, checks that it would
  * fit); `open` is the operator's grant; `reserve` runs before the vendor-key job; `settle` runs after it, from the run's
@@ -366,8 +427,8 @@ export async function runA1Mode(db: StateDatabase, mode: A1Mode, env: Env, now: 
   const lines: string[] = [];
   const outputs: Record<string, string> = {};
   try {
+    const database = a1PinnedDatabase(env);
     if (mode === "open") {
-      const database = required(env, "STUDIO_FIRESTORE_DATABASE");
       const opened = await openA1Ledger(db, { database, by: required(env, "A1_ACTOR"), now });
       lines.push(opened.outcome === "opened" ? `A1 ledger: opened in ${database}, limit ${a1Dollars(opened.standing.limitMicros)}` : "A1 ledger: already open, nothing changed");
       lines.push(standingLine(opened.standing));
@@ -443,18 +504,22 @@ export async function runA1Mode(db: StateDatabase, mode: A1Mode, env: Env, now: 
 }
 
 /** Unset or empty means the read-only standing, so a bare run never writes. Anything that is not a mode name is refused. */
-export function a1ModeFrom(value: string | undefined): A1Mode {
+export function a1ModeFrom(value: string | undefined): A1CliMode {
   const mode = value === undefined || value.trim() === "" ? "standing" : value.trim();
-  if (mode !== "standing" && mode !== "open" && mode !== "reserve" && mode !== "settle") throw new A1Refused("invalid", "A1_MODE must be standing, open, reserve or settle");
+  if (mode !== "standing" && mode !== "open" && mode !== "reserve" && mode !== "settle" && mode !== "database") throw new A1Refused("invalid", "A1_MODE must be standing, open, reserve, settle or database");
   return mode;
 }
 
 async function main(): Promise<void> {
   const env = process.env;
-  const projectId = env["STUDIO_GCP_PROJECT"]?.trim();
-  const databaseId = env["STUDIO_FIRESTORE_DATABASE"]?.trim();
-  if (projectId === undefined || !GCP_PROJECT.test(projectId) || databaseId === undefined || !DATABASE.test(databaseId)) throw new A1Refused("invalid", "valid STUDIO_GCP_PROJECT and STUDIO_FIRESTORE_DATABASE are required");
+  const databaseId = a1PinnedDatabase(env);
   const mode = a1ModeFrom(env["A1_MODE"]);
+  if (mode === "database") {
+    console.log(`A1 ledger: the studio's deployed database is ${databaseId}`);
+    return;
+  }
+  const projectId = env["STUDIO_GCP_PROJECT"]?.trim();
+  if (projectId === undefined || !GCP_PROJECT.test(projectId)) throw new A1Refused("invalid", "a valid STUDIO_GCP_PROJECT is required");
   const requirePipeline = createRequire(new URL("../../../packages/pipeline/package.json", import.meta.url));
   const { Firestore } = requirePipeline("@google-cloud/firestore") as {
     Firestore: new (options: { projectId: string; databaseId: string }) => ConstructorParameters<typeof FirestoreStateDatabase>[0];
