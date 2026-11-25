@@ -236,6 +236,18 @@ function currentBinding(production: StudioProductionView, record: StudioReviewVe
   return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === target.binding[key]);
 }
 
+/**
+ * What stands for a round, read in the same snapshot as its view: the people the live policy names (`live`) and the version
+ * names (`frozen`), the version and how many decisions it holds (a signature stands whoever signed it, named now or not), and
+ * whether that version is current for the production as it is now.
+ */
+export interface StudioRoundStanding {
+  readonly live: readonly string[];
+  readonly frozen: readonly string[] | null;
+  readonly current: StudioRoundCurrent;
+  readonly versionCurrent: boolean;
+}
+
 interface RoundSnapshot {
   readonly view: StudioRoundView;
   readonly access: StudioAccess;
@@ -248,6 +260,7 @@ interface RoundSnapshot {
   readonly callHead: StudioStageCallsHead | null;
   readonly stageId: StageId;
   readonly media: RoundMediaSnapshot;
+  readonly standing: StudioRoundStanding;
 }
 
 async function assertRoundFence(tx: StateTransaction, address: StudioAddress, source: StudioStageSourceFence, media: RoundMediaSnapshot): Promise<void> {
@@ -320,6 +333,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
     currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
     openNoteIds, current: currentCall, ownDecision, decided });
   const snapshot: RoundSnapshot = { access, eligible, notes, items, source: loaded.source, noteHead, callHead, stageId: round.stageId, media,
+    standing: { live, frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole), current: roundCurrentOf(review, round), versionCurrent },
     fence: studioDigest({ artifacts: loaded.source.artifacts, noteHead, callHead, policyVersion: production.state.policy.version, media }),
     view: { ready: why === null, why, viewDigest: digest, current: currentCall, version: versionCurrent ? version : null, decided, invite } };
   await db.transaction((tx) => assertRoundSnapshot(tx, address, snapshot));
@@ -328,6 +342,12 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
 
 export async function studioRoundView(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, round: StudioRoundStage, reads: StudioReads): Promise<StudioRoundView> {
   return (await roundSnapshot(rt, address, person, round, reads)).view;
+}
+
+/** The round's view and what stands for it, read as one snapshot: a decision that lands between two reads cannot be seen by one and missed by the other. */
+export async function studioRoundStanding(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, round: StudioRoundStage, reads: StudioReads): Promise<{ readonly view: StudioRoundView; readonly standing: StudioRoundStanding }> {
+  const snapshot = await roundSnapshot(rt, address, person, round, reads);
+  return { view: snapshot.view, standing: snapshot.standing };
 }
 
 /** A round's current version: its number (null when none) and how many decisions it holds. */

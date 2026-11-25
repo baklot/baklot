@@ -3,7 +3,7 @@ import { z } from "zod";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { artifactRefSchema, digestSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { StateConflict } from "../production-state.ts";
+import { StateConflict, type StateTransaction } from "../production-state.ts";
 import type { StudioRenderJob } from "./agent-ports.ts";
 import { buildStudioAnimatic, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticSources } from "./animatic.ts";
 import { parseStudioAnimaticEvidence, readStudioAnimaticEvidence, studioAnimaticEvidencePath, studioAnimaticWorkPath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
@@ -20,8 +20,10 @@ import { studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor, type StudioReviewMediaRequestResult } from "./review-media.ts";
-import { StudioRoundRefused, studioRoundRoster, studioRoundView } from "./rounds.ts";
+import { StudioRoundRefused, studioRoundStanding } from "./rounds.ts";
+import { assertStudioGreenlightUnmoved, readStudioStandingGreenlight, type StudioStandingGreenlight } from "./animatic-greenlight.ts";
 import { openStudioScreening, SCREENING_ROUND } from "./screening.ts";
+import { StudioStageCallRefused } from "./stage-calls.ts";
 
 /** How long the timeline file may take to reach the store: the same bound a render's own files have. */
 const STORE_WINDOW_MS = 10 * 60 * 1000;
@@ -36,8 +38,8 @@ export type StudioAnimaticMakeRuntime = StudioRuntime & { readonly media: Studio
  */
 export interface StudioAnimaticOptions {
   readonly expectedEpoch?: string | null | undefined;
-  /** Asked before the first paid source is started: the greenlight must still stand. Absent, nothing is asked. */
-  readonly mayBuySources?: ((state: StudioBindingState) => Promise<boolean>) | undefined;
+  /** Asked before the first paid source is started: the greenlight must still stand, and its answer names what the queueing is fenced to. Absent, nothing is asked. */
+  readonly mayBuySources?: ((state: StudioBindingState) => Promise<StudioStandingGreenlight | null>) | undefined;
 }
 
 export interface StudioAnimaticRecordInput {
@@ -260,8 +262,10 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const needed = [...lines.map((line) => `scratch-narration/${line.id}`), "temp-score"];
   const stale = needed.filter((id) => state.artifacts.get(id) === undefined || !studioArtifactCurrency(state, id).current);
   if (stale.length > 0) {
-    if (options.mayBuySources !== undefined && !await options.mayBuySources(state)) return { kind: "waiting", detail: "The greenlight no longer stands, so no source is started." };
-    const started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch });
+    const allowed = options.mayBuySources === undefined ? undefined : await options.mayBuySources(state);
+    if (allowed === null) return { kind: "waiting", detail: "The greenlight no longer stands, so no source is started." };
+    // The queueing re-checks, in its own transaction, that no review decision landed since the greenlight was read.
+    const started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch, ...(allowed === undefined ? {} : { guard: (tx: StateTransaction) => assertStudioGreenlightUnmoved(tx, address, allowed) }) });
     return started.kind === "queued" ? started : { kind: "held", reason: "sources_missing", detail: started.kind === "waiting" ? started.reason : `${stale.join(", ")} is not current.` };
   }
   const inputDigest = studioArtifactInputDigest(state, "animatic");
@@ -423,18 +427,26 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
   const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
   const owner = { kind: "person" as const, accountId: address.accountId };
   for (let attempt = 0; ; attempt++) {
-    const [view, roster] = await Promise.all([studioRoundView(rt, address, owner, SCREENING_ROUND, reads), studioRoundRoster(rt, address, SCREENING_ROUND, reads)]);
+    let snapshot: Awaited<ReturnType<typeof studioRoundStanding>>;
+    try { snapshot = await studioRoundStanding(rt, address, owner, SCREENING_ROUND, reads); }
+    catch (error) {
+      // A decision or an invitation landed while the round was being read: read it again.
+      if ((error instanceof StudioStageCallRefused || error instanceof StudioRoundRefused) && error.code === "view_changed" && attempt < 2) continue;
+      throw error;
+    }
+    const { view, standing } = snapshot;
     // The version shows itself to the people it names when it opens, so an undecided version stands only for the screeners it was
-    // opened for, and is opened again when they change. A version someone has decided stands as decided: a later invitation does
-    // not void a call that was made on what that person watched.
-    const named = view.version !== null && roster.frozen !== null && roster.frozen.length === roster.live.length && roster.frozen.every((id, index) => id === roster.live[index]);
-    if (view.version !== null && (named || (view.decided?.count ?? 0) > 0)) return { kind: "screening", version: view.version.version };
-    if (roster.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
-    try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch, replaces: roster.current })).version }; }
+    // opened for, and is opened again when they change. A version that holds a decision stands as decided, whoever signed it and
+    // whether or not they are named now: an invitation or a withdrawal does not void a call made on what that person watched.
+    // The view, the roster and the opening's token are one snapshot, so a signature cannot be seen by one read and missed by another.
+    const named = standing.frozen !== null && standing.frozen.length === standing.live.length && standing.frozen.every((id, index) => id === standing.live[index]);
+    if (view.version !== null && (named || standing.current.decisions > 0)) return { kind: "screening", version: view.version.version };
+    if (standing.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
+    try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch, replaces: standing.current })).version }; }
     catch (error) {
       if (error instanceof StudioRoundRefused && error.code === "not_ready") return { kind: "waiting", detail: "The review copy is still being prepared." };
       // Another call opened it, or a screener decided it, while this one was deciding to open: decide again on what stands now. What stands is never replaced.
-      if (error instanceof StudioRoundRefused && error.code === "view_changed" && attempt < 2) continue;
+      if ((error instanceof StudioRoundRefused || error instanceof StudioStageCallRefused) && error.code === "view_changed" && attempt < 2) continue;
       throw error;
     }
   }
@@ -453,7 +465,8 @@ export function studioAnimaticWake(runtime: () => StudioRuntime): (target: Studi
     const render = await readEditorialRender(rt.db, target, target.renderId);
     if (render === null || render.subject.stageId !== "animatic") return;
     try {
-      await advanceStudioAnimatic({ ...rt, media: rt.media }, { accountId: target.accountId, productionId: target.productionId }, { expectedEpoch: render.workEpoch });
+      const address = { accountId: target.accountId, productionId: target.productionId };
+      await advanceStudioAnimatic({ ...rt, media: rt.media }, address, { expectedEpoch: render.workEpoch, mayBuySources: (state) => readStudioStandingGreenlight(rt.db, address, state) });
     } catch (error) {
       if (!(error instanceof StudioWorkStopped)) throw error;
     }
