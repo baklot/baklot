@@ -238,8 +238,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     if (ctx.signal.aborted) return;
     const session = await requireBrowserSession(ctx), asset = assetOf(ctx);
     const hex = ctx.params.hex ?? "", productions = ctx.url.searchParams.getAll("production");
-    if (!MEDIA_HEX.test(hex) || productions.length !== 1 || !PRODUCTION_ID.test(productions[0]!)) throw new HttpError(404, "not_found");
-    const address = { accountId: session.accountId, productionId: productions[0]! };
+    // A picture is addressed by its production, or by none: a holder with no film yet shows its pictures by the layer grant alone.
+    if (!MEDIA_HEX.test(hex) || productions.length > 1 || (productions.length === 1 && !PRODUCTION_ID.test(productions[0]!))) throw new HttpError(404, "not_found");
+    const address = productions.length === 0 ? null : { accountId: session.accountId, productionId: productions[0]! };
     await guarded(() => serveSharedAssetImage(rt, ctx, session, asset, address, `sha256:${hex}`));
    },
   },
