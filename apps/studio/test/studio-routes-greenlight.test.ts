@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
+import { studioLiveHeadPath } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { readStudioReviewRefusals, studioReviewRefusalHeadPath, studioReviewRefusalPath } from "../../../packages/pipeline/src/hosted/studio/review-refusals.ts";
 import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
@@ -34,9 +35,13 @@ async function productionSnapshot(db: MemoryStateDatabase, accountId: string, pr
   return JSON.stringify(pairs);
 }
 
-/** The same records as a map from path to value, so a test can name exactly which records a refused request changed. */
+/**
+ * The same records as a map from path to value, so a test can name exactly which records a refused request changed. The live feed's own
+ * record, which it writes after any committed write to the production, is not one of the engine's: nothing reads it but the pages.
+ */
 async function productionRecords(db: MemoryStateDatabase, accountId: string, productionId: string): Promise<ReadonlyMap<string, string>> {
-  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).sort();
+  const feed = studioLiveHeadPath({ accountId, productionId });
+  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).filter((path) => path !== feed).sort();
   return new Map(await Promise.all(paths.map(async (path) => [path, JSON.stringify(await db.get<Json>(path))] as const)));
 }
 
