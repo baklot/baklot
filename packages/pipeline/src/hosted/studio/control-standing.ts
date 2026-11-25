@@ -226,8 +226,9 @@ export function studioAuthorityDecides(input: {
 }
 
 /**
- * A required agent node holds until its actual medium has an accepted confirmation. A required tool check that the unit gives
- * nothing to measure (an empty subject list: a composite shot has no generated still) has nothing to arm and holds nothing.
+ * A required agent node holds until its actual medium has an accepted confirmation. A required instrument check the unit gives
+ * nothing to measure (an empty subject list) holds nothing only when its registry entry declares that an empty list means the
+ * check does not apply to the unit (a composite shot has no generated still). Every other one holds, as an input the unit lacks does.
  */
 export function studioAuthorityUnarmed(input: {
  readonly nodes: readonly StudioEvidenceNode[];
@@ -235,13 +236,21 @@ export function studioAuthorityUnarmed(input: {
  readonly confirmed: StudioConfirmedChecks;
  readonly catalog: readonly StudioJudgeCatalogOffer[];
  readonly mediaOf?: (node: StudioEvidenceNode) => readonly ControlMedium[] | null;
+ /** The registry that says which media instruments an empty subject list excuses. Without one, none is excused. */
+ readonly registry?: StudioInstrumentRegistry;
 }): boolean {
- const { nodes, release, confirmed, catalog, mediaOf } = input;
+ const { nodes, release, confirmed, catalog, mediaOf, registry } = input;
  return nodes.some((node) => {
   if (node.decides !== "required") return false;
   if (release === null) return true;
   const media = mediaOf?.(node) ?? node.media;
-  if (media.length === 0) return node.authority !== "instrument";
+  if (media.length === 0) return !emptyMeansNotApplicable(node, registry);
   return media.some((medium) => "holds" in studioCheckStanding({ node, medium, release, confirmed, catalog, judgeModel: null, judged: false }));
  });
+}
+
+/** Whether the node's instrument declares that an empty subject list means its check does not apply to the unit. */
+function emptyMeansNotApplicable(node: StudioEvidenceNode, registry: StudioInstrumentRegistry | undefined): boolean {
+ const entry = registry?.[node.instrument];
+ return node.authority === "instrument" && entry?.kind === "media" && entry.emptyMeansNotApplicable === true;
 }

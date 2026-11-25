@@ -204,9 +204,10 @@ export interface StudioIntentContinuationProjection {
 
 /**
  * Whether a media instrument has a file to measure on the intent unit now. A node whose subjects are unavailable or empty runs no
- * measurement (it holds, or passes, without reaching the worker), so the preview has no measurement to bound for it: the intent
- * animatic's narration check sits on every production and measures nothing until the animatic exists. A subject builder that throws
- * counts as measuring.
+ * measurement (it holds, or has nothing to check, without reaching the worker), so the preview has no measurement to bound for it:
+ * the intent animatic's narration check sits on every production and measures nothing until the plan has narration and the animatic
+ * holds its scratch takes. This asks whether a measurement happens, not whether the check holds: that is studioAuthorityUnarmed's.
+ * A subject builder that throws counts as measuring.
  */
 function measuresNow(state: StudioBindingState, node: StudioEvidenceNode): boolean {
  const entry = STUDIO_INSTRUMENTS[node.instrument];
