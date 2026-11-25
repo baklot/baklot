@@ -705,7 +705,9 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   const commission = await readStudioCommission(tx, address);
   const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
   const registry = loadStudioStageRegistry();
-  const stages = registry.inPhaseOrder.filter((stage) => effectiveStageDefinition(registry, stage.id, scope).definition.decision?.humanStage === record.version.stage);
+  // The take round is decided on Shot review, whose stage record names the escalation as its decision.
+  const stages = registry.inPhaseOrder.filter((stage) => effectiveStageDefinition(registry, stage.id, scope).definition.decision?.humanStage === record.version.stage
+   || (record.version.stage === "take" && stage.id === "shot-review"));
   const stageId = options.prepareWrites?.stageId ?? challenge.candidateBinding?.stageId ?? (stages.length === 1 ? stages[0]!.id : undefined);
   if (stageId === undefined || !stages.some((stage) => stage.id === stageId)) throw new StateConflict("decision has no unambiguous creative stage");
   const journalWrites: ({ readonly path: string; readonly value: unknown; readonly create: boolean } | { readonly path: string; readonly remove: true })[] = [];

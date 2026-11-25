@@ -1042,8 +1042,11 @@ export async function openStudioTakeRound(db: StateDatabase, address: StudioAddr
  db = fenced.db;
  const artifactFence = await studioArtifactFence(db, address);
  const reviewSequence = await studioReviewSequence(db, address);
- const production = await studioProduction(db, address);
- const state = await loadStudioBindingState(db, address, input.release);
+ // The approved still behind each take is read from the qualified table, which only the production view computes.
+ const view = await readStudioProductionView(db, address, input.release);
+ if (view.run === null) throw new StudioControllerRefused("the production has no run to review takes of", ["intent is not started"]);
+ const production = view.production;
+ const state = view.state;
  const shotIds = [...new Set(input.shotIds)].sort();
  if (shotIds.length === 0) throw new StudioControllerRefused("a take round names at least one shot", ["no shot is named"]);
  const items = shotIds.map((shotId) => takeRoundItem(state, shotId));

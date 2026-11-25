@@ -130,7 +130,7 @@ export const escalationDecision: StudioStageDecisionHandler = {
         if (input.choice !== undefined && input.choice !== null) throw new StudioStageCallRefused("invalid_body", "a take round has no choices");
         return await prepareStudioRoundCall(rt, address, shown.round, { person: input.person, viewDigest: shown.roundView.viewDigest, call: input.call, reason: input.reason });
       }
-      if (input.choice === undefined || input.choice === null) throw new StudioStageCallRefused("choice_unavailable", "Choose how this shot goes on.");
+      if (input.choice === undefined || input.choice === null) throw new StudioStageCallRefused("invalid_body", "Choose how this shot goes on.");
       if (input.call !== "accept") throw new StudioStageCallRefused("invalid_body", "an escalation is decided by a choice");
       const selection = await prepareStudioEscalationChoice(rt, address, mode.shotId, input.choice, reads, studioEscalationChoicesDigest(shown.choices!));
       const prepared = await prepareStudioRoundCall(rt, address, shown.round, { person: input.person, viewDigest: shown.roundView.viewDigest, call: "accept", reason: null, outcome: selection.outcome });

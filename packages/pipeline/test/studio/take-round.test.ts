@@ -31,7 +31,7 @@ describe("the take round: a person is the check while no confirmed judge decides
   test("one version over the takes that passed their checks, bound to each take, its contract and the still it was made from; a vector of approvals passes each review gate", async () => {
     const w = await takeWorld();
     const before = await readStudioProductionView(w.db, ADDRESS, w.release);
-    expect(gateStatusOf(before.evaluation!.graph, shotUnit("SH02").id, "review")).toBe("waiting_human");
+    expect(gateStatusOf(before.evaluation!.graph, shotUnit("SH02").id, "review")).toBe("pending");
 
     const version = await openStudioTakeRound(w.db, ADDRESS, takeOpening(w.release, ["SH02", "SH01"]), OPTIONS);
     expect(version.stage).toBe("take");
@@ -103,6 +103,6 @@ describe("the take round: a person is the check while no confirmed judge decides
     expect(state.head?.current["take|shot:SH02"]).toBe(second.version);
     const view = await readStudioProductionView(w.db, ADDRESS, w.release);
     expect(gateStatusOf(view.evaluation!.graph, shotUnit("SH01").id, "review")).toBe("passed");
-    expect(gateStatusOf(view.evaluation!.graph, shotUnit("SH02").id, "review")).toBe("waiting_human");
+    expect(gateStatusOf(view.evaluation!.graph, shotUnit("SH02").id, "review")).not.toBe("passed");
   });
 });

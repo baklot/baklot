@@ -377,7 +377,8 @@ async function stepTakeRound(ctx: Context, read: StudioProductionRead): Promise<
     if (!hasArtifact(item.approvedStill) || hasArtifact(item.acceptedTake) || item.attempts === null || item.attempts.escalation.required) continue;
     if (!item.take.ok || !item.take.current || item.gates.technical !== "passed") continue;
     if (takeInOpenRound(read.view.review, item.shot.id, item.take.digest) || takeRejectNote(read.view.review, item.shot.id, item.take.digest) !== null) continue;
-    if (item.gates.review === "waiting_human") ready.push(item.shot.id);
+    // A review gate that asks only a person has not run until one decides, so it reads pending until the round is open.
+    if (item.gates.review === "pending" || item.gates.review === "waiting_human") ready.push(item.shot.id);
   }
   if (ready.length === 0) return false;
   if (!await inputsAccepted(ctx, read, "shot-review")) return false;

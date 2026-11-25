@@ -303,6 +303,8 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
           const call = prepareCallOf(body);
+          // Only a decision that offers choices takes a choose call; any other is refused as an unknown call, before anything is read.
+          if (call === "choose" && STUDIO_STAGE_MODULES[stageId].decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
           const choice = choiceOf(body, call);
           const candidate = candidateOf(body);
           const input = {

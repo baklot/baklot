@@ -310,7 +310,9 @@ describe("mechanical takes", () => {
     expect(w.enqueued.payload.startFrame).toBeDefined();
     expect(w.enqueued.payload.startFrame).toEqual(w.approved);
     const seen: Array<ArtifactRef | null> = [];
-    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return w.runtime.renderer.render(input); } };
+    const base = w.runtime.renderer;
+    if (base === undefined) throw new Error("the world has a renderer");
+    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return base.render(input); } };
     const result = await executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, renderer });
     expect(result.outcome.outcome).toBe("result");
     expect(seen).toEqual([w.approved]);
@@ -321,7 +323,9 @@ describe("mechanical takes", () => {
   test("a mechanical renderer receives the independently approved still", async () => {
     const w = await mechanicalRig();
     const seen: Array<ArtifactRef | null> = [];
-    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return w.runtime.renderer.render(input); } };
+    const base = w.runtime.renderer;
+    if (base === undefined) throw new Error("the world has a renderer");
+    const renderer: StudioStillRenderer = { render: async (input) => { seen.push(input.startFrame); return base.render(input); } };
     await executeStudioGeneration(w.db, ADDRESS, w.claim, { ...w.runtime, renderer });
     expect(seen).toEqual([w.approved]);
   });

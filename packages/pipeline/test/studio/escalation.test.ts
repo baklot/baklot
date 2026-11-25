@@ -14,11 +14,12 @@ import { StudioWorkStopped } from "../../src/hosted/studio/resume-hold.ts";
 import { resumedHold } from "./fixtures/hold.ts";
 import { interposed } from "./fixtures/produce-production.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
-import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice } from "../../src/hosted/studio/escalation.ts";
+import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationConsentAuthority, studioEscalationConsentPath, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice, type StudioEscalationConsent } from "../../src/hosted/studio/escalation.ts";
 import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
+import type { StudioReviewDecision } from "../../../core/src/studio/review.ts";
 import { challengeIdOf, loadStudioReviewState, type StudioReviewChallengeRecord, type StudioReviewConsumed, type StudioReviewState } from "../../src/hosted/studio/review.ts";
 import type { StudioReviewVersionState } from "../../src/hosted/studio/review-records.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
@@ -306,6 +307,34 @@ describe("applied escalation loader", () => {
   for (const invalid of [wrongShot, wrongOutcome, { ...marker, routing: undefined }, { ...marker, decisionId: "decision-other" }]) {
    values.set(firstPath, invalid);
    await expect(loadStudioAppliedEscalations(reader, ADDRESS, review)).rejects.toThrow();
+  }
+ });
+});
+
+describe("escalation consent: a model is applied only under the ceiling the person's call consented to", () => {
+ // Only the challenge id and the subject are read; the rest of a recorded decision is not this authority's business.
+ const decisionOf = (challengeId: string, shotId = "SH03") => ({ challengeId, subject: { kind: "shot", shotId } }) as unknown as StudioReviewDecision;
+ const consent = (over: Partial<StudioEscalationConsent> = {}): StudioEscalationConsent => ({ challengeId: "ch1", shotId: "SH03", choiceId: "model:atlasCloud/other", maximumMicros: 2_000_000, choicesDigest: studioDigest("shown"), ...over });
+ const readerOf = (record: StudioEscalationConsent | null) => ({ get: async <T>(path: string) => (record !== null && path === studioEscalationConsentPath(ADDRESS, "ch1") ? record : null) as T | null });
+ const run = (record: StudioEscalationConsent | null, decision: StudioReviewDecision, chosen: StudioEscalationChoice) => studioEscalationConsentAuthority(ADDRESS)(readerOf(record) as never, decision, chosen);
+
+ test("the same choice at the same or a lower ceiling than was consented to passes", async () => {
+  await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 2_000_000));
+  await run(consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, 1_500_000));
+ });
+
+ test("no consent, another challenge, another shot, another choice, or a higher ceiling is refused", async () => {
+  const chosen = choice("model:atlasCloud/other", true, 2_000_000);
+  for (const [record, decision, current] of [
+   [null, decisionOf("ch1"), chosen],
+   [consent(), decisionOf("ch2"), chosen],
+   [consent({ shotId: "SH04" }), decisionOf("ch1"), chosen],
+   [consent({ choiceId: "model:atlasCloud/another" }), decisionOf("ch1"), chosen],
+   [consent({ maximumMicros: 1_000_000 }), decisionOf("ch1"), chosen],
+   [consent({ maximumMicros: null }), decisionOf("ch1"), chosen],
+   [consent(), decisionOf("ch1"), choice("model:atlasCloud/other", true, null)],
+  ] as const) {
+   await expect(run(record, decision, current)).rejects.toMatchObject({ code: "choice_unavailable" });
   }
  });
 });
