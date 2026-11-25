@@ -238,6 +238,8 @@ describe("the send rule, end to end", () => {
    expect(run.fakes.kie.requests).toHaveLength(0);
    expect(run.fakes.kie.jobs()).toHaveLength(0);
    expect(run.world.egress.refused()).toBe(1);
+   expect(report.lines.some((line) => /^STUDIO PAID ROUTES GUARD REFUSED api\.kie\.ai\/api\/v1\/jobs\/createTask: twice the 5 s Kling estimate at mode std is more than the request's authorized cap, so it is not sent$/.test(line))).toBe(true);
+   expect(report.evidence.guardRefusals).toHaveLength(1);
    expect(report.complete).toBe(false);
   } finally {
    await close(run);
