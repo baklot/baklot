@@ -6,8 +6,9 @@ import { hostedProductionPath, type Production, type StateDatabase, type StateTr
 import { postCutoverCreateReceipt, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import type { StudioPerson, StudioRuntime, StudioStoreIdentity } from "../../src/hosted/studio/contract.ts";
 import {
-  buildStudioWriterAttestation, hasStudioHoldWriterCutover, parseStudioWriterAttestation, STUDIO_WRITER_ATTESTATION_FORMAT,
-  STUDIO_WRITER_ATTESTATION_PATH, studioDatabaseIdentity, studioWriterAttestationHolds, studioWriterAttestationMessage,
+  buildStudioDeployGeneration, buildStudioWriterAttestation, hasStudioHoldWriterCutover, isStudioDeployAttempt, isStudioDeployRunId, parseStudioDeployGeneration, parseStudioWriterAttestation,
+  STUDIO_DEPLOY_GENERATION_FORMAT, STUDIO_DEPLOY_GENERATION_PATH, STUDIO_WRITER_ATTESTATION_FORMAT, STUDIO_WRITER_ATTESTATION_PATH, studioDatabaseIdentity, studioDeployGenerationIs,
+  studioRolloutAttempt, studioRolloutIdNames, studioWriterAttestationHolds, studioWriterAttestationMessage,
 } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS } from "../../src/hosted/studio/hold-writers.ts";
 import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
@@ -577,5 +578,88 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
     const db = await store();
     const failing = { get: async () => { throw new Error("store unavailable"); }, create: () => undefined, set: () => undefined, delete: () => undefined } satisfies StateTransaction;
     expect(await hasStudioHoldWriterCutover(runtime(deployed(db)), failing)).toBe(false);
+  });
+});
+
+describe("the deploy generation", () => {
+  const AT = new Date(NOW).toISOString();
+  const RUN = "9000000001";
+  const drain = (over: Partial<{ deployRunId: string; revision: string; rollout: string }> = {}) => ({ deployRunId: RUN, revision: REVISION, rollout: rolloutOf(REVISION, RUN, 2), ...over });
+  const valid = () => ({ format: STUDIO_DEPLOY_GENERATION_FORMAT, deployRunId: RUN, attempt: "2", at: AT });
+
+  test("the path is the one the inventory test keeps the revoke script alone writing", () => {
+    expect(STUDIO_DEPLOY_GENERATION_PATH).toBe("studioHold/deployGeneration");
+    expect(STUDIO_DEPLOY_GENERATION_FORMAT).toBe("studio-deploy-generation-v1");
+  });
+
+  test("the builder writes what the reader accepts, and refuses a run, an attempt or a time the reader would not", () => {
+    const built = buildStudioDeployGeneration({ deployRunId: RUN, attempt: "2", at: AT });
+    expect(built).toEqual(valid());
+    expect(parseStudioDeployGeneration(JSON.parse(JSON.stringify(built)))).toEqual(built);
+    expect(parseStudioDeployGeneration(Object.assign(Object.create(null), valid()))).toEqual(built);
+    for (const input of [
+      { deployRunId: "0", attempt: "2", at: AT }, { deployRunId: "", attempt: "2", at: AT }, { deployRunId: "0123", attempt: "2", at: AT }, { deployRunId: `${RUN};`, attempt: "2", at: AT },
+      { deployRunId: RUN, attempt: "0", at: AT }, { deployRunId: RUN, attempt: "", at: AT }, { deployRunId: RUN, attempt: "02", at: AT }, { deployRunId: RUN, attempt: "10000", at: AT },
+      { deployRunId: RUN, attempt: "2", at: "yesterday" }, { deployRunId: RUN, attempt: "2", at: "2026-11-18" }, { deployRunId: RUN, attempt: "2", at: "" },
+    ]) {
+      expect(() => buildStudioDeployGeneration(input)).toThrow("the deploy generation input is not valid");
+    }
+  });
+
+  test("any doubt is null: each member broken on its own, an unknown member, and anything that is not a plain object", () => {
+    const broken: readonly (readonly [string, (value: Record<string, unknown>) => void])[] = [
+      ["another format", (v) => { v.format = "studio-deploy-generation-v0"; }], ["no format", (v) => { delete v.format; }],
+      ["no run", (v) => { delete v.deployRunId; }], ["a run that is a number", (v) => { v.deployRunId = 9000000001; }], ["a run of zero", (v) => { v.deployRunId = "0"; }], ["a run with a leading zero", (v) => { v.deployRunId = "09000000001"; }],
+      ["no attempt", (v) => { delete v.attempt; }], ["an attempt that is a number", (v) => { v.attempt = 2; }], ["an attempt of zero", (v) => { v.attempt = "0"; }], ["an attempt too long", (v) => { v.attempt = "12345"; }],
+      ["no time", (v) => { delete v.at; }], ["a time that is not an instant", (v) => { v.at = "2026-11-18T12:00:00Z"; }], ["a time that is a number", (v) => { v.at = NOW; }],
+      ["an unknown member", (v) => { v.by = "someone"; }],
+    ];
+    for (const [name, change] of broken) {
+      const value: Record<string, unknown> = valid();
+      change(value);
+      expect({ name, parsed: parseStudioDeployGeneration(value) }).toEqual({ name, parsed: null });
+    }
+    for (const raw of [null, undefined, "generation", 7, [], [valid()], true]) expect({ raw, parsed: parseStudioDeployGeneration(raw) }).toEqual({ raw, parsed: null });
+    expect(isStudioDeployRunId("9000000001")).toBe(true);
+    expect(isStudioDeployAttempt("12")).toBe(true);
+    for (const value of [1, undefined, "", "0", "01", "1 "]) {
+      expect({ value, run: isStudioDeployRunId(value), attempt: isStudioDeployAttempt(value) }).toEqual({ value, run: false, attempt: false });
+    }
+  });
+
+  test("the attempt a rollout names is the one its run created for this commit, and a rollout id that is not that is none", () => {
+    expect(studioRolloutAttempt(rolloutOf(REVISION, RUN, 1), REVISION, RUN)).toBe("1");
+    expect(studioRolloutAttempt(rolloutOf(REVISION, RUN, 12), REVISION, RUN)).toBe("12");
+    expect(studioRolloutAttempt(rolloutOf("c".repeat(40), RUN, 1), REVISION, RUN)).toBeNull();
+    expect(studioRolloutAttempt(rolloutOf(REVISION, "9000000002", 1), REVISION, RUN)).toBeNull();
+    for (const rollout of ["", "latest", `c${REVISION.slice(0, 12)}-${RUN}-`, `c${REVISION.slice(0, 12)}-${RUN}-0`, `c${REVISION.slice(0, 12)}-${RUN}-01`, `c${REVISION.slice(0, 12)}-${RUN}-1-2`, `c${REVISION.slice(0, 12)}-${RUN}-12345`, ` ${rolloutOf(REVISION, RUN, 1)}`]) {
+      expect({ rollout, attempt: studioRolloutAttempt(rollout, REVISION, RUN) }).toEqual({ rollout, attempt: null });
+    }
+    // A rollout built from a revision that is not a commit, or a run that is not a run number, names no attempt, even though it matches the prefix those make.
+    expect(studioRolloutAttempt(rolloutOf(REVISION, RUN, 1), "short", RUN)).toBeNull();
+    expect(studioRolloutAttempt("cshort-9000000001-1", "short", RUN)).toBeNull();
+    expect(studioRolloutAttempt(rolloutOf(REVISION, "0", 1), REVISION, "0")).toBeNull();
+    expect(studioRolloutAttempt(rolloutOf(REVISION, "09000000001", 1), REVISION, "09000000001")).toBeNull();
+    // The boolean the attestation reader uses is the same decision.
+    expect(studioRolloutIdNames(rolloutOf(REVISION, RUN, 3), REVISION, RUN)).toBe(true);
+    expect(studioRolloutIdNames(rolloutOf(REVISION, RUN, 3), REVISION, "9000000002")).toBe(false);
+  });
+
+  test("it is the deploy of a drain only when the run and the attempt its rollout names are the stored ones: a later deploy, another attempt, none stored or an unreadable one are not", () => {
+    expect(studioDeployGenerationIs(valid(), drain())).toBe(true);
+    expect(studioDeployGenerationIs(Object.assign(Object.create(null), valid()), drain())).toBe(true);
+    const refused: readonly (readonly [string, unknown, ReturnType<typeof drain>])[] = [
+      ["a later deploy", { ...valid(), deployRunId: "9000000002" }, drain()],
+      ["another attempt of this run (the drain is of the earlier one)", { ...valid(), attempt: "3" }, drain()],
+      ["an earlier attempt stored (the drain is of the later one)", { ...valid(), attempt: "1" }, drain()],
+      ["a drain of another run", valid(), drain({ deployRunId: "9000000002", rollout: rolloutOf(REVISION, "9000000002", 2) })],
+      ["a drain whose rollout is of another run", valid(), drain({ rollout: rolloutOf(REVISION, "9000000002", 2) })],
+      ["a drain whose rollout is of another commit", valid(), drain({ rollout: rolloutOf("a".repeat(40), RUN, 2) })],
+      ["a drain with no rollout that names an attempt", valid(), drain({ rollout: "latest" })],
+      ["none stored", null, drain()],
+      ["a document nothing can read", { ...valid(), format: "studio-deploy-generation-v0" }, drain()],
+      ["a document that is not an object", "9000000001-2", drain()],
+    ];
+    for (const [name, stored, forDrain] of refused) expect({ name, is: studioDeployGenerationIs(stored, forDrain) }).toEqual({ name, is: false });
   });
 });

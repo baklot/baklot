@@ -16,7 +16,8 @@ import { STUDIO_HOLD_PROTOCOL, STUDIO_HOLD_WRITER_IDS, STUDIO_HOLD_WRITERS, STUD
  *   scripts must be in the inventory, so a new writer cannot be added without saying how it is hold-aware;
  * - a writer that says it follows the fence must reach a call of the work fence through its value imports;
  * - a writer that says it touches no work state must give its reason and must not call the functions that start work;
- * - the attestation is written by the operator script alone, and a readiness receipt by the create path and the operator;
+ * - the attestation is written by the operator script alone (the deploy's revoke script may delete it), the deploy generation by the revoke
+ *   script alone, and a readiness receipt by the create path and the operator;
  * - the service accounts that can write in Terraform are the ones the inventory names, so a new identity with a datastore
  *   grant has to be reviewed here, which is the IAM narrowing the activation depends on.
  *
@@ -42,6 +43,10 @@ const ATTESTATION_WRITERS: Readonly<Record<string, readonly string[]>> = {
   [ATTESTATION_REVOKER]: ["delete"],
 };
 const ATTESTATION_WRITERS_TEXT = Object.entries(ATTESTATION_WRITERS).map(([file, calls]) => `${file} (${calls.join(", ")})`).join(" and ");
+/** The deploy generation: the revoke script sets it, and the operator's attest reads it where it writes the attestation. No one else reaches it. */
+const GENERATION_REFERENCES: readonly string[] = [ATTESTATION_READER, ATTESTATION_OPERATOR, ATTESTATION_REVOKER];
+const GENERATION_WRITERS: Readonly<Record<string, readonly string[]>> = { [ATTESTATION_REVOKER]: ["set"] };
+const GENERATION_WRITERS_TEXT = Object.entries(GENERATION_WRITERS).map(([file, calls]) => `${file} (${calls.join(", ")})`).join(" and ");
 const RECEIPT_WRITERS: readonly string[] = ["packages/pipeline/src/hosted/studio/change-send-index.ts", "packages/pipeline/src/hosted/studio/commission.ts", "scripts/studio-migrations/hold-readiness.ts"];
 
 const posix = (path: string): string => path.split(sep).join("/");
@@ -168,7 +173,8 @@ export function documentWriterProblems(root: string): string[] {
     const body = readFileSync(join(root, file), "utf8");
     if (body.includes("studioHold/") && file !== ATTESTATION_READER) problems.push(`${file} names the attestation's collection; only ${ATTESTATION_READER} does`);
     if (body.includes("STUDIO_WRITER_ATTESTATION_PATH") && !ATTESTATION_REFERENCES.includes(file)) problems.push(`${file} reaches the attestation document`);
-    if (!/STUDIO_WRITER_ATTESTATION_PATH|writeStudioChangeSendReadiness/.test(body)) continue;
+    if (body.includes("STUDIO_DEPLOY_GENERATION_PATH") && !GENERATION_REFERENCES.includes(file)) problems.push(`${file} reaches the deploy generation document`);
+    if (!/STUDIO_WRITER_ATTESTATION_PATH|STUDIO_DEPLOY_GENERATION_PATH|writeStudioChangeSendReadiness/.test(body)) continue;
     const source = sourceOf(file, body);
     const visit = (node: ts.Node): void => {
       if (ts.isCallExpression(node)) {
@@ -176,6 +182,9 @@ export function documentWriterProblems(root: string): string[] {
         const first = node.arguments[0];
         if (["create", "set", "delete"].includes(callee) && first !== undefined && ts.isIdentifier(first) && first.text === "STUDIO_WRITER_ATTESTATION_PATH" && !(ATTESTATION_WRITERS[file]?.includes(callee) ?? false)) {
           problems.push(`${file} writes the attestation; only ${ATTESTATION_WRITERS_TEXT} do`);
+        }
+        if (["create", "set", "delete"].includes(callee) && first !== undefined && ts.isIdentifier(first) && first.text === "STUDIO_DEPLOY_GENERATION_PATH" && !(GENERATION_WRITERS[file]?.includes(callee) ?? false)) {
+          problems.push(`${file} writes the deploy generation; only ${GENERATION_WRITERS_TEXT} do`);
         }
         if (callee === "writeStudioChangeSendReadiness" && !RECEIPT_WRITERS.includes(file)) problems.push(`${file} writes a readiness receipt; only ${RECEIPT_WRITERS.join(" and ")} do`);
       }
@@ -305,6 +314,26 @@ describe("the inventory analyzer", () => {
     expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `writeStudioChangeSendReadiness(tx, address, receipt);\n` }))).toEqual([
       "apps/studio/server/rogue.ts writes a readiness receipt; only packages/pipeline/src/hosted/studio/change-send-index.ts and packages/pipeline/src/hosted/studio/commission.ts and scripts/studio-migrations/hold-readiness.ts do",
     ]);
+  });
+
+  test("the deploy generation is set by the revoke script alone and read by the operator where it writes the attestation, and nothing else reaches it", () => {
+    const files = (extra: Record<string, string>) => repo({
+      [ATTESTATION_READER]: `export const STUDIO_DEPLOY_GENERATION_PATH = "studioHold/deployGeneration";\nexport const STUDIO_WRITER_ATTESTATION_PATH = "studioHold/writerAttestation";\n`,
+      [ATTESTATION_OPERATOR]: `await tx.get(STUDIO_DEPLOY_GENERATION_PATH);\ntx.create(STUDIO_WRITER_ATTESTATION_PATH, value);\n`,
+      [ATTESTATION_REVOKER]: `tx.set(STUDIO_DEPLOY_GENERATION_PATH, generation);\ntx.delete(STUDIO_WRITER_ATTESTATION_PATH);\n`, ...extra,
+    });
+    const only = "only scripts/studio-migrations/hold-attestation-revoke.ts (set) do";
+    expect(documentWriterProblems(files({}))).toEqual([]);
+    expect(documentWriterProblems(files({ "apps/studio/server/routes/rogue.ts": `tx.set(STUDIO_DEPLOY_GENERATION_PATH, value);\n` }))).toEqual([
+      "apps/studio/server/routes/rogue.ts reaches the deploy generation document", `apps/studio/server/routes/rogue.ts writes the deploy generation; ${only}`,
+    ]);
+    expect(documentWriterProblems(files({ "scripts/studio-migrations/other.ts": `await tx.get(STUDIO_DEPLOY_GENERATION_PATH);\n` }))).toEqual(["scripts/studio-migrations/other.ts reaches the deploy generation document"]);
+    // The operator reads it and never writes it, and the revoke script sets it and does not create or delete it.
+    for (const [file, call] of [[ATTESTATION_OPERATOR, "set"], [ATTESTATION_OPERATOR, "create"], [ATTESTATION_OPERATOR, "delete"], [ATTESTATION_REVOKER, "create"], [ATTESTATION_REVOKER, "delete"]] as const) {
+      expect({ file, call, problems: documentWriterProblems(files({ [file]: `tx.${call}(STUDIO_DEPLOY_GENERATION_PATH, value);\n` })) }).toEqual({ file, call, problems: [`${file} writes the deploy generation; ${only}`] });
+    }
+    expect(documentWriterProblems(files({ [ATTESTATION_REVOKER]: `const path = "studioHold/deployGeneration";\n` }))).toEqual([`${ATTESTATION_REVOKER} names the attestation's collection; only ${ATTESTATION_READER} does`]);
+    expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `await tx.set("studioHold/deployGeneration", value);\n` }))).toEqual([`apps/studio/server/rogue.ts names the attestation's collection; only ${ATTESTATION_READER} does`]);
   });
 
   test("a route, MCP tool or sweep helper that writes the database its process already opened is reported until it fences that write or is reviewed", () => {
