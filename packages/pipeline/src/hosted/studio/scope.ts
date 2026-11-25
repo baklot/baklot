@@ -566,6 +566,33 @@ function memberPatternMade(input: StudioMemberProjectionInput, visible: Readonly
     : { kind: made.kind, madeBy: made.madeBy, blocks };
 }
 
+/**
+ * A shot plan row's line ids come from the script and its seconds from the constraints. The stage reads both from the store
+ * at their current revisions (stages/shot-plan.ts), not at the revisions a reviewer was shown, so a reviewer gets those two
+ * cells only when the review showed exactly that artifact id, revision and digest; otherwise the cell is left empty (CARRY 169).
+ */
+async function shotPlanInputs(rt: StudioRuntime, address: StudioAccess["address"]): Promise<{ readonly script: ArtifactRef | null; readonly constraints: ArtifactRef | null }> {
+  const [script, constraints] = await Promise.all(["script", "constraints"].map(async (artifactId): Promise<ArtifactRef | null> => {
+    const artifact = await readStudioArtifact(rt.db, { ...address, artifactId });
+    return artifact === null ? null : { artifactId, revision: artifact.revision.revision, digest: artifact.revision.digest };
+  }));
+  return { script: script ?? null, constraints: constraints ?? null };
+}
+
+function isShownRef(ref: ArtifactRef | null, shown: readonly ArtifactRef[]): boolean {
+  return ref !== null && shown.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
+}
+
+function withShownShotPlanCells(made: StudioStageMade, cells: { readonly line: boolean; readonly seconds: boolean }): StudioStageMade {
+  if (made.kind !== "table") return made;
+  return {
+    ...made,
+    blocks: made.blocks.map((block) => block.type !== "shots" ? block : {
+      ...block, rows: block.rows.map((row) => ({ ...row, line: cells.line ? row.line : "", seconds: cells.seconds ? row.seconds : "" })),
+    }),
+  };
+}
+
 /** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
 export function scopeStudioStageView(input: StudioMemberProjectionInput): StudioMemberStageView {
   const { access, registry, stage, frame, binding, shown } = input;
@@ -869,6 +896,7 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   if (primary === null && access.viewer.role !== "delegate" && !eligible(access.viewer, stageId)) {
     const bindingState = (await source.productionView()).state;
     const placement = await readStudioPlacement(rt.db, address);
+    const inputs = stageId === "shot-plan" ? await shotPlanInputs(rt, address) : null;
     for (const ref of shownAt(registry, stageId, shown)) {
       if (!binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) continue;
       const artifact = await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId, revision: ref.revision });
@@ -881,9 +909,13 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
         binding: bindingState, placement,
         madeBy: stage.made.kind === "nothing" || stage.made.kind === "not_applicable" ? null : stage.made.madeBy
       });
-      try { patternDocuments.push(studioPatternDocument(ref, made)); } catch (error) {
+      const scoped = inputs === null ? made : withShownShotPlanCells(made, { line: isShownRef(inputs.script, shown), seconds: isShownRef(inputs.constraints, shown) });
+      try { patternDocuments.push(studioPatternDocument(ref, scoped)); } catch (error) {
         if (!(error instanceof StudioAccessRefused)) throw error;
       }
+    }
+    if (inputs !== null && studioDigest(await shotPlanInputs(rt, address)) !== studioDigest(inputs)) {
+      throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
     }
   }
   const view = scopeStudioStageView({
