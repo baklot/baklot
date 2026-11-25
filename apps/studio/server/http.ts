@@ -52,6 +52,13 @@ export interface SetCookieOptions {
   readonly maxAgeSeconds?: number;
 }
 
+/** A response with no end: a server-sent stream. `closed` settles when the client goes away or `end` has been called. */
+export interface StudioStream {
+  write(chunk: string): boolean;
+  end(): void;
+  readonly closed: Promise<void>;
+}
+
 export interface StudioContext {
   readonly method: string;
   readonly url: URL;
@@ -70,6 +77,11 @@ export interface StudioContext {
   setCookie(name: string, value: string, options: SetCookieOptions): void;
   /** The session cookie: HttpOnly, Path=/, and __Host- and Secure exactly when the public origin is https (L101). */
   setSessionCookie(base: string, value: string, options?: { readonly maxAgeSeconds?: number; readonly sameSite?: "Lax" | "Strict" }): void;
+  /**
+   * Sends the headers of a response that stays open and returns what writes to it. It sets nothing the dispatcher did not
+   * (the security headers are already on the response), sends no content-length, and flushes the headers at once.
+   */
+  stream(status: 200, headers: Readonly<Record<string, string>>): StudioStream;
 }
 
 const JSON_HEADERS: Readonly<Record<string, string>> = {
@@ -297,6 +309,21 @@ export function createContext(input: ContextInput): StudioContext {
         ...(options.maxAgeSeconds === undefined ? {} : { maxAgeSeconds: options.maxAgeSeconds }),
       };
       cookies.push(serializeCookie(studioCookieName(base, https), value, cookieOptions));
+    },
+    stream(status, headers) {
+      const res = input.res;
+      if (res.headersSent) throw new Error("response already sent");
+      assertHttpOnly(cookies);
+      res.writeHead(status, cookies.length === 0 ? { ...headers } : { ...headers, "set-cookie": [...cookies] });
+      res.flushHeaders();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      if (res.destroyed || res.writableEnded) resolve();
+      else res.once("close", () => resolve());
+      return {
+        write: (chunk) => !res.destroyed && !res.writableEnded && res.write(chunk),
+        end: () => { if (!res.destroyed && !res.writableEnded) res.end(); },
+        closed: promise,
+      };
     },
   };
 }

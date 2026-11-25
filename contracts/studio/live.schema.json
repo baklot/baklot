@@ -1,0 +1,190 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/live.schema.json",
+  "title": "Studio live feed",
+  "description": "The change log a production keeps for the pages open on it. Who is on each stage, and the polling answer, are separate documents.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "format",
+    "seq",
+    "events"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "format": {
+      "const": "studio-live-head-v1"
+    },
+    "seq": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 100,
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/event"
+      }
+    }
+  },
+  "$defs": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "at",
+        "stages",
+        "kinds"
+      ],
+      "properties": {
+        "seq": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+        },
+        "at": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+        },
+        "stages": {
+          "oneOf": [
+            {
+              "const": "all"
+            },
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 44,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+              }
+            }
+          ]
+        },
+        "kinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 6,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "artifact",
+              "call",
+              "note",
+              "team",
+              "work",
+              "import"
+            ]
+          }
+        }
+      }
+    },
+    "presence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "format",
+        "productionId",
+        "viewers"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "format": {
+          "const": "studio-presence-v1"
+        },
+        "productionId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/productionId"
+        },
+        "viewers": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "accountId",
+              "stageId",
+              "until"
+            ],
+            "properties": {
+              "accountId": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/opaqueAccountId"
+              },
+              "stageId": {
+                "anyOf": [
+                  {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "until": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
+              }
+            }
+          }
+        }
+      }
+    },
+    "changes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "events",
+        "reset",
+        "presence"
+      ],
+      "properties": {
+        "seq": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+        },
+        "events": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/live.schema.json#/$defs/event"
+          }
+        },
+        "reset": {
+          "type": "boolean"
+        },
+        "presence": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "stageId"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 320
+              },
+              "stageId": {
+                "anyOf": [
+                  {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

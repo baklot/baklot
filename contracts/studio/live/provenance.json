@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-head.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json"
+      ],
+      "assumptions": [
+        "The times and stage ids are synthetic."
+      ],
+      "dropped": []
+    },
+    "valid-presence.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json#/$defs/presence"
+      ],
+      "assumptions": [
+        "The account ids and times are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/presence"
+    },
+    "valid-changes.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json#/$defs/changes"
+      ],
+      "assumptions": [
+        "The event and the name are synthetic."
+      ],
+      "dropped": [],
+      "target": "#/$defs/changes"
+    },
+    "invalid-head-seq-mismatch.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json"
+      ],
+      "assumptions": [
+        "The head's seq is not the seq of its last event."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "seq"
+      }
+    },
+    "invalid-event-empty-stages.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json"
+      ],
+      "assumptions": [
+        "An event names no stage: it should name all of them or at least one."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/events/0/stages",
+        "keyword": "minItems"
+      }
+    },
+    "invalid-presence-21-viewers.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json#/$defs/presence"
+      ],
+      "assumptions": [
+        "Twenty-one viewers is one more than a production keeps."
+      ],
+      "dropped": [],
+      "target": "#/$defs/presence",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/viewers",
+        "keyword": "maxItems"
+      }
+    }
+  }
+}
