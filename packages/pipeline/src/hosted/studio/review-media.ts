@@ -526,6 +526,11 @@ export interface StudioUnconfirmedReviewLaunch {
   readonly deadlineMs: number;
   /** The execution the marker names, or null when the send never established one: only that launch is lost rather than running. */
   readonly execution: string | null;
+  /**
+   * What the send established: accepted means the platform took the request, so an execution exists or will even when the reply named none.
+   * Unconfirmed means no reply showed that it did. Null is a marker that records neither.
+   */
+  readonly delivery: "unconfirmed" | "accepted" | null;
   readonly markerDigest: string;
 }
 
@@ -540,9 +545,33 @@ export async function readStudioUnconfirmedReviewLaunches(reader: Pick<StateTran
   for (const id of await readStudioReviewWorkIndex(reader, address)) {
     const launch = checkedLaunch(await reader.get<unknown>(launchPath(address, id)));
     if (launch?.format !== "studio-review-launch-v2" || launch.consumed === true || launchEnded(launch)) continue;
-    found.push({ id, attemptId: launch.attemptId, wireNonce: launch.wireNonce ?? null, epoch: launch.epoch, deadlineMs: launch.deadlineMs, execution: launch.execution ?? null, markerDigest: launchMarkerDigest(launch) });
+    found.push({ id, attemptId: launch.attemptId, wireNonce: launch.wireNonce ?? null, epoch: launch.epoch, deadlineMs: launch.deadlineMs, execution: launch.execution ?? null, delivery: launchDelivery(launch), markerDigest: launchMarkerDigest(launch) });
   }
   return found;
+}
+
+/** The delivery a marker records, as the projection says it: a refused one has ended, so it is never in a projection. */
+function launchDelivery(launch: PermittedReviewLaunch): StudioUnconfirmedReviewLaunch["delivery"] {
+  return launch.delivery === "accepted" ? "accepted" : launch.delivery === "unconfirmed" ? "unconfirmed" : null;
+}
+
+export type StudioReviewLaunchBlocker = "names_execution" | "accepted_without_execution" | "permit_within_margin";
+
+/**
+ * Why a marker is not one an operator may retire, whatever the platform's executions show. The operator's listing and the committing
+ * transaction both apply it, so the listing never says that a launch clears when the transaction refuses it. The marker names an execution
+ * (the studio reconciles that one itself); or the platform accepted the request and the reply named none, so an execution exists or will and
+ * nothing here can find it by name; or the send permit lapsed less than the retirement margin and the clock skew ago, so a request already
+ * on the wire may still be processed. Empty means the marker itself allows the retirement, and only that.
+ */
+export function studioReviewLaunchRetirementBlockers(
+  launch: Pick<StudioUnconfirmedReviewLaunch, "execution" | "delivery" | "deadlineMs">, atMs: number, skewMs: number,
+): readonly StudioReviewLaunchBlocker[] {
+  const blockers: StudioReviewLaunchBlocker[] = [];
+  if (launch.execution !== null) blockers.push("names_execution");
+  else if (launch.delivery === "accepted") blockers.push("accepted_without_execution");
+  if (launch.deadlineMs + skewMs + STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS > atMs) blockers.push("permit_within_margin");
+  return blockers;
 }
 
 export type StudioReviewLaunchRetirement = "retired" | "changed";
@@ -552,8 +581,9 @@ export type StudioReviewLaunchRetirement = "retired" | "changed";
  * (reconcile-launches checks that evidence; this checks the marker, the clock and the work fence). It writes the one marker and nothing
  * else, in a transaction that reads the work fence, the state and the whole marker again. The marker must be exactly the one the operator
  * evaluated, with every member, so a launch that changed since (an execution named, a delivery recorded, a retry scheduled) is left alone,
- * and a launch that names an execution is never retired here: its execution is the studio's to reconcile. A production that is held, a
- * marker that is another attempt's, claimed, already ended, or whose send permit lapsed less than STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS
+ * and a launch that names an execution is never retired here: its execution is the studio's to reconcile, and neither is one the platform
+ * accepted whose reply named none, because an execution exists or will. A production that is held, a marker that is another attempt's,
+ * claimed, already ended, or whose send permit lapsed less than STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS
  * ago, and a review a worker has begun, are left as they are. It sends and starts nothing. The studio's own recovery launches the review
  * again once its marker says that launch ended, and a worker never claims a review through a launch that ended.
  */
@@ -572,9 +602,8 @@ export async function retireStudioReviewLaunch(
     if (fence.state !== "active" || fence.epoch !== expected.epoch || rawState === null) return "changed" as const;
     const launch = checkedLaunch(rawLaunch), state = checkedState(rawState);
     if (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== expected.attemptId || (launch.wireNonce ?? null) !== expected.wireNonce ||
-      launchMarkerDigest(launch) !== expected.markerDigest || launch.execution !== undefined || launch.delivery === "accepted" ||
-      launch.consumed === true || launchEnded(launch) || state.state !== "queued" ||
-      launch.deadlineMs + evidence.skewMs + STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS > evidence.atMs) return "changed" as const;
+      launchMarkerDigest(launch) !== expected.markerDigest || launch.consumed === true || launchEnded(launch) || state.state !== "queued" ||
+      studioReviewLaunchRetirementBlockers({ execution: launch.execution ?? null, delivery: launchDelivery(launch), deadlineMs: launch.deadlineMs }, evidence.atMs, evidence.skewMs).length > 0) return "changed" as const;
     const next = { ...launch, outcome: "cancelled", outcomeAtMs: evidence.atMs, retiredBy: evidence.by } satisfies PermittedReviewLaunch;
     assertStateMutationBudget([next]);
     tx.set(launchPath(address, expected.id), next);
