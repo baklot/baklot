@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 2,
+  "look": "Neutral",
+  "gradeIntent": "Keep the takes as shot.",
+  "filter": {
+    "colorbalance": {
+      "shadows": {
+        "r": 0,
+        "g": 0,
+        "b": 0
+      },
+      "midtones": {
+        "r": 0,
+        "g": 0,
+        "b": 0
+      },
+      "highlights": {
+        "r": 0,
+        "g": 0,
+        "b": 0
+      }
+    },
+    "eq": {
+      "contrast": 1.5,
+      "brightness": 0,
+      "saturation": 1,
+      "gamma": 1
+    }
+  }
+}

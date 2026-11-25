@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "maxCharactersPerLine": 42,
+  "maxLines": 2,
+  "minDurationSeconds": 0.8333,
+  "maxDurationSeconds": 7,
+  "pause": {
+    "noiseDb": -40,
+    "minSeconds": 0.25
+  },
+  "sources": [
+    {
+      "url": "https://partnerhelp.netflixstudios.com/hc/en-us/articles/215758617-Timed-Text-Style-Guide-General-Requirements",
+      "read": "2026-11-16",
+      "quote": []
+    },
+    {
+      "url": "https://partnerhelp.netflixstudios.com/hc/en-us/articles/217350977-English-USA-Timed-Text-Style-Guide",
+      "read": "2026-11-16",
+      "quote": [
+        "42 characters per line",
+        "Maximum two lines."
+      ]
+    }
+  ]
+}

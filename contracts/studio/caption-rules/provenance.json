@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-sourced.json": {
+      "class": "authored-from-facts",
+      "sources": [
+        "contracts/studio/caption-rules.json"
+      ],
+      "assumptions": [],
+      "dropped": []
+    },
+    "invalid-empty-quote.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/caption-rules/valid-sourced.json#/sources/0/quote"
+      ],
+      "assumptions": [
+        "Removed all source quotes."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/sources/0/quote",
+        "keyword": "minItems"
+      }
+    },
+    "invalid-zero-lines.json": {
+      "class": "upgraded",
+      "sources": [
+        "contracts/studio/caption-rules/valid-sourced.json#/maxLines"
+      ],
+      "assumptions": [
+        "Set maxLines to zero."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/maxLines",
+        "keyword": "minimum"
+      }
+    }
+  }
+}

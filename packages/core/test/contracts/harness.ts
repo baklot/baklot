@@ -106,7 +106,7 @@ let instance: Ajv2020 | undefined;
 /** The one Ajv 2020 instance for every schema under contracts/. Strict, with union types allowed (plan v2 uses them). */
 export function contractsAjv(): Ajv2020 {
   if (instance) return instance;
-  const ajv = new Ajv2020({ strict: true, allErrors: true, allowUnionTypes: true });
+  const ajv = new Ajv2020({ strict: true, allErrors: true, allowUnionTypes: true, multipleOfPrecision: 12 });
   ajv.addKeyword({
     keyword: "x-finding",
     schemaType: ["object", "array"],
