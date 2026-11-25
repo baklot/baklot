@@ -9,10 +9,11 @@
 import { ApiError, type StudioBlock } from "../api.ts";
 import {
   assetPath, capitalised, countOf, localPath, sharedStamp, sharedStatusLine, sharedWord,
-  type AssetScreenView, type SharedAssetNote, type SharedAssetPicture, type SharedAssetValue, type SharedNotice,
+  type AssetMakingView, type AssetScreenView, type SharedAssetNote, type SharedAssetPicture, type SharedAssetValue, type SharedNotice, type StudioAssetRef,
 } from "../api-shared.ts";
 import { h, type Child } from "../dom.ts";
-import { NOTE_REQUIRED, passkeyRefusal } from "../refusals.ts";
+import { NOTE_REQUIRED, assetMakeRefusal, feeRefusal, passkeyRefusal } from "../refusals.ts";
+import { MAKING_POLL } from "../poll.ts";
 import { sharedRefusal } from "../shared-refusals.ts";
 import { genericBlock, markFigure, ruleRow } from "../stage/blocks.ts";
 import { stageEvidence } from "../stage/evidence.ts";
@@ -26,6 +27,12 @@ export interface AssetScreenActions {
   readonly withdrawNote: (noteId: string) => Promise<void>;
   /** Withdraw the rights grant: the owner act prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
   readonly withdrawGrant: () => Promise<void>;
+  /** Approve or decline the quote the page shows: prepared, confirmed with the passkey and recorded. Rejects with the refusal. */
+  readonly decideFee: (making: AssetMakingView, decision: "approve" | "decline") => Promise<void>;
+  /** A declined quote made again with its own inputs, as a new attempt. Resolves with the asset it will be. */
+  readonly makeAgain: (again: NonNullable<AssetMakingView["again"]>) => Promise<StudioAssetRef>;
+  /** Open a client path: the asset a new attempt will be. */
+  readonly go: (path: string) => void;
   /**
    * Read the asset again and draw it. `kept` is what the open composer holds. It rides one redraw of this page
    * in the same browser session and is discarded on a failed read, navigation or a session change.
@@ -58,7 +65,8 @@ function assetPicture(picture: SharedAssetPicture, hold: string): HTMLElement {
   return figure;
 }
 
-export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null, kept = ""): HTMLElement {
+/** `stalled`: the page has stopped asking on its own while the make is still going, so it says so and offers Refresh. */
+export function assetScreen(view: AssetScreenView, given: AssetScreenActions, notice: SharedNotice | null = null, kept = "", stalled = false): HTMLElement {
   let composer: Composer = { open: kept !== "", why: null, draft: kept };
 
   let notes: Node = document.createComment("notes");
@@ -92,6 +100,10 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
     h("p", { class: "stage-purpose" }, view.purpose),
     h("p", { class: "stage-status" }, h("span", { class: "stamp", "data-status": stamp }, sharedWord(view.state)), h("span", { class: "stage-line" }, sharedStatusLine(view.state))),
   );
+  // Accepted versions a production has not taken yet: the studio retries them whenever this page is opened.
+  const recompile = view.recompileWaiting > 0
+    ? h("p", { class: "call-alert call-notice", role: "status" }, "Some productions have not taken this version yet. The studio tries again each time this page opens.")
+    : null;
   // What accepting does sits right under the call, so it is read before the call is made.
   const ifYouAccept = view.call.kind === "decide" && view.ifYouAccept.length > 0
     ? h("section", { class: "glass-pane page-list", "aria-labelledby": "accept-h" }, h("h2", { id: "accept-h" }, "If you accept"), h("ul", { class: "ruled text-rows" }, view.ifYouAccept.map((line) => h("li", null, line))))
@@ -124,7 +136,8 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
     "div",
     { class: "studio stage-page asset-page", "data-asset": assetPath(view.asset) },
     head,
-    callRegion(view, actions, notice, openComposer),
+    recompile,
+    callRegion(view, actions, notice, openComposer, stalled),
     notes,
     ifYouAccept,
     made,
@@ -140,7 +153,7 @@ export function assetScreen(view: AssetScreenView, given: AssetScreenActions, no
 }
 
 /** The call: Accept and Send back while a version waits, otherwise what was decided, Ask for a change and a grant's withdrawal. */
-function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedNotice | null, openComposer: (why: string | null) => void): HTMLElement {
+function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedNotice | null, openComposer: (why: string | null) => void, stalled: boolean): HTMLElement {
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const show = (words: string): void => {
     alert.textContent = words;
@@ -148,6 +161,7 @@ function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedN
   };
   const noticeLine = notice === null ? null : h("p", { class: "call-alert call-notice", role: "status" }, linkedLine(notice.line, notice.links));
   const region = (...children: Child[]): HTMLElement => h("div", { class: "stage-call glass-pane asset-call" }, children, alert);
+  if (view.making !== null) return makingCall(view, view.making, actions, region, show, stalled);
   const call = view.call;
   switch (call.kind) {
     case "decide": {
@@ -208,6 +222,100 @@ function callRegion(view: AssetScreenView, actions: PageActions, notice: SharedN
     }
     case "sent_back":
       return region(h("p", { class: "call-question" }, call.line), noticeLine);
+  }
+}
+
+/** An amount in millionths of a US dollar, in the mock's words: cents when whole, four places otherwise. Four places round up, so a bound is never shown below its amount. */
+export function dollars(micros: number): string {
+  if (micros > 0 && micros < 100) return "under $0.0001";
+  return micros % 10_000 === 0 ? `$${(micros / 1_000_000).toFixed(2)}` : `$${(Math.ceil(micros / 100) / 10_000).toFixed(4)}`;
+}
+
+/** What a make that is still going says once the page has stopped asking on its own: it is not finished, and Refresh looks again. */
+function stillWorking(actions: PageActions): HTMLElement {
+  const refresh = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "refresh-making" }, "Refresh");
+  refresh.addEventListener("click", () => {
+    refresh.disabled = true;
+    void actions.reload();
+  });
+  return h(
+    "div",
+    { class: "still-working", "data-still-working": true },
+    h("p", { class: "call-alert call-notice", role: "status" }, `Still working. This page stopped checking by itself after ${Math.round(MAKING_POLL.deadlineMs / 60_000)} minutes. Refresh to see where it stands.`),
+    h("div", { class: "toolbar" }, refresh),
+  );
+}
+
+/** Makes the make's own inputs again as a new attempt when the button is pressed. A refusal is shown and the button comes back. */
+function bindMakeAgain(button: HTMLButtonElement, again: NonNullable<AssetMakingView["again"]>, actions: PageActions, show: (words: string) => void): void {
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    actions.makeAgain(again).then((asset) => actions.go(assetPath(asset))).catch((error: unknown) => {
+      show(assetMakeRefusal(error));
+      button.disabled = false;
+    });
+  });
+}
+
+/**
+ * A freeform make's call (decision 0019 items 9 and 10, the mock's fee call): the studio getting its quote; the bounded
+ * quote with Approve and Decline, each confirmed with the passkey; the approved make; a held make in the server's words;
+ * a declined quote, which Get a new quote makes again as a new attempt.
+ */
+function makingCall(view: AssetScreenView, making: AssetMakingView, actions: PageActions, region: (...children: Child[]) => HTMLElement, show: (words: string) => void, stalled: boolean): HTMLElement {
+  const quote = making.quote;
+  switch (making.status) {
+    case "pricing":
+      return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."), stalled ? stillWorking(actions) : null);
+    case "held": {
+      // A make the studio never sent can be made again as it stands; one that ended after a send cannot, because the charge for it is not settled.
+      const again = making.again;
+      const retry = again === null ? null : h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "make-again" }, "Make it again");
+      if (retry !== null && again !== null) bindMakeAgain(retry, again, actions, show);
+      return region(h("p", { class: "call-question" }, making.held ?? "This is held. Nothing was sent and nothing was reserved."), retry === null ? null : h("div", { class: "toolbar" }, retry));
+    }
+    case "approved":
+      return region(
+        h("p", { class: "call-question" }, "When it is ready, you will be asked whether it should be used."),
+        quote === null ? null : h("p", { class: "call-then" }, `You approved the quote with your passkey: at most ${dollars(quote.maximumMicros)} on your ${quote.provider} key.`),
+        stalled ? stillWorking(actions) : null,
+      );
+    case "declined": {
+      const again = making.again;
+      const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "fee-requote", disabled: again === null }, "Get a new quote");
+      if (again !== null) bindMakeAgain(button, again, actions, show);
+      return region(h("p", { class: "call-question" }, "You declined the quote. Nothing was made and nothing was spent."), h("div", { class: "toolbar" }, button));
+    }
+    case "quote": {
+      if (quote === null) return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."));
+      const most = dollars(quote.maximumMicros);
+      const approve = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "fee-approve", "data-change-control": true, disabled: !making.hasPasskey }, "Approve with your passkey");
+      const decline = h("button", { type: "button", "data-action": "fee-decline", disabled: !making.hasPasskey }, "Decline");
+      const decide = (decision: "approve" | "decline"): void => {
+        approve.disabled = true;
+        decline.disabled = true;
+        actions.decideFee(making, decision).then(() => actions.reload()).catch((error: unknown) => {
+          show(feeRefusal(error));
+          approve.disabled = false;
+          decline.disabled = false;
+        });
+      };
+      approve.addEventListener("click", () => decide("approve"));
+      decline.addEventListener("click", () => decide("decline"));
+      return region(
+        h("p", { class: "call-question" }, `Approving starts ${view.name}, version ${making.version}: at most ${most} on your ${quote.provider} key.`),
+        h("div", { class: "toolbar" }, approve, decline, making.hasPasskey ? null : h("a", { class: "button", href: `/account/passkey?next=${encodeURIComponent(assetPath(view.asset))}` }, "Add a passkey")),
+        h(
+          "div",
+          { class: "rules quote-rules" },
+          ruleRow("Quote", `At most ${most}`),
+          ruleRow("Model", `${quote.model} on ${quote.provider}`),
+          ruleRow("Why this model", quote.why),
+          ruleRow("Priced", `One still, quoted ${quote.quotedOn}, from catalog revision ${quote.catalogRevision.replace(/^sha256:/, "").slice(0, 12)}.`),
+          ruleRow("Key", `On your ${quote.provider} key`),
+        ),
+      );
+    }
   }
 }
 

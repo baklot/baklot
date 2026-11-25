@@ -2,8 +2,8 @@
  * A client's shared library (L-ASSETS section 5.4, the mock's Shared library): what the client and each project under it
  * holds, as cards in tree order, filtered by Kind and Where. The client's own part leads when it holds something and closes
  * the library when it does not; Where shows one place, and a Kind leaves out the places that hold none of it. Each card
- * says what the asset is, where it stands and how many productions have verifiably used it. Making a shared asset is
- * WS-12's and is not offered here.
+ * says what the asset is, where it stands and how many productions have verifiably used it. New shared asset opens its
+ * dialog, starting on the place Where shows.
  */
 
 import {
@@ -11,10 +11,13 @@ import {
   type SharedAsset, type SharedLibraryView, type SharedPlace,
 } from "../api-shared.ts";
 import { h } from "../dom.ts";
+import { openNewSharedAsset, type NewSharedAssetActions } from "./asset-new.ts";
 
 export interface SharedLibraryActions {
   /** Show the library with these filters, null for All: the page moves to `sharedLibraryPath` and reads it again. */
   readonly filter: (kind: string | null, where: string | null) => void;
+  /** What New shared asset sends and where it goes once the studio takes it. */
+  readonly newAsset: NewSharedAssetActions;
 }
 
 /** A place in the Where list: its name and kind first, so a narrow list still shows them, then the path above it. */
@@ -79,10 +82,12 @@ export function sharedLibraryScreen(view: SharedLibraryView, actions: SharedLibr
   const lead = own
     ? "What your series and productions take and keep: characters and voices, intros, looks and rules, music, sources and rights."
     : `What every production for ${client.title} takes and keeps: its marks and colours, its products, its idents and its rules.`;
+  const make = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "new-asset" }, "New shared asset");
+  make.addEventListener("click", () => openNewSharedAsset(view, view.where, placeLabel, actions.newAsset));
   return h(
     "div",
     { class: "studio assets-page", "data-project": client.projectId },
-    h("header", { class: "studio-head glass-pane" }, h("div", null, h("p", { class: "stage-phase" }, client.title), h("h1", { tabindex: "-1" }, "Shared library"), h("p", { class: "lead" }, lead))),
+    h("header", { class: "studio-head glass-pane" }, h("div", null, h("p", { class: "stage-phase" }, client.title), h("h1", { tabindex: "-1" }, "Shared library"), h("p", { class: "lead" }, lead)), make),
     h("div", { class: "library-filter glass-pane" }, h("label", { for: "shared-kind" }, "Kind"), kind, h("label", { for: "shared-where" }, "Where"), where),
     parts.length === 0 ? h("p", { class: "page-empty glass-pane" }, "Nothing of this kind is shared yet.") : parts,
   );
