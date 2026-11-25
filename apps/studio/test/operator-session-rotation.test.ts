@@ -21,7 +21,7 @@ function passkey(): OperatorPasskey {
 }
 
 async function issue(port: number, key: OperatorPasskey, now: number): Promise<LoopbackResponse> {
-  const request = operatorProofRequest({ privateKey: operatorKey.privateKey, passkey: key, timestamp: now });
+  const request = operatorProofRequest({ privateKey: operatorKey.privateKey, passkey: key, timestamp: now, origin: "http://localhost:4317" });
   return loopbackRequest(port, { method: "POST", path: request.path, headers: request.headers, body: Buffer.from(request.body, "utf8") });
 }
 
