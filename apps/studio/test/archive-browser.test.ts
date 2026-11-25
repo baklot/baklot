@@ -10,10 +10,12 @@ import type { StudioSpendView, StudioStageView } from "../../../packages/pipelin
 import { buildStudioBundle, STUDIO_PROVENANCE_FILE, type StudioProvenance } from "../build.ts";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
+import { settleStudioPage } from "../proof/settle.ts";
 import { createStudioServer } from "../server/app.ts";
 import type { StudioContext, StudioRouteModule } from "../server/http.ts";
 import { loadStudioBundle, studioStaticRoutes, type StudioBundle } from "../server/static.ts";
 import type { StudioArchivedView, StudioHomeView, StudioProductionFrameView, StudioResumePage } from "../web/api.ts";
+import { drawFrames, HELD_FRAMES, holdObservers, releaseObservers } from "./held-page.ts";
 import { closeServer, listenLoopback, testDeps } from "./support.ts";
 
 /**
@@ -455,7 +457,8 @@ const archivedRows = (page: Page) => page.$$eval("main .archived-rows > li", (ro
  * control or the window's edge, or wraps its words; a part of the open dialog that leaves it or meets another part; a
  * Restore that meets its row's words or leaves the window.
  */
-function overlaps(page: Page): Promise<string[]> {
+async function overlaps(page: Page): Promise<string[]> {
+  await settleStudioPage(page);
   return page.evaluate(() => {
     const meets = (a: DOMRect, b: DOMRect): boolean => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
     const outside = (box: DOMRect): boolean => box.left < -0.5 || box.right > innerWidth + 0.5;
@@ -663,6 +666,7 @@ describe("Archive in the browser", () => {
       expect({ answered, links }).toEqual({ answered, links: answered === answers ? [["Open the request", LOST_REQUEST]] : [] });
     }
     // The link is a whole target, and choosing it closes the dialog and opens the request with nothing archived.
+    await settleStudioPage(page);
     const box = await page.locator("dialog .call-alert a").boundingBox();
     expect(box !== null && box.width >= 44 && box.height >= 44).toBe(true);
     await page.click("dialog .call-alert a");
@@ -1097,6 +1101,14 @@ describe("Archive in the browser", () => {
 async function sealOver(page: Page): Promise<string[]> {
   // The identity script mounts the seal on an animation frame after the screen sets data-ready.
   await page.waitForSelector(".maker-seal", { state: "attached" });
+  // The seal rises clear of a bar along the window's foot when the page's observers report the bar, a frame or two after the
+  // page is drawn, so the read waits for the page to settle.
+  await settleStudioPage(page);
+  return readSealOver(page);
+}
+
+/** The same read with no wait: the control that holds the page's observers back reads the page as it stands. */
+function readSealOver(page: Page): Promise<string[]> {
   return page.evaluate(() => {
     const seal = document.querySelector(".maker-seal");
     if (seal === null) return ["the page has no seal"];
@@ -1144,6 +1156,27 @@ describe("Pause in the browser", () => {
         if (typeof release !== "function") throw new Error("frame release missing");
         release();
       });
+      expect(await measured).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  }, TIMEOUT_MS);
+
+  test("the seal measurement waits for the page's observers to lift the seal clear of the stage tabs", async () => {
+    const page = await session.context.newPage();
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      // identity.js lifts the seal clear of a bar along the window's foot when an intersection observer reports the bar.
+      // Here the observers hear back late: every answer is held until the test releases it.
+      await holdObservers(page);
+      await open(page, "/studio/prod_night/brief", "brief");
+      await page.waitForSelector(".maker-seal", { state: "attached" });
+      await drawFrames(page, HELD_FRAMES);
+      // The control: with the answer held the seal still sits over the stage tabs' Details button, as in the runs that failed.
+      expect(await readSealOver(page)).toContain('the seal is over button "Details"');
+      const measured = sealOver(page);
+      await drawFrames(page, HELD_FRAMES);
+      await releaseObservers(page);
       expect(await measured).toEqual([]);
     } finally {
       await page.close();

@@ -14,6 +14,95 @@
  * motion compensation does not smear it into blotches that swim (boil).
  */
 
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { copyFile, link, mkdtemp, realpath, rename, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { extname, join } from "node:path";
+import { runToolCommand } from "../../bridge/src/tool-command.ts";
+import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+
+/** What a declared command reported: its exit code and its output as text. */
+export interface CommandRun {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const decoder = new TextDecoder();
+
+async function sha256(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/**
+ * The private job directory one call to the assembler's declared commands runs in (L-EDIT 4.8, CARRY 150).
+ * A file a command reads is linked into the job under a fixed name and bound to its digest, and the runner checks
+ * that digest before any command reads it. A command's output is written in the job and then moved to its
+ * destination. It lives here, not in assemble.ts, because assemble.ts imports this module.
+ */
+export class AssemblyJob {
+  private readonly bound = new Map<string, { readonly path: string; readonly digest: string }>();
+  private unreadable: string | null = null;
+
+  private constructor(readonly directory: string) { }
+
+  static async open(): Promise<AssemblyJob> {
+    return new AssemblyJob(await mkdtemp(join(tmpdir(), "assembly-job-")));
+  }
+
+  /**
+   * Binds a caller's file under `name`. A file that cannot be read fails the next command with the reason, as a tool
+   * reported an unreadable input before the command runner existed.
+   */
+  async bind(source: string, name: string): Promise<string> {
+    try {
+      const path = join(this.directory, name);
+      const real = await realpath(source);
+      try { await link(real, path); } catch { await copyFile(real, path); }
+      this.bound.set(name, { path, digest: await sha256(path) });
+    } catch (error) {
+      // A missing source fails the way ffprobe and ffmpeg report it, so the text is the same whichever tool would read it.
+      this.unreadable ??= (error as NodeJS.ErrnoException).code === "ENOENT" ? `${source}: No such file or directory\n` : error instanceof Error ? error.message : String(error);
+    }
+    return name;
+  }
+
+  /** Runs one declared command on the job's bound files. */
+  async run(tool: "ffmpeg" | "ffprobe", id: string, params: Readonly<Record<string, string | number>>): Promise<CommandRun> {
+    if (this.unreadable !== null) return { exitCode: 1, stdout: "", stderr: this.unreadable };
+    const result = await runToolCommand(loadStudioToolRegistry(), tool, id, params, {
+      directory: this.directory,
+      resolveInput: async (name) => this.bound.get(name) ?? null,
+    });
+    return { exitCode: result.exitCode, stdout: decoder.decode(result.stdout), stderr: decoder.decode(result.stderr) };
+  }
+
+  /** Moves the command's output to `destination`, replacing it. Nothing moves when the command wrote nothing. */
+  async publish(name: string, destination: string): Promise<void> {
+    const from = join(this.directory, name);
+    if (!(await stat(from).then(() => true, () => false))) return;
+    try {
+      await rename(from, destination);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EXDEV") throw error;
+      await copyFile(from, destination);
+      await rm(from, { force: true });
+    }
+  }
+
+  async close(): Promise<void> {
+    await rm(this.directory, { recursive: true, force: true });
+  }
+}
+
+/** The name a job writes its output under: `output` with the destination's extension, so ffmpeg picks the same muxer. */
+export function jobOutputName(destination: string): string {
+  return `output${extname(destination)}`;
+}
+
 export interface FilmLookOptions {
   /** Grain strength on ffmpeg's noise scale (0-100), before the clump blur. */
   readonly grainStrength: number;
@@ -115,15 +204,15 @@ export function filmLookFilterGraph(
   ].join(";");
 }
 
+/** The lavfi source of the grey plate the grain grows on, matching the cut. */
+export function grainPlateSource(req: Pick<FilmLookRequest, "fps" | "frames" | "width" | "height">): string {
+  const seconds = (req.frames + 2) / req.fps;
+  return `color=c=0x808080:s=${req.width}x${req.height}:r=${req.fps}:d=${seconds.toFixed(4)},format=yuv420p`;
+}
+
 /** Arguments for the grey plate the grain grows on, matching the cut. */
 export function grainPlateInput(req: Pick<FilmLookRequest, "fps" | "frames" | "width" | "height">): string[] {
-  const seconds = (req.frames + 2) / req.fps;
-  return [
-    "-f",
-    "lavfi",
-    "-i",
-    `color=c=0x808080:s=${req.width}x${req.height}:r=${req.fps}:d=${seconds.toFixed(4)},format=yuv420p`,
-  ];
+  return ["-f", "lavfi", "-i", grainPlateSource(req)];
 }
 
 /** x264 settings for a grained picture. */
@@ -161,29 +250,22 @@ export function grainEncodeArgs(look: FilmLookOptions, fps: number, frames: numb
  * Throws on any ffmpeg failure; the caller verifies the frame count.
  */
 export async function applyFilmLook(req: FilmLookRequest): Promise<void> {
-  const args = [
-    "-y",
-    "-v",
-    "error",
-    "-i",
-    req.inputPath,
-    ...grainPlateInput(req),
-    "-filter_complex",
-    filmLookFilterGraph(req),
-    "-map",
-    "[v]",
-    "-map",
-    "0:a?",
-    ...grainEncodeArgs(req.look, req.fps, req.frames),
-    "-c:a",
-    "copy",
-    "-movflags",
-    "+faststart",
-    req.outputPath,
-  ];
-  const proc = Bun.spawn(["ffmpeg", ...args], { stdout: "pipe", stderr: "pipe" });
-  const stderr = await new Response(proc.stderr).text();
-  if ((await proc.exited) !== 0) {
-    throw new Error(`film look pass failed: ${stderr}`);
+  const job = await AssemblyJob.open();
+  const output = jobOutputName(req.outputPath);
+  try {
+    const input = await job.bind(req.inputPath, "input");
+    const run = await job.run("ffmpeg", "assembly-film-look", {
+      input,
+      plate: grainPlateSource(req),
+      graph: filmLookFilterGraph(req),
+      crf: req.look.crf,
+      fps: req.fps,
+      frames: req.frames,
+      output,
+    });
+    if (run.exitCode !== 0) throw new Error(`film look pass failed: ${run.stderr}`);
+  } finally {
+    await job.publish(output, req.outputPath);
+    await job.close();
   }
 }

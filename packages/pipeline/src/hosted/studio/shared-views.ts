@@ -12,6 +12,7 @@ import { loadJsonValueByDigest, StateValueIntegrityError } from "../state-values
 import { loadStudioArtifacts, readStudioArtifact } from "./artifact-store.ts";
 import type { StudioOperationExtras } from "./admission.ts";
 import { readStudioAssetFee } from "./asset-fee-record.ts";
+import { readStudioAssetMaking, type StudioAssetMaking } from "./asset-new.ts";
 import { studioArtifactRevisionPath, studioDigest, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs, type StudioLayers } from "./effective.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
@@ -63,7 +64,7 @@ export interface StudioSharedAssetSummary {
  readonly stamp: StageStamp;
  readonly word: string;
  readonly line: string;
- readonly state: { readonly kind: "accepted"; readonly version: number } | { readonly kind: "waiting"; readonly version: number; readonly accepted: number | null; readonly summary: string } | { readonly kind: "sent_back"; readonly version: number; readonly accepted: number | null } | { readonly kind: "withdrawn"; readonly on: string };
+ readonly state: { readonly kind: "accepted"; readonly version: number } | { readonly kind: "waiting"; readonly version: number; readonly accepted: number | null; readonly summary: string } | { readonly kind: "sent_back"; readonly version: number; readonly accepted: number | null } | { readonly kind: "withdrawn"; readonly on: string } | { readonly kind: "making"; readonly status: StudioAssetMaking["status"] };
  readonly usedBy: number | null;
 }
 export interface StudioProjectSpend { readonly spentMicros: number; readonly reservedMicros: number; readonly line: string }
@@ -316,6 +317,17 @@ function summaryOf(project: StudioProjectNode, asset: StudioAssetRef, content: J
  const line = pending ? `Version ${version + 1}: ${state.pending!.summary}` : withdrawn ? `Withdrawn on ${on}.` : state.decision?.outcome === "sent_back" ? `Version ${version + 1} · Sent back` : `Version ${version}`;
  return { asset, href: studioAssetPath(asset), name: assetName(asset, content), kind: kindLabel(kindId), kindId, summary: assetSummary(asset, content, project), version, stamp, word, line, state: status, usedBy: null };
 }
+/**
+ * A make that has no version yet, as the library lists it: the owner finds its quote, its progress or its stop from here until a
+ * proposal supersedes it. The words are the approved mock's: a quote that waits is waiting, a declined one says so, and a make
+ * in progress is being made.
+ */
+function makingSummary(asset: StudioAssetRef, making: StudioAssetMaking): StudioSharedAssetSummary {
+ const word = { pricing: "Being made", approved: "Being made", quote: "Quote waiting", held: "Held", declined: "Quote declined" }[making.status];
+ const stamp: StageStamp = making.status === "quote" ? "waiting_human" : making.status === "held" || making.status === "declined" ? "held" : "pending";
+ const kindId = assetKind(asset);
+ return { asset, href: studioAssetPath(asset), name: making.record.name, kind: kindLabel(kindId), kindId, summary: making.record.words, version: 0, stamp, word, line: word, state: { kind: "making", status: making.status }, usedBy: null };
+}
 async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioProjectNode): Promise<StudioSharedAssetSummary[]> {
  const layer = { kind: "project" as const, projectId: project.projectId };
  const [snapshots, rights, indexed] = await Promise.all([loadStudioLayerArtifacts(rt.db, accountId, layer, sharedLayerTypes(project.kind)), listStudioRights(rt.db, accountId, [layer]), readStudioSharedAssetIndex(rt.db, accountId, project.projectId)]);
@@ -331,9 +343,13 @@ async function assetsAt(rt: StudioRuntime, accountId: string, project: StudioPro
  for (const asset of indexed) {
   if (assets.some((item) => item.asset.type === asset.type && item.asset.key === asset.key)) continue;
   const state = await readStudioAssetState(rt.db, accountId, asset);
-  // With nothing accepted yet, the owner still finds a version that waits, or the first version they sent back.
+  // With nothing accepted yet, the owner still finds a version that waits, or the first version they sent back, or the make that has produced no version.
   const write = (state.pending ?? state.sentBack)?.writes.find((item) => item.layer.kind === "project" && item.layer.projectId === project.projectId && item.artifactId === assetId(asset) && !("remove" in item));
-  if (write === undefined || "remove" in write) continue;
+  if (write === undefined || "remove" in write) {
+   const making = state.pending === null && state.sentBack === null ? await readStudioAssetMaking(rt.db, accountId, asset) : null;
+   if (making !== null) assets.push(makingSummary(asset, making));
+   continue;
+  }
   const content = await loadJsonValueByDigest(rt.db, studioLayerStateScope(accountId, layer), "studio-document", write.after);
   const selected = studioAssetContent(asset, content);
   if (selected !== null) assets.push(summaryOf(project, asset, selected, write.baseRevision ?? 0, state));
