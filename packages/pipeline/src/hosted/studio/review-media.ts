@@ -139,6 +139,8 @@ interface PermittedReviewLaunch {
   /** What the execution platform showed once that execution ended. Only a terminal outcome is ever stored. */
   readonly outcome?: TerminalLaunchOutcome;
   readonly outcomeAtMs?: number;
+  /** Set only with `outcome`, when an operator recorded the end on evidence instead of the platform showing it: the operator run that wrote it. */
+  readonly retiredBy?: string;
 }
 type ReviewLaunch = LegacyReviewLaunch | PermittedReviewLaunch;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -167,7 +169,8 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
     (("execution" in value && (typeof value.execution !== "string" || value.execution.length === 0 || Buffer.byteLength(value.execution, "utf8") > 500)) ||
       ("outcome" in value && value.outcome !== "succeeded" && value.outcome !== "failed" && value.outcome !== "cancelled") ||
       ("outcomeAtMs" in value && (!Number.isSafeInteger(value.outcomeAtMs) || (value.outcomeAtMs as number) < 0)) ||
-      ("outcome" in value) !== ("outcomeAtMs" in value))) {
+      ("outcome" in value) !== ("outcomeAtMs" in value) ||
+      ("retiredBy" in value && (typeof value.retiredBy !== "string" || value.retiredBy.length === 0 || Buffer.byteLength(value.retiredBy, "utf8") > 500 || !("outcome" in value))))) {
     throw new StateConflict("invalid review launch outcome");
   }
   return value as ReviewLaunch;
@@ -493,6 +496,63 @@ export async function inventoryStudioReviewWork(reader: Pick<StateTransaction, "
     issues.push("review work index or launch permit index names a record or launch that is not what the index says");
   }
   return issues;
+}
+
+/** A review whose latest launch may still have an execution: it was sent, no worker claimed it, and nothing recorded that the platform refused it or that its execution ended. */
+export interface StudioUnconfirmedReviewLaunch {
+  readonly id: string;
+  readonly attemptId: string;
+  readonly wireNonce: string | null;
+  readonly epoch: string | null;
+  readonly deadlineMs: number;
+}
+
+/**
+ * The unconfirmed launches of one production's indexed reviews. Archive, Pause and Restore refuse while one exists, and the studio cannot clear
+ * one whose send was recorded but never reached the platform: a listing with no match never shows that a request will not land. The operator
+ * reconciliation (reconcile-launches in scripts/studio-migrations/hold-readiness.ts) reads these and retires one only on evidence. A record
+ * that cannot be read as a launch throws, as the inspection refuses it. Reads only.
+ */
+export async function readStudioUnconfirmedReviewLaunches(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<readonly StudioUnconfirmedReviewLaunch[]> {
+  const found: StudioUnconfirmedReviewLaunch[] = [];
+  for (const id of await readStudioReviewWorkIndex(reader, address)) {
+    const launch = checkedLaunch(await reader.get<unknown>(launchPath(address, id)));
+    if (launch?.format !== "studio-review-launch-v2" || launch.consumed === true || launchEnded(launch)) continue;
+    found.push({ id, attemptId: launch.attemptId, wireNonce: launch.wireNonce ?? null, epoch: launch.epoch, deadlineMs: launch.deadlineMs });
+  }
+  return found;
+}
+
+export type StudioReviewLaunchRetirement = "retired" | "changed";
+
+/**
+ * Records that a review's launch ended, on an operator's evidence that no execution carries it and no request for it can still land
+ * (reconcile-launches checks that evidence; this checks none of it). It writes the one marker and nothing else, in a transaction that reads
+ * the work fence and the marker again: a production that is held, and a marker that is another attempt's, claimed, already ended, or whose
+ * send permit has not lapsed, is left as it is. It sends and starts nothing. The studio's own recovery launches the review again once its
+ * marker says that launch ended.
+ */
+export async function retireStudioReviewLaunch(
+  db: Pick<StateDatabase, "transaction">,
+  address: StudioAddress,
+  expected: StudioUnconfirmedReviewLaunch,
+  evidence: { readonly atMs: number; readonly skewMs: number; readonly by: string },
+): Promise<StudioReviewLaunchRetirement> {
+  if (!Number.isSafeInteger(evidence.atMs) || evidence.atMs < 0 || !Number.isSafeInteger(evidence.skewMs) || evidence.skewMs < 0 ||
+    evidence.by.length === 0 || Buffer.byteLength(evidence.by, "utf8") > 500) throw new StateConflict("invalid review launch retirement");
+  return db.transaction(async (tx) => {
+    const [fence, rawLaunch, rawState] = await Promise.all([
+      readStudioWorkFence(tx, address), tx.get<unknown>(launchPath(address, expected.id)), tx.get<unknown>(statePath(address, expected.id)),
+    ]);
+    if (fence.state !== "active" || fence.epoch !== expected.epoch || rawState === null) return "changed" as const;
+    const launch = checkedLaunch(rawLaunch), state = checkedState(rawState);
+    if (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== expected.attemptId || (launch.wireNonce ?? null) !== expected.wireNonce ||
+      launch.consumed === true || launchEnded(launch) || launch.deadlineMs + evidence.skewMs > evidence.atMs || state.state !== "queued") return "changed" as const;
+    const next = { ...launch, outcome: "cancelled", outcomeAtMs: evidence.atMs, retiredBy: evidence.by } satisfies PermittedReviewLaunch;
+    assertStateMutationBudget([next]);
+    tx.set(launchPath(address, expected.id), next);
+    return "retired" as const;
+  });
 }
 
 /** Called with an inspection from this transaction, after all other reads and refusals. */
