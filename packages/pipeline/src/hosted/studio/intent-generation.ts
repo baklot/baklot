@@ -225,7 +225,7 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
     if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
     const input: StudioMediaJobInput = {
       operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
-      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: await (async () => { const late = studioArtifactInputDigest(await loadStudioBindingState(rt.db, address), artifactId); return late.ok ? late.digest : undefined; })(),
+      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: binding.digest,
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
     };
     jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });
