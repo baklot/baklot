@@ -3,7 +3,9 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type {
-  AssetScreenView, NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedLibraryView,
+  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply,
+  NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedAssetMakeBody,
+  SharedAssetMakeReply, SharedLibraryView,
 } from "./api-shared.ts";
 import type { OwnerActStep } from "./providers-api.ts";
 import type { StudioAgentsView, StudioProposalPageView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -254,7 +256,8 @@ export const api = {
   /** A client's shared library under its Kind and Where filters; a null filter is All. */
   sharedLibrary: (projectId: string, filter: { readonly kind: string | null; readonly where: string | null }) =>
     getJson<SharedLibraryView>(withFilters(`${projectPath(projectId)}/shared`, filter)),
-  asset: (asset: SharedAssetAddress, csrfToken: string) => getJson<AssetScreenView>(sharedAssetPath(asset), csrfToken),
+  /** An asset page's read. The signal cancels the read when the page that asked has gone. */
+  asset: (asset: SharedAssetAddress, csrfToken: string, signal?: AbortSignal) => getJson<AssetScreenView>(sharedAssetPath(asset), csrfToken, signal),
   /** Accept the version that waits, bound to the proposal and impact the page showed, or send it back on the page's state. */
   callAsset: (csrfToken: string, asset: SharedAssetAddress, call: SharedAssetCallRequest) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/calls`, call, csrfToken),
@@ -262,6 +265,19 @@ export const api = {
     postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
   withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, csrfToken),
+  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers. */
+  uploadLibraryFile: async (csrfToken: string, file: File): Promise<LibraryFileReply> => {
+    const headers = { accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name) };
+    const response = await fetch("/api/studio/library/files", { method: "POST", credentials: "same-origin", headers, body: file });
+    return answer<LibraryFileReply>(response);
+  },
+  /** A freeform shared asset: the studio quotes it, and nothing is made until the owner approves the quote. */
+  makeSharedAsset: (csrfToken: string, body: SharedAssetMakeBody) => postJson<SharedAssetMakeReply>("/api/studio/shared/make", body, csrfToken),
+  /** A quote's approval or decline is an owner act: prepared here, then recorded with the passkey's answer. */
+  prepareFeeDecision: (csrfToken: string, actionId: string, body: FeeDecisionPrepareBody) =>
+    postJson<FeeDecisionPrepareReply>(`/api/studio/shared/fee/${encodeURIComponent(actionId)}/prepare`, body, csrfToken),
+  recordFeeDecision: (csrfToken: string, actionId: string, body: FeeDecisionRecordBody) =>
+    postJson<FeeDecisionRecordReply>(`/api/studio/shared/fee/${encodeURIComponent(actionId)}/record`, body, csrfToken),
   /** A rights grant's withdrawal is an owner act: prepared here, then recorded with the passkey's answer. */
   grantWithdrawalOptions: (csrfToken: string, asset: SharedAssetAddress) => postJson<OwnerActStep>(`${sharedAssetPath(asset)}/withdraw/options`, {}, csrfToken),
   withdrawGrant: (csrfToken: string, asset: SharedAssetAddress, challengeId: string, response: unknown) =>
@@ -347,10 +363,10 @@ function withFilters(path: string, filters: Readonly<Record<string, string | nul
   return search === "" ? path : `${path}?${search}`;
 }
 
-export async function getJson<T>(path: string, csrfToken?: string): Promise<T> {
+export async function getJson<T>(path: string, csrfToken?: string, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
   if (csrfToken !== undefined) headers["x-csrf-token"] = csrfToken;
-  const response = await fetch(path, { headers, credentials: "same-origin" });
+  const response = await fetch(path, { headers, credentials: "same-origin", ...(signal === undefined ? {} : { signal }) });
   return answer<T>(response);
 }
 
