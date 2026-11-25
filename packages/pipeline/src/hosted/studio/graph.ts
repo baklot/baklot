@@ -35,6 +35,7 @@ import {
  type StudioEvidenceNode,
  type StudioProjectionNode,
 } from "./dependency-graph.ts";
+import { studioProductionVoiceReads } from "./production-audio.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
@@ -356,6 +357,21 @@ function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, 
  return { selector: text, entries: [{ id: locked.artifactId, digest: studioDigest({ revision: current.revision }) }] };
 }
 
+/**
+ * production-plan#voice-lines: each line the plan voices, by id, with whether it is narration and its words. The audio technical
+ * gate's voice check requires a take of each narration line and measures each take against its line's words, so the gate binds
+ * these and nothing else of the plan: a shot added, or a frame count moved, leaves the entries as they were. Unavailable while the
+ * plan does not compile or its lines do not read.
+ */
+function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
+ try {
+  return { selector: text, entries: sortEntries(studioProductionVoiceReads(state.plan.plan).map((read) => ({ id: read.id, digest: studioDigest(read) }))) };
+ } catch (error) {
+  return unavailable(`${text}: ${error instanceof Error ? error.message : "the lines the plan voices cannot be read"}`);
+ }
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
@@ -370,6 +386,7 @@ const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, p
  "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
  "master-spec#revision": artifactRevisions,
  "edit-decision#locked-revision": lockedEditRevision,
+ "production-plan#voice-lines": voiceLines,
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */

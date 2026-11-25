@@ -1108,10 +1108,10 @@ describe("the committed C3 and C4 graph", () => {
       { selector: "cast", edge: "generated_from" },
     ]);
     const inputs = (instrument: string) => graph.evidence.find((node) => node.instrument === instrument);
-    // The voice check reads the compiled plan (the narration it requires takes of, the words it measures against) and the recording plan (the recordings it requires), so both are bound beside the takes and the recordings.
+    // The voice check requires a take of each narration line the compiled plan voices and measures each take against its line's words, and requires the recordings the recording plan lists, so it binds those lines (production-plan#voice-lines, not the whole plan, so a shot added does not stale an audio pass) and the recording plan beside the takes and the recordings.
     expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([
       { selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" },
-      { selector: "production-plan", edge: "binds" }, { selector: "recording-plan", edge: "binds" },
+      { selector: "production-plan#voice-lines", edge: "binds" }, { selector: "recording-plan", edge: "binds" },
     ]);
     expect(inputs("audio-review")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" }, { selector: "rubric", edge: "binds" }]);
     for (const [instrument, station, medium, bound] of [
