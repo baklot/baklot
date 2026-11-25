@@ -528,7 +528,34 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void> }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+/** What a call is recorded from. */
+export interface StageCallInput {
+ readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView;
+ readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>;
+}
+
+/**
+ * A call on a studio production's stage: recorded with its continuation (the act journal entry that carries the call on to the
+ * work it starts), which the caller then delivers. A call on an import is `recordImportedStageCall`, and this refuses it.
+ */
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+ if (input.view.imported === true) throw new StateValueIntegrityError("a call on an import is recorded by recordImportedStageCall: it has no continuation");
+ const recorded = await recordCall(rt, address, input);
+ if (recorded.continuation === null) throw new StateValueIntegrityError("a call on a studio production has a continuation");
+ return { callId: recorded.callId, continuation: recorded.continuation, epoch: recorded.epoch };
+}
+
+/**
+ * A call on an import records a review and starts nothing (K3, 08 row 9): no study, whatever the stage would start in a studio
+ * production, and no act journal entry, so no continuation exists to deliver and no open-work entry puts the import in a sweep.
+ */
+export async function recordImportedStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly epoch: string | null }> {
+ if (input.view.imported !== true) throw new StateValueIntegrityError("recordImportedStageCall records a call on an import");
+ const { callId, epoch } = await recordCall(rt, address, input);
+ return { callId, epoch };
+}
+
+async function recordCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly continuation: StudioActToken | null; readonly epoch: string | null }> {
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
  const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
   if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
@@ -551,15 +578,15 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const checked = validateStageCall(candidate);
   if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
-  const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
-  const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  // A call on an import records a review and starts nothing: no study, whatever the stage would start in a studio production.
-  const study = input.view.imported === true ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+  const imported = input.view.imported === true;
+  const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
+  const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
+  const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
-  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? [])]);
+  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? [])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
-  journal.write();
+  journal?.write();
   studyWrite?.write(tx);
   return { callId, continuation, epoch: workFence.epoch };
  });

@@ -2,6 +2,12 @@
   "schemaVersion": 1,
   "format": "studio-live-head-v1",
   "seq": 3,
+  "evicted": {
+    "all": 0,
+    "stages": {
+      "brief": 1
+    }
+  },
   "events": [
     {
       "seq": 2,

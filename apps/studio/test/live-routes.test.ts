@@ -1,15 +1,20 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, request, type IncomingHttpHeaders, type Server } from "node:http";
+import { createHash } from "node:crypto";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { bumpStudioLive } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { writeImportedProduction, type ImportedProductionInput, type ImportedRecordInput } from "../../../packages/pipeline/src/hosted/studio/imported.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
-import { createStudioRequestListener, studioRuntimeOf } from "../server/app.ts";
+import { createStudioRequestListener, studioRuntimeOf, type StudioRequestListener } from "../server/app.ts";
 import { readStudioConfig } from "../server/config.ts";
 import { createVendorFetchGuard } from "../server/deps.ts";
+import type { StudioContext, StudioStream } from "../server/http.ts";
 import { createCapturedResend } from "../server/mail.ts";
-import { csrfTokenFor, sessionCookieName } from "../server/session.ts";
+import { studioLiveRoutes, type StudioLiveRouteOptions } from "../server/routes/live.ts";
+import { csrfTokenFor, sessionCookieName, sessionPath } from "../server/session.ts";
+import { signIn } from "./agent-support.ts";
 import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harness.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./support.ts";
 
@@ -37,9 +42,27 @@ interface Stream {
   readonly status: number;
   readonly headers: IncomingHttpHeaders;
   readonly frames: Frame[];
+  /** Settles when the server has closed the stream. */
+  readonly closed: Promise<void>;
   close(): void;
   waitFor(match: (frame: Frame) => boolean, timeoutMs?: number): Promise<Frame>;
 }
+
+/** The cursor a frame names: `ready`, `reset` and every change carry one. */
+function seqOf(frame: Frame): string {
+  const value = frame.data["seq"];
+  if (typeof value !== "string") throw new Error(`the ${frame.event} frame names no cursor`);
+  return value;
+}
+const kindsOf = (frame: Frame): readonly string[] => {
+  const value = frame.data["kinds"];
+  return Array.isArray(value) ? value.map(String) : [];
+};
+/** A change as the poll words it. */
+const eventOf = (frame: Frame): { readonly seq: string; readonly at: string; readonly stages: string | readonly string[]; readonly kinds: readonly string[] } => {
+  const stages = frame.data["stages"];
+  return { seq: seqOf(frame), at: String(frame.data["at"]), stages: Array.isArray(stages) ? stages.map(String) : String(stages), kinds: kindsOf(frame) };
+};
 
 function frameOf(block: string): Frame | null {
   let event = "";
@@ -57,6 +80,7 @@ function frameOf(block: string): Frame | null {
 async function openEvents(port: number, path: string, session: Session, extra: Record<string, string> = {}): Promise<Stream> {
   const frames: Frame[] = [];
   const { promise, resolve } = Promise.withResolvers<{ status: number; headers: IncomingHttpHeaders }>();
+  const closed = Promise.withResolvers<void>();
   let buffer = "";
   const waiters = new Set<() => void>();
   const req = request({ host: "127.0.0.1", port, path, method: "GET", agent: false, headers: { cookie: session.cookie, accept: "text/event-stream", ...extra } }, (res) => {
@@ -72,12 +96,13 @@ async function openEvents(port: number, path: string, session: Session, extra: R
       }
     });
     res.on("error", () => undefined);
+    res.on("close", () => closed.resolve());
   });
   req.on("error", () => undefined);
   req.end();
   const { status, headers } = await promise;
   return {
-    status, headers, frames, close: () => req.destroy(),
+    status, headers, frames, closed: closed.promise, close: () => req.destroy(),
     async waitFor(match, timeoutMs = 10_000) {
       // The hub reads the feed on a real interval, so a frame arrives on the platform clock: the wait is for the frame, and the timer is only its deadline.
       const deadline = Date.now() + timeoutMs;
@@ -100,11 +125,13 @@ const db = new MemoryStateDatabase();
 const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: origin, STUDIO_ACCOUNTS: "owner@example.com,other-owner@example.com" });
 const mail = createCapturedResend();
 const deps = testDeps({ db, config, vendorFetch: createVendorFetchGuard([{ host: "api.resend.com", fetch: mail.mount.fetch }]).fetch, mail: { from: MAIL_FROM, apiKey: MAIL_KEY } });
+let listener: StudioRequestListener;
 let server: Server;
 let port = 0;
 let owner: Session, approver: Session, screener: Session, stranger: Session;
 let productionId = "";
 let approverInvitation = "";
+let screenerInvitation = "";
 const streams: Stream[] = [];
 
 async function call(method: "GET" | "POST", path: string, session?: Session, value?: unknown, headers: Record<string, string> = {}) {
@@ -137,8 +164,21 @@ async function login(email: string): Promise<Session> {
 }
 
 const events = (id = productionId): string => `/api/studio/productions/${id}/events`;
-const changes = (after: number | string, id = productionId): string => `/api/studio/productions/${id}/changes?after=${after}`;
+const changes = (after?: string, id = productionId): string => `/api/studio/productions/${id}/changes${after === undefined ? "" : `?after=${after}`}`;
 const presence = (id = productionId): string => `/api/studio/productions/${id}/presence`;
+const stagePath = (stageId: string, id = productionId): string => `/api/studio/productions/${id}/stages/${stageId}`;
+/** What a person is told by a poll. Its fields are the wire's own, read once here. */
+interface Poll {
+  readonly seq: string;
+  readonly events: readonly { readonly seq: string; readonly at: string; readonly stages: string | readonly string[]; readonly kinds: readonly string[] }[];
+  readonly reset: boolean;
+  readonly presence: readonly { readonly name: string; readonly stageId: string | null }[];
+}
+const poll = async (session: Session, after?: string, id = productionId): Promise<Poll> => {
+  const response = await call("GET", changes(after, id), session);
+  expect(response.status).toBe(200);
+  return JSON.parse(response.body) as Poll;
+};
 const openRaw = async (path: string, session: Session, extra: Record<string, string> = {}): Promise<Stream> => {
   const stream = await openEvents(port, path, session, extra);
   streams.push(stream);
@@ -154,9 +194,16 @@ const open = async (path: string, session: Session, extra: Record<string, string
   }
   throw new Error("the server never gave back a stream");
 };
+/** The owner makes a note on a stage, through the route, so the write is the server's own. */
+async function ownerNote(stageId: string, body: string): Promise<void> {
+  const view = json(await call("GET", stagePath(stageId), owner));
+  const pinned = await call("POST", `${stagePath(stageId)}/notes`, owner, { viewDigest: view["viewDigest"], body });
+  expect(pinned.status).toBe(200);
+  await listener.flushLive();
+}
 
 beforeAll(async () => {
-  const listener = createStudioRequestListener(deps);
+  listener = createStudioRequestListener(deps);
   server = createServer(listener);
   port = await listenLoopback(server);
   owner = await login("owner@example.com");
@@ -167,9 +214,12 @@ beforeAll(async () => {
   const invited = await call("POST", invitations, owner, { email: "approver@example.com", role: "approver" });
   expect(invited.status).toBe(200);
   approverInvitation = json(invited)["invitationId"] as string;
-  expect((await call("POST", invitations, owner, { email: "screener@example.com", role: "screener" })).status).toBe(200);
+  const screenerInvited = await call("POST", invitations, owner, { email: "screener@example.com", role: "screener" });
+  expect(screenerInvited.status).toBe(200);
+  screenerInvitation = json(screenerInvited)["invitationId"] as string;
   approver = await login("approver@example.com");
   screener = await login("screener@example.com");
+  await listener.flushLive();
 });
 
 afterAll(async () => {
@@ -181,12 +231,20 @@ afterEach(() => {
   for (const stream of streams.splice(0)) stream.close();
 });
 
+/** A second signed-in session for the same account, opened the way a sign-in opens one: signing one out leaves the other. */
+async function anotherSession(of: Session): Promise<Session> {
+  const opened = await signIn(deps, of.accountId);
+  return { cookie: opened.cookie, csrf: opened.csrf, accountId: of.accountId };
+}
+
 const ownerAddress = () => ({ accountId: owner.accountId, productionId });
-const readsOf = (frames: readonly Frame[], stage: string): Frame[] => frames.filter((frame) => frame.event === "change" && JSON.stringify(frame.data["stages"]) === JSON.stringify([stage]));
+const bump = (stages: "all" | readonly ("brief" | "storyboard" | "sources")[], kinds: readonly ("artifact" | "call" | "note" | "team" | "work")[]) =>
+  bumpStudioLive(db, ownerAddress(), { stages, kinds }, { clock: () => Date.now() });
+const FOREIGN = "A".repeat(48);
 
 describe("the live routes refuse before they tell anything", () => {
-  test("no session, a bearer, a stranger, a bad cursor and a bad id", async () => {
-    for (const path of [events(), changes(0)]) {
+  test("no session, a bearer, a stranger, a cursor of the wrong shape and a bad id", async () => {
+    for (const path of [events(), changes()]) {
       const response = await call("GET", path);
       expect([response.status, json(response)]).toEqual([401, { error: "unauthenticated" }]);
       const bearer = await call("GET", path, undefined, undefined, { authorization: "Bearer not-a-grant" });
@@ -197,7 +255,7 @@ describe("the live routes refuse before they tell anything", () => {
     expect((await call("POST", presence())).status).toBe(401);
     const strangerPresence = await call("POST", presence(), stranger, { stageId: null });
     expect([strangerPresence.status, json(strangerPresence)]).toEqual([404, { error: "not_found" }]);
-    for (const path of [events(productionId) + "?after=-1", events() + "?after=abc", events() + "?after=1.5", changes("01"), changes("")]) {
+    for (const path of [events() + "?after=-1", events() + "?after=abc", events() + "?after=12", changes("01"), changes(""), changes("A".repeat(47)), changes(`${"A".repeat(47)}+`)]) {
       const response = await call("GET", path, owner);
       expect([path, response.status, json(response)]).toEqual([path, 400, { error: "invalid_cursor" }]);
     }
@@ -207,7 +265,8 @@ describe("the live routes refuse before they tell anything", () => {
 });
 
 describe("what a person is told is what they may see", () => {
-  test("the owner and a permitted member receive the change as it is written, and the poll returns the same entry", async () => {
+  test("the owner and a permitted member receive the change as it is written, in the same words, and the poll returns the same entry", async () => {
+    const before = await poll(approver);
     const ownerStream = await open(events(), owner);
     const memberStream = await open(events(), approver);
     for (const stream of [ownerStream, memberStream]) {
@@ -216,53 +275,127 @@ describe("what a person is told is what they may see", () => {
       expect(stream.headers["cache-control"]).toBe("no-store");
       expect(stream.headers["x-accel-buffering"]).toBe("no");
     }
+    // The first frame names the position the stream starts from, and carries it as its id: a stream that drops before its first change resumes there.
     const ready = await memberStream.waitFor((frame) => frame.event === "ready");
-    const start = ready.data["seq"] as number;
-    expect((await ownerStream.waitFor((frame) => frame.event === "ready")).data["seq"]).toBe(start);
+    expect(ready.id).toBe(seqOf(ready));
+    expect(seqOf(ready)).toBe(before.seq);
+    expect((await ownerStream.waitFor((frame) => frame.event === "ready")).id).not.toBeNull();
 
     const invited = await call("POST", `/api/studio/productions/${productionId}/invitations`, owner, { email: "late@example.com", role: "delegate" });
     expect(invited.status).toBe(200);
-    const team = (frame: Frame) => frame.event === "change" && (frame.data["kinds"] as string[]).includes("team");
+    await listener.flushLive();
+    const team = (frame: Frame) => frame.event === "change" && kindsOf(frame).includes("team");
     const toMember = await memberStream.waitFor(team);
     const toOwner = await ownerStream.waitFor(team);
-    expect(toMember.data).toEqual(toOwner.data);
-    expect(toMember.data["stages"]).toBe("all");
-    expect(toMember.id).toBe(String(toMember.data["seq"]));
-    expect(toMember.data["seq"] as number).toBeGreaterThan(start);
+    expect(eventOf(toMember).stages).toBe("all");
+    expect(toMember.id).toBe(seqOf(toMember));
+    // The same entry is two different cursors: one is not the other's to read or compare.
+    expect(seqOf(toMember)).not.toBe(seqOf(toOwner));
+    expect({ ...eventOf(toMember), seq: "" }).toEqual({ ...eventOf(toOwner), seq: "" });
 
-    const polled = json(await call("GET", changes(start), approver));
-    expect(polled["reset"]).toBe(false);
-    expect(polled["events"] as unknown[]).toContainEqual(toMember.data);
-    expect(polled["seq"] as number).toBeGreaterThanOrEqual(toMember.data["seq"] as number);
+    const polled = await poll(approver, before.seq);
+    expect(polled.reset).toBe(false);
+    expect(polled.events).toContainEqual(eventOf(toMember));
+    expect(polled.events.length).toBeGreaterThan(0);
+    expect(polled.seq).toBe(polled.events[polled.events.length - 1]!.seq);
   });
 
-  test("a stage the member cannot see is never named to them, in a change or in a poll, and the owner is told of it", async () => {
+  test("a note on a stage the member cannot see moves nothing they are sent: not their cursor, not an entry, not a reset, on the poll or the stream", async () => {
+    const baseline = await poll(approver);
+    const polled = await poll(approver, baseline.seq);
+    expect(polled).toEqual({ seq: baseline.seq, events: [], reset: false, presence: [] });
     const memberStream = await open(events(), approver);
     const ownerStream = await open(events(), owner);
     const ready = await memberStream.waitFor((frame) => frame.event === "ready");
-    const start = ready.data["seq"] as number;
-    await bumpStudioLive(db, ownerAddress(), { stages: ["brief"], kinds: ["note"] }, { clock: () => Date.now() });
-    await bumpStudioLive(db, ownerAddress(), { stages: ["storyboard", "brief"], kinds: ["artifact"] }, { clock: () => Date.now() });
-    const cut = await memberStream.waitFor((frame) => frame.event === "change" && (frame.data["kinds"] as string[]).includes("artifact"));
-    expect(cut.data["stages"]).toEqual(["storyboard"]);
-    await ownerStream.waitFor((frame) => frame.event === "change" && JSON.stringify(frame.data["stages"]) === JSON.stringify(["brief", "storyboard"]));
-    expect(readsOf(ownerStream.frames, "brief").length).toBe(1);
-    expect(readsOf(memberStream.frames, "brief")).toEqual([]);
+    expect(seqOf(ready)).toBe(baseline.seq);
+    const ownerBefore = await poll(owner);
+
+    await ownerNote("brief", "A hidden note.");
+    const toOwner = await ownerStream.waitFor((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"]));
+    expect(eventOf(toOwner).kinds).toEqual(["note"]);
+    // The owner's cursor moved, and so does the owner's poll; the approver's did not.
+    expect((await poll(owner)).seq).not.toBe(ownerBefore.seq);
+    expect(await poll(approver, baseline.seq)).toEqual(polled);
+    expect(await poll(approver)).toEqual(baseline);
+
+    // The next thing they may see arrives as the next entry, with nothing between: the hidden note was already past by then.
+    await bump(["storyboard"], ["artifact"]);
+    const seen = await memberStream.waitFor((frame) => frame.event === "change");
+    expect(eventOf(seen).stages).toEqual(["storyboard"]);
+    expect(memberStream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
     expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
-    const asMember = json(await call("GET", changes(start), approver))["events"] as { stages: unknown }[];
-    const asOwner = json(await call("GET", changes(start), owner))["events"] as { stages: unknown }[];
-    expect(JSON.stringify(asMember)).not.toContain("brief");
-    expect(asOwner.map((entry) => JSON.stringify(entry.stages))).toContain(JSON.stringify(["brief"]));
-    expect(asMember.map((entry) => JSON.stringify(entry.stages))).toContain(JSON.stringify(["storyboard"]));
+    const after = await poll(approver, baseline.seq);
+    expect(after.events).toEqual([eventOf(seen)]);
+    expect(after.seq).toBe(seen.id as string);
   });
 
-  test("a cursor the ring no longer holds gets a reset on the stream and on the poll", async () => {
-    const stream = await open(events() + "?after=999999", owner);
-    const ready = await stream.waitFor((frame) => frame.event === "ready");
+  test("a stage the member cannot see is never named to them, in a change or in a poll, and the owner is told of it", async () => {
+    const baseline = await poll(approver);
+    const ownerBefore = await poll(owner);
+    const memberStream = await open(events(), approver);
+    const ownerStream = await open(events(), owner);
+    await memberStream.waitFor((frame) => frame.event === "ready");
+    await bump(["brief"], ["note"]);
+    await bump(["storyboard", "brief"], ["artifact"]);
+    const cut = await memberStream.waitFor((frame) => frame.event === "change" && kindsOf(frame).includes("artifact"));
+    expect(eventOf(cut).stages).toEqual(["storyboard"]);
+    await ownerStream.waitFor((frame) => frame.event === "change" && kindsOf(frame).includes("artifact"));
+    expect(ownerStream.frames.filter((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"])).length).toBe(1);
+    expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
+    const asMember = await poll(approver, baseline.seq);
+    const asOwner = await poll(owner, ownerBefore.seq);
+    expect(JSON.stringify(asMember)).not.toContain("brief");
+    expect(asOwner.events.map((entry) => JSON.stringify(entry.stages))).toContain(JSON.stringify(["brief"]));
+    expect(asMember.events.map((entry) => entry.stages)).toEqual([["storyboard"]]);
+  });
+
+  test("a cursor that was not sealed for this person is a reset, on the stream and on the poll, and nothing is skipped", async () => {
+    const stream = await open(`${events()}?after=${FOREIGN}`, owner);
     const reset = await stream.waitFor((frame) => frame.event === "reset");
-    expect(reset.data["seq"]).toBe(ready.data["seq"]);
-    const polled = json(await call("GET", changes(999999), owner));
-    expect([polled["reset"], polled["events"]]).toEqual([true, []]);
+    const ready = stream.frames.find((frame) => frame.event === "ready")!;
+    // A reset carries the cursor to resume from; `ready` carries none, so a drop between the two cannot lose the reset.
+    expect(ready.id).toBeNull();
+    expect(reset.id).toBe(seqOf(reset));
+    const polled = await poll(owner, FOREIGN);
+    expect([polled.reset, polled.events]).toEqual([true, []]);
+    expect(polled.seq).toBe(seqOf(reset));
+    // Another person's cursor is no more theirs than a made-up one.
+    const theirs = await poll(approver);
+    expect((await poll(screener, theirs.seq)).reset).toBe(true);
+  });
+
+  test("a stream resumes from the last cursor the browser received, which wins over the address it was opened with", async () => {
+    const start = await poll(approver);
+    await bump(["storyboard"], ["artifact"]);
+    await bump(["sources"], ["call"]);
+    await bump(["storyboard"], ["note"]);
+    const told = (await poll(approver, start.seq)).events;
+    expect(told.length).toBe(3);
+    const [first, second, third] = told.map((event) => event.seq) as [string, string, string];
+
+    // Opened from the start, it is sent all three.
+    const fromStart = await open(`${events()}?after=${start.seq}`, approver);
+    await fromStart.waitFor((frame) => frame.id === third);
+    expect(fromStart.frames.filter((frame) => frame.event === "change").map((frame) => frame.id)).toEqual([first, second, third]);
+    expect(fromStart.frames[0]!.id).toBe(start.seq);
+    fromStart.close();
+
+    // Reopened by the browser, it carries the address it first had and the cursor it last received: only what came after the cursor is sent.
+    const reopened = await open(`${events()}?after=${start.seq}`, approver, { "last-event-id": second });
+    await reopened.waitFor((frame) => frame.id === third);
+    expect(reopened.frames.map((frame) => [frame.event, frame.id])).toEqual([["ready", second], ["change", third]]);
+  });
+
+  test("a stream that drops before its first change resumes from the position `ready` gave it, and skips nothing committed meanwhile", async () => {
+    const first = await open(events(), approver);
+    const ready = await first.waitFor((frame) => frame.event === "ready");
+    expect(ready.id).not.toBeNull();
+    first.close();
+    await bump(["sources"], ["artifact"]);
+    const again = await open(events(), approver, { "last-event-id": ready.id as string });
+    const seen = await again.waitFor((frame) => frame.event === "change");
+    expect(seen.data["stages"]).toEqual(["sources"]);
+    expect(again.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
   });
 });
 
@@ -287,12 +420,12 @@ describe("who is on which stage", () => {
     const all = await ownerStream.waitFor((frame) => frame.event === "presence" && (frame.data["viewers"] as unknown[]).length === 2);
     expect((all.data["viewers"] as { name: string }[]).map((viewer) => viewer.name).sort()).toEqual(["approver@example.com", "screener@example.com"]);
 
-    const asApprover = json(await call("GET", changes(0), approver))["presence"] as { name: string }[];
+    const asApprover = (await poll(approver)).presence;
     expect(asApprover.map((viewer) => viewer.name).sort()).toEqual(["Another reviewer", "owner@example.com"]);
-    const asOwner = json(await call("GET", changes(0), owner))["presence"] as { name: string }[];
+    const asOwner = (await poll(owner)).presence;
     expect(asOwner.map((viewer) => viewer.name).sort()).toEqual(["approver@example.com", "screener@example.com"]);
     // A member on a stage the other member cannot see is on the production, and no stage is named.
-    const asScreener = json(await call("GET", changes(0), screener))["presence"] as { name: string; stageId: string | null }[];
+    const asScreener = (await poll(screener)).presence;
     expect(asScreener.find((viewer) => viewer.name === "owner@example.com")?.stageId).toBeNull();
     expect(asScreener.find((viewer) => viewer.name === "Another reviewer")?.stageId).toBeNull();
   });
@@ -310,71 +443,194 @@ describe("streams are bounded and end when access does", () => {
     expect((await open(events(), screener)).status).toBe(200);
   });
 
+  test("a stream whose session signs out in another tab is sent nothing more and ends with access", async () => {
+    const reader = await anotherSession(approver);
+    const stream = await open(events(), reader);
+    await stream.waitFor((frame) => frame.event === "ready");
+    expect((await call("POST", "/auth/sign-out", reader, {})).status).toBe(200);
+    // Something it could see is written after the sign-out: the stream is told nothing of it.
+    await bump(["storyboard"], ["artifact"]);
+    const end = await stream.waitFor((frame) => frame.event === "end", 15_000);
+    expect(end.data).toEqual({ reason: "access" });
+    await stream.closed;
+    expect(stream.frames.map((frame) => frame.event)).toEqual(["ready", "end"]);
+  });
+
+  test("a stream whose session has expired is sent nothing more and ends with access", async () => {
+    const reader = await anotherSession(screener);
+    const stream = await open(events(), reader);
+    await stream.waitFor((frame) => frame.event === "ready");
+    const token = reader.cookie.split("=")[1]!;
+    await db.transaction(async (tx) => {
+      const record = await tx.get<Record<string, unknown>>(sessionPath(token));
+      tx.set(sessionPath(token), { ...record, expiresAt: Date.now() - 1 });
+    });
+    await bump(["storyboard"], ["artifact"]);
+    expect((await stream.waitFor((frame) => frame.event === "end", 15_000)).data).toEqual({ reason: "access" });
+    expect(stream.frames.map((frame) => frame.event)).toEqual(["ready", "end"]);
+  });
+
   test("a withdrawn member's stream ends with access, and the next read is refused", async () => {
     const stream = await open(events(), approver);
     await stream.waitFor((frame) => frame.event === "ready");
     const withdrawn = await call("POST", `/api/studio/productions/${productionId}/invitations/${approverInvitation}/withdraw`, owner, {});
     expect(withdrawn.status).toBe(200);
+    await listener.flushLive();
     const end = await stream.waitFor((frame) => frame.event === "end", 15_000);
     expect(end.data).toEqual({ reason: "access" });
-    const refused = await call("GET", changes(0), approver);
+    const refused = await call("GET", changes(), approver);
     expect([refused.status, json(refused)]).toEqual([404, { error: "not_found" }]);
+  });
+});
+
+/**
+ * A stream whose socket takes nothing, which the server's own sockets cannot be made to do at a size a test can write. It is the
+ * context a route is given, with a stream a test controls: how much is queued, and whether closing it is up to the server.
+ */
+describe("a stream that stops accepting writes is let go", () => {
+  class StalledStream implements StudioStream {
+    readonly chunks: string[] = [];
+    queued = 0;
+    ended = false;
+    destroyed = false;
+    private readonly done = Promise.withResolvers<void>();
+    readonly closed = this.done.promise;
+    write(chunk: string): boolean {
+      this.chunks.push(chunk);
+      return this.queued === 0;
+    }
+    end(): void {
+      // A socket that is not being read never finishes closing by itself: only destroying it does.
+      this.ended = true;
+    }
+    destroy(): void {
+      this.destroyed = true;
+      this.done.resolve();
+    }
+    get buffered(): number {
+      return this.queued;
+    }
+  }
+
+  /**
+   * The events route given contexts a test holds, one route (so one set of counters) for every stream a test opens. The real hub
+   * ticks on the platform's clock, so the ticks here are short rather than faked.
+   */
+  function routeWith(options: StudioLiveRouteOptions) {
+    const route = studioLiveRoutes(studioRuntimeOf(deps), { tickMs: 5, ...options }).find((candidate) => candidate.method === "GET" && candidate.path.endsWith("/events"));
+    if (route === undefined) throw new Error("no events route");
+    return (session: Session) => {
+      const stream = new StalledStream();
+      const context = {
+        method: "GET", url: new URL(`http://localhost${events()}`), params: { id: productionId }, headers: { cookie: session.cookie },
+        signal: new AbortController().signal, remoteAddress: "127.0.0.1", body: Buffer.alloc(0), deps,
+        readJson: () => { throw new Error("no body"); }, json: () => undefined, send: () => undefined, setCookie: () => undefined, setSessionCookie: () => undefined,
+        stream: () => stream,
+      };
+      // One cast: the route reads only the fields above, and a test supplies exactly those.
+      const ctx = context as unknown as StudioContext;
+      return { stream, done: Promise.resolve().then(() => route.handle(ctx)) };
+    };
+  }
+  const streaming = (session: Session, options: StudioLiveRouteOptions) => routeWith(options)(session);
+  const ready = async (stream: StalledStream): Promise<void> => {
+    while (!stream.chunks.some((chunk) => chunk.includes("event: ready"))) await turn();
+  };
+
+  test("when more is queued for it than it may be behind, and its place is given back", async () => {
+    const open = routeWith({ maxBufferedBytes: 1000 });
+    const held = Array.from({ length: 8 }, () => open(owner));
+    for (const next of held) await ready(next.stream);
+    // The eight places are taken.
+    await expect(open(owner).done).rejects.toMatchObject({ status: 503, code: "stream_busy" });
+    expect(held[0]!.stream.destroyed).toBe(false);
+    held[0]!.stream.queued = 5000;
+    await held[0]!.done;
+    expect(held[0]!.stream.destroyed).toBe(true);
+    // The place it held is free again, so it was let go and not only left to sit there.
+    const next = open(owner);
+    await ready(next.stream);
+    for (const each of [...held.slice(1), next]) each.stream.destroy();
+    await Promise.all([...held.slice(1), next].map((each) => each.done));
+  });
+
+  test("when something has been waiting in its queue for longer than it should", async () => {
+    const { stream, done } = streaming(owner, { stallMs: 40 });
+    await ready(stream);
+    stream.queued = 10;
+    await done;
+    expect(stream.destroyed).toBe(true);
+  });
+
+  test("a stream that is ended is closed from the server if the client does not close it, so renewal does not wait on a stalled socket", async () => {
+    const { stream, done } = streaming(owner, { renewMs: 20, endGraceMs: 10 });
+    await ready(stream);
+    await done;
+    expect(stream.chunks.at(-1)).toBe('event: end\ndata: {"reason":"renew"}\n\n');
+    expect(stream.ended).toBe(true);
+    expect(stream.destroyed).toBe(true);
   });
 });
 
 describe("an imported production is the owner's to read alone (08 row 9)", () => {
   test("a member of it is refused every live route, its owner may read the feed, and no change reaches it", async () => {
-    expect((await call("GET", changes(0), screener)).status).toBe(200);
+    expect((await poll(screener)).reset).toBe(false);
+    expect((await call("GET", changes(), owner)).status).toBe(200);
     await db.transaction(async (tx) => {
       const path = hostedProductionPath(owner.accountId, productionId);
       const stored = await tx.get<Production>(path);
       if (stored === null) throw new Error("the production is missing");
-      // Only the kind changes: the policy version, the invitations and the grant stay, so what refuses the member is the kind.
-      tx.set(path, { ...stored, state: { ...(stored.state as Record<string, unknown>), hostedAdmission: "imported-v1", stateFormat: "imported-state-v1" } });
+      // The kind changes and the status with it (an import is completed): the policy version, the invitations and the grants stay, so what
+      // refuses the member is the kind.
+      tx.set(path, { ...stored, status: "completed", state: { ...(stored.state as Record<string, unknown>), hostedAdmission: "imported-v1", stateFormat: "imported-state-v1" } });
     });
-    for (const path of [events(), changes(0), `/api/studio/productions/${productionId}`]) {
+    for (const path of [events(), changes(), `/api/studio/productions/${productionId}`]) {
       const refused = await call("GET", path, screener);
       expect([path, refused.status, json(refused)]).toEqual([path, 404, { error: "not_found" }]);
     }
     const refusedPresence = await call("POST", presence(), screener, { stageId: null });
     expect([refusedPresence.status, json(refusedPresence)]).toEqual([404, { error: "not_found" }]);
-    expect((await call("GET", changes(0), owner)).status).toBe(200);
+    expect((await call("GET", changes(), owner)).status).toBe(200);
     const stream = await open(events(), owner);
     expect(stream.status).toBe(200);
     await stream.waitFor((frame) => frame.event === "ready");
     const change = await call("POST", `/api/studio/productions/${productionId}/changes`, owner, {});
     expect([change.status, json(change)]).toEqual([409, { error: "read_only" }]);
+    // A grant it already holds can still be withdrawn, so an owner is not left holding one that opens nothing.
+    const stale = await call("POST", `/api/studio/productions/${productionId}/invitations/${screenerInvitation}/withdraw`, owner, {});
+    expect([stale.status, json(stale)]).toEqual([200, { invitationId: screenerInvitation }]);
   });
 });
 
-describe("the text of an imported record", () => {
+describe("an imported production over HTTP", () => {
   const sha = (character: string): string => character.repeat(64);
   const record = (name: string, stageId: "brief" | "pages", held: boolean): ImportedRecordInput => ({
     name, sha256: sha(held ? "a" : "b"), views: [{ stageId, blocks: [] }], kind: "document", source: `manifests/${name}.json`, recordedAt: "2026-10-02T09:00:00.000Z",
     mediaType: "application/json", bytes: null, size: 20, content: held ? { text: `${name} as it was kept.` } : null, durationSeconds: null,
     summary: `${name} kept from the repository.`, acceptance: null, checks: [], costMicros: null,
   });
-  const state: ImportedProductionInput["state"] = {
+  const stateOf = (path: string, digest: string): ImportedProductionInput["state"] => ({
     hostedAdmission: "imported-v1", stateFormat: "imported-state-v1",
     import: {
-      source: { kind: "repository", path: "docs/plans/live-routes", revision: "a".repeat(40) }, sourceDigest: `sha256:${sha("e")}`,
-      importedAt: "2026-11-14T10:00:00.000Z", importedBy: { kind: "system", component: "import" }, importId: "imp-live-1", costMicros: null, costs: [],
+      source: { kind: "repository", path, revision: "a".repeat(40) }, sourceDigest: `sha256:${sha(digest)}`,
+      importedAt: "2026-11-14T10:00:00.000Z", importedBy: { kind: "system", component: "import" }, importId: `imp-${digest}`, costMicros: null, costs: [],
     },
     form: "film", story: "scripted fiction", medium: "picture", recordedAs: "A pilot",
-  };
-
+  });
   interface ListedRecord { readonly name: string; readonly held: boolean; readonly textUrl: string | null }
-  interface StageBody { readonly imported?: boolean; readonly made: { readonly blocks: readonly { readonly type: string; readonly records?: readonly ListedRecord[] }[] } }
+  interface StageBody { readonly imported?: boolean; readonly viewDigest: string; readonly made: { readonly blocks?: readonly { readonly type: string; readonly records?: readonly ListedRecord[] }[] } }
   /** The shape imported.ts sends for a stage view, read once here from the server's own answer. */
   const stageBody = (response: { readonly body: string }): StageBody => JSON.parse(response.body) as StageBody;
-  const recordsOf = (body: StageBody): readonly ListedRecord[] => body.made.blocks.find((block) => block.type === "records")?.records ?? [];
+  const recordsOf = (body: StageBody): readonly ListedRecord[] => body.made.blocks?.find((block) => block.type === "records")?.records ?? [];
+  const importOf = (title: string, path: string, digest: string, records: readonly ImportedRecordInput[]) =>
+    writeImportedProduction(db, { owner: { kind: "person", accountId: owner.accountId }, title, state: stateOf(path, digest), records, media: null }, { clock: () => Date.now(), dryRun: false });
 
   test("is read by its owner from the stage that lists it, and the page's frame and stage say it is an import", async () => {
-    const written = await writeImportedProduction(db, { owner: { kind: "person", accountId: owner.accountId }, title: "Night Desk", state, records: [record("Brief", "brief", true), record("Script", "pages", false)], media: null }, { clock: () => Date.now(), dryRun: false });
+    const written = await importOf("Night Desk", "docs/plans/live-routes", "e", [record("Brief", "brief", true), record("Script", "pages", false)]);
     const id = written.productionId;
     const frame = json(await call("GET", `/api/studio/productions/${id}`, owner));
     expect(frame["imported"]).toEqual({ sourceWords: "this repository's record of A pilot", importedAt: "2026-11-14T10:00:00.000Z" });
-    const view = stageBody(await call("GET", `/api/studio/productions/${id}/stages/brief`, owner));
+    const view = stageBody(await call("GET", stagePath("brief", id), owner));
     expect(view.imported).toBe(true);
     const listed = recordsOf(view);
     expect(listed.map((item) => [item.name, item.held, item.textUrl !== null])).toEqual([["Brief", true, true]]);
@@ -389,7 +645,46 @@ describe("the text of an imported record", () => {
     expect((await call("GET", url, stranger)).status).toBe(404);
     expect((await call("GET", url)).status).toBe(401);
     // A record that was named but not kept lists no text.
-    const pages = recordsOf(stageBody(await call("GET", `/api/studio/productions/${id}/stages/pages`, owner)));
+    const pages = recordsOf(stageBody(await call("GET", stagePath("pages", id), owner)));
     expect(pages.map((item) => [item.held, item.textUrl])).toEqual([[false, null]]);
+  });
+
+  test("a saved address for a record's text stops answering once a re-import leaves its stage out", async () => {
+    const first = await importOf("Re-import", "docs/plans/live-routes-again", "c", [record("Brief", "brief", true), record("Script", "pages", true)]);
+    const id = first.productionId;
+    const url = recordsOf(stageBody(await call("GET", stagePath("pages", id), owner)))[0]!.textUrl!;
+    expect((await call("GET", url, owner)).status).toBe(200);
+    expect((await importOf("Re-import", "docs/plans/live-routes-again", "d", [record("Brief", "brief", true)])).outcome).toBe("updated");
+    const gone = await call("GET", url, owner);
+    expect([gone.status, json(gone)]).toEqual([404, { error: "not_found" }]);
+    expect(recordsOf(stageBody(await call("GET", stagePath("pages", id), owner)))).toEqual([]);
+    expect((await call("GET", url.replace("/stages/pages/", "/stages/brief/"), owner)).status).toBe(404);
+  });
+
+  test("is refused a review copy before anything about its stage is read, whatever digest is named", async () => {
+    const written = await importOf("No review copy", "docs/plans/live-routes-review", "b", [record("Brief", "brief", true)]);
+    const id = written.productionId;
+    const current = stageBody(await call("GET", stagePath("brief", id), owner)).viewDigest;
+    for (const viewDigest of [current, "sha256:stale", "x"]) {
+      const refused = await call("POST", `${stagePath("brief", id)}/review-media`, owner, { viewDigest });
+      expect([viewDigest, refused.status, json(refused)]).toEqual([viewDigest, 409, { error: "read_only" }]);
+    }
+    expect((await call("POST", `${stagePath("brief", id)}/review-media`, stranger, { viewDigest: current })).status).toBe(404);
+  });
+
+  test("takes no invitation: it is refused before an account is made, a grant written or a message sent", async () => {
+    const written = await importOf("No invitations", "docs/plans/live-routes-invite", "a", [record("Brief", "brief", true)]);
+    const id = written.productionId;
+    const email = "never-invited@example.com";
+    const sent = mail.messages().length;
+    const refused = await call("POST", `/api/studio/productions/${id}/invitations`, owner, { email, role: "approver" });
+    expect([refused.status, json(refused)]).toEqual([409, { error: "read_only" }]);
+    await turn();
+    expect(mail.messages().length).toBe(sent);
+    expect(await db.get(studioInviteeIndexPath(email))).toBeNull();
+    const identity = await db.get(`studioIdentities/${createHash("sha256").update(email, "utf8").digest("hex")}`);
+    expect(identity).toBeNull();
+    const listed = await call("GET", `/api/studio/productions/${id}/invitations`, owner);
+    expect([listed.status, json(listed)]).toEqual([200, { items: [] }]);
   });
 });

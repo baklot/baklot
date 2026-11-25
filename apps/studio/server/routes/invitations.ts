@@ -13,7 +13,7 @@ const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const INVITATION_ID = /^inv_[A-Za-z0-9_-]{1,128}$/;
 const STATUS: Readonly<Record<string, number>> = {
   invalid_email: 400, own_address: 400, invalid_role: 400, not_found: 404,
-  too_many_invitations: 409, already_member: 409, screener_conflict: 409, policy_busy: 409, reserved_address: 409,
+  too_many_invitations: 409, already_member: 409, screener_conflict: 409, policy_busy: 409, reserved_address: 409, read_only: 409,
 };
 
 async function guarded<T>(action: () => Promise<T>): Promise<T> {

@@ -8,8 +8,12 @@
  */
 export type LiveState = "live" | "polling" | "lost";
 
+/**
+ * What the server tells this page about the change log. Its positions are cursors: strings the page keeps and gives back, never
+ * reads, orders or counts. Each is the page's own, and means nothing about how much else has been written.
+ */
 export interface LiveEvent {
-  readonly seq: number;
+  readonly seq: string;
   readonly at: string;
   readonly stages: "all" | readonly string[];
   readonly kinds: readonly string[];
@@ -21,7 +25,7 @@ export interface LiveViewer {
 }
 
 export interface LiveChanges {
-  readonly seq: number;
+  readonly seq: string;
   readonly events: readonly LiveEvent[];
   readonly reset: boolean;
   readonly presence: readonly LiveViewer[];
@@ -87,9 +91,27 @@ export interface LiveConnection {
   setStage(stageId: string | null): void;
 }
 
-export function startLive(productionId: string, handlers: LiveHandlers, env: LiveEnv): LiveConnection {
+/**
+ * Where the page stands in the log before it has read anything of the production: the position it is at now. Read it before the
+ * frame and the stage, and open the connection `after` it: a change made between those reads and the stream opening is then sent,
+ * not absorbed into the stream's first position. Null when it could not be read; the connection then reads once more on its first answer.
+ */
+export async function readLiveBaseline(productionId: string, env: Pick<LiveEnv, "read">): Promise<string | null> {
+  try {
+    return (await env.read(`/api/studio/productions/${encodeURIComponent(productionId)}/changes`)).seq;
+  } catch {
+    return null;
+  }
+}
+
+export interface LiveOptions {
+  /** The position the page's reads were bound to (`readLiveBaseline`). Without one the connection reads the production once when it first hears from the studio. */
+  readonly after?: string | null;
+}
+
+export function startLive(productionId: string, handlers: LiveHandlers, env: LiveEnv, options: LiveOptions = {}): LiveConnection {
   const base = `/api/studio/productions/${encodeURIComponent(productionId)}`;
-  let seq: number | null = null;
+  let seq: string | null = options.after ?? null;
   let stopped = false;
   let mode: "stream" | "poll" = "stream";
   let state: LiveState | null = null;
@@ -117,20 +139,15 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
   const poll = async (): Promise<void> => {
     if (stopped || mode !== "poll") return;
     try {
-      const changes = await env.read(`${base}/changes?after=${seq ?? 0}`);
+      const unbound = seq === null;
+      const changes = await env.read(`${base}/changes${seq === null ? "" : `?after=${encodeURIComponent(seq)}`}`);
       if (stopped || mode !== "poll") return;
       failures = 0;
       tell("polling");
-      if (changes.reset) {
-        seq = changes.seq;
-        handlers.onReset();
-      } else {
-        for (const event of changes.events) {
-          seq = event.seq;
-          handlers.onChange(event);
-        }
-        seq = Math.max(seq ?? 0, changes.seq);
-      }
+      for (const event of changes.reset ? [] : changes.events) handlers.onChange(event);
+      seq = changes.seq;
+      // Nothing the page read was bound to a position, so what it shows may be older than this one: read it again.
+      if (changes.reset || unbound) handlers.onReset();
       handlers.onPresence(changes.presence);
     } catch {
       if (stopped || mode !== "poll") return;
@@ -155,7 +172,7 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
   function openStream(): void {
     if (stopped) return;
     mode = "stream";
-    const opened = env.open(`${base}/events${seq === null ? "" : `?after=${seq}`}`);
+    const opened = env.open(`${base}/events${seq === null ? "" : `?after=${encodeURIComponent(seq)}`}`);
     source = opened;
     let ready = false;
     const expect = (): void => {
@@ -172,8 +189,12 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
       ready = true;
       cancelReady();
       failures = 0;
-      const head = read<{ readonly seq: number }>(event);
-      if (seq === null) seq = head.seq;
+      const head = read<{ readonly seq: string }>(event);
+      if (seq === null) {
+        // The page's reads were not bound to a position, so the first the stream names is only where it stands now: read again.
+        seq = head.seq;
+        handlers.onReset();
+      }
       tell("live");
     });
     opened.addEventListener("change", (event) => {
@@ -184,7 +205,7 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
     });
     opened.addEventListener("reset", (event) => {
       if (!mine()) return;
-      seq = read<{ readonly seq: number }>(event).seq;
+      seq = read<{ readonly seq: string }>(event).seq;
       handlers.onReset();
     });
     opened.addEventListener("presence", (event) => {
@@ -248,5 +269,51 @@ export function browserLiveEnv(csrfToken: string): LiveEnv {
       return () => window.clearTimeout(id);
     },
     hidden: () => document.visibilityState === "hidden",
+  };
+}
+
+/**
+ * Runs a read when changes arrive, at most once in `gapMs`, one at a time, and once more after the read in flight if anything came in
+ * while it ran: a change that arrives after that read took its snapshot is never lost, however many arrive in between.
+ */
+export interface Refresh {
+  /** A change arrived. `viewNamed` says it names the stage the page is showing, so the stage is read as well as the frame. */
+  touch(viewNamed: boolean): void;
+  stop(): void;
+}
+
+export function coalescedRefresh(options: { readonly read: (viewNamed: boolean) => Promise<void>; readonly gapMs: number; readonly after: LiveEnv["after"] }): Refresh {
+  let named = false;
+  let dirty = false;
+  let running = false;
+  let waiting = false;
+  let stopped = false;
+  let cancel = (): void => undefined;
+  const arm = (): void => {
+    if (stopped || running || waiting || !dirty) return;
+    waiting = true;
+    cancel = options.after(options.gapMs, () => {
+      waiting = false;
+      if (stopped || !dirty) return;
+      const viewNamed = named;
+      named = false;
+      dirty = false;
+      running = true;
+      void options.read(viewNamed).catch(() => undefined).finally(() => {
+        running = false;
+        arm();
+      });
+    });
+  };
+  return {
+    touch(viewNamed) {
+      named ||= viewNamed;
+      dirty = true;
+      arm();
+    },
+    stop() {
+      stopped = true;
+      cancel();
+    },
   };
 }

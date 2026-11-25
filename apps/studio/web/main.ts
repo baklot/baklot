@@ -11,6 +11,7 @@ import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
 import { holdLive } from "./live-page.ts";
+import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
@@ -607,6 +608,9 @@ async function openProduction(context: RouteContext): Promise<void> {
 async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
+  // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
+  // made between those reads and the stream opening reaches the page instead of being absorbed into the stream's first position.
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
   if (!known) return showStageNotFound(frame);
@@ -619,7 +623,7 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   drawChrome({ place: null, frame });
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
   holdLive({
-    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame,
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
     readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
     redraw: () => void renderStage(context, signedIn, "", true).catch((error: unknown) => failed(error, context.signal)),
   });

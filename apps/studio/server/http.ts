@@ -52,10 +52,18 @@ export interface SetCookieOptions {
   readonly maxAgeSeconds?: number;
 }
 
-/** A response with no end: a server-sent stream. `closed` settles when the client goes away or `end` has been called. */
+/**
+ * A response with no end: a server-sent stream. `closed` settles when the client goes away, `end` has finished, or `destroy`
+ * was called. `write` says false once the bytes it is holding are more than the socket takes at once; `buffered` is how many
+ * are being held, so a client that stopped reading can be told from one that is slow, and let go.
+ */
 export interface StudioStream {
   write(chunk: string): boolean;
   end(): void;
+  /** Closes the connection now, dropping what is queued. A client that comes back resumes from the last position it received. */
+  destroy(): void;
+  /** Bytes written to the stream that have not left the server. */
+  readonly buffered: number;
   readonly closed: Promise<void>;
 }
 
@@ -322,6 +330,8 @@ export function createContext(input: ContextInput): StudioContext {
       return {
         write: (chunk) => !res.destroyed && !res.writableEnded && res.write(chunk),
         end: () => { if (!res.destroyed && !res.writableEnded) res.end(); },
+        destroy: () => { if (!res.destroyed) res.destroy(); },
+        get buffered() { return res.destroyed ? 0 : res.writableLength; },
         closed: promise,
       };
     },

@@ -619,14 +619,22 @@ export function readImportedStageView(db: StateDatabase, address: StudioAddress,
   });
 }
 
-/** A held document's text for the owner: JSON with two-space indentation, at most 1 MiB, and where it continues when it is longer. */
+/**
+ * A held document's text for the owner: JSON with two-space indentation, at most 1 MiB, and where it continues when it is longer.
+ * Only a record the current import lists is read: the stage must be counted by the current index and its head must be the one the
+ * index counted, so a stage a re-import left out (whose old head is still stored) answers nothing, as its page lists nothing.
+ */
 export async function readImportedRecordText(db: StateDatabase, address: StudioAddress, stageId: StageId, recordId: string): Promise<{ readonly name: string; readonly text: string } | null> {
   const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || !isImportedState(production.state) || await isStudioProductionArchived(db, address)) return null;
+  const index = validateImportedIndex(await db.get<unknown>(importedIndexPath(address)));
+  if (!index.valid) throw new StateValueIntegrityError("the imported production has no valid index");
+  const counted = index.value.stages[stageId] ?? 0;
+  if (counted === 0) return null;
   const head = await readStageHead(db, address, stageId);
-  if (head === null || !head.recordIds.includes(recordId)) return null;
+  if (head === null || head.recordIds.length !== counted || !head.recordIds.includes(recordId)) return null;
   const record = await readRecord(db, address, recordId);
-  if (!record.held || record.content === null) return null;
+  if (!record.stages.includes(stageId) || !record.held || record.content === null) return null;
   const value = await loadJsonValue(db, studioProductionScope(address.accountId, address.productionId), record.content);
   const whole = typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 1 && typeof value["text"] === "string"
     ? value["text"] : JSON.stringify(value, null, 2);

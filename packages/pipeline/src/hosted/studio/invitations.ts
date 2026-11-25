@@ -17,7 +17,7 @@ import { amendStudioMemberships } from "./production.ts";
 
 export type { StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 export type StudioInvitationRefusalCode = "not_found" | "invalid_email" | "own_address" | "invalid_role"
-  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy" | "reserved_address";
+  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy" | "reserved_address" | "read_only";
 
 export class StudioInvitationRefused extends Error {
   constructor(readonly code: StudioInvitationRefusalCode) {
@@ -194,6 +194,8 @@ interface InvitationSnapshot {
   readonly accountId: string | null;
   /** True when the invitee's account holds a proof marker: that identity is reserved for the operator proof and takes no grant (SR1-PROOF-MEMBERSHIP). */
   readonly reserved: boolean;
+  /** True for an imported production: its owner reads it alone, so it takes no new grant. Grants it already holds can still be withdrawn. */
+  readonly imported: boolean;
   readonly values: InvitationValues;
 }
 
@@ -239,7 +241,7 @@ function invitationSnapshot(values: InvitationValues, address: StudioAddress, em
   const members = accountId === null ? [] : requiredMembers(values.get(studioMemberIndexPath(accountId)) ?? null);
   const invitee = accountId === null ? null : values.get(`studioAccounts/${accountId}`);
   const reserved = invitee !== null && invitee !== undefined && typeof invitee === "object" && !Array.isArray(invitee) && invitee.proof !== undefined;
-  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, reserved, values };
+  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, reserved, imported, values };
 }
 
 /** Collect all dynamic paths before the membership primitive enters its write transaction. */
@@ -291,6 +293,8 @@ function assertSnapshotUnchanged(before: InvitationValues, current: InvitationVa
 
 function checkSnapshot(snapshot: InvitationSnapshot, address: StudioAddress, owner: StudioPerson,
   email: string, role: StudioInvitedRole): void {
+  // An import is read by its owner alone (access.ts): a grant on it would open nothing, so none is made and no mail is sent.
+  if (snapshot.imported) throw new StudioInvitationRefused("read_only");
   if (snapshot.reserved) throw new StudioInvitationRefused("reserved_address");
   checkInvitation({
     address, owner, ownerEmail: snapshot.ownerEmail, email, role, policy: snapshot.policy,

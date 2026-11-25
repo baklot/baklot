@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-live-head-v1",
+  "seq": 3,
+  "evicted": {
+    "all": 0,
+    "stages": {
+      "brief": 2
+    }
+  },
+  "events": [
+    {
+      "seq": 2,
+      "at": "2026-11-20T10:00:02.000Z",
+      "stages": [
+        "storyboard"
+      ],
+      "kinds": [
+        "artifact"
+      ]
+    },
+    {
+      "seq": 3,
+      "at": "2026-11-20T10:00:03.000Z",
+      "stages": "all",
+      "kinds": [
+        "team"
+      ]
+    }
+  ]
+}

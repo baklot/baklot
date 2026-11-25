@@ -7,7 +7,7 @@
         "contracts/studio/live.schema.json"
       ],
       "assumptions": [
-        "The times and stage ids are synthetic."
+        "The times, stage ids and positions are synthetic."
       ],
       "dropped": []
     },
@@ -28,7 +28,7 @@
         "contracts/studio/live.schema.json#/$defs/changes"
       ],
       "assumptions": [
-        "The event and the name are synthetic."
+        "The cursors are synthetic 48 character strings; a real one is sealed per person."
       ],
       "dropped": [],
       "target": "#/$defs/changes"
@@ -45,6 +45,20 @@
       "rejects": {
         "layer": "mirror",
         "field": "seq"
+      }
+    },
+    "invalid-head-evicted-ahead.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json"
+      ],
+      "assumptions": [
+        "A position says an event left the log that is newer than the oldest one still in it."
+      ],
+      "dropped": [],
+      "rejects": {
+        "layer": "mirror",
+        "field": "evicted.stages.brief"
       }
     },
     "invalid-event-empty-stages.json": {
@@ -76,6 +90,22 @@
         "layer": "schema",
         "instancePath": "/viewers",
         "keyword": "maxItems"
+      }
+    },
+    "invalid-changes-global-seq.json": {
+      "class": "synthetic",
+      "sources": [
+        "contracts/studio/live.schema.json#/$defs/changes"
+      ],
+      "assumptions": [
+        "A page is given its own cursor, never the log's sequence number."
+      ],
+      "dropped": [],
+      "target": "#/$defs/changes",
+      "rejects": {
+        "layer": "schema",
+        "instancePath": "/seq",
+        "keyword": "type"
       }
     }
   }

@@ -1,6 +1,6 @@
 import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
-import { browserLiveEnv, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
+import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -11,6 +11,8 @@ export interface LivePage {
   /** The page as it is drawn: the live feed compares what the server says now with these. */
   readonly view: StudioStageView;
   readonly frame: StudioProductionFrameView;
+  /** Where the page stood in the production's log before it read the frame and the stage (`readLiveBaseline`), or null when that could not be read. */
+  readonly baseline: string | null;
   readonly readFrame: () => Promise<StudioProductionFrameView>;
   readonly readView: () => Promise<StudioStageView>;
   /** Draws the page again from fresh reads. */
@@ -41,10 +43,7 @@ function typedField(): HTMLTextAreaElement | null {
 export function holdLive(page: LivePage): void {
   letGo?.();
   const frameJson = JSON.stringify(page.frame);
-  let timer = 0;
-  let namedByChange = false;
   let backTimer = 0;
-  let checking = false;
 
   const work = (): HTMLElement | null => document.getElementById("work");
   const setLine = (kind: "lost" | "back" | null): void => {
@@ -77,8 +76,7 @@ export function holdLive(page: LivePage): void {
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
   const check = async (viewNamed: boolean): Promise<void> => {
-    if (checking || page.signal.aborted) return;
-    checking = true;
+    if (page.signal.aborted) return;
     try {
       const [frame, view] = await Promise.all([page.readFrame(), viewNamed ? page.readView() : Promise.resolve(null)]);
       if (page.signal.aborted) return;
@@ -91,29 +89,20 @@ export function holdLive(page: LivePage): void {
       page.redraw();
     } catch {
       // A read that failed says nothing about the page: the connection says so when it is lost.
-    } finally {
-      checking = false;
     }
   };
-  const onChange = (event: LiveEvent): void => {
-    if (event.stages === "all" || event.stages.includes(page.stageId)) namedByChange = true;
-    if (timer !== 0) return;
-    timer = window.setTimeout(() => {
-      timer = 0;
-      const named = namedByChange;
-      namedByChange = false;
-      void check(named);
-    }, REREAD_MS);
-  };
+  // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
+  const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: browserLiveEnv(page.csrfToken).after });
+  const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
 
   const live = startLive(page.productionId, {
     onChange, onPresence, onState,
-    onReset: () => void check(true),
-  }, browserLiveEnv(page.csrfToken));
+    onReset: () => refresh.touch(true),
+  }, browserLiveEnv(page.csrfToken), { after: page.baseline });
   live.setStage(page.stageId);
   const stop = (): void => {
     live.stop();
-    window.clearTimeout(timer);
+    refresh.stop();
     window.clearTimeout(backTimer);
     if (letGo === stop) letGo = null;
   };
