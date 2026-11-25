@@ -72,7 +72,7 @@ import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileRe
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import {
  PLAN_ARTIFACT,
  StudioControllerRefused,
@@ -657,7 +657,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  if (gate === "cut_lock") {
   const decision = studioArtifactCurrency(view.state, "edit-decision");
   if (!decision.current) reasons.push(`the edit decision is not current: ${decision.reasons.join("; ") || "no current revision"}`);
-  if (STUDIO_STAGE_MODULES.cut.requiresRenderedGateInputs) {
+  if (studioStageRequiresRenderedGateInputs("cut")) {
    const proxy = studioArtifactCurrency(view.state, "cut-proxy");
    if (!proxy.current) reasons.push(`the cut proxy is not current: ${proxy.reasons.join("; ") || "no current revision"}`);
   }
@@ -665,7 +665,7 @@ function gateRunReasons(view: StudioProductionView, evaluation: StudioEvaluation
  if (gate === "assembly") {
   const cutLock = gateStatusOf(evaluation.graph, CUT_UNIT.id, "cut_lock");
   if (cutLock !== "passed") reasons.push(`assembly waits for cut_lock to pass: cut_lock is ${cutLock ?? "absent"}`);
-  if (STUDIO_STAGE_MODULES.qc.requiresRenderedGateInputs) {
+  if (studioStageRequiresRenderedGateInputs("qc")) {
    for (const artifactId of ["program-mix", "finished-cut"] as const) {
     const artifact = studioArtifactCurrency(view.state, artifactId);
     if (!artifact.current) reasons.push(`${artifactId} is not current: ${artifact.reasons.join("; ") || "no current revision"}`);
