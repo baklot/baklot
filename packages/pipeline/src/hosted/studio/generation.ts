@@ -38,7 +38,7 @@ import {
  assertStudioLease,
  commitStudioTransition,
  iso,
- outstandingStudioActions,
+ studioSerializingActions,
  PLAN_ARTIFACT,
  productionPathOf,
  readStudioHead,
@@ -254,7 +254,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (production.status !== "active") refuse("the production is not active", [production.status]);
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) refuse("the controller head is behind the plan pointer", []);
- const outstanding = await outstandingStudioActions(db, address);
+ const outstanding = await studioSerializingActions(db, address);
  if (outstanding.length > 0) refuse("an action is outstanding", outstanding.map((action) => action.id));
  if (!intentPassed(evaluation)) refuse("intent has not passed", ["intent"]);
 
@@ -360,7 +360,7 @@ async function inspectStudioRendererWait(db: StateDatabase, address: StudioAddre
  const { state, run, review, applied, evaluation, head } = context;
  const pointer = await readStudioPlanPointer(db, address);
  if (pointer === null || pointer.revision !== head.planRevision || pointer.digest !== head.planDigest) return "busy";
- if ((await outstandingStudioActions(db, address)).length > 0) return "busy";
+ if ((await studioSerializingActions(db, address)).length > 0) return "busy";
  if (!runHasUnit(run, entry.unitId) || entry.unitId !== shotUnit(entry.shotId).id) return "stale";
  if (!state.plan.ok) return "deferred";
  const shot = state.plan.plan.shots.find((item) => item.id === entry.shotId);
