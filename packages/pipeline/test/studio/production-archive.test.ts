@@ -10,7 +10,7 @@ import type { ReviewMediaOutcome } from "../../../bridge/src/inspection/review-m
 import { REVIEW_PROFILE_ID } from "../../../bridge/src/review-profile.ts";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
-import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
+import { studioReviewMediaId, validateReviewSource } from "../../../core/src/studio/review-media.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, hostedArtifactSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -24,13 +24,13 @@ import { listAgentWorkForExecutor, setAgentExecutor } from "../../src/hosted/stu
 import { claimAgentRunner, claimAgentWork, finishAgentWork, renewAgentRunner } from "../../src/hosted/studio/agent-work.ts";
 import { quoteStudioChange, sendStudioChange, type StudioChangeSendResult } from "../../src/hosted/studio/change-quote.ts";
 import { readStudioChangeSendIndex, studioChangeSendIndexPath, studioChangeSendReadinessPath, STUDIO_CHANGE_SEND_READINESS_FORMAT } from "../../src/hosted/studio/change-send-index.ts";
-import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError } from "../../src/hosted/studio/review-media-index.ts";
+import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath, STUDIO_REVIEW_WORK_MAX, StudioReviewWorkFullError, writeStudioReviewWorkIndex } from "../../src/hosted/studio/review-media-index.ts";
 import { createStudioProduction } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_ADMISSION, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { createStudioMediaStore, studioReviewSourceStagingObjectName } from "../../src/hosted/studio/media-store.ts";
 import type { StudioMediaLaunch, StudioMediaStore, StudioReviewMediaTool } from "../../src/hosted/studio/media-ports.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia, type StudioReviewMediaState, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
-import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { archiveStudioProduction, readStudioArchivedView, restoreStudioProduction, StudioArchiveRefused, studioLaunchUnconfirmedMessage, STUDIO_RESTORE_WORK_OUTSTANDING } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
@@ -134,7 +134,7 @@ function storeSnapshot(db: MemoryStateDatabase): Map<unknown, unknown> {
 
 type CutoverCase = "archive" | "legacy-restore" | "modern-restore";
 
-async function cutoverFixture(kind: CutoverCase): Promise<MemoryStateDatabase> {
+async function cutoverFixture(kind: CutoverCase, options: { readonly staleSend?: boolean } = {}): Promise<MemoryStateDatabase> {
   const db = await fixture();
   if (kind === "modern-restore") await archiveStudioProduction(runtime(db), ADDRESS, OWNER);
   await db.transaction(async (tx) => {
@@ -145,6 +145,7 @@ async function cutoverFixture(kind: CutoverCase): Promise<MemoryStateDatabase> {
         ]
       });
     }
+    if (options.staleSend === false) return;
     // This expired marker would be cleaned during Archive if the cutover check ran too late.
     tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: ["req_cutover"] });
     tx.set(studioChangeSendPath(ACCOUNT, ADDRESS.productionId, "req_cutover"), {
@@ -208,6 +209,13 @@ async function expectBusyWithoutWrites(db: MemoryStateDatabase): Promise<void> {
   expect(watched.writes).toEqual([]);
   expect(await records(db)).toEqual(before);
   expect(await db.get(studioArchivedPath(ACCOUNT))).toBeNull();
+}
+
+/** What a refused act says: its code and its sentence. */
+async function refusalOf(run: () => Promise<unknown>): Promise<{ readonly code: string; readonly message: string }> {
+  const thrown = await run().then(() => null, (error: unknown) => error);
+  if (!(thrown instanceof StudioArchiveRefused)) throw new Error("expected the act to be refused");
+  return { code: thrown.code, message: thrown.message };
 }
 
 function expectOnlyReviewLaunchBookkeeping(writes: readonly { path: string; kind: string }[], id: string): void {
@@ -401,7 +409,7 @@ describe("production archive", () => {
   });
 
   test("a legacy compatibility hold and visibility change commit or roll back together", async () => {
-    const db = await cutoverFixture("legacy-restore");
+    const db = await cutoverFixture("legacy-restore", { staleSend: false });
     const before = storeSnapshot(db);
     const denied = observed(db);
     await expect(restoreStudioProduction(runtime(denied.db), ADDRESS, OWNER, async () => false)).rejects.toMatchObject({ code: "not_found" });
@@ -427,6 +435,56 @@ describe("production archive", () => {
     expect(await isStudioProductionArchived(db, ADDRESS)).toBe(false);
     expect(await db.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "legacy_archive_entry" } });
     expect(await readStudioWorkFence(db, ADDRESS)).toMatchObject({ state: "paused" });
+  });
+
+  test("a legacy archive with a change send or review the indexes list is not given a compatibility hold: Restore names the work and writes nothing", async () => {
+    // The hold is made from a readiness receipt and the fence alone. Held work does not recover, and a plan that does not compile cannot be
+    // edited while held, so work still outstanding at Restore could never be settled afterwards: the hold is not made.
+    const digest = `sha256:${"d".repeat(64)}`, id = studioReviewMediaId("review-h264-v2", digest);
+    const root = `${productionPath}/reviewMedia/${id}`;
+    const at = new Date(NOW).toISOString();
+    const queuedReview = (tx: StateTransaction): void => {
+      tx.set(root, { schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "animatic", version: 1, sourceDigest: digest, profile: "review-h264-v2", requestedAt: at, requestedBy: null });
+      tx.set(`${root}/state/current`, { schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: at, outputs: null, failure: null });
+      writeStudioReviewWorkIndex(tx, ADDRESS, [id]);
+    };
+    const unconfirmed = {
+      format: "studio-review-launch-v2", atMs: NOW - 5_000, attempts: 1, attemptId: "11111111-1111-4111-8111-111111111111", epoch: null,
+      deadlineMs: NOW + 25_000, wireNonce: "22222222-2222-4222-8222-222222222222", consumed: false, delivery: "unconfirmed",
+    };
+    const legacyWith = async (seed: (tx: StateTransaction) => void): Promise<MemoryStateDatabase> => {
+      const db = await cutoverFixture("legacy-restore", { staleSend: false });
+      await db.transaction(async (tx) => { seed(tx); });
+      return db;
+    };
+    const refused: readonly (readonly [string, MemoryStateDatabase, string])[] = [
+      ["a change send in flight", await cutoverFixture("legacy-restore"), STUDIO_RESTORE_WORK_OUTSTANDING],
+      ["a review queued", await legacyWith(queuedReview), STUDIO_RESTORE_WORK_OUTSTANDING],
+      ["a review whose launch nothing shows ended", await legacyWith((tx) => { queuedReview(tx); tx.set(`${root}/launch/current`, unconfirmed); }), studioLaunchUnconfirmedMessage("Restore", [id])],
+      ["a send index that cannot be read", await legacyWith((tx) => { tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v0", requestIds: [] }); }), STUDIO_RESTORE_WORK_OUTSTANDING],
+      ["a review index that cannot be read", await legacyWith((tx) => { tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v0", ids: [] }); }), STUDIO_RESTORE_WORK_OUTSTANDING],
+    ];
+    for (const [name, db, message] of refused) {
+      const before = storeSnapshot(db), watched = observed(db);
+      expect({ name, refusal: await refusalOf(() => restoreStudioProduction(runtime(watched.db), ADDRESS, OWNER)) }).toEqual({ name, refusal: { code: "busy", message } });
+      expect({ name, writes: watched.writes }).toEqual({ name, writes: [] });
+      expect(storeSnapshot(db)).toEqual(before);
+      expect(await db.get(studioResumeHoldPath(ADDRESS))).toBeNull();
+      expect(await isStudioProductionArchived(db, ADDRESS)).toBe(true);
+    }
+    expect(studioLaunchUnconfirmedMessage("Restore", [id])).toContain(id);
+    // Once the work is settled, the same archive is restored into its compatibility hold.
+    const settled = await cutoverFixture("legacy-restore");
+    await settled.transaction(async (tx) => { tx.set(studioChangeSendIndexPath(ADDRESS), { format: "studio-change-send-index-v1", requestIds: [] }); });
+    expect(await restoreStudioProduction(runtime(settled), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await settled.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "legacy_archive_entry" } });
+  });
+
+  test("an archive the protocol made already has its hold: Restore looks for no outstanding work there, and only a compatibility hold is refused for it", async () => {
+    const db = await cutoverFixture("modern-restore");
+    expect(await db.get(studioChangeSendIndexPath(ADDRESS))).toEqual({ format: "studio-change-send-index-v1", requestIds: ["req_cutover"] });
+    expect(await restoreStudioProduction(runtime(db), ADDRESS, OWNER)).toEqual({ changed: true });
+    expect(await db.get(studioResumeHoldPath(ADDRESS))).toMatchObject({ state: "held", source: { kind: "archive_act" } });
   });
 
   test("keeps records, files, ledger and budget, and records immutable acts at the same millisecond", async () => {
@@ -1272,6 +1330,21 @@ describe("production archive", () => {
     } finally {
       release.resolve();
       await producer.catch(() => undefined);
+      await rm(world.dir, { recursive: true, force: true });
+    }
+  });
+
+  test("an unconfirmed review launch is named in what Archive refuses with, so an operator can find the ticket", async () => {
+    const db = await fixture();
+    const world = await reviewWorld(db, async () => undefined);
+    try {
+      const { id } = await requestStudioReviewMedia(world.rt, ADDRESS, world.source, null);
+      expect(world.starts).toEqual([id]);
+      // The launch was sent, no worker has claimed it, and nothing shows that its execution ended: Archive refuses and says which review.
+      const refusal = await refusalOf(() => archiveStudioProduction(world.rt, ADDRESS, OWNER));
+      expect(refusal).toEqual({ code: "busy", message: studioLaunchUnconfirmedMessage("Archive", [id]) });
+      expect(refusal.message).toContain(id);
+    } finally {
       await rm(world.dir, { recursive: true, force: true });
     }
   });

@@ -19,7 +19,7 @@ import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/stud
 import { PLAN_ARTIFACT, readStudioPlanPointer } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { readStudioHoldFollowOn } from "../../src/hosted/studio/follow-on.ts";
-import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
+import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction, StudioArchiveRefused, studioLaunchUnconfirmedMessage } from "../../src/hosted/studio/production-archive.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { isStudioProductionArchived, readStudioArchived, readStudioListedProductions, studioArchivedPath, STUDIO_ARCHIVED_FORMAT } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioReviewWorkIndex, studioReviewWorkIndexPath, studioReviewWorkStatePath } from "../../src/hosted/studio/review-media-index.ts";
@@ -583,6 +583,37 @@ describe("owner Pause", () => {
     const before = snapshot(db);
     const recorded = watched(db);
     await expect(pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER, allowed)).rejects.toMatchObject({ code: "busy" });
+    expect(recorded.writes).toEqual([]);
+    expect(snapshot(db)).toEqual(before);
+  });
+
+  test("an unconfirmed review launch blocks Pause with a sentence that names the review, and writes nothing", async () => {
+    const db = await fixture();
+    const digest = `sha256:${"e".repeat(64)}`;
+    const id = `rm_${createHash("sha256").update(`review-h264-v2\n${digest}`).digest("hex").slice(0, 40)}`;
+    const root = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${id}`;
+    const at = new Date(NOW).toISOString();
+    await db.transaction(async (tx) => {
+      tx.set(studioReviewWorkIndexPath(ADDRESS), { format: "studio-review-work-index-v1", ids: [id] });
+      tx.set(root, {
+        schemaVersion: 1, id, productionId: ADDRESS.productionId, stageId: "animatic", version: 1,
+        sourceDigest: digest, profile: "review-h264-v2", requestedAt: at, requestedBy: null
+      });
+      tx.set(studioReviewWorkStatePath(ADDRESS, id), {
+        schemaVersion: 1, state: "queued", attempt: 0, runner: null, leaseUntil: null, updatedAt: at, outputs: null, failure: null,
+      });
+      // The launch was sent and no worker claimed it: nothing shows its execution ended, and nothing can be found to ask.
+      tx.set(`${root}/launch/current`, {
+        format: "studio-review-launch-v2", atMs: NOW - 5_000, attempts: 1, attemptId: "11111111-1111-4111-8111-111111111111", epoch: null,
+        deadlineMs: NOW + 25_000, wireNonce: "22222222-2222-4222-8222-222222222222", consumed: false, delivery: "unconfirmed",
+      });
+    });
+    const before = snapshot(db);
+    const recorded = watched(db);
+    const thrown = await pauseStudioProduction(runtime(recorded.db), ADDRESS, OWNER, allowed).then(() => null, (error: unknown) => error);
+    expect(thrown).toBeInstanceOf(StudioArchiveRefused);
+    expect({ code: (thrown as StudioArchiveRefused).code, message: (thrown as StudioArchiveRefused).message }).toEqual({ code: "busy", message: studioLaunchUnconfirmedMessage("Pause", [id]) });
+    expect((thrown as StudioArchiveRefused).message).toContain(id);
     expect(recorded.writes).toEqual([]);
     expect(snapshot(db)).toEqual(before);
   });

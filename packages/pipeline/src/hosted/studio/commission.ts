@@ -13,6 +13,7 @@ import { StateValueIntegrityError } from "../state-values.ts";
 import { afterStudioAct } from "./after-act.ts";
 import { loadStudioArtifacts } from "./artifact-store.ts";
 import { STUDIO_AUDIO_INTENT_GATE_RECORDS } from "./audio/policy.ts";
+import { postCutoverCreateReceipt, writeStudioChangeSendReadiness, type StudioChangeSendReadiness } from "./change-send-index.ts";
 import { readStudioCommission, studioCommissionPath, type StudioCommissionRecord } from "./commission-store.ts";
 import { studioDigest, studioPolicyPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioCheckCalls, studioCheckArming, type StudioJudgeCatalogOffer } from "./control-standing.ts";
@@ -220,8 +221,8 @@ function preflightPlacement(projects: unknown, address: StudioAddress, commissio
  }
 }
 
-/** Fence the choice with production, budget, policy and commission in their first transaction. */
-function commissionFence(db: StateDatabase, address: StudioAddress, commission: StudioCommission, choice: StudioPlacementChoice, digest: string, at: number): StateDatabase {
+/** Fence the choice with production, budget, policy and commission in their first transaction. A new production's readiness receipt commits there too. */
+function commissionFence(db: StateDatabase, address: StudioAddress, commission: StudioCommission, choice: StudioPlacementChoice, digest: string, at: number, receipt: StudioChangeSendReadiness | null): StateDatabase {
  let first = true;
  return {
   get: <T>(path: string) => db.get<T>(path),
@@ -242,7 +243,11 @@ function commissionFence(db: StateDatabase, address: StudioAddress, commission: 
     const container = continuity?.kind === "series" ? "episode" : continuity?.kind === "campaign" ? "campaign" : "standalone";
     if (container !== commission.container) conflict();
     const committed = await body(tx);
-    if (stored === null) tx.create<BoundCommissionRecord>(studioCommissionPath(address), { format: STUDIO_COMMISSION_FORMAT, commission, createChoiceDigest: digest });
+    if (stored === null) {
+     tx.create<BoundCommissionRecord>(studioCommissionPath(address), { format: STUDIO_COMMISSION_FORMAT, commission, createChoiceDigest: digest });
+     // The receipt commits with the production, so a production this process creates is never without one.
+     if (receipt !== null) writeStudioChangeSendReadiness(tx, address, receipt);
+    }
     return committed;
    });
    first = false;
@@ -294,6 +299,8 @@ export async function createStudioCommission(rt: StudioRuntime, input: CreateStu
   const originalAt = envelope === null ? now : Date.parse(envelope.commission.createdAt);
   if (!Number.isSafeInteger(originalAt) || originalAt < 0) throw new StateValueIntegrityError("the commission timestamp is invalid");
   const clock = () => originalAt;
+  // Only the process that creates a production writes its receipt. A creation an earlier revision began has none, and the operator's inventory covers it.
+  const receipt = envelope === null && rt.identity !== undefined ? postCutoverCreateReceipt(rt.identity.sourceRevision, originalAt) : null;
   const projects = await rt.db.get<unknown>(studioProjectsPath(address.accountId));
   const placement = preflightPlacement(projects, address, candidate.value, choice, originalAt, envelope !== null);
   if (isComplete && placement.changed) throw new StateValueIntegrityError("the listed production has no matching project placement");
@@ -328,7 +335,7 @@ export async function createStudioCommission(rt: StudioRuntime, input: CreateStu
    routes.set(artifact.artifactId, artifact.content);
   }
   try {
-   await commissionStudioProduction(commissionFence(rt.db, address, commission, choice, digest, originalAt), {
+   await commissionStudioProduction(commissionFence(rt.db, address, commission, choice, digest, originalAt, receipt), {
     accountId: address.accountId, productionId, budgetLimitMicros: 0, policy, classRouting: [...routes.values()],
    }, { clock });
   } catch (error) {

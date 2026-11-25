@@ -92,6 +92,7 @@ import {
  readStudioHead as readHead,
  readStudioPlanPointer as readPlanPointer,
  outstandingStudioActions as outstandingActions,
+ studioSerializingActions,
  assertStudioLease as assertLease,
 } from "./controller-core.ts";
 
@@ -530,7 +531,7 @@ export async function startStudioIntent(db: StateDatabase, address: StudioAddres
 
 /**
  * Moves the head to the current plan pointer at a step boundary. A no-op when the head already binds the pointer. Refuses
- * while any action is pending or running (L14), and refuses if the production moved between the check and the transaction.
+ * while any action that serializes work is pending or running (L14: every one but a held gate that never ran, studioSerializingActions), and refuses if the production moved between the check and the transaction.
  */
 export async function replanStudioProduction(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly reviewedReplan?: NonNullable<StudioResumeIntent["replan"]> } = {}): Promise<StudioReplan> {
  db = (await fenceStudioWorkDatabase(db, address, options.expectedEpoch)).db;
@@ -544,7 +545,7 @@ export async function replanStudioProduction(db: StateDatabase, address: StudioA
  if (head.planRevision === plan.revision && head.planDigest === plan.digest) return { replanned: false, head };
  if (options.reviewedReplan !== undefined && (!samePlanRef(plan, options.reviewedReplan.to)
   || head.planRevision !== options.reviewedReplan.from.planRevision || head.planDigest !== options.reviewedReplan.from.planDigest)) throw new StudioIntentBindingChanged();
- if ((await outstandingActions(db, address)).length > 0) throw new StateConflict("an action is pending or running; re-plan waits for it");
+ if ((await studioSerializingActions(db, address)).length > 0) throw new StateConflict("an action is pending or running; re-plan waits for it");
 
  const scope = scopeOf(address);
  const productionPath = productionPathOf(address);

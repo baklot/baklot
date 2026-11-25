@@ -16,8 +16,10 @@ import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWork
 import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioHoldFollowOn } from "./follow-on.ts";
-import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
+import { studioOutstandingWire } from "./outstanding-wire.ts";
 import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -31,7 +33,7 @@ import { readStudioStudyRequest, readStudioStudyRequests, studioStudyRequestPath
 import type { StudioStudyContinuation } from "./study-work.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
 import { STUDIO_AFTER_WORK_LIMIT } from "./work-index.ts";
-import { STUDIO_RESUME_STUDY_LIMIT, type StudioResumeStudy } from "./resume-hold.ts";
+import { STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT, STUDIO_RESUME_STUDY_LIMIT, type StudioResumeDeferral, type StudioResumeStudy } from "./resume-hold.ts";
 
 export class StudioResumeRefused extends Error {
   readonly links: readonly { readonly text: string; readonly path: string }[];
@@ -53,6 +55,7 @@ function owner(address: StudioAddress, person: StudioPerson): void {
 function limitsLink(address: StudioAddress): readonly { readonly text: string; readonly path: string }[] {
   return [{ text: "Review limits", path: `/account/limits?${new URLSearchParams({ productionId: address.productionId })}` }];
 }
+
 function refusal(address: StudioAddress, code: StudioResumeRefusalCode, message?: string): StudioResumeRefused {
   const messages: Record<StudioResumeRefusalCode, string> = {
     archived: "Restore this production before reviewing its waiting work.",
@@ -86,6 +89,23 @@ function accountListed(value: unknown, productionId: string): boolean {
 function stageLabel(stageId: string | null): string {
   return stageId === null ? "Production" : loadStudioStageRegistry().inPhaseOrder.find((stage) => stage.id === stageId)?.label ?? stageId;
 }
+/** Text the release stores is bounded like every manifest text: not empty and at most 500 bytes, cut on a code point. */
+function deferralText(value: unknown, fallback: string): string {
+  let points = [...(typeof value === "string" && value.trim() !== "" ? value.trim() : fallback)];
+  while (Buffer.byteLength(points.join(""), "utf8") > 500) points = points.slice(0, Math.max(1, Math.floor(points.length * 0.9)));
+  return points.join("");
+}
+/** The compiler's own findings, the first few, each naming its document and its reason. */
+function deferralOf(failures: readonly StudioCompileFailure[], sharedEditable: boolean): StudioResumeDeferral {
+  return {
+    failures: failures.slice(0, STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT).map((failure) => ({
+      artifactId: typeof failure.artifactId === "string" && failure.artifactId.trim() !== "" ? deferralText(failure.artifactId, "") : null,
+      field: deferralText(failure.field, "the plan"), reason: deferralText(failure.reason, "the compiler gave no reason"),
+    })),
+    omitted: Math.max(0, failures.length - STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT), sharedEditable,
+  };
+}
+const DEFERRAL_SENTENCE = " Resuming without the plan update starts nothing and keeps all of this waiting work held. Once the production is resumed you can correct the documents named here; then pause and resume it again to apply the corrected plan.";
 interface WorkRow {
   readonly item: StudioResumeItem;
   readonly stageId: string | null;
@@ -461,11 +481,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const original = prepared.actions[i]!, action = actions[i];
     if (!action || action.id !== original.id || action.productionId !== address.productionId) { unresolved = true; continue; }
     if (action.status !== "pending" && action.status !== "running") continue;
-    const payload = action.payload as unknown as StudioGateActionPayload;
-    if (action.kind !== STUDIO_GATE_ACTION_KIND || !payload || payload.format !== STUDIO_GATE_ACTION_FORMAT
-      || (payload.authority !== "agent" && payload.authority !== "instrument") || typeof payload.unitId !== "string"
-      || typeof payload.gate !== "string" || !payload.binding || typeof payload.binding !== "object" || Array.isArray(payload.binding)
-      || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
+    const payload: StudioGateActionPayload | null = parseStudioGateActionPayload(action.payload);
+    if (action.kind !== STUDIO_GATE_ACTION_KIND || payload === null || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
     if (action.status === "running" && (!Number.isSafeInteger(action.expiresAtMs) || action.expiresAtMs === null || action.expiresAtMs > now - skew)) unresolved = true;
     if (payload.authority === "agent") {
       const linked = agentRecords.filter((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === action.id);
@@ -560,6 +577,12 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
     || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
   const reason: StudioResumeRefusalCode | null = unresolved || planFailures !== null || planUpdateFailures !== null ? "unresolved_work" : unavailable ? "budget_unavailable" : null;
+  // A plan that does not compile can be deferred when it is the only thing in doubt: the saved plan's staleness can be compared (or there
+  // is no saved plan), and nothing else is unresolved. Where a recorded input digest is missing or a current selector cannot resolve,
+  // whether the saved plan is stale cannot be proven, and the refusal stays.
+  // The deferral releases the hold with nothing named, so it is also offered only when no change send or review launch is outstanding:
+  // the hold a legacy archive was given at Restore is made from a readiness receipt and the fence, and never looked at either.
+  const deferral = planFailures !== null && planFailures.length > 0 && !unresolved && planInputsChanged !== null && (await studioOutstandingWire(tx, address, now, skew)).state === "clear" ? deferralOf(planFailures, planSharedEditable) : null;
   const planMessage = planFailures === null ? undefined : (() => {
     const details = planFailures.slice(0, 3).map((failure) =>
       `${failure.artifactId ?? failure.field}: ${failure.reason}${failure.artifactId === undefined ? "" : ` (${failure.field})`}`).join("; ");
@@ -571,7 +594,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       ? " The saved plan's recorded inputs could not be compared with the current documents."
       : planInputsChanged === true ? " The saved plan's inputs differ from the current documents."
         : planInputsChanged === false ? " The current inputs match the saved plan, but compilation still fails." : "";
-    return `${title}'s plan does not compile${continuing ? ", so its waiting work cannot continue" : ""}: ${details || "the compiler returned no details"}${more}.${comparison} ${recovery} Archiving keeps its waiting work held, but may be blocked by other work or readiness checks.${unresolved ? " Some other earlier work also could not be verified." : ""}`;
+    return `${title}'s plan does not compile${continuing ? ", so its waiting work cannot continue" : ""}: ${details || "the compiler returned no details"}${more}.${comparison} ${recovery} Archiving keeps its waiting work held, but may be blocked by other work or readiness checks.${unresolved ? " Some other earlier work also could not be verified." : ""}${deferral === null ? "" : DEFERRAL_SENTENCE}`;
   })();
   const planUpdateMessage = planUpdateFailures === null ? undefined : (() => {
     const details = planUpdateFailures.slice(0, 3).join("; ");
@@ -590,6 +613,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
     agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, measureInstalled: rt.measure !== undefined, reason,
     studies,
+    ...(deferral === null ? {} : { deferral }),
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
     rendererEffects: prepared.rendererEffects.map(({ key, projection }) => ({ key, availability: projection.availability, evidence: projection.evidence })),
@@ -601,7 +625,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
-      refusal: reason === null ? null : { code: reason, message: refusal(address, reason, planMessage ?? planUpdateMessage ?? unverifiedPlanMessage).message }
+      refusal: reason === null ? null : { code: reason, message: refusal(address, reason, planMessage ?? planUpdateMessage ?? unverifiedPlanMessage).message },
+      deferral,
     }
   };
 }
@@ -648,10 +673,15 @@ async function stampNamedStudyRequests(tx: StateTransaction, address: StudioAddr
   return writes;
 }
 
-/** The session and standing callback is supplied by the browser route and is rechecked in the committing transaction. */
-export async function resumeStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, input: { readonly holdId: string; readonly previewDigest: string }, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<{ readonly productionId: string; readonly holdId: string; readonly changed: boolean }> {
+/**
+ * The session and standing callback is supplied by the browser route and is rechecked in the committing transaction. `deferPlanUpdate` is
+ * the owner's choice to resume without updating a plan that does not compile: it is released only where the preview offered it, names
+ * nothing, and starts nothing, so the owner can correct the documents and a later Pause and Resume applies the corrected plan (#285).
+ */
+export async function resumeStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, input: { readonly holdId: string; readonly previewDigest: string; readonly deferPlanUpdate?: true }, ownerFence: (tx: StateTransaction) => Promise<boolean>): Promise<{ readonly productionId: string; readonly holdId: string; readonly changed: boolean; readonly deferred?: true }> {
   owner(address, person);
-  if (!input || typeof input.holdId !== "string" || !uuid.test(input.holdId) || typeof input.previewDigest !== "string" || !digest.test(input.previewDigest) || typeof ownerFence !== "function") throw new StateConflict("invalid resume request");
+  if (!input || typeof input.holdId !== "string" || !uuid.test(input.holdId) || typeof input.previewDigest !== "string" || !digest.test(input.previewDigest) || typeof ownerFence !== "function"
+    || (input.deferPlanUpdate !== undefined && input.deferPlanUpdate !== true)) throw new StateConflict("invalid resume request");
   try {
     const before = await readStudioResumeHold(rt.db, address);
     const prepared = before?.state === "released" ? null : await prepareSnapshot(rt, address);
@@ -666,16 +696,43 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
       if (hold === null || hold.holdId !== input.holdId) throw refusal(address, "hold_changed");
       if (hold.state === "released") {
         if (hold.release.previewDigest !== input.previewDigest) throw refusal(address, "preview_changed");
-        return { productionId: address.productionId, holdId: hold.holdId, changed: false };
+        // A replay answers the request that released the hold: a deferral is not a plain Resume, and a plain Resume is not a deferral.
+        const answered = await readStudioResumeAct(tx, address, hold.holdId);
+        const deferred = answered?.format === "studio-resume-act-v2" && answered.deferral !== undefined;
+        if (deferred !== (input.deferPlanUpdate === true)) throw refusal(address, "preview_changed");
+        return deferred
+          ? { productionId: address.productionId, holdId: hold.holdId, changed: false, deferred: true }
+          : { productionId: address.productionId, holdId: hold.holdId, changed: false };
       }
       if (prepared === null) throw refusal(address, "preview_changed");
       const current = await snapshotInTransaction(tx, rt, address, prepared);
       if (current.view.previewDigest !== input.previewDigest) throw refusal(address, "preview_changed");
-      if (current.view.refusal !== null) throw refusal(address, current.view.refusal.code, current.view.refusal.message);
+      // A deferral is released only where this preview offered one. Where the plan blocker is in doubt the answer is the preview's own
+      // refusal, which names it; where nothing is blocked there is nothing to defer.
+      const deferral = input.deferPlanUpdate === true ? current.view.deferral : null;
+      if (input.deferPlanUpdate === true && deferral === null) {
+        throw current.view.refusal === null ? refusal(address, "preview_changed") : refusal(address, current.view.refusal.code, current.view.refusal.message);
+      }
+      if (input.deferPlanUpdate !== true && current.view.refusal !== null) throw refusal(address, current.view.refusal.code, current.view.refusal.message);
       const now = (rt.clock ?? Date.now)();
       if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new StateConflict("invalid resume clock");
       const eventPath = studioResumeActPath(address, hold.holdId);
       const balancePath = studioResumeBalancePath(address, hold.holdId);
+      if (deferral !== null) {
+        const [strayAct, strayBalance] = await Promise.all([tx.get(eventPath), tx.get(balancePath)]);
+        if (strayAct !== null || strayBalance !== null) throw refusal(address, "unresolved_work");
+        const at = new Date(now).toISOString();
+        const deferredHold = { ...hold, state: "released" as const, release: { previewDigest: input.previewDigest, at, by: person }, wake: "done" as const };
+        const deferredAct = {
+          format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: input.previewDigest, at, by: person,
+          approvedHeadroomMicros: 0, instrumentGates: [], journal: [], afterWork: [], rendererWaits: [], agentWork: [],
+          intent: { compile: null, start: null, replan: null }, approvalReads: [], deferral,
+        } as const;
+        assertStateMutationBudget([deferredHold, deferredAct]);
+        tx.set(studioResumeHoldPath(address), deferredHold);
+        tx.create(eventPath, deferredAct);
+        return { productionId: address.productionId, holdId: hold.holdId, changed: true, deferred: true };
+      }
       const [existingEvent, existingBalance] = await Promise.all([
         tx.get(eventPath), current.hasMeteredWork ? tx.get(balancePath) : Promise.resolve(null),
       ]);
