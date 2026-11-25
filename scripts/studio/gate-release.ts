@@ -94,9 +94,9 @@ const WORKER_DIR = "packages/bridge/inspection-worker";
  * a leaf, because the registry reads those files at run time and no import reaches them. An instrument whose checks only a model reads
  * runs no worker module and no tool. Every media instrument is listed, and no document instrument is.
  */
-export type InstrumentWorker = { readonly modules: readonly string[]; readonly tools: readonly string[] };
-const PICTURE_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-picture-ops.ts`], tools: ["ffmpeg", "ffprobe"] };
-const SOUND_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-sound-ops.ts`], tools: ["ffmpeg", "ffprobe", "whisper"] };
+export type InstrumentWorker = { readonly modules: readonly string[]; readonly tools: readonly string[]; /** The table that routes the operation to these modules: its own bytes join the digest, so removing or changing a route moves it. */ readonly dispatch?: string };
+const PICTURE_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-picture-ops.ts`], tools: ["ffmpeg", "ffprobe"], dispatch: `${WORKER_DIR}/measure-picture.ts` };
+const SOUND_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-sound-ops.ts`], tools: ["ffmpeg", "ffprobe", "whisper"], dispatch: `${WORKER_DIR}/measure-sound.ts` };
 const READ_ONLY: InstrumentWorker = { modules: [], tools: [] };
 export const INSTRUMENT_WORKERS: Readonly<Record<string, InstrumentWorker>> = {
  "still-decode-dimensions": PICTURE_WORKER,
@@ -111,12 +111,12 @@ export const INSTRUMENT_WORKERS: Readonly<Record<string, InstrumentWorker>> = {
  "sound-duration-continuity": SOUND_WORKER,
  "audio-cohesion-rendered-mix": SOUND_WORKER,
  "loudness-measured": SOUND_WORKER,
- "archive-matches-request": { modules: [`${WORKER_DIR}/delivery-archive.ts`], tools: [] },
- "package-inspection": { modules: [`${WORKER_DIR}/delivery-package.ts`], tools: ["ffmpeg", "ffprobe"] },
+ "archive-matches-request": { modules: [`${WORKER_DIR}/delivery-archive.ts`], tools: [], dispatch: `${WORKER_DIR}/measure-delivery.ts` },
+ "package-inspection": { modules: [`${WORKER_DIR}/delivery-package.ts`], tools: ["ffmpeg", "ffprobe"], dispatch: `${WORKER_DIR}/measure-delivery.ts` },
 };
 
-/** The worker's own bytes every worker-run instrument's digest covers: the request reader, the file digest checks and the operation dispatch. */
-export const SHARED_WORKER_FILES: readonly string[] = [`${WORKER_DIR}/measure.ts`];
+/** The worker's own bytes every worker-run instrument's digest covers: the decoder's route into the dispatcher, and the request reader, the file digest checks and the operation dispatch. */
+export const SHARED_WORKER_FILES: readonly string[] = [`${WORKER_DIR}/measure.ts`, `${WORKER_DIR}/decode.ts`];
 
 /** The declared command table and the command runner; their import closure joins the digest of every instrument that runs a declared tool. */
 export const WORKER_COMMAND_MODULES: readonly string[] = ["packages/pipeline/src/hosted/studio/tools.ts", "packages/bridge/src/tool-command.ts"];
@@ -177,6 +177,7 @@ export function implementationClosure(id: string, module: string, read: SourceRe
  if (worker !== undefined) {
   for (const entry of worker.modules) Object.assign(closure, importClosure(entry, read));
   if (worker.modules.length > 0) for (const file of SHARED_WORKER_FILES) closure[file] = own(file);
+  if (worker.dispatch !== undefined) closure[worker.dispatch] = own(worker.dispatch);
   if (worker.tools.length > 0) {
    for (const entry of WORKER_COMMAND_MODULES) Object.assign(closure, importClosure(entry, read));
    for (const tool of worker.tools) closure[`${TOOLS_DIR}/${tool}.json`] = own(`${TOOLS_DIR}/${tool}.json`);

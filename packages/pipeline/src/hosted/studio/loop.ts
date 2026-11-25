@@ -448,6 +448,18 @@ function reasonsOf(error: unknown): string[] {
 
 class StudioWakeDeferred extends Error { }
 
+/**
+ * The lease a gate action is claimed for. A gate that runs a media instrument measures through the process's port, and the result
+ * commits under the lease that claimed the action, so a lease shorter than the measurement would discard a finished measurement and
+ * run it again. The port stops every measurement at its deadlineMs, so the claim is the runtime's lease plus that.
+ */
+function gateLeaseMs(rt: Resolved, unit: StudioUnitRef | null, payload: { readonly gate: string; readonly authority: string } | null): number {
+ const allowance = rt.measure?.deadlineMs ?? 0;
+ if (allowance <= 0 || unit === null || payload === null || payload.authority !== "instrument") return rt.leaseMs;
+ const measures = EVIDENCE.some((node) => node.unitKind === unit.kind && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
+ return measures ? rt.leaseMs + allowance : rt.leaseMs;
+}
+
 /** Claims one studio gate action and runs it. Returns false when the claim is unavailable. */
 async function claimAndRun(loop: Loop, action: Action, gate: string, authority: "instrument" | "agent", freeOnly = false, wake?: { readonly reviewed: StudioResumeGate; readonly untilMs: number }): Promise<boolean> {
  const production = await studioProduction(loop.db, loop.address);
@@ -482,7 +494,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
  });
  const claimId = `${STUDIO_LOOP_OWNER}:${action.id}:${action.epoch + 1}:${production.revision}`;
  let lease: Lease | null;
- try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, loop.rt.leaseMs, loop.epoch); }
+ try { lease = await repository.claim(loop.address.productionId, action.id, production.revision, STUDIO_LOOP_OWNER, claimId, gateLeaseMs(loop.rt, unit, payload), loop.epoch); }
  catch (error) { if (error instanceof StudioWakeDeferred) return false; throw error; }
  if (lease === null) return false;
  try {

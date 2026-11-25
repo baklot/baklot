@@ -507,6 +507,10 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
    ["packages/bridge/inspection-worker/measure-sound-ops.ts", SOUND_INSTRUMENTS],
    ["packages/bridge/inspection-worker/delivery-archive.ts", ["archive-matches-request"]],
    ["packages/bridge/inspection-worker/delivery-package.ts", ["package-inspection"]],
+   ["packages/bridge/inspection-worker/measure-picture.ts", picture],
+   ["packages/bridge/inspection-worker/measure-sound.ts", SOUND_INSTRUMENTS],
+   ["packages/bridge/inspection-worker/measure-delivery.ts", ["archive-matches-request", "package-inspection"]],
+   ["packages/bridge/inspection-worker/decode.ts", [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
    [SHARED_WORKER_FILES[0]!, [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
    [WORKER_COMMAND_MODULES[0]!, [...picture, ...SOUND_INSTRUMENTS]],
    [`${TOOLS_DIR}/whisper.json`, SOUND_INSTRUMENTS],
@@ -527,6 +531,16 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
    const closure = implementationClosure(id, INSTRUMENT_MODULES[id]!, readRepo);
    expect(Object.keys(closure).filter((file) => file.startsWith("packages/bridge/inspection-worker/") || file.startsWith(TOOLS_DIR))).toEqual([]);
   }
+ });
+
+ test("removing the route to an operation from its dispatch table moves the digest of the instrument that sends it", () => {
+  const dispatch = "packages/bridge/inspection-worker/measure-delivery.ts";
+  const text = Buffer.from(readRepo(dispatch)).toString("utf8");
+  const route = "package_inspect: packageInspectOperation,";
+  expect(text).toContain(route);
+  const changed = buildGateRelease({ ...BASE_INPUT, read: (file) => file === dispatch ? Buffer.from(text.replace(route, "")) : BASE_INPUT.read(file) });
+  expect(changed.instruments["package-inspection"]!.implementationDigest).not.toBe(BASE.instruments["package-inspection"]!.implementationDigest);
+  expect(changed.instruments["package-inspection"]!.controls).toEqual(BASE.instruments["package-inspection"]!.controls);
  });
 
  test("the tools an instrument declares are the tools its worker modules name", () => {
