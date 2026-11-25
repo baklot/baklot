@@ -5,6 +5,7 @@ import { addVirtualPasskey } from "../proof/review-helpers.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { FRESH_WINDOW_MS } from "../server/session.ts";
 import { testBundleDirectory } from "./bundle.ts";
+import { withBrowser } from "./browser-fixture.ts";
 
 const BROWSER_TIMEOUT_MS = 60_000;
 const PERSON = "reader@example.com";
@@ -24,17 +25,13 @@ async function signIn(local: StudioLocalStack, page: Page): Promise<void> {
   await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
 }
 
-/** A stack and a browser signed in as the person, the state a lane finds the shared session in when it starts. */
+/** A stack and a browser signed in as the person, the state a lane finds the shared session in when it starts. The stack closes with the browser, whatever happens. */
 async function withSignedInPerson(body: (local: StudioLocalStack, session: BrowserSession) => Promise<void>): Promise<void> {
   const local = await startStudioLocalStack({ accounts: [PERSON], bundleDir: await testBundleDirectory() });
-  const session = await openBrowserSession();
-  try {
+  await withBrowser(() => local.close(), () => openBrowserSession(), async (session) => {
     await signIn(local, session.page);
     await body(local, session);
-  } finally {
-    await session.close();
-    await local.close();
-  }
+  });
 }
 
 /** The studio's clock stands a fresh window and a second past the sign-in, as the shared session's does at the lane after a long one. */
