@@ -109,7 +109,7 @@ describe("the whole composition on fakes", () => {
 
  test("authorizes each request at twice its quote, the take at twice the tier it is sent at, and holds the run to its cap, whose plan worst case fits", () => {
   const report = reportOf();
-  expect(run.plan.totalCapMicros).toBeLessThanOrEqual(run.world.runCapMicros);
+  expect(run.plan.maxHeldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
   for (const outcome of report.outcomes) {
    if (!("evidence" in outcome)) continue;
    const line = paidCapOf(run.plan, outcome.step);
@@ -219,7 +219,7 @@ describe("a run that would pass its limit is refused by the run, before any send
  test("a plan whose requests could hold more than the run's cap is refused before the studio is even locked", async () => {
   const run = await open({ runCapMicros: 1_000_000 });
   try {
-   expect(run.plan.totalCapMicros).toBeGreaterThan(1_000_000);
+   expect(run.plan.maxHeldMicros).toBeGreaterThan(1_000_000);
    await expect(runPaidRoutes({ world: run.world, plan: run.plan, a1: { ...A1, reservedMicros: 1_000_000 }, headSha: HEAD, sink: run.memory.sink })).rejects.toThrow(/could hold .* more than the run's cap/);
    expect(run.fakes.sent()).toBe(0);
    expect(run.memory.settlements).toEqual([]);

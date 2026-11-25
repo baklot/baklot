@@ -46,7 +46,7 @@ describe("the offline quote plan", () => {
   expect(paidRequestCapMicros(40_000)).toBe(80_000);
   expect(paidRequestCapMicros(60_000)).toBe(120_000);
   expect(paidRequestCapMicros(1)).toBe(2);
-  expect(plan.totalCapMicros).toBeLessThanOrEqual(PAID_ROUTE_PLAN_MAX_MICROS);
+  expect(plan.maxHeldMicros).toBeLessThanOrEqual(PAID_ROUTE_PLAN_MAX_MICROS);
   expect(plan).not.toHaveProperty("requestCapFloorMicros");
  });
 
@@ -103,7 +103,7 @@ describe("the offline quote plan", () => {
  test("prints one header and one line per route", () => {
   const rendered = renderPaidQuotePlan(buildPaidQuotePlan());
   expect(rendered).toHaveLength(22);
-  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, most held at once \$.*, run cap \$15\.00, each request capped at twice its quote, or twice its sent tier's list cost where that is lower$/);
+  expect(rendered[0]).toMatch(/^STUDIO PAID ROUTES PLAN 21 routes: expected \$.* at list prices, authorized at most \$.*, held at most \$.*, run cap \$15\.00, each request capped at twice its quote, or twice its sent tier's list cost where that is lower$/);
   expect(rendered.filter((line) => line.includes("its result route has no fetch-policy row"))).not.toHaveLength(0);
   expect(rendered.some((line) => line.includes("deferred: decision D5 (a)"))).toBe(true);
  });
@@ -184,6 +184,16 @@ describe("the run's own admission", () => {
    expect({ name, refused: caught instanceof PaidRoutesRefused }).toEqual({ name, refused: true });
    expect({ name, message: caught instanceof Error ? message.test(caught.message) : false }).toEqual({ name, message: true });
   }
+ });
+
+ test("refuses a run cap the authorized caps fit but the most that can be held at once does not, down to one micro-USD", () => {
+  const between = buildPaidQuotePlan(5_000_000);
+  expect(between.totalCapMicros).toBeLessThanOrEqual(5_000_000);
+  expect(between.maxHeldMicros).toBeGreaterThan(5_000_000);
+  expect(() => paidRunAdmission({ plan: between, runCapMicros: 5_000_000, a1: { ...A1, reservedMicros: 5_000_000 } })).toThrow(/could hold \$5\.85184 at once .* more than the run's cap of \$5\.00; nothing was sent/);
+  const exact = between.maxHeldMicros;
+  expect(() => paidRunAdmission({ plan: buildPaidQuotePlan(exact), runCapMicros: exact, a1: { ...A1, reservedMicros: exact } })).not.toThrow();
+  expect(() => paidRunAdmission({ plan: buildPaidQuotePlan(exact - 1), runCapMicros: exact - 1, a1: { ...A1, reservedMicros: exact - 1 } })).toThrow(PaidRoutesRefused);
  });
 });
 
