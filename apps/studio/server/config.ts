@@ -21,6 +21,12 @@ export interface StudioConfig {
   readonly trustedProxies: readonly string[];
   /** The commit this process serves (STUDIO_SOURCE_REVISION). Every response carries it (L101). */
   readonly sourceRevision: string;
+  /**
+   * The sha256 digest of the image this process runs (STUDIO_IMAGE_DIGEST), which the deploy pushed. With the commit it names the one
+   * deployment a hold attestation was drained for, so two rollouts of a commit do not share one. Every response carries it as
+   * x-studio-image. Absent: no attestation is accepted, and the hold stays inert.
+   */
+  readonly imageDigest?: string;
 }
 
 /** The revision a local stack reports when no commit is given. It is not a deployed revision. */
@@ -84,6 +90,7 @@ const FIRESTORE_DATABASE = /^(?:\(default\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$/;
 const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/[A-Za-z0-9_-]+$/;
 const CLOUD_RUN_JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const REVISION = /^[0-9a-f]{40}$/;
+const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
 const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
 
 export function isLoopbackHost(hostname: string): boolean {
@@ -101,6 +108,7 @@ export function readStudioConfig(env: Env): StudioConfig {
     accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
     trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
+    ...imageDigestOf(env),
   };
 }
 
@@ -206,6 +214,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
+      ...imageDigestOf(env),
     },
     gcpProject,
     firestoreDatabase,
@@ -326,6 +335,14 @@ function parsePort(value: string): number {
 function parseRevision(value: string, name: string): string {
   if (!REVISION.test(value)) throw new Error(`${name} must be a 40-character lowercase commit hash`);
   return value;
+}
+
+/** The image digest the environment names, as a member of the config, or nothing when it names none. */
+function imageDigestOf(env: Env): { readonly imageDigest?: string } {
+  const value = optional(env, "STUDIO_IMAGE_DIGEST");
+  if (value === undefined) return {};
+  if (!IMAGE_DIGEST.test(value)) throw new Error("STUDIO_IMAGE_DIGEST must be a sha256 image digest (sha256: and 64 lowercase hex digits)");
+  return { imageDigest: value };
 }
 
 function parseSecretVersion(value: string, name: string): string {

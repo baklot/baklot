@@ -18,15 +18,25 @@ const PROOF_OTHER = keyPair();
 /** What the local stack under proof is configured with, as a deployed runtime is by STUDIO_HOLD_ATTESTATION_PUBLIC_KEY. */
 export const PROOF_ATTESTATION_PUBLIC_KEY = PROOF_OPERATOR.publicKey.trim();
 
+/** The image the local stack under proof reports, as a deployed runtime does through STUDIO_IMAGE_DIGEST. */
+export const PROOF_IMAGE_DIGEST = `sha256:${"c".repeat(64)}`;
+/** Another rollout's image: the same commit built and pushed by another deploy. */
+export const PROOF_OTHER_IMAGE_DIGEST = `sha256:${"d".repeat(64)}`;
+
 /**
- * Test input only. The document the real attestation reader accepts for the named store and the revision the runtime
+ * Test input only. The document the real attestation reader accepts for the named store and the deployment the runtime
  * serves, built by the real builder and signed with the proof's own key, with placeholder evidence: no deploy drained and no
  * inventory was run. It is not an attestation of anything and must never be written outside local memory.
  */
-export function simulatedWriterAttestation(database: string, revision: string, signedBy: "the proof's operator key" | "another key" = "the proof's operator key"): StudioWriterAttestation {
+export function simulatedWriterAttestation(
+  database: string,
+  revision: string,
+  signedBy: "the proof's operator key" | "another key" = "the proof's operator key",
+  image: string = PROOF_IMAGE_DIGEST,
+): StudioWriterAttestation {
   return buildStudioWriterAttestation({
     database,
-    drain: { deployRunId: "1", revision },
+    drain: { deployRunId: "1", revision, image },
     inventory: { runId: "2", digest: `sha256:${"b".repeat(64)}`, productions: 0 },
     writtenBy: "simulated attestation for a local proof; nothing was drained or inventoried",
     at: "2026-11-18T00:00:00.000Z",

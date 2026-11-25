@@ -26,12 +26,15 @@ const keyPair = () => generateKeyPairSync("ed25519", { publicKeyEncoding: { type
 const OPERATOR = keyPair();
 const FORGER = keyPair();
 const P256 = generateKeyPairSync("ec", { namedCurve: "P-256", publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, attestationPublicKey: OPERATOR.publicKey.trim() };
+/** The image this runtime runs, and the image of another rollout of the same commit: each deploy builds and pushes its own. */
+const IMAGE = `sha256:${"e".repeat(64)}`;
+const OTHER_IMAGE = `sha256:${"f".repeat(64)}`;
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, attestationPublicKey: OPERATOR.publicKey.trim() };
 const DIGEST = `sha256:${"c".repeat(64)}`;
 
 const input = (over: { readonly database?: string } = {}) => ({
   database: over.database ?? IDENTITY.database,
-  drain: { deployRunId: "9000000001", revision: REVISION },
+  drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE },
   inventory: { runId: "9000000002", digest: DIGEST, productions: 3 },
   writtenBy: "github-actions:jwaldrip/backlot:studio-hold-readiness/9000000003 by jwaldrip",
   at: new Date(NOW).toISOString(),
@@ -118,7 +121,7 @@ describe("the writer attestation document", () => {
     const built = attestation();
     expect(built).toMatchObject({
       format: STUDIO_WRITER_ATTESTATION_FORMAT, database: IDENTITY.database, holdProtocol: STUDIO_HOLD_PROTOCOL,
-      drain: { deployRunId: "9000000001", revision: REVISION, earlierImageExecutions: 0 },
+      drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, earlierImageExecutions: 0 },
       inventory: { runId: "9000000002", digest: DIGEST, productions: 3 },
     });
     expect([...built.writers].sort()).toEqual([...STUDIO_HOLD_WRITER_IDS].sort());
@@ -158,6 +161,14 @@ describe("the writer attestation document", () => {
       ["an upper-case drain revision", (v) => { (v.drain as Record<string, unknown>).revision = "B".repeat(40); }],
       ["an extra drain member", (v) => { (v.drain as Record<string, unknown>).note = "later"; }],
       ["no drain", (v) => { delete v.drain; }],
+      ["no drain image", (v) => { delete (v.drain as Record<string, unknown>).image; }],
+      ["a drain image that is not a digest", (v) => { (v.drain as Record<string, unknown>).image = "latest"; }],
+      ["a drain image without its algorithm", (v) => { (v.drain as Record<string, unknown>).image = "e".repeat(64); }],
+      ["a short drain image", (v) => { (v.drain as Record<string, unknown>).image = `sha256:${"e".repeat(63)}`; }],
+      ["an upper-case drain image", (v) => { (v.drain as Record<string, unknown>).image = `sha256:${"E".repeat(64)}`; }],
+      ["a drain image of another algorithm", (v) => { (v.drain as Record<string, unknown>).image = `sha512:${"e".repeat(64)}`; }],
+      ["a drain image that is not text", (v) => { (v.drain as Record<string, unknown>).image = 7; }],
+      ["the earlier attestation format, which named no image", (v) => { v.format = "studio-hold-writer-attestation-v2"; }],
       ["an inventory run that is not a number", (v) => { (v.inventory as Record<string, unknown>).runId = "dry-run"; }],
       ["a digest without its algorithm", (v) => { (v.inventory as Record<string, unknown>).digest = "c".repeat(64); }],
       ["a short digest", (v) => { (v.inventory as Record<string, unknown>).digest = "sha256:abc"; }],
@@ -204,15 +215,32 @@ describe("the writer attestation document", () => {
       expect({ sourceRevision, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, sourceRevision }) }).toEqual({ sourceRevision, holds: false });
     }
     // The same shape drained by the newer deployment holds for the newer runtime and no longer for the older one.
-    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }, OPERATOR.privateKey);
+    const drainedNewer = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer, image: IMAGE } }, OPERATOR.privateKey);
     expect(studioWriterAttestationHolds(drainedNewer, { ...IDENTITY, sourceRevision: newer })).toBe(true);
     expect(studioWriterAttestationHolds(drainedNewer, IDENTITY)).toBe(false);
+  });
+
+  test("it opens only the rollout that drained: two rollouts of one commit push two images, so the runtime's image must be the drain's", () => {
+    expect(studioWriterAttestationHolds(attestation(), IDENTITY)).toBe(true);
+    // Another rollout of the same commit: the same database, revision and key, and another image.
+    for (const imageDigest of [OTHER_IMAGE, `sha256:${"e".repeat(63)}`, `sha256:${"E".repeat(64)}`, "", "latest", IMAGE.slice("sha256:".length), `${IMAGE} `]) {
+      expect({ imageDigest, holds: studioWriterAttestationHolds(attestation(), { ...IDENTITY, imageDigest }) }).toEqual({ imageDigest, holds: false });
+    }
+    // A runtime that does not know its image accepts none, however well formed and well signed.
+    const { imageDigest: _unknown, ...imageless } = IDENTITY;
+    expect(studioWriterAttestationHolds(attestation(), imageless)).toBe(false);
+    // What the other rollout drained holds for that rollout alone, and the first holds for the first alone.
+    const other = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000005", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey);
+    expect(studioWriterAttestationHolds(other, { ...IDENTITY, imageDigest: OTHER_IMAGE })).toBe(true);
+    expect(studioWriterAttestationHolds(other, IDENTITY)).toBe(false);
+    expect(studioWriterAttestationHolds(attestation(), { ...IDENTITY, imageDigest: OTHER_IMAGE })).toBe(false);
   });
 
   test("the builder refuses input the reader would refuse, so no operator writes a document that never opens", () => {
     expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), at: "now" }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: REVISION, image: "latest" } }, OPERATOR.privateKey)).toThrow("not valid");
   });
 });
 
@@ -238,7 +266,7 @@ describe("the writer attestation is signed by the operator's key", () => {
   test("every member is under the signature: edited after signing, even into the runtime's own values, a document is refused", () => {
     const elsewhere = attestation({ database: studioDatabaseIdentity("another-project", "studio") }) as unknown as Record<string, unknown>;
     expect(studioWriterAttestationHolds({ ...elsewhere, database: IDENTITY.database }, IDENTITY)).toBe(false);
-    const older = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: "a".repeat(40) } }, OPERATOR.privateKey) as unknown as Record<string, unknown>;
+    const older = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: "a".repeat(40), image: IMAGE } }, OPERATOR.privateKey) as unknown as Record<string, unknown>;
     expect(studioWriterAttestationHolds({ ...older, drain: { ...(older.drain as object), revision: REVISION } }, IDENTITY)).toBe(false);
     const edits: readonly (readonly [string, (value: Record<string, unknown>) => void])[] = [
       ["the deploy run", (v) => { (v.drain as Record<string, unknown>).deployRunId = "9000000099"; }],
@@ -253,6 +281,23 @@ describe("the writer attestation is signed by the operator's key", () => {
       edit(value);
       expect({ name, parsed: parseStudioWriterAttestation(value) !== null, holds: studioWriterAttestationHolds(value, IDENTITY) }).toEqual({ name, parsed: true, holds: false });
     }
+  });
+
+  test("the drain's image is under the signature: a document edited to name the runtime's own image is refused", () => {
+    // The document drained for IMAGE, edited after signing to name the image a runtime of another rollout runs.
+    const edited = plain();
+    (edited.drain as Record<string, unknown>).image = OTHER_IMAGE;
+    const other = { ...IDENTITY, imageDigest: OTHER_IMAGE };
+    expect(parseStudioWriterAttestation(edited)).not.toBeNull();
+    expect(studioWriterAttestationHolds(edited, other)).toBe(false);
+    // Signed again by any other key over the edited image, it is well formed and the operator did not make it.
+    expect(studioWriterAttestationHolds(resigned(edited, FORGER.privateKey), other)).toBe(false);
+    // The operator's signature over the other rollout's document does not carry onto this one, nor this one's onto that.
+    const drainedOther = buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey);
+    expect(drainedOther.signature).not.toBe(attestation().signature);
+    expect(studioWriterAttestationHolds({ ...plain(), signature: drainedOther.signature }, IDENTITY)).toBe(false);
+    expect(studioWriterAttestationHolds({ ...edited, signature: drainedOther.signature }, other)).toBe(true);
+    expect(studioWriterAttestationHolds({ ...edited, signature: attestation().signature }, other)).toBe(false);
   });
 
   test("the writers are under the signature: a signature over fewer writers does not vouch for all of them", () => {
@@ -320,7 +365,7 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
   test("an attestation for another store, another protocol or fewer writers opens nothing", async () => {
     const wrongProtocol = { ...plain(), holdProtocol: "studio-hold-protocol-v0" };
     const fewerWriters = { ...plain(), writers: STUDIO_HOLD_WRITER_IDS.slice(1) };
-    const stillRunning = { ...plain(), drain: { deployRunId: "9000000001", revision: REVISION, earlierImageExecutions: 2 } };
+    const stillRunning = { ...plain(), drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, earlierImageExecutions: 2 } };
     for (const [name, value] of [
       ["another project", attestation({ database: studioDatabaseIdentity("another-project", "studio") })],
       ["the local stack", attestation({ database: "local:memory" })],
@@ -364,16 +409,40 @@ describe("Pause, Archive and Restore read the attestation in their committing tr
     }
   });
 
+  test("a runtime that does not know its image refuses a document the operator signed", async () => {
+    const { imageDigest: _none, ...imageless } = IDENTITY;
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      await expect(act(kind, runtime(db, imageless))).rejects.toMatchObject({ code: "not_ready" });
+    }
+  });
+
   test("a deploy leaves the attestation stale: each act refuses, and writes nothing, until that deploy is attested", async () => {
     const newer = "c".repeat(40);
     for (const kind of ACTS) {
       const db = await stored(kind);
       await attest(db);
       const before = snapshot(db);
-      const rt = runtime(db, { ...IDENTITY, sourceRevision: newer });
+      const rt = runtime(db, { ...IDENTITY, sourceRevision: newer, imageDigest: OTHER_IMAGE });
       await expect(act(kind, rt)).rejects.toMatchObject({ code: "not_ready" });
       expect({ kind, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, unchanged: true });
-      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer } }, OPERATOR.privateKey));
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000004", revision: newer, image: OTHER_IMAGE } }, OPERATOR.privateKey));
+      expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
+    }
+  });
+
+  test("a second rollout of the same commit leaves the attestation stale: each act refuses, and writes nothing, until that rollout is attested", async () => {
+    for (const kind of ACTS) {
+      const db = await stored(kind);
+      await attest(db);
+      const before = snapshot(db);
+      // The same commit, the same store and the same key; the deploy pushed another image.
+      const rt = runtime(db, { ...IDENTITY, imageDigest: OTHER_IMAGE });
+      const watched = observed(db);
+      await expect(act(kind, runtime(watched.db, { ...IDENTITY, imageDigest: OTHER_IMAGE }))).rejects.toMatchObject({ code: "not_ready" });
+      expect({ kind, writes: watched.writes, unchanged: JSON.stringify([...snapshot(db)]) === JSON.stringify([...before]) }).toEqual({ kind, writes: [], unchanged: true });
+      await attest(db, buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000005", revision: REVISION, image: OTHER_IMAGE } }, OPERATOR.privateKey));
       expect({ kind, result: await act(kind, rt) }).toEqual({ kind, result: { changed: true } });
     }
   });
