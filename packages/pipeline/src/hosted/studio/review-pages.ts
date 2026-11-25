@@ -9,6 +9,7 @@ import { studioArtifactPointerPath, studioDigest, type StudioPerson, type Studio
 import type { StudioReader } from "./controller-core.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
 import { loadStudioReviewState, type StudioReviewState } from "./review.ts";
+import { readStudioReviewRefusals } from "./review-refusals.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readScopedStudioStageView, studioReviewMediaEligible, studioReviewVersionEligible, studioVisibleStages, type StudioOwnerAgentGrants } from "./scope.ts";
 import {
@@ -177,7 +178,8 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
       const notes = (await readStageNotes(tx, access.address, stage.id, notesHead)).filter(({ note }) => note.target === undefined);
       return { stage, notesHead, callsHead, calls, notes };
     }));
-    return { review, records };
+    const refusals = access.viewer.kind === "owner" ? await readStudioReviewRefusals(tx, access.address) : null;
+    return { review, records, refusals };
   });
   const options: StudioStageViewOptions = { reads, hasPasskey: true, timeZone };
   const items: StudioNotesCallsView["items"][number][] = [];
@@ -214,12 +216,20 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
           text: `${stage.label}: ${decision.decision === "approve" ? "accepted" : "sent back"} with a passkey${who}, ${day}`
         });
       }
+      for (const refusal of snapshot.refusals?.refusals ?? []) {
+        if (refusal.stage !== record.stage.decision.humanStage) continue;
+        const day = studioDayMonth(refusal.at, timeZone);
+        const who = await actorWords(rt.db, access, refusal.actor);
+        const what = refusal.code === "version_superseded" ? "on an earlier version was refused" : "was refused because what it covered had changed";
+        items.push({ kind: "call", at: refusal.at, when: day, stage, text: `${stage.label}: a call${who} ${what}, ${day}` });
+      }
     }
   }
   await rt.db.transaction(async (tx) => {
     await assertStudioAccessCurrent(tx, access);
     const review = await loadStudioReviewState(tx, access.address);
     if (studioDigest(review) !== studioDigest(snapshot.review)) throw new StudioReviewRefused("view_changed");
+    if (snapshot.refusals !== null && studioDigest(await readStudioReviewRefusals(tx, access.address)) !== studioDigest(snapshot.refusals)) throw new StudioReviewRefused("view_changed");
     for (const record of snapshot.records) {
       const [notes, calls] = await Promise.all([readStageNotesHead(tx, access.address, record.stage.id), readStageCallsHead(tx, access.address, record.stage.id)]);
       if (studioDigest(notes) !== studioDigest(record.notesHead) || studioDigest(calls) !== studioDigest(record.callsHead)) throw new StudioReviewRefused("view_changed");
