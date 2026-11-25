@@ -17,7 +17,8 @@ import { readStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioHoldFollowOn } from "./follow-on.ts";
-import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
 import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
@@ -494,11 +495,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const original = prepared.actions[i]!, action = actions[i];
     if (!action || action.id !== original.id || action.productionId !== address.productionId) { unresolved = true; continue; }
     if (action.status !== "pending" && action.status !== "running") continue;
-    const payload = action.payload as unknown as StudioGateActionPayload;
-    if (action.kind !== STUDIO_GATE_ACTION_KIND || !payload || payload.format !== STUDIO_GATE_ACTION_FORMAT
-      || (payload.authority !== "agent" && payload.authority !== "instrument") || typeof payload.unitId !== "string"
-      || typeof payload.gate !== "string" || !payload.binding || typeof payload.binding !== "object" || Array.isArray(payload.binding)
-      || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
+    const payload: StudioGateActionPayload | null = parseStudioGateActionPayload(action.payload);
+    if (action.kind !== STUDIO_GATE_ACTION_KIND || payload === null || typeof action.fingerprint !== "string" || action.fingerprint.length === 0) { unresolved = true; continue; }
     if (action.status === "running" && (!Number.isSafeInteger(action.expiresAtMs) || action.expiresAtMs === null || action.expiresAtMs > now - skew)) unresolved = true;
     if (payload.authority === "agent") {
       const linked = agentRecords.filter((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === action.id);

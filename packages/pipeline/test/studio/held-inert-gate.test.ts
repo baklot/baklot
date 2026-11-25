@@ -4,10 +4,11 @@
  * Local fakes only: the records are written to a memory database and no provider is reached.
  */
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, StateConflict, type Action, type Json } from "../../src/hosted/production-state.ts";
 import { studioSerializingActions, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
-import { StudioFollowOnWaiting, studioAuthorizedInFlight, studioHeldInertGate } from "../../src/hosted/studio/held-gates.ts";
+import { parseStudioGateActionPayload, StudioFollowOnWaiting, studioAuthorizedInFlight, studioHeldInertGate } from "../../src/hosted/studio/held-gates.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioReviewedResumeAct } from "../../src/hosted/studio/resume-hold.ts";
 
@@ -33,7 +34,7 @@ function gate(over: Partial<Action> & { authority?: "instrument" | "agent" } = {
   const { authority, ...rest } = over;
   const id = `gate-${++counter}`;
   const payload = {
-    format: STUDIO_GATE_ACTION_FORMAT, authority: authority ?? "instrument", cost: "free", gate: "script-review", unitId: "intent", unitKind: "intent",
+    format: STUDIO_GATE_ACTION_FORMAT, authority: authority ?? "instrument", cost: "free", gate: "plan", unitId: "intent", unitKind: "intent",
     binding: { artifactDigest: DIGEST, inputDigest: DIGEST, rubricDigest: DIGEST, configDigest: DIGEST, controlDigest: DIGEST, implementationDigest: DIGEST },
     planRevision: 1, planDigest: DIGEST,
   };
@@ -123,6 +124,7 @@ describe("studioHeldInertGate: a gate whose payload cannot be recognized is neve
   // say nothing about what the action is. Only a payload every reader of a gate recognizes can classify it as one that never ran.
   const valid = (): Record<string, unknown> => ({ ...(gate().payload as Record<string, unknown>) });
   const without = (key: string): Record<string, unknown> => { const payload = valid(); delete payload[key]; return payload; };
+  const bound = (over: Record<string, unknown>): Record<string, unknown> => ({ ...valid(), binding: { ...(valid().binding as Record<string, unknown>), ...over } });
   const unrecognized: readonly (readonly [string, unknown])[] = [
     ["a payload that is gone", null], ["a text payload", "gate"], ["a number payload", 7], ["a list as the payload", [valid()]], ["an empty payload", {}],
     ["another format", { ...valid(), format: "studio-gate-action-v0" }], ["no format", without("format")],
@@ -130,6 +132,12 @@ describe("studioHeldInertGate: a gate whose payload cannot be recognized is neve
     ["no unit", without("unitId")], ["a unit that is not text", { ...valid(), unitId: 5 }],
     ["no gate", without("gate")], ["a gate that is not text", { ...valid(), gate: ["script-review"] }],
     ["no binding", without("binding")], ["a binding that is gone", { ...valid(), binding: null }], ["a list as the binding", { ...valid(), binding: [] }], ["a text binding", { ...valid(), binding: "bound" }],
+    ["a gate the engine does not name", { ...valid(), gate: "script-review" }], ["no unit kind", without("unitKind")], ["a unit kind the studio does not have", { ...valid(), unitKind: "reel" }],
+    ["a unit the studio does not know", { ...valid(), unitId: "reel-1" }], ["a unit that is not of the kind the payload says", { ...valid(), unitKind: "shot" }],
+    ["a cost no instrument has", { ...valid(), cost: "paid" }],
+    ["an empty binding", { ...valid(), binding: {} }], ["a binding without a digest", bound({ controlDigest: undefined })], ["a binding digest that is empty", bound({ inputDigest: "" })], ["a binding digest that is not text", bound({ rubricDigest: 7 })],
+    ["no plan revision", without("planRevision")], ["a plan revision that is not a whole number", { ...valid(), planRevision: 1.5 }], ["a negative plan revision", { ...valid(), planRevision: -1 }],
+    ["no plan digest", without("planDigest")], ["a plan digest that is empty", { ...valid(), planDigest: "" }],
   ];
   for (const [name, payload] of unrecognized) {
     test(`${name} keeps the gate serializing, whatever its lease fields say`, () => {
@@ -137,6 +145,14 @@ describe("studioHeldInertGate: a gate whose payload cannot be recognized is neve
       expect(studioHeldInertGate(gate({ payload: payload as Json }), EPOCH, release({ agentWork: [{ workId: `work_${"c".repeat(64)}`, inputBindingDigest: DIGEST, executor: "assistant" }] }))).toBe(false);
     });
   }
+
+  test("Resume reads a gate through the same parser: it accepts the valid payload and refuses every payload above", () => {
+    expect(parseStudioGateActionPayload(valid())).toMatchObject({ gate: "plan", unitId: "intent", unitKind: "intent", authority: "instrument", planRevision: 1 });
+    for (const [name, payload] of unrecognized) expect({ name, parsed: parseStudioGateActionPayload(payload) }).toEqual({ name, parsed: null });
+    const resume = readFileSync(new URL("../../src/hosted/studio/production-resume.ts", import.meta.url), "utf8");
+    expect(resume).toContain("parseStudioGateActionPayload(action.payload)");
+    expect(resume).not.toMatch(/typeof payload\.gate !== "string"|payload\.authority !== "agent" &&/);
+  });
 
   test("the same gate with a recognizable payload is inert, so the refusals above are the payload's alone", () => {
     expect(studioHeldInertGate(gate({ payload: valid() as Json }), EPOCH, release())).toBe(true);

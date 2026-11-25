@@ -1,21 +1,33 @@
+import { engineGateSchema, unitKindSchema } from "../../../../core/src/studio/common.ts";
 import { StateConflict, type Action } from "../production-state.ts";
+import { studioUnitOf, type StudioGateActionPayload } from "./contract.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioReleaseScope, type StudioReviewedResumeAct } from "./resume-hold.ts";
 
 // Static imports only: controller-core.ts imports this module, and every instrument's implementation closure reaches controller-core.ts.
 
+const BINDING_DIGESTS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const;
+const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 500;
+
 /**
- * The authority of a stored gate action whose payload is a Studio gate payload, and null for anything else. This is the shape the
- * Resume preview accepts as a gate. The store hands actions back without checking their payload, so the lease fields of an action
- * say nothing about what it is until the payload does.
+ * The payload of a stored Studio gate action, or null when it is not what the controller writes for one: the format, an authority a gate
+ * can have, a unit the studio knows and the kind it carries, a gate the engine names, a cost the instruments use, the binding with every
+ * digest, and the plan revision and digest the gate was admitted against. The store hands actions back without checking their payload,
+ * so the lease fields of an action say nothing about what it is until the payload does. This is the one check the hold's classifier
+ * and the Resume preview share, so what one calls a gate the other does too.
  */
-function gateAuthority(payload: unknown): "agent" | "instrument" | null {
-  if (payload === null || typeof payload !== "object") return null;
+export function parseStudioGateActionPayload(payload: unknown): StudioGateActionPayload | null {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
   const gate = payload as Record<string, unknown>;
-  if (gate.format !== STUDIO_GATE_ACTION_FORMAT || (gate.authority !== "agent" && gate.authority !== "instrument")
-    || typeof gate.unitId !== "string" || typeof gate.gate !== "string"
-    || gate.binding === null || typeof gate.binding !== "object" || Array.isArray(gate.binding)) return null;
-  return gate.authority;
+  if (gate.format !== STUDIO_GATE_ACTION_FORMAT || (gate.authority !== "agent" && gate.authority !== "instrument")) return null;
+  if (!text(gate.unitId) || !unitKindSchema.safeParse(gate.unitKind).success || !engineGateSchema.safeParse(gate.gate).success) return null;
+  const unit = studioUnitOf(gate.unitId);
+  if (unit === null || unit.kind !== gate.unitKind) return null;
+  if (gate.cost !== undefined && gate.cost !== "free" && gate.cost !== "judged") return null;
+  const binding = gate.binding;
+  if (binding === null || typeof binding !== "object" || Array.isArray(binding) || BINDING_DIGESTS.some((name) => !text((binding as Record<string, unknown>)[name]))) return null;
+  if (!Number.isSafeInteger(gate.planRevision) || (gate.planRevision as number) < 0 || !text(gate.planDigest)) return null;
+  return payload as StudioGateActionPayload;
 }
 
 /**
@@ -23,7 +35,7 @@ function gateAuthority(payload: unknown): "agent" | "instrument" | null {
  * does not name it, so nothing can start it before a later Resume lists it. With no claim there is no provider operation or liability, so it
  * does not serialize work the owner already authorized. Everything else keeps serializing: a running or claimed action, a lease that expired
  * with its outcome unknown, a paid or bound action, a listed gate, a pre-hold production, and any record this cannot classify, a payload
- * that is not a Studio gate payload among them. Elapsed time and lease expiry are never evidence.
+ * that parseStudioGateActionPayload does not accept among them. Elapsed time and lease expiry are never evidence.
  */
 export function studioHeldInertGate(action: Action, epoch: string | null, release: StudioReviewedResumeAct | null): boolean {
   if (epoch === null || release === null || action.kind !== STUDIO_GATE_ACTION_KIND || action.status !== "pending") return false;
@@ -35,7 +47,7 @@ export function studioHeldInertGate(action: Action, epoch: string | null, releas
   if (scope === null) return false;
   const named = (item: { readonly actionId: string; readonly fingerprint: string }) => item.actionId === action.id && item.fingerprint === action.fingerprint;
   if (release.instrumentGates.some(named) || (release.approvalReads?.some(named) ?? false)) return false;
-  const authority = gateAuthority(action.payload);
+  const authority = parseStudioGateActionPayload(action.payload)?.authority ?? null;
   if (authority === null) return false;
   // An agent gate is named through its work binding, which this cannot read, so any reviewed agent work keeps it serializing.
   return !(authority === "agent" && release.agentWork.length > 0);
