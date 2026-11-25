@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { digestSchema } from "../../../../core/src/studio/common.ts";
+import { hostedProductionPath } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { studioArtifactRevisionPath } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
@@ -33,6 +34,15 @@ export type StudioAnimaticEvidenceRecord = z.infer<typeof studioAnimaticEvidence
 
 export function studioAnimaticEvidencePath(address: StudioAddress, revision: number): string {
   return `${studioArtifactRevisionPath(address.accountId, address.productionId, "animatic", revision)}/animaticEvidence/current`;
+}
+
+/**
+ * The pointer to the animatic's render in flight: the one document the maker keeps between asking for a render and
+ * recording its result. The work index reads whether it exists (a production with one is still open work); nothing else
+ * outside the maker reads it.
+ */
+export function studioAnimaticWorkPath(address: StudioAddress): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/animaticWork/current`;
 }
 
 /** The record is authoritative only when its timeline hashes to the revision's digest and every file path names its digest. */

@@ -33,6 +33,7 @@ import { executeStudioGeneration, loadStudioGenerationContext, resumeStudioRende
 import type { StudioRendererWaitEntry } from "../../../packages/pipeline/src/hosted/studio/renderer-wait.ts";
 import type { StudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-request.ts";
 import { resumeStudioStudyRequest } from "../../../packages/pipeline/src/hosted/studio/study-work.ts";
+import { resumeStudioAnimatic } from "../../../packages/pipeline/src/hosted/studio/animatic-continuation.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { publishStudioStartFrame } from "../../../packages/pipeline/src/hosted/studio/provider-asset.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
@@ -885,6 +886,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   }),
   resumeStudyRequest: (address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number) =>
    resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),
+  resumeAnimatic: (address: StudioAddress, expectedEpoch: string | null) => resumeStudioAnimatic(studio, address, expectedEpoch),
   async reconcileUnknown(address, operation, guard, saved, save, deadlines) {
    const release = await providerPermitUntil(deadlines.admissionUntilMs, clock);
    if (release === null) return "pending";

@@ -183,11 +183,15 @@ async function readAuthorizedClaim(tx: StateTransaction, address: StudioAddress,
  * the same inputs changes nothing, and a queued record older than a minute is started again. The record carries the
  * work epoch the production holds when the request commits. A request that starts a record again carries it to the epoch
  * now in force, and a record requested under an earlier epoch is started again at once, because no run could claim it.
+ * A caller that began under an epoch passes it: the request is then refused, writing nothing, once the production holds
+ * another, so a pause and a resume cannot move work the caller started into the new epoch. Without one, the request adopts
+ * the epoch in force.
  */
 export async function requestEditorialRender(
   rt: StudioEditorialRequestRuntime,
   address: StudioAddress,
   input: StudioEditorialRenderInput,
+  options: { readonly expectedEpoch?: string | null } = {},
 ): Promise<{ readonly renderId: string; readonly state: StudioEditorialRenderState; readonly started: boolean }> {
   const checked = validateStudioProgramPlan(input.plan);
   if (!checked.valid) throw new StudioEditorialRenderRefused("invalid_plan", "the render plan is not valid");
@@ -206,7 +210,7 @@ export async function requestEditorialRender(
   const stamp = iso(now);
   const path = editorialRenderPath(address, renderId);
   // A held or archived production starts no render: its plan is not stored, and no record or job is made.
-  await assertStudioWorkActive(rt.db, address);
+  await assertStudioWorkActive(rt.db, address, options.expectedEpoch);
   if (await rt.db.get<unknown>(path) === null) {
     // A record is written only after its plan, so the job can always read the plan its record names.
     const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
@@ -216,7 +220,7 @@ export async function requestEditorialRender(
   }
 
   const result = await rt.db.transaction(async (tx) => {
-    const fence = await assertStudioWorkActive(tx, address);
+    const fence = await assertStudioWorkActive(tx, address, options.expectedEpoch);
     const existing = await readRecord(tx, address, renderId);
     const index = await readIndex(tx, address);
     const indexPath = editorialRenderIndexPath(address);

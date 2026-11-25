@@ -361,14 +361,23 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   return version;
 }
 
-/** Whether the round's open version names other people than the live policy would name now: a person invited or withdrawn since it opened. */
-export async function studioRoundRosterChanged(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, reads: StudioReads): Promise<boolean> {
+/**
+ * The people the round's open version names (`frozen`, null when none is open) and the people the live policy would name
+ * now (`live`), each sorted by account. They differ once someone is invited or withdrawn after the version opened.
+ */
+export async function studioRoundRoster(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, reads: StudioReads): Promise<{ readonly live: readonly string[]; readonly frozen: readonly string[] | null }> {
   const production = await (await loadStageBindingSource(rt.db, address, reads.release)).productionView();
   const record = currentRound(production.review, round);
-  if (record === null) return false;
-  const frozen = rosterOf(record.version.eligibleReviewersByRole);
-  const live = rosterOf(reviewersOf(round, production.state.policy, production.review, address.accountId));
-  return frozen.length !== live.length || frozen.some((id, index) => id !== live[index]);
+  return {
+    live: rosterOf(reviewersOf(round, production.state.policy, production.review, address.accountId)),
+    frozen: record === null ? null : rosterOf(record.version.eligibleReviewersByRole),
+  };
+}
+
+/** Whether the round's open version names other people than the live policy would name now: a person invited or withdrawn since it opened. */
+export async function studioRoundRosterChanged(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, reads: StudioReads): Promise<boolean> {
+  const { live, frozen } = await studioRoundRoster(rt, address, round, reads);
+  return frozen !== null && (frozen.length !== live.length || frozen.some((id, index) => id !== live[index]));
 }
 
 function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", outcome?: StudioReviewOutcome): { readonly decision?: { readonly value: "approve" | "reject"; readonly reason?: string }; readonly vector?: readonly StudioVectorItem[]; readonly outcome?: StudioReviewOutcome } {

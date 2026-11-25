@@ -2,24 +2,25 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { artifactRefSchema, digestSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
-import type { StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
+import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
+import { StateConflict } from "../production-state.ts";
 import type { StudioRenderJob } from "./agent-ports.ts";
 import { buildStudioAnimatic, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticSources } from "./animatic.ts";
-import { parseStudioAnimaticEvidence, studioAnimaticEvidencePath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
-import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
-import { studioDigest, type StudioRuntime } from "./contract.ts";
+import { parseStudioAnimaticEvidence, readStudioAnimaticEvidence, studioAnimaticEvidencePath, studioAnimaticWorkPath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
+import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioBindingState, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { readEditorialRender, requestEditorialRender } from "./editorial/renders.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { makeStudioAnimaticSources } from "./intent-generation.ts";
 import type { StudioMediaRuntime } from "./media-ports.ts";
+import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
-import { requestStudioReviewMedia, type StudioReviewMediaRequestResult } from "./review-media.ts";
-import { StudioRoundRefused, studioEligibleReviewers, studioRoundView } from "./rounds.ts";
+import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
+import { requestStudioReviewMedia, studioReviewMediaFor, type StudioReviewMediaRequestResult } from "./review-media.ts";
+import { StudioRoundRefused, studioRoundRoster, studioRoundView } from "./rounds.ts";
 import { openStudioScreening, SCREENING_ROUND } from "./screening.ts";
 
 /** How long the timeline file may take to reach the store: the same bound a render's own files have. */
@@ -27,28 +28,66 @@ const STORE_WINDOW_MS = 10 * 60 * 1000;
 
 export type StudioAnimaticMakeRuntime = StudioRuntime & { readonly media: StudioMediaRuntime };
 
+/**
+ * `expectedEpoch` is the work epoch the caller began under. Absent, it is the epoch in force when the call starts. Either
+ * way the call is refused, before it reads or writes anything else, unless the production is active under it, and
+ * everything the call starts or writes carries it: a pause or a resume part-way through stops the call instead of moving
+ * its work into the new epoch.
+ */
+export interface StudioAnimaticOptions {
+  readonly expectedEpoch?: string | null | undefined;
+}
+
 export interface StudioAnimaticRecordInput {
   /** What was rendered: the timeline file and the plan the renderer ran. */
   readonly build: StudioAnimaticBuild;
   /** The production plan the sources were read from. The animatic is recorded only while it is still the current plan. */
   readonly plan: { readonly revision: number; readonly digest: string; readonly fps: number };
   readonly renderId: string;
-  /** The artifacts the animatic was made from, kept on its revision. */
+  /** The artifacts the animatic was made from, kept on its revision. Each must still be the current revision when the animatic is recorded. */
   readonly inputs: readonly ArtifactRef[];
-  readonly expectedEpoch?: string | null;
+  /** The graph's input digest for the animatic when those sources were read. Absent: the live digest is taken. A digest that has moved since makes the render stale. */
+  readonly inputDigest?: string | undefined;
+  /** The work item this render belongs to. The record settles exactly this item in the transaction that writes the revision, so a render is recorded once however many advance it. */
+  readonly work?: { readonly workId: string } | undefined;
+  readonly expectedEpoch?: string | null | undefined;
 }
 
 export type StudioAnimaticRecorded =
   | { readonly kind: "recorded"; readonly revision: StudioRevision; readonly review: StudioReviewMediaRequestResult }
-  /** The plan moved after the sources were read, so what was rendered answers an older plan. Nothing was written. */
-  | { readonly kind: "stale" };
+  /** The plan or a source moved after the render was asked for, so what was rendered answers older inputs. Nothing was written. */
+  | { readonly kind: "stale" }
+  /** The work item this render belongs to is gone: another advancement recorded it, or dropped it. Nothing was written. */
+  | { readonly kind: "settled" };
 
 /**
- * Records a finished render as the `animatic`: the OTIO timeline into the store, then one transaction writing the revision
- * and the evidence sidecar that carries the measurement. The revision's digest is the timeline file's, so the gate reads
- * the bytes it judges. The review copy is requested once the revision stands; the screening opens when that copy is finished.
+ * The work epoch a call works under: the caller's, or the one in force when the call starts. The production must be active
+ * under it. Every write of the call then carries the same epoch.
+ */
+async function studioAnimaticEpoch(db: StudioReader, address: StudioAddress, expectedEpoch: string | null | undefined): Promise<string | null> {
+  const epoch = expectedEpoch !== undefined ? expectedEpoch : (await readStudioWorkFence(db, address)).epoch;
+  await assertStudioWorkActive(db, address, epoch);
+  return epoch;
+}
+
+/** Thrown inside the commit transaction to abandon it: the render's work item was settled by another, or one of its inputs moved. */
+class StudioAnimaticCommitRefused extends Error {
+  constructor(readonly outcome: "stale" | "settled") {
+    super(`the animatic was not recorded: ${outcome}`);
+    this.name = "StudioAnimaticCommitRefused";
+  }
+}
+
+/**
+ * Records a finished render as the `animatic`: the OTIO timeline into the store, then one transaction that writes the
+ * revision and the evidence sidecar carrying the measurement and settles the render's work item. The revision's digest is
+ * the timeline file's, so the gate reads the bytes it judges. The same transaction reads every input the render ran on and
+ * the work item: it commits only while each input is still the revision the render used and the item is still this one, so
+ * a render of old inputs is never stamped current and a render is never recorded twice. The review copy is requested once
+ * the revision stands; if that request fails, the next advancement asks again for the revision that is there.
  */
 export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, address: StudioAddress, input: StudioAnimaticRecordInput): Promise<StudioAnimaticRecorded> {
+  const epoch = await studioAnimaticEpoch(rt.db, address, input.expectedEpoch);
   const { build } = input;
   const render = await readEditorialRender(rt.db, address, input.renderId);
   if (render === null || render.state !== "finished" || render.outcome === null || render.outcome.status !== "ok") throw new StudioAnimaticRefused("invalid_sources", "the render has not finished");
@@ -59,8 +98,10 @@ export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, addres
 
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   if (!state.plan.ok || state.plan.digest !== input.plan.digest) return { kind: "stale" };
-  const inputDigest = studioArtifactInputDigest(state, "animatic");
-  if (!inputDigest.ok) throw new StudioAnimaticRefused("invalid_sources", `the animatic's inputs are not current: ${inputDigest.reasons.join("; ")}`);
+  const live = studioArtifactInputDigest(state, "animatic");
+  if (!live.ok) throw new StudioAnimaticRefused("invalid_sources", `the animatic's inputs are not current: ${live.reasons.join("; ")}`);
+  if (input.inputDigest !== undefined && input.inputDigest !== live.digest) return { kind: "stale" };
+  const inputDigest = input.inputDigest ?? live.digest;
 
   const current = await readStudioArtifact(rt.db, { ...address, artifactId: "animatic" });
   const base = current?.pointer.revision ?? null;
@@ -77,26 +118,51 @@ export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, addres
     rt.media.store.put({ ...address, unitId: "animatic", operation: input.renderId }, build.timeline.bytes, "application/json"));
   if (stored.digest !== build.timeline.digest) throw new StateConflict("the stored timeline differs from the timeline that was built");
 
-  const written = await writeStudioArtifact(rt.db, {
-    ...address, artifactId: "animatic", type: "animatic", baseRevision: base, content: null, digest: build.timeline.digest,
-    author: { kind: "system", component: "studio.animatic" }, origin: "transform", summary: "Animatic",
-    inputs: [...input.inputs], inputDigest: inputDigest.digest,
-  }, {
-    ...(rt.clock === undefined ? {} : { clock: rt.clock }),
-    ...(input.expectedEpoch === undefined ? {} : { expectedEpoch: input.expectedEpoch }),
-    guard: async (tx) => { tx.create(studioAnimaticEvidencePath(address, revision), record); },
-  });
+  let written: StudioRevision;
+  try {
+    written = await writeStudioArtifact(rt.db, {
+      ...address, artifactId: "animatic", type: "animatic", baseRevision: base, content: null, digest: build.timeline.digest,
+      author: { kind: "system", component: "studio.animatic" }, origin: "transform", summary: "Animatic",
+      inputs: [...input.inputs], inputDigest,
+    }, {
+      ...(rt.clock === undefined ? {} : { clock: rt.clock }),
+      expectedEpoch: epoch,
+      guard: async (tx) => {
+        // Every read first, then the writes: the item and each input are read in the transaction that installs the revision.
+        const [standing, ...pointers] = await Promise.all([
+          tx.get<unknown>(studioAnimaticWorkPath(address)),
+          ...input.inputs.map((ref) => tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, ref.artifactId))),
+        ]);
+        if (input.work !== undefined && (standing === null || workSchema.parse(standing).workId !== input.work.workId)) throw new StudioAnimaticCommitRefused("settled");
+        if (pointers.some((pointer, index) => pointer === null || pointer.revision !== input.inputs[index]!.revision || pointer.digest !== input.inputs[index]!.digest)) throw new StudioAnimaticCommitRefused("stale");
+        if (input.work !== undefined) tx.delete(studioAnimaticWorkPath(address));
+        tx.create(studioAnimaticEvidencePath(address, revision), record);
+      },
+    });
+  } catch (error) {
+    if (error instanceof StudioAnimaticCommitRefused) return { kind: error.outcome };
+    // The base moved because another advancement recorded this very render first: its commit settled the item.
+    if (error instanceof StudioArtifactConflict && input.work !== undefined) {
+      const standing = await readWork(rt.db, address);
+      if (standing === null || standing.workId !== input.work.workId) return { kind: "settled" };
+    }
+    throw error;
+  }
   if (written.revision !== revision) throw new StateConflict("the animatic revision moved while it was written");
-  const review = await requestStudioReviewMedia(rt, address, studioAnimaticReviewSource(record, { productionId: address.productionId, version: revision }), null, undefined, input.expectedEpoch);
+  const review = await requestStudioReviewMedia(rt, address, studioAnimaticReviewSource(record, { productionId: address.productionId, version: revision }), null, undefined, epoch);
   return { kind: "recorded", revision: written, review };
 }
 
 const fileSchema = z.object({ digest: digestSchema, bytes: z.number().int().positive(), mediaType: z.string().min(1).max(200) }).strict();
 const workSchema = z.object({
-  format: z.literal("studio-animatic-work-v1"),
+  format: z.literal("studio-animatic-work-v2"),
+  workId: z.string().regex(/^[0-9a-f]{32}$/),
+  epoch: z.string().min(1).max(200).nullable(),
   renderId: z.string().regex(/^render_[0-9a-f]{32}$/),
+  version: z.number().int().positive(),
   plan: z.object({ revision: z.number().int().positive(), digest: digestSchema, fps: z.number().int().positive() }).strict(),
   inputs: z.array(artifactRefSchema),
+  inputDigest: digestSchema,
   sources: z.object({
     productionId: z.string().min(1),
     plan: z.object({ revision: z.number().int().positive(), digest: digestSchema, fps: z.number().int().positive(), width: z.number().int().positive(), height: z.number().int().positive() }).strict(),
@@ -106,22 +172,29 @@ const workSchema = z.object({
   }).strict(),
 }).strict();
 
-/** What the maker keeps between the request of a render and the record of its result: the sources the render ran on. */
+/** What the maker keeps between the request of a render and the record of its result: the sources the render ran on, and who may record it. */
 export interface StudioAnimaticWork {
-  readonly format: "studio-animatic-work-v1";
+  readonly format: "studio-animatic-work-v2";
+  /** Names this item. The record settles exactly this one. */
+  readonly workId: string;
+  /** The work epoch the item was started under. Only a call under the same epoch records it. */
+  readonly epoch: string | null;
   readonly renderId: string;
+  /** The `animatic` revision the render is for. */
+  readonly version: number;
   readonly plan: { readonly revision: number; readonly digest: string; readonly fps: number };
   readonly inputs: readonly ArtifactRef[];
+  /** The graph's input digest for the animatic when the sources were read. The revision carries it. */
+  readonly inputDigest: string;
   readonly sources: StudioAnimaticSources;
 }
-const workPath = (address: StudioAddress): string => `${hostedProductionPath(address.accountId, address.productionId)}/animaticWork/current`;
-async function readWork(db: Pick<StateDatabase, "get">, address: StudioAddress): Promise<StudioAnimaticWork | null> {
-  const raw = await db.get<unknown>(workPath(address));
+async function readWork(db: StudioReader, address: StudioAddress): Promise<StudioAnimaticWork | null> {
+  const raw = await db.get<unknown>(studioAnimaticWorkPath(address));
   return raw === null ? null : workSchema.parse(raw);
 }
 
 export type StudioAnimaticProgress =
-  | { readonly kind: "held"; readonly reason: "plan_unavailable" | "sources_missing" | "tools_unavailable" | "render_unavailable" | "render_failed"; readonly detail: string }
+  | { readonly kind: "held"; readonly reason: "plan_unavailable" | "sources_missing" | "tools_unavailable" | "render_unavailable" | "render_failed" | "review_failed"; readonly detail: string }
   /** A scratch narration or the temporary score was started; the animatic waits for it. */
   | { readonly kind: "queued"; readonly actionId: string }
   | { readonly kind: "rendering"; readonly renderId: string }
@@ -149,12 +222,28 @@ async function makeClip(rt: StudioAnimaticMakeRuntime, address: StudioAddress, i
   return outcome.status === "ok" && outcome.outputs.length === 1 && output !== undefined ? { digest: output.digest, bytes: output.bytes, mediaType: "video/mp4" } : null;
 }
 
+/** Whether the production's animatic is the render of its current plan, and its inputs are current. */
+export function studioAnimaticCurrent(state: StudioBindingState): boolean {
+  const animatic = state.artifacts.get("animatic");
+  return animatic?.animatic !== undefined && state.plan.ok && animatic.animatic.measurement.plan.digest === state.plan.digest && studioArtifactCurrency(state, "animatic").current;
+}
+
 /**
  * One step toward the animatic: start the scratch narration or the temporary score that is missing, or, with every source
  * in the store, make a picture for each shot, build the plan and the timeline, and request the render. The render's result
  * is recorded by `advanceStudioAnimatic`. Nothing here decides a gate.
+ *
+ * The step runs under one work epoch, checked before anything is read or started. The render is requested under it, and the
+ * work item that remembers the render carries it, so only a call under the same epoch records the result. A second call
+ * while an item stands starts nothing: the item stands.
  */
-export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null } = {}): Promise<StudioAnimaticProgress> {
+export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address: StudioAddress, options: StudioAnimaticOptions = {}): Promise<StudioAnimaticProgress> {
+  const epoch = await studioAnimaticEpoch(rt.db, address, options.expectedEpoch);
+  const standing = await readWork(rt.db, address);
+  if (standing !== null) {
+    return standing.epoch === epoch ? { kind: "rendering", renderId: standing.renderId }
+      : { kind: "waiting", detail: "The animatic's render was started before the production was paused. Advance it to start it again." };
+  }
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   if (!state.plan.ok) return { kind: "held", reason: "plan_unavailable", detail: "The shot plan is unavailable." };
   const plan = state.plan.plan;
@@ -164,9 +253,11 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const needed = [...lines.map((line) => `scratch-narration/${line.id}`), "temp-score"];
   const stale = needed.filter((id) => state.artifacts.get(id) === undefined || !studioArtifactCurrency(state, id).current);
   if (stale.length > 0) {
-    const started = await makeStudioAnimaticSources(rt, address, options.expectedEpoch === undefined ? {} : { expectedWorkEpoch: options.expectedEpoch });
+    const started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch });
     return started.kind === "queued" ? started : { kind: "held", reason: "sources_missing", detail: started.kind === "waiting" ? started.reason : `${stale.join(", ")} is not current.` };
   }
+  const inputDigest = studioArtifactInputDigest(state, "animatic");
+  if (!inputDigest.ok) return { kind: "held", reason: "sources_missing", detail: `The animatic's inputs are not current: ${inputDigest.reasons.join("; ")}` };
   const stored = async (artifactId: string) => {
     const artifact = state.artifacts.get(artifactId);
     if (artifact === undefined) return null;
@@ -199,7 +290,7 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
     refs.push(found.ref);
     const clip = await makeClip(rt, address, {
       shotId: shot.id, study: { digest: found.media.digest, bytes: found.media.bytes, mediaType: type as StudyType }, frames: shot.targetFrames, fps: plan.fps,
-      ...size, runId, expectedEpoch: options.expectedEpoch ?? null,
+      ...size, runId, expectedEpoch: epoch,
     });
     if (clip === null) return { kind: "held", reason: "tools_unavailable", detail: `The picture of shot ${shot.id} could not be made.` };
     shots.push({ shotId: shot.id, frames: shot.targetFrames, clip });
@@ -212,47 +303,121 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   try { build = buildStudioAnimatic(sources); }
   catch (error) { if (error instanceof StudioAnimaticRefused) return { kind: "held", reason: "sources_missing", detail: error.message }; throw error; }
   const current = await readStudioArtifact(rt.db, { ...address, artifactId: "animatic" });
+  const version = (current?.pointer.revision ?? 0) + 1;
   const requested = await requestEditorialRender({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), media: rt.media, editorial: rt.editorial }, address, {
-    kind: "cut", subject: { stageId: "animatic", version: (current?.pointer.revision ?? 0) + 1, candidateId: null },
+    kind: "cut", subject: { stageId: "animatic", version, candidateId: null },
     plan: build.program, inputs: refs, writes: null, timeline: null,
+  }, { expectedEpoch: epoch });
+  const work: StudioAnimaticWork = {
+    format: "studio-animatic-work-v2", workId: randomBytes(16).toString("hex"), epoch, renderId: requested.renderId, version,
+    plan: { revision: planArtifact.revision, digest: state.plan.digest, fps: plan.fps }, inputs: refs, inputDigest: inputDigest.digest, sources,
+  };
+  const now = (rt.clock ?? Date.now)();
+  const kept = await rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, epoch);
+    const raw = await tx.get<unknown>(studioAnimaticWorkPath(address));
+    const existing = raw === null ? null : workSchema.parse(raw);
+    // The production stays in the work index while the item stands, so the sweep records a render that finishes in another process.
+    const open = await prepareStudioOpenWork(tx, address, now);
+    // Another call that began under this epoch kept its item first: it stands, and this render is the same render (or an orphan nobody records).
+    if (existing !== null && existing.epoch === epoch) return existing;
+    tx.set(studioAnimaticWorkPath(address), workSchema.parse(work));
+    open();
+    return work;
   });
-  const work: StudioAnimaticWork = { format: "studio-animatic-work-v1", renderId: requested.renderId, plan: { revision: planArtifact.revision, digest: state.plan.digest, fps: plan.fps }, inputs: refs, sources };
+  return { kind: "rendering", renderId: kept.renderId };
+}
+
+/** Drops exactly this work item, if it still stands. */
+async function dropWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, workId: string, epoch: string | null): Promise<void> {
   await rt.db.transaction(async (tx) => {
-    await assertStudioWorkActive(tx, address, options.expectedEpoch);
-    tx.set(workPath(address), workSchema.parse(work));
+    await assertStudioWorkActive(tx, address, epoch);
+    const raw = await tx.get<unknown>(studioAnimaticWorkPath(address));
+    if (raw === null || workSchema.parse(raw).workId !== workId) return;
+    tx.delete(studioAnimaticWorkPath(address));
   });
-  return { kind: "rendering", renderId: requested.renderId };
 }
 
 /**
- * The animatic's next step, wherever it stands: record a finished render, start the next source or the render, or open
- * the screening when the animatic is current and its review copy is finished. Safe to call again at any time; the wake
- * after a render finishes, and each act the studio runs, call it.
+ * The work item's next step, or null when the item is gone and the animatic is read from the production's state instead.
+ * An item started under another epoch is dropped: no call under this one may record what the old epoch began.
  */
-export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null } = {}): Promise<StudioAnimaticProgress> {
-  const epoch = options.expectedEpoch === undefined ? {} : { expectedEpoch: options.expectedEpoch };
-  const clear = () => rt.db.transaction(async (tx) => { await assertStudioWorkActive(tx, address, options.expectedEpoch); tx.delete(workPath(address)); });
+async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, work: StudioAnimaticWork, epoch: string | null): Promise<StudioAnimaticProgress | null> {
+  if (work.epoch !== epoch) {
+    await dropWork(rt, address, work.workId, epoch);
+    return null;
+  }
+  const render = await readEditorialRender(rt.db, address, work.renderId);
+  if (render === null || render.state === "queued" || render.state === "running") {
+    if (render !== null && rt.editorial !== undefined) {
+      // The same request again: a record that was never started, or whose run died, is started again. A fresh one changes nothing.
+      await requestEditorialRender({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), media: rt.media, editorial: rt.editorial }, address, {
+        kind: "cut", subject: { stageId: "animatic", version: work.version, candidateId: null },
+        plan: buildStudioAnimatic(work.sources).program, inputs: work.inputs, writes: null, timeline: null,
+      }, { expectedEpoch: work.epoch });
+    }
+    return { kind: "waiting", detail: "The animatic is rendering." };
+  }
+  if (render.state === "failed" || render.outcome === null || render.outcome.status !== "ok") {
+    await dropWork(rt, address, work.workId, epoch);
+    return { kind: "held", reason: "render_failed", detail: render.failure?.detail ?? render.outcome?.detail ?? "The render did not finish." };
+  }
+  const recorded = await recordStudioAnimatic(rt, address, {
+    build: buildStudioAnimatic(work.sources), plan: work.plan, renderId: work.renderId, inputs: work.inputs, inputDigest: work.inputDigest,
+    work: { workId: work.workId }, expectedEpoch: epoch,
+  });
+  if (recorded.kind === "recorded") return { kind: "recorded", revision: recorded.revision.revision };
+  if (recorded.kind === "settled") return null;
+  // A source moved while the render ran: what it made answers older inputs. The item is dropped and the animatic is made again.
+  await dropWork(rt, address, work.workId, epoch);
+  return makeStudioAnimatic(rt, address, { expectedEpoch: epoch });
+}
+
+/**
+ * The animatic's review copy, asked for again when the first request did not land: the same source is the same copy, so
+ * asking is safe whenever the copy is not finished. "finished", "failed" for good, or "preparing".
+ */
+async function reviewCopyOf(rt: StudioAnimaticMakeRuntime, address: StudioAddress, animatic: { readonly revision: number; readonly digest: string }, epoch: string | null): Promise<"finished" | "failed" | "preparing"> {
+  const read = await studioReviewMediaFor(rt.db, address, "animatic", animatic.revision);
+  if (read?.state.state === "finished") return "finished";
+  const evidence = await readStudioAnimaticEvidence(rt.db, address, animatic.revision, animatic.digest);
+  if (evidence === null) return "failed";
+  const requested = await requestStudioReviewMedia(rt, address, studioAnimaticReviewSource(evidence, { productionId: address.productionId, version: animatic.revision }), null, undefined, epoch);
+  if (requested.state.state === "finished") return "finished";
+  return requested.state.state === "failed" ? "failed" : "preparing";
+}
+
+/**
+ * The animatic's next step, wherever it stands: record a finished render, start the next source or the render, ask again for
+ * a review copy that was never made, or open the screening when the animatic is current and its review copy is finished.
+ * Safe to call again at any time, and from any number of callers at once: a render is recorded once, the copy is asked for
+ * once per source, and the screening names the screeners invited now. The wake after a render finishes, the sweep, and each
+ * act the studio runs call it.
+ *
+ * It works under one work epoch (the caller's, or the one in force), checked first. A render started under another epoch
+ * is dropped and made again under this one.
+ */
+export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, address: StudioAddress, options: StudioAnimaticOptions = {}): Promise<StudioAnimaticProgress> {
+  const epoch = await studioAnimaticEpoch(rt.db, address, options.expectedEpoch);
   const work = await readWork(rt.db, address);
   if (work !== null) {
-    const render = await readEditorialRender(rt.db, address, work.renderId);
-    if (render === null || render.state === "queued" || render.state === "running") return { kind: "waiting", detail: "The animatic is rendering." };
-    if (render.state === "failed" || render.outcome === null || render.outcome.status !== "ok") {
-      await clear();
-      return { kind: "held", reason: "render_failed", detail: render.failure?.detail ?? render.outcome?.detail ?? "The render did not finish." };
-    }
-    const recorded = await recordStudioAnimatic(rt, address, { build: buildStudioAnimatic(work.sources), plan: work.plan, renderId: work.renderId, inputs: work.inputs, ...epoch });
-    await clear();
-    return recorded.kind === "stale" ? makeStudioAnimatic(rt, address, options) : { kind: "recorded", revision: recorded.revision.revision };
+    const progress = await advanceWork(rt, address, work, epoch);
+    if (progress !== null) return progress;
   }
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
-  const animatic = state.artifacts.get("animatic");
-  const current = animatic?.animatic !== undefined && state.plan.ok && animatic.animatic.measurement.plan.digest === state.plan.digest && studioArtifactCurrency(state, "animatic").current;
-  if (!current) return makeStudioAnimatic(rt, address, options);
-  const view = await studioRoundView(rt, address, { kind: "person", accountId: address.accountId }, SCREENING_ROUND, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
-  if (view.version !== null) return { kind: "screening", version: view.version.version };
-  // A review version shows itself to the people named when it opens, so it waits until someone is invited to screen.
-  if ((studioEligibleReviewers(state.policy, "screening", address.accountId).screener ?? []).length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
-  try { return { kind: "screening", version: (await openStudioScreening(rt, address)).version }; }
+  if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch });
+  const animatic = state.artifacts.get("animatic")!;
+  const copy = await reviewCopyOf(rt, address, animatic, epoch);
+  if (copy === "failed") return { kind: "held", reason: "review_failed", detail: "The review copy of the animatic could not be made." };
+  if (copy === "preparing") return { kind: "waiting", detail: "The review copy is still being prepared." };
+  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const owner = { kind: "person" as const, accountId: address.accountId };
+  const [view, roster] = await Promise.all([studioRoundView(rt, address, owner, SCREENING_ROUND, reads), studioRoundRoster(rt, address, SCREENING_ROUND, reads)]);
+  // The version shows itself to the people it names when it opens, so a version stands only for the screeners it was opened for.
+  const named = view.version !== null && roster.frozen !== null && roster.frozen.length === roster.live.length && roster.frozen.every((id, index) => id === roster.live[index]);
+  if (view.version !== null && named) return { kind: "screening", version: view.version.version };
+  if (roster.live.length === 0) return { kind: "waiting", detail: "No screener is invited yet." };
+  try { return { kind: "screening", version: (await openStudioScreening(rt, address, { expectedEpoch: epoch })).version }; }
   catch (error) {
     if (error instanceof StudioRoundRefused && error.code === "not_ready") return { kind: "waiting", detail: "The review copy is still being prepared." };
     throw error;
@@ -261,8 +426,9 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
 
 /**
  * The wake after an editorial render finishes: a local stack passes this to `localEditorialJobs`. A render for another
- * stage, or a runtime with no media, is left alone. The deployed job runs in its own process with no studio runtime, so its
- * wake is the studio's next act or sweep calling `advanceStudioAnimatic`.
+ * stage, or a runtime with no media, is left alone. The wake advances under the epoch the render was requested under: a
+ * production paused or resumed since is not advanced by the old epoch, and its next act or sweep advances it under the new
+ * one. The deployed job runs in its own process with no studio runtime, so its wake is the work sweep (`resumeStudioAnimatic`).
  */
 export function studioAnimaticWake(runtime: () => StudioRuntime): (target: StudioAddress & { readonly renderId: string }) => Promise<void> {
   return async (target) => {
@@ -270,6 +436,10 @@ export function studioAnimaticWake(runtime: () => StudioRuntime): (target: Studi
     if (rt.media === undefined) return;
     const render = await readEditorialRender(rt.db, target, target.renderId);
     if (render === null || render.subject.stageId !== "animatic") return;
-    await advanceStudioAnimatic({ ...rt, media: rt.media }, { accountId: target.accountId, productionId: target.productionId });
+    try {
+      await advanceStudioAnimatic({ ...rt, media: rt.media }, { accountId: target.accountId, productionId: target.productionId }, { expectedEpoch: render.workEpoch });
+    } catch (error) {
+      if (!(error instanceof StudioWorkStopped)) throw error;
+    }
   };
 }
