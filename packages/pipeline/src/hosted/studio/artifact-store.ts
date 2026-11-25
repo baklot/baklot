@@ -41,6 +41,7 @@ import {
   type StudioArtifactSnapshot,
 } from "./contract.ts";
 import { readStudioBoardIndex } from "./board-index-record.ts";
+import { readStudioAnimaticEvidence } from "./animatic-record.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
@@ -509,7 +510,11 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
       if (record.author.kind === "system" && record.author.component === "studio-records" && type === "board" && boardIndex === null) {
         throw new StateValueIntegrityError("board index sidecar is missing");
       }
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }) };
+      const animatic = type === "animatic" && artifactId === "animatic" ? await readStudioAnimaticEvidence(db, address, entry.revision, entry.digest) : null;
+      if (record.author.kind === "system" && record.author.component === "studio.animatic" && type === "animatic" && animatic === null) {
+        throw new StateValueIntegrityError("animatic evidence sidecar is missing");
+      }
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }) };
     }));
     return artifacts.map((result) => valueOf(result));
   }));

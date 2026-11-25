@@ -24,6 +24,7 @@ import type { StudioProgramWorker } from "../../../../bridge/src/program-client.
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
+import type { StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
 import {
   STUDIO_ADMISSION,
   STUDIO_ARTIFACT_INDEX_FORMAT,
@@ -160,6 +161,8 @@ export type StudioArtifactSnapshot = {
   readonly inputDigest: string | null;
   /** Present on board revisions made by the studio-records indexer. */
   readonly boardIndex?: StudioBoardIndex;
+  /** Present on animatic revisions made by the animatic maker: the measurement, the timeline file and the files it names. */
+  readonly animatic?: StudioAnimaticEvidenceRecord;
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
