@@ -61,6 +61,8 @@ export interface PaidFakeOptions {
  readonly video?: "matching" | "black";
  /** The credits KIE reports each of its tasks consumed. Default 3. */
  readonly kieCredits?: number;
+ /** The thinking tokens Gemini reports each read used, on top of its answer: a read that costs more than the studio quoted. Default 0. */
+ readonly geminiThoughtsTokens?: number;
 }
 
 /** Every vendor the run sends to, as in-process wire fakes behind one fetch, with media the studio's own store can measure. */
@@ -82,7 +84,7 @@ export async function createPaidFakes(options: PaidFakeOptions = {}): Promise<Pa
  const kie = createKieWireFake({ apiKey: FAKE_KIE_KEY, steps: [{ state: "success" }], outputBytes: videos.fal, creditsConsumed: options.kieCredits ?? 3 });
  const elevenLabs = createElevenLabsWireFake();
  // The reads answer in the one shape the run asks for. The OpenAI read is refused before any send (no sourced image rate), so its fake keeps its default.
- const gemini = createGeminiWireFake({ answerText: JSON.stringify({ summary: "a paper boat on a pond" }) });
+ const gemini = createGeminiWireFake({ answerText: JSON.stringify({ summary: "a paper boat on a pond" }), ...(options.geminiThoughtsTokens === undefined ? {} : { thoughtsTokens: options.geminiThoughtsTokens }) });
  const openai = createOpenAIWireFake();
  let sent = 0;
  const base = mountStudioWireFakes({ fal, atlasCloud: { fetch: atlasFetch }, kie: { fetch: kieFetch }, elevenLabs: { fetch: elevenLabsFetch }, openai, gemini });

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { readStudioLedger } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
 import { enqueueStudioMediaJob, readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import type { VendorFetch } from "../server/deps.ts";
 import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
@@ -15,18 +16,22 @@ const A1 = { reservationId: "paid-routes-1-1", reservedMicros: 15_000_000, remai
 interface MemorySink {
  readonly sink: PaidRunSink;
  readonly settlements: { readonly spentMicros: number; readonly heldMicros: number }[];
+ /** The index of the summary each step ended with: what the next step's write-ahead hold is added to. */
+ readonly stepEnds: number[];
  readonly outputs: Map<string, number>;
  evidence(): PaidRunEvidence | null;
 }
 function memorySink(): MemorySink {
  const settlements: { spentMicros: number; heldMicros: number }[] = [];
+ const stepEnds: number[] = [];
  const outputs = new Map<string, number>();
  let evidence: PaidRunEvidence | null = null;
  return {
-  settlements, outputs, evidence: () => evidence,
+  settlements, stepEnds, outputs, evidence: () => evidence,
   sink: {
    async writeSettlement(totals) { settlements.push({ ...totals }); },
-   async writeEvidence(next) { evidence = next; },
+   // The run writes a step's ending summary and then its evidence, so the summary written last is where that step ended.
+   async writeEvidence(next) { evidence = next; stepEnds.push(settlements.length - 1); },
    async writeOutput(name, bytes) { outputs.set(name, bytes.byteLength); },
   },
  };
@@ -39,21 +44,30 @@ interface Receipts {
 }
 
 /**
- * Inside the vendor's endpoint, at receipt: the latest settlement summary must already hold this request's whole cap on top of the
- * one the previous step ended with. A route that drops its write-ahead hold, holds less than its cap, or moves it after the send
- * fails here, whatever the final totals say. A request is told from its route by the model its url or body names.
+ * Inside the vendor's endpoint, at receipt: the latest settlement summary must already hold this request on top of the one the
+ * previous step ended with, at the lower of its reviewed ceiling and twice the quote the studio bound for it, and no more than its
+ * ceiling where twice the quote is below it. A route that drops its write-ahead hold, holds less than its bound, or leaves the
+ * table's estimate standing over a smaller quote fails here, whatever the final totals say. A request is told from its route by the
+ * model its url or body names.
  */
-function watchReceipt(plan: PaidQuotePlan, settlements: readonly { readonly spentMicros: number; readonly heldMicros: number }[], url: string, body: string, receipts: Receipts): void {
+async function watchReceipt(plan: PaidQuotePlan, memory: MemorySink, world: PaidWorld | null, url: string, body: string, receipts: Receipts): Promise<void> {
  const haystack = `${url} ${body}`;
  const caps = plan.lines.flatMap((line) => [{ model: line.model, cap: line.capMicros }, ...(line.still === null ? [] : [{ model: line.still.model, cap: line.still.capMicros }])])
   .filter((candidate) => haystack.includes(candidate.model.replace(/^atlas:/, "")));
  if (caps.length === 0) return;
  const cap = Math.min(...caps.map((candidate) => candidate.cap));
- const latest = settlements.at(-1) ?? { spentMicros: 0, heldMicros: 0 };
- const before = settlements.at(-2) ?? { spentMicros: 0, heldMicros: 0 };
+ // The request the studio is sending has its own ledger row, in dispatching, before the request can leave: its quote is what the hold is bound to.
+ const rows = world === null ? [] : (await readStudioLedger(world.db, world.address)).rows;
+ const sending = rows.find((row) => row.state === "dispatching" && haystack.includes(row.model.replace(/^atlas:/, "")));
+ const bound = sending === undefined ? cap : Math.min(cap, 2 * sending.maximumMicros);
+ const zero = { spentMicros: 0, heldMicros: 0 };
+ const latest = memory.settlements.at(-1) ?? zero;
+ const endIndex = memory.stepEnds.at(-1);
+ const before = endIndex === undefined ? zero : memory.settlements[endIndex] ?? zero;
  receipts.matched++;
  const raised = latest.spentMicros + latest.heldMicros - (before.spentMicros + before.heldMicros);
- if (raised < cap) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held on top of the last step, below its cap ${cap}`);
+ if (raised < bound) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held on top of the last step, below its bound ${bound}`);
+ if (sending !== undefined && bound < cap && raised >= cap) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held, not bound below its ceiling ${cap} to twice its quote ${sending.maximumMicros}`);
 }
 
 interface Run {
@@ -64,16 +78,18 @@ interface Run {
  readonly receipts: Receipts;
  report: PaidRunReport | null;
 }
-async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number } = {}): Promise<Run> {
- const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }) });
+async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number; readonly geminiThoughtsTokens?: number } = {}): Promise<Run> {
+ const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }), ...(options.geminiThoughtsTokens === undefined ? {} : { geminiThoughtsTokens: options.geminiThoughtsTokens }) });
  const plan = buildPaidQuotePlan(options.runCapMicros);
  const memory = memorySink();
  const receipts: Receipts = { matched: 0, violations: [] };
+ const holder: { world: PaidWorld | null } = { world: null };
  const network: VendorFetch = async (input, init) => {
-  if ((init?.method ?? "GET").toUpperCase() !== "GET") watchReceipt(plan, memory.settlements, String(input), typeof init?.body === "string" ? init.body : "", receipts);
+  if ((init?.method ?? "GET").toUpperCase() !== "GET") await watchReceipt(plan, memory, holder.world, String(input), typeof init?.body === "string" ? init.body : "", receipts);
   return fakes.network(input, init);
  };
  const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
+ holder.world = world;
  return { fakes, world, plan, memory, receipts, report: null };
 }
 const close = async (run: Run): Promise<void> => { await run.world.dispose(); await run.fakes.close(); };
@@ -107,19 +123,46 @@ describe("the whole composition on fakes", () => {
   expect(run.fakes.kie.jobs().every((job) => job.model !== "kling-video-v4-0-image-to-video")).toBe(true);
  });
 
- test("authorizes each request at twice its quote, the take at twice the tier it is sent at, and holds the run to its cap, whose plan worst case fits", () => {
+ test("authorizes each request at the lower of its reviewed ceiling and twice the quote the studio bound for it, the take at twice the tier it is sent at, and holds the run to its cap, whose plan worst case fits", () => {
   const report = reportOf();
   expect(run.plan.maxHeldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
+  const authorized = new Map(report.evidence.ledger.map((row) => [row.operationId, row.authorizedMicros] as const));
+  const stillOf = (step: string): { readonly operationId: string; readonly capMicros: number; readonly maximumMicros: number } | null => {
+   const outcome = report.outcomes.find((candidate) => candidate.step === step);
+   const companion = outcome !== undefined && "evidence" in outcome ? outcome.evidence.companions?.[0] : undefined;
+   const line = paidCapOf(run.plan, step);
+   const row = companion === undefined ? undefined : report.evidence.ledger.find((entry) => entry.operationId === companion.operationId);
+   return companion === undefined || row === undefined || line.still === null ? null : { operationId: companion.operationId, capMicros: line.still.capMicros, maximumMicros: row.maximumMicros };
+  };
   for (const outcome of report.outcomes) {
    if (!("evidence" in outcome)) continue;
    const line = paidCapOf(run.plan, outcome.step);
+   const bound = authorized.get(outcome.evidence.operationId);
+   // The ceiling is the offline table's; the bound is what the run reads off the studio's own quote, and it is never above the ceiling.
+   expect({ step: outcome.step, bound }).toEqual({ step: outcome.step, bound: Math.min(line.capMicros, 2 * outcome.evidence.maximumMicros) });
    // What the studio reserved is its own quote, under the class cap the run gave it; what settled is under what the run authorized.
    expect({ step: outcome.step, reserved: outcome.evidence.maximumMicros <= line.studioCapMicros }).toEqual({ step: outcome.step, reserved: true });
-   if (outcome.evidence.settledMicros !== null) expect({ step: outcome.step, settled: outcome.evidence.settledMicros <= line.capMicros }).toEqual({ step: outcome.step, settled: true });
+   if (outcome.evidence.settledMicros !== null) expect({ step: outcome.step, settled: outcome.evidence.settledMicros <= (bound ?? 0) }).toEqual({ step: outcome.step, settled: true });
   }
+  // A shot's own still is bound the same way.
+  for (const step of ["kie-shot", "atlas-shot"]) {
+   const still = stillOf(step);
+   if (still === null) throw new Error(`${step} made no still`);
+   expect({ step, bound: authorized.get(still.operationId) }).toEqual({ step, bound: Math.min(still.capMicros, 2 * still.maximumMicros) });
+  }
+  // The Gemini read of the take is quoted at $0.0007 by the studio and is authorized at twice that, not at the table's $0.02.
+  const read = report.outcomes.find((outcome) => outcome.step === "gemini-video-read");
+  if (read === undefined || !("evidence" in read)) throw new Error("the video read was not sent");
+  expect(authorized.get(read.evidence.operationId)).toBe(2 * read.evidence.maximumMicros);
+  expect(authorized.get(read.evidence.operationId) ?? Number.POSITIVE_INFINITY).toBeLessThan(paidCapOf(run.plan, "gemini-video-read").capMicros);
+  // The Kling take keeps its lower-tier cap: twice the quote would be $3.775.
+  const take = report.outcomes.find((outcome) => outcome.step === "kie-shot");
+  if (take === undefined || !("evidence" in take)) throw new Error("the Kling take was not sent");
+  expect(authorized.get(take.evidence.operationId)).toBe(755_000);
   for (const row of report.evidence.ledger) expect(row.maximumMicros).toBeLessThanOrEqual(run.plan.lines.reduce((most, line) => Math.max(most, line.studioCapMicros, line.still?.capMicros ?? 0), 0));
   expect(report.evidence.spentMicros + report.evidence.heldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
   expect(report.evidence.ledger.length).toBeGreaterThanOrEqual(17);
+  expect(report.evidence.ledger.every((row) => row.authorizedMicros !== null)).toBe(true);
  });
 
  test("sends KIE's Kling take at the standard tier without sound for five seconds, the tier the plan priced it at, and the studio reserves its own bound above the authorized cap", () => {
@@ -139,6 +182,8 @@ describe("the whole composition on fakes", () => {
  test("prints each run's quote and settlement, its result host and the first-frame match of each take", () => {
   const lines = reportOf().lines;
   expect(lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: kling-3\.0\/video quoted \$1\.8875, authorized \$0\.7550, settled \$/.test(line))).toBe(true);
+  expect(lines).toContain("STUDIO PAID ROUTE 10 gemini model-review: gemini-3.5-flash-lite quoted $0.0007, authorized $0.0013, settled $0.0001 (provisional)");
+  expect(lines.some((line) => /^STUDIO PAID ROUTE 7 still fal fal-ai\/flux\/schnell: quoted \$0\.0028, authorized \$0\.0055, settled /.test(line))).toBe(true);
   expect(lines.some((line) => /^STUDIO PAID ROUTE 5 fal still-edit: fal-ai\/flux-pro\/kontext quoted .*settled \$0\.0120 \(actual\)$/.test(line))).toBe(true);
   expect(lines).toContain("STUDIO PAID ROUTE 7 result host tempfile.aiquickdraw.com");
   expect(lines.filter((line) => /first frame: ssim .*matches the approved still$/.test(line))).toHaveLength(2);
@@ -293,6 +338,24 @@ describe("the send rule, end to end", () => {
    expect(take.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(take.evidence.maximumMicros);
    expect(report.lines.some((line) => /^STUDIO PAID ROUTE 7 kie shot-video: .*, OVER ITS AUTHORIZED CAP$/.test(line))).toBe(true);
    expect(report.complete).toBe(false);
+  } finally {
+   await close(run);
+   restore();
+  }
+ }, 300_000);
+
+ test("a read that settles above twice its quote is reported over its bound, not judged against the table's ceiling that it is still under", async () => {
+  const restore = injectPaidFetchPolicies();
+  const run = await open({ geminiThoughtsTokens: 3_000 });
+  try {
+   const report = await runPaidRoutes({ world: run.world, plan: run.plan, a1: A1, headSha: HEAD, sink: run.memory.sink, selected: ["fal-still", "gemini-image-read"] });
+   const read = report.outcomes.find((outcome) => outcome.step === "gemini-image-read");
+   if (read === undefined || !("evidence" in read)) throw new Error("the read was not sent");
+   const bound = 2 * read.evidence.maximumMicros;
+   expect(read.evidence.settledMicros ?? 0).toBeGreaterThan(bound);
+   expect(read.evidence.settledMicros ?? Number.POSITIVE_INFINITY).toBeLessThan(paidCapOf(run.plan, "gemini-image-read").capMicros);
+   expect(report.evidence.ledger.find((row) => row.operationId === read.evidence.operationId)?.authorizedMicros).toBe(bound);
+   expect(report.lines.filter((line) => line.endsWith("OVER ITS AUTHORIZED CAP"))).toEqual([expect.stringMatching(/^STUDIO PAID ROUTE 4 gemini model-review: gemini-3\.5-flash-lite quoted \$0\.0047, authorized \$0\.0093, settled \$/)]);
   } finally {
    await close(run);
    restore();

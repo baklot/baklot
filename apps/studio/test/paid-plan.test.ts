@@ -12,8 +12,8 @@ import {
  paidRequestCapMicros, PaidRoutesRefused, paidStep, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
 } from "../proof/paid-plan.ts";
 import { paidAdmissionBlockers } from "../proof/paid-plan.ts";
-import { PAID_KEY_ENV_NAMES, paidRoutesMain, paidRunAdmission } from "../proof/paid-routes.ts";
-import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
+import { PAID_KEY_ENV_NAMES, paidOverruns, paidRoutesMain, paidRunAdmission, paidRunComplete, type PaidRouteEvidence, type PaidRouteOutcome, type PaidRunLedgerEvidence } from "../proof/paid-routes.ts";
+import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, PaidSendRefused, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
 import fetchPolicies from "../server/media-fetch-policies.json";
 
@@ -318,6 +318,46 @@ describe("the egress guard", () => {
   expect(egress.refused()).toBe(4);
  });
 
+ test("binds the hold before a request that is not a read can leave, never for a read, and a hook that throws stops the request", async () => {
+  const order: string[] = [];
+  const egress = paidEgress(async () => { order.push("network"); return new Response("ok", { status: 200 }); }, hosts, undefined, async (request) => { order.push(`bind ${request.method} ${request.path}`); await Promise.resolve(); });
+  await egress.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST", body: "{}" });
+  await egress.fetch("https://v3.fal.media/files/out.png");
+  await egress.fetch("https://api.kie.ai/api/v1/jobs/recordInfo?taskId=1", { method: "GET" });
+  await egress.fetch("https://api.elevenlabs.io/v1/history/x", { method: "DELETE" });
+  expect(order).toEqual(["bind POST /api/v1/jobs/createTask", "network", "network", "network", "bind DELETE /v1/history/x", "network"]);
+  const failing = paidEgress(async () => { order.push("leaked"); return new Response("ok"); }, hosts, undefined, async () => { throw new Error("the settlement summary could not be written"); });
+  await expect(failing.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST" })).rejects.toThrow("the settlement summary could not be written");
+  expect(order).not.toContain("leaked");
+  expect(failing.requests).toEqual([]);
+ });
+
+ test("binds only a request the host rules and the send rule let through, and after the send rule", async () => {
+  const bound: string[] = [];
+  const egress = paidEgress(async () => new Response("ok"), hosts, (request) => request.path === "/api/v1/jobs/createTask" ? "the rule refuses it" : null, async (request) => { bound.push(request.path); });
+  await expect(egress.fetch("https://evil.example/x", { method: "POST" })).rejects.toBeInstanceOf(EgressRefused);
+  await expect(egress.fetch("https://api.kie.ai/api/v1/jobs/createTask", { method: "POST" })).rejects.toBeInstanceOf(PaidSendRefused);
+  await egress.fetch("https://api.elevenlabs.io/v1/text-to-speech/v", { method: "POST" });
+  expect(bound).toEqual(["/v1/text-to-speech/v"]);
+  expect(egress.refused()).toBe(2);
+ });
+
+ test("a run's world awaits the armed authorization's binding before every request that is not a read, and only while one is armed", async () => {
+  const events: string[] = [];
+  const world = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => { events.push("network"); return new Response("ok"); }, keys: {} });
+  try {
+   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
+   world.gate.arm({ step: "fal-still", capMicros: 5_530, bind: async () => { await Promise.resolve(); events.push("bind"); } });
+   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
+   await world.egress.fetch("https://api.kie.ai/x");
+   world.gate.arm(null);
+   await world.egress.fetch("https://api.kie.ai/x", { method: "POST" });
+   expect(events).toEqual(["network", "bind", "network", "network", "network"]);
+  } finally {
+   await world.dispose();
+  }
+ }, 120_000);
+
  test("points the process's own fetch at the guard for the run, and puts it back", async () => {
   const original = globalThis.fetch;
   const { egress, calls } = guarded();
@@ -564,5 +604,39 @@ describe("the entry", () => {
    await expect(paidRoutesMain(env, probe.io)).rejects.toThrow(/not the plan this run would make/);
    expect(probe.reached()).toBe(0);
   });
+ });
+});
+
+describe("when a run is complete", () => {
+ const plan = buildPaidQuotePlan();
+ const evidenceOf = (step: string): PaidRouteEvidence => ({ step, actionId: `a-${step}`, operationId: `op-${step}`, provider: "p", model: "m", endpointId: "e", quoteSource: "sourced_rate", quoteRef: "r", maximumMicros: 1_000, settledMicros: 100, basis: "provisional", artifact: null });
+ const outcomes = (): PaidRouteOutcome[] => plan.lines.map((line): PaidRouteOutcome => line.status === "send" ? { step: line.step, status: "settled", evidence: evidenceOf(line.step) }
+  : { step: line.step, status: line.status === "deferred" ? "deferred" : "refused", reason: line.reason ?? "held" });
+ const row = (authorizedMicros: number | null, settledMicros: number | null, operationId = "op-1"): PaidRunLedgerEvidence => ({
+  operationId, provider: "p", model: "m", endpointId: "e", state: "settled", quoteSource: "sourced_rate", quoteRef: "r", maximumMicros: 1_000, settledMicros, basis: "provisional", authorizedMicros,
+ });
+
+ test("when every sendable route was sent, every held one refused, none stopped, and nothing settled above what it was authorized to cost", () => {
+  expect(paidRunComplete(plan, outcomes(), [])).toBe(true);
+  expect(paidRunComplete(plan, outcomes(), [row(1_302, 1_302), row(1_302, 100), row(1_302, null), row(null, 9_999_999)])).toBe(true);
+ });
+
+ test("not when a request settled above its own bound, though it is under the table's ceiling that the plan reviewed", () => {
+  const read = plan.lines.find((line) => line.step === "gemini-video-read");
+  if (read === undefined) throw new Error("no video read in the plan");
+  expect(read.capMicros).toBeGreaterThan(2_000);
+  const over = row(1_302, 2_000);
+  expect(paidOverruns([row(1_302, 1_302), over])).toEqual([over]);
+  expect(paidRunComplete(plan, outcomes(), [over])).toBe(false);
+  expect(paidRunComplete(plan, outcomes(), [row(1_302, 1_303)])).toBe(false);
+ });
+
+ test("not when a sendable route was not sent, a route was stopped, or a held route was not refused", () => {
+  const all = outcomes();
+  const sent = all.findIndex((outcome) => "evidence" in outcome);
+  expect(paidRunComplete(plan, all.filter((_, index) => index !== sent), [])).toBe(false);
+  expect(paidRunComplete(plan, [...all, { step: "gemini-image-read", status: "pending", reason: "waiting" }], [])).toBe(false);
+  const refused = all.findIndex((outcome) => outcome.status === "refused");
+  expect(paidRunComplete(plan, all.map((outcome, index) => index === refused ? { step: outcome.step, status: "deferred" as const, reason: "x" } : outcome), [])).toBe(false);
  });
 });
