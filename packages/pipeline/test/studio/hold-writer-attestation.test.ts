@@ -237,7 +237,7 @@ describe("the writer attestation document", () => {
   });
 
   test("the builder refuses input the reader would refuse, so no operator writes a document that never opens", () => {
-    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION } }, OPERATOR.privateKey)).toThrow("not valid");
+    expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "deploy", revision: REVISION, image: IMAGE } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), inventory: { runId: "9000000002", digest: "c".repeat(64), productions: 3 } }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), at: "now" }, OPERATOR.privateKey)).toThrow("not valid");
     expect(() => buildStudioWriterAttestation({ ...input(), drain: { deployRunId: "9000000001", revision: REVISION, image: "latest" } }, OPERATOR.privateKey)).toThrow("not valid");

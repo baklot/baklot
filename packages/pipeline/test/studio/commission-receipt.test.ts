@@ -17,7 +17,8 @@ const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const CLOCK = Date.UTC(2026, 10, 16, 12);
 const REVISION = "a".repeat(40);
 const OPERATOR = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, attestationPublicKey: OPERATOR.publicKey.trim() };
+const IMAGE = `sha256:${"e".repeat(64)}`;
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, attestationPublicKey: OPERATOR.publicKey.trim() };
 const isProven = createIsProvenFromRegistry(loadControlsRegistry());
 const FORMS = [
   { form: "film", medium: "picture", story: "scripted fiction" },
@@ -177,7 +178,7 @@ describe("a new production's readiness receipt", () => {
     await expect(archiveStudioProduction(runtime(db), address, OWNER)).rejects.toMatchObject({ code: "not_ready" });
     await db.transaction(async (tx) => {
       tx.set(STUDIO_WRITER_ATTESTATION_PATH, buildStudioWriterAttestation({
-        database: IDENTITY.database, drain: { deployRunId: "9000000001", revision: REVISION },
+        database: IDENTITY.database, drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE },
         inventory: { runId: "9000000002", digest: `sha256:${"c".repeat(64)}`, productions: 1 },
         writtenBy: "github-actions:test", at: new Date(CLOCK).toISOString(),
       }, OPERATOR.privateKey));
