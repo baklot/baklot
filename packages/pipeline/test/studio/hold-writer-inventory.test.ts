@@ -334,6 +334,17 @@ describe("the inventory analyzer", () => {
       ["a read whose result nothing refuses on", around("const fence = await readStudioWorkFence(tx, address); log(fence);")],
       ["a read refused on only inside a branch", around(`const fence = await readStudioWorkFence(tx, address); if (live) { if (fence.state !== "active") throw new Error("stopped"); }`)],
       ["a read whose branch does not refuse", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active") { log("stopped"); }`)],
+      ["a read whose guard refuses only an archived production and lets a paused one through", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state === "archived") throw new Error("stopped");`)],
+      ["a read whose guard refuses only a paused production", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state === "paused") { throw new Error("stopped"); }`)],
+      ["a read whose guard is reversed and refuses an active production", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state === "active") throw new Error("stopped");`)],
+      ["a read whose guard compares the state with something that is not the literal active", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== wanted) throw new Error("stopped");`)],
+      ["a read whose guard looks at the epoch alone", around(`const fence = await readStudioWorkFence(tx, address); if (fence.epoch !== expected) throw new Error("stopped");`)],
+      ["a read whose guard refuses only when the state and the epoch both disagree", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active" && fence.epoch !== expected) throw new Error("stopped");`)],
+      ["a read whose guard is another name's state", around(`const fence = await readStudioWorkFence(tx, address); if (other.state !== "active") throw new Error("stopped");`)],
+      ["a destructured read whose guard is reversed", around(`const { state } = await readStudioWorkFence(tx, address); if (state === "active") throw new Error("stopped");`)],
+      ["a destructured read whose guard names a binding that is not the state", around(`const { epoch } = await readStudioWorkFence(tx, address); if (epoch !== "active") throw new Error("stopped");`)],
+      ["a read whose guard compares the state unequal to another literal and stops an active production", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "paused") throw new Error("stopped");`)],
+      ["a read whose guard negates the equality with another literal", around(`const fence = await readStudioWorkFence(tx, address); if (!(fence.state === "archived")) throw new Error("stopped");`)],
       ["a read of another database", around("await readStudioWorkFence(rt.db, address);")],
       ["an assertion on another handle", around("await assertStudioWorkActive(other, address);")],
       ["an assertion in a nested branch", around("if (live) { await assertStudioWorkActive(tx, address); }")],
@@ -350,6 +361,11 @@ describe("the inventory analyzer", () => {
       ["an assertion whose result is kept", around("const fence = await assertStudioWorkActive(tx, address, expectedEpoch);")],
       ["a read the body refuses on", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active") throw new StudioWorkStopped(fence);`)],
       ["a destructured read the body refuses on", around(`const { state } = await readStudioWorkFence(tx, address); if (state !== "active") { throw new Error("stopped"); }`)],
+      ["a read refused on with the comparison written the other way round", around(`const fence = await readStudioWorkFence(tx, address); if ("active" !== fence.state) throw new Error("stopped");`)],
+      ["a read refused on by negating the equality with active", around(`const fence = await readStudioWorkFence(tx, address); if (!(fence.state === "active")) throw new StudioWorkStopped(fence);`)],
+      ["a read whose guard also checks the epoch", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active" || fence.epoch !== expectedEpoch) throw new StudioWorkStopped(fence);`)],
+      ["a destructured state refused on beside the epoch", around(`const { state, epoch } = await readStudioWorkFence(tx, address); if ((epoch !== expected) || (state != "active")) { log(state); throw new Error("stopped"); }`)],
+      ["a destructured state under another name", around(`const { state: current } = await readStudioWorkFence(tx, address); if (current !== "active") throw new Error("stopped");`)],
       ["an assertion before a write in a branch", `export function handler(rt) { return rt.db.transaction(async (tx) => { await assertStudioWorkActive(tx, address); if (live) { tx.set("studioWork/x", 1); } }); }\n`],
     ];
     for (const [name, text] of enforced) expect({ name, problems: sharedStoreProblems(files(text), []) }).toEqual({ name, problems: [] });
@@ -366,6 +382,10 @@ describe("the inventory analyzer", () => {
     expect(sharedStoreProblems(reading, [review])).toEqual(unnoted);
     expect(sharedStoreProblems(reading, [{ ...review, manualFenceCheck: "checked" }])).toEqual(unnoted);
     expect(sharedStoreProblems(reading, [{ ...review, manualFenceCheck: "The caller compares the epoch it read with the hold's before this transaction commits." }])).toEqual([]);
+    // A guard that refuses only some of the states that stop work is not enforcement either: the site is reviewed by hand like any other read.
+    const partial = site(`const fence = await readStudioWorkFence(tx, address); if (fence.state === "archived") throw new Error("stopped");`);
+    expect(sharedStoreProblems(partial, [review])).toEqual(unnoted);
+    expect(sharedStoreProblems(partial, [{ ...review, manualFenceCheck: "The caller checks the paused state with the epoch it read before this transaction commits." }])).toEqual([]);
     expect(sharedStoreProblems(site(""), [{ ...review, manualFenceCheck: "The caller compares the epoch it read with the hold's before this transaction commits." }])).toEqual([
       "shared-store inventory: apps/studio/server/routes/r.ts handler is reviewed as a manual fence check, and no fence call is in its transaction",
     ]);
@@ -500,51 +520,84 @@ function callsFence(node: ts.Node): boolean {
   return found;
 }
 
-/** The names a declaration binds: an identifier, or every name inside a destructuring pattern. */
-function bindingNames(name: ts.BindingName): string[] {
-  if (ts.isIdentifier(name)) return [name.text];
-  const names: string[] = [];
-  for (const element of name.elements) if (ts.isBindingElement(element)) names.push(...bindingNames(element.name));
-  return names;
-}
+/** What a fence read bound: the names that hold the whole fence, and the names that hold its state. A pattern of any other shape binds neither. */
+interface FenceRead { readonly name: string; readonly objects: readonly string[]; readonly states: readonly string[] }
 
 /**
  * A statement that awaits a fence call on the handle, as `await fence(handle, ...)` or `const x = await fence(handle, ...)`, with the names
  * it binds. Anything else says nothing about this transaction: a call in a branch, a loop, a try, a closure or a list may not run before
  * the write, a call on another handle guards another transaction, and one that is not awaited settles after the write.
  */
-function awaitedFenceCall(statement: ts.Statement, handle: string): { readonly name: string; readonly bound: readonly string[] } | null {
+function awaitedFenceCall(statement: ts.Statement, handle: string): FenceRead | null {
   let expression: ts.Expression | undefined;
-  let bound: string[] = [];
+  const objects: string[] = [], states: string[] = [];
   if (ts.isExpressionStatement(statement)) expression = statement.expression;
   else if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
     const declaration = statement.declarationList.declarations[0]!;
     expression = declaration.initializer;
-    bound = bindingNames(declaration.name);
+    if (ts.isIdentifier(declaration.name)) objects.push(declaration.name.text);
+    else if (ts.isObjectBindingPattern(declaration.name)) {
+      for (const element of declaration.name.elements) {
+        const key = element.propertyName ?? element.name;
+        if (element.dotDotDotToken === undefined && ts.isIdentifier(key) && key.text === "state" && ts.isIdentifier(element.name)) states.push(element.name.text);
+      }
+    }
   }
   if (expression === undefined || !ts.isAwaitExpression(expression) || !ts.isCallExpression(expression.expression)) return null;
   const call = expression.expression, first = call.arguments[0], name = calleeName(call);
   if ((name !== FENCE_ASSERTION && name !== FENCE_READ) || first === undefined || !ts.isIdentifier(first) || first.text !== handle) return null;
-  return { name, bound };
+  return { name, objects, states };
 }
 
-/** An `if` on one of the names whose branch throws: what makes the result of a fence read refuse the write. */
-function refusesOn(statement: ts.Statement, names: readonly string[]): boolean {
-  if (!ts.isIfStatement(statement)) return false;
-  let mentioned = false;
-  const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && names.includes(node.text)) mentioned = true;
-    ts.forEachChild(node, visit);
+function withoutParentheses(node: ts.Expression): ts.Expression {
+  return ts.isParenthesizedExpression(node) ? withoutParentheses(node.expression) : node;
+}
+
+/** Whether the comparison is between the fence's state and the literal "active", in either order. */
+function comparesStateToActive(comparison: ts.BinaryExpression, read: FenceRead): boolean {
+  const isState = (node: ts.Expression): boolean => {
+    const inner = withoutParentheses(node);
+    return (ts.isPropertyAccessExpression(inner) && inner.name.text === "state" && ts.isIdentifier(inner.expression) && read.objects.includes(inner.expression.text))
+      || (ts.isIdentifier(inner) && read.states.includes(inner.text));
   };
-  visit(statement.expression);
+  const isActive = (node: ts.Expression): boolean => {
+    const inner = withoutParentheses(node);
+    return ts.isStringLiteralLike(inner) && inner.text === "active";
+  };
+  return (isState(comparison.left) && isActive(comparison.right)) || (isActive(comparison.left) && isState(comparison.right));
+}
+
+/**
+ * Whether a condition is true for every fence that is not active: the state compared unequal to "active", the equality with "active" negated,
+ * or a disjunction with such a part (the epoch may be checked beside it). A comparison with any other state names only part of what a hold
+ * stops, equality with "active" refuses the production that may work, and a conjunction refuses less than its parts do.
+ */
+function refusesInactive(condition: ts.Expression, read: FenceRead): boolean {
+  const expression = withoutParentheses(condition);
+  if (ts.isBinaryExpression(expression)) {
+    const operator = expression.operatorToken.kind;
+    if (operator === ts.SyntaxKind.BarBarToken) return refusesInactive(expression.left, read) || refusesInactive(expression.right, read);
+    return (operator === ts.SyntaxKind.ExclamationEqualsEqualsToken || operator === ts.SyntaxKind.ExclamationEqualsToken) && comparesStateToActive(expression, read);
+  }
+  if (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken) {
+    const inner = withoutParentheses(expression.operand);
+    return ts.isBinaryExpression(inner) && (inner.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || inner.operatorToken.kind === ts.SyntaxKind.EqualsEqualsToken) && comparesStateToActive(inner, read);
+  }
+  return false;
+}
+
+/** An `if` whose condition holds for every fence that is not active and whose branch throws: what makes the result of a fence read refuse the write. */
+function refusesOn(statement: ts.Statement, read: FenceRead): boolean {
+  if (!ts.isIfStatement(statement) || !refusesInactive(statement.expression, read)) return false;
   const branch = statement.thenStatement;
-  return mentioned && (ts.isThrowStatement(branch) || (ts.isBlock(branch) && branch.statements.some((inner) => ts.isThrowStatement(inner))));
+  return ts.isThrowStatement(branch) || (ts.isBlock(branch) && branch.statements.some((inner) => ts.isThrowStatement(inner)));
 }
 
 /**
  * Whether the work fence is enforced on the write's own transaction: before the statement of the scope's body that holds the write, the body
- * awaits `assertStudioWorkActive(handle, ...)`, or awaits `readStudioWorkFence(handle, ...)` and then refuses on what it returned. Both are
- * plain statements of that body. A read that nothing refuses on enforces nothing, however it is reached.
+ * awaits `assertStudioWorkActive(handle, ...)`, or awaits `readStudioWorkFence(handle, ...)` and then refuses on what it returned, in the one
+ * shape that stops every production that is not active (refusesInactive). Both are plain statements of that body. A read that nothing refuses
+ * on, or that a guard refuses on in any other shape, enforces nothing, however it is reached: the site is reviewed by hand with a note instead.
  */
 function enforcesFence(scope: ts.Node, handle: string, write: ts.Node): boolean {
   const body = (scope as ts.FunctionLikeDeclaration).body;
@@ -552,10 +605,10 @@ function enforcesFence(scope: ts.Node, handle: string, write: ts.Node): boolean 
   const statements = body.statements;
   const at = statements.findIndex((statement) => statement.pos <= write.pos && write.end <= statement.end);
   for (let index = 0; index < at; index++) {
-    const fence = awaitedFenceCall(statements[index]!, handle);
-    if (fence === null) continue;
-    if (fence.name === FENCE_ASSERTION) return true;
-    if (fence.bound.length > 0 && statements.slice(index + 1, at).some((later) => refusesOn(later, fence.bound))) return true;
+    const read = awaitedFenceCall(statements[index]!, handle);
+    if (read === null) continue;
+    if (read.name === FENCE_ASSERTION) return true;
+    if (statements.slice(index + 1, at).some((later) => refusesOn(later, read))) return true;
   }
   return false;
 }
