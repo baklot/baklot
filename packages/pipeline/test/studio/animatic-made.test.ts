@@ -8,6 +8,7 @@ import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { buildStudioAnimatic, studioAnimaticReviewSource, type StudioAnimaticFile, type StudioAnimaticSources } from "../../src/hosted/studio/animatic.ts";
 import { recordStudioAnimatic, type StudioAnimaticMakeRuntime } from "../../src/hosted/studio/animatic-make.ts";
+import { readStudioAgentReviewSource } from "../../src/hosted/studio/agent-review-source.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, type StudioEditorialRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
@@ -163,6 +164,19 @@ describe("a recorded animatic", () => {
     const read = await studioReviewMediaFor(w.db, ADDRESS, "animatic", version);
     const evidence = (await loadStudioArtifacts(w.db, ADDRESS)).find((item) => item.artifactId === "animatic")!.animatic!;
     expect(studioDigest(studioAnimaticReviewSource(evidence, { productionId: ADDRESS.productionId, version }))).toBe(read!.record.sourceDigest);
+
+    // The stage's own hook builds that same source from state alone (a pinned note, the stage view and the state-only agent read all use it).
+    const touched: string[] = [];
+    const noMedia = { ...w.rt, media: { ...w.rt.media, store: new Proxy(w.rt.media.store, { get(target, property, receiver) { touched.push(String(property)); return Reflect.get(target, property, receiver); } }) } };
+    const hooked = await animatic.reviewSource!(noMedia, ADDRESS, version, "animatic");
+    expect(hooked === null ? null : studioDigest(hooked)).toBe(read!.record.sourceDigest);
+    expect(await animatic.reviewSource!(noMedia, ADDRESS, version + 1, "animatic")).toBeNull();
+    expect(await animatic.reviewSource!(noMedia, ADDRESS, version, "brief")).toBeNull();
+    const primaryRevision = (await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))!.revision;
+    expect(await readStudioAgentReviewSource(noMedia, ADDRESS, {
+      stageId: "animatic", subject: { kind: "revision", artifactId: "animatic", revision: version, digest: primaryRevision.digest }, version: null,
+    }, "state")).toEqual({ kind: "waiting" });
+    expect(touched).toEqual([]);
 
     const state = await loadStudioBindingState(w.db, ADDRESS, w.rt.release!);
     const primary = (await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))!;
