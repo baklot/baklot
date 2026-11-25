@@ -6,7 +6,7 @@ import { flatTake, toneWav } from "../../../assembly/test/program-fixtures.ts";
 import { localProgramRunner } from "../../../bridge/src/program-client.ts";
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { buildStudioAnimatic, type StudioAnimaticFile, type StudioAnimaticSources } from "../../src/hosted/studio/animatic.ts";
+import { buildStudioAnimatic, studioAnimaticReviewSource, type StudioAnimaticFile, type StudioAnimaticSources } from "../../src/hosted/studio/animatic.ts";
 import { recordStudioAnimatic, type StudioAnimaticMakeRuntime } from "../../src/hosted/studio/animatic-make.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, type StudioEditorialRuntime } from "../../src/hosted/studio/contract.ts";
@@ -150,7 +150,7 @@ describe("a recorded animatic", () => {
     expect(w.reviewStarts).toEqual([]);
   }, 240_000);
 
-  test("the animatic and screening stages show its player, and hand the review service the source its copy was asked for", async () => {
+  test("the animatic and screening stages show its player, and its copy was asked for the source its evidence names", async () => {
     const w = await world();
     const { sources, plan } = await sourcesOf(w);
     const version = ((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))?.pointer.revision ?? 0) + 1;
@@ -160,10 +160,8 @@ describe("a recorded animatic", () => {
 
     const animatic = STUDIO_STAGE_MODULES.animatic;
     const read = await studioReviewMediaFor(w.db, ADDRESS, "animatic", version);
-    const source = await animatic.reviewSource?.(w.rt, ADDRESS, version, "animatic");
-    expect(source).not.toBeNull();
-    expect(studioDigest(source!)).toBe(read!.record.sourceDigest);
-    expect(await animatic.reviewSource?.(w.rt, ADDRESS, version - 1, "animatic")).toMatchObject({ version: version - 1, frames: null, programs: [{ key: "DEFAULT_MEDIA", mediaType: "video/mp4" }], tracks: [{ items: [{ id: "animatic" }] }] });
+    const evidence = (await loadStudioArtifacts(w.db, ADDRESS)).find((item) => item.artifactId === "animatic")!.animatic!;
+    expect(studioDigest(studioAnimaticReviewSource(evidence, { productionId: ADDRESS.productionId, version }))).toBe(read!.record.sourceDigest);
 
     const state = await loadStudioBindingState(w.db, ADDRESS, w.rt.release!);
     const primary = (await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))!;

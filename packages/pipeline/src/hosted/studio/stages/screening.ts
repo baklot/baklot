@@ -1,5 +1,6 @@
 import { readStudioArtifact } from "../artifact-store.ts";
-import { studioReviewConsumedPath } from "../contract.ts";
+import { StudioAccessRefused } from "../access.ts";
+import { studioDigest, studioReviewConsumedPath } from "../contract.ts";
 import { nowOf } from "../controller-core.ts";
 import { readStudioReviewChallenge } from "../review.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
@@ -17,8 +18,15 @@ import type { StudioStageModule } from "./generic.ts";
 export const decision: StudioStageDecisionHandler = {
   id: "screening",
   async view(rt, address, person, reads) {
-    const view = await studioRoundView(rt, address, person, SCREENING_ROUND, reads);
-    return { ready: view.ready, why: view.why, viewDigest: view.viewDigest, current: view.current, invite: view.invite };
+    try {
+      const view = await studioRoundView(rt, address, person, SCREENING_ROUND, reads);
+      return { ready: view.ready, why: view.why, viewDigest: view.viewDigest, current: view.current, invite: view.invite };
+    } catch (error) {
+      // A viewer who holds no access to this production is not asked to make the call. The page must still read; the call
+      // itself stays refused where it is prepared and recorded.
+      if (!(error instanceof StudioAccessRefused)) throw error;
+      return { ready: false, why: "You are not asked to make this call.", viewDigest: studioDigest({ screening: "not asked", person }), current: null, invite: null };
+    }
   },
   prepare(rt, address, input) {
     return prepareStudioRoundCall(rt, address, SCREENING_ROUND, { person: input.person, viewDigest: input.viewDigest, call: input.call, reason: input.reason });
