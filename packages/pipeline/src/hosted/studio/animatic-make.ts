@@ -249,6 +249,9 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const plan = state.plan.plan;
   const planArtifact = state.artifacts.get("production-plan");
   if (planArtifact === undefined) return { kind: "held", reason: "plan_unavailable", detail: "The shot plan is unavailable." };
+  // Nothing is started that the animatic could not finish: the scratch narration and the score cost, so the tools and the renderer are checked first.
+  if (rt.tools === undefined) return { kind: "held", reason: "tools_unavailable", detail: "No tool runner is configured to make the pictures." };
+  if (rt.editorial === undefined) return { kind: "held", reason: "render_unavailable", detail: "No editorial renderer is configured." };
   const lines = studioProductionVoiceLines(plan).filter((line) => line.startFrame !== null);
   const needed = [...lines.map((line) => `scratch-narration/${line.id}`), "temp-score"];
   const stale = needed.filter((id) => state.artifacts.get(id) === undefined || !studioArtifactCurrency(state, id).current);
@@ -278,8 +281,6 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const score = await stored("temp-score");
   if (score === null) return { kind: "held", reason: "sources_missing", detail: "The temporary score is not in the store." };
   refs.push(score.ref);
-  if (rt.tools === undefined) return { kind: "held", reason: "tools_unavailable", detail: "No tool runner is configured to make the pictures." };
-  if (rt.editorial === undefined) return { kind: "held", reason: "render_unavailable", detail: "No editorial renderer is configured." };
   const size = studioAnimaticFrameSize(plan.aspectRatio);
   const runId = `animatic-${randomBytes(8).toString("hex")}`;
   const shots: StudioAnimaticSources["shots"][number][] = [];

@@ -62,8 +62,12 @@ function matches(id: string, pattern: string): boolean {
   return parts.length === expected.length && expected.every((part, index) => part === "*" || part === parts[index]);
 }
 
-/** Resolve a gate input to its applicable media owner, preferring the evidence node's station. */
+/** Resolve a gate input to its applicable media owner: the stage whose own document it is, else the evidence node's station. */
 export function studioAgentMediaOwner(registry: StudioStageRegistry, scope: StudioStageScope, station: string, artifactId: string): CreativeStation | null {
+  // A stage that only shows a document (the screening shows the animatic) never takes it from the stage whose document it is.
+  const made = registry.inPhaseOrder.find((entry) => studioStageNotApplicable(registry, entry.id, scope) === null
+    && effectiveStageDefinition(registry, entry.id, scope).definition.artifacts.primary === artifactId);
+  if (made !== undefined) return made.id;
   const stationId = studioEvidenceStation(registry, station, scope);
   let owner: CreativeStation | null = null;
   let ambiguous = false;
