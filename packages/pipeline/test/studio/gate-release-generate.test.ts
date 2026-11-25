@@ -458,10 +458,6 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
  }
  const appended = (path: string): GateReleaseInput => ({ ...BASE_INPUT, read: (file) => (file === path ? Buffer.concat([Buffer.from(BASE_INPUT.read(file)), Buffer.from("\n// one more byte\n")]) : BASE_INPUT.read(file)) });
  const controlsOf = (input: GateReleaseInput, id: string): string[] => Object.keys(buildGateRelease(input).instruments[id]!.controls).sort();
- const moved = (input: GateReleaseInput): string[] => {
-  const changed = buildGateRelease(input);
-  return Object.keys(BASE.instruments).filter((id) => changed.instruments[id]!.implementationDigest !== BASE.instruments[id]!.implementationDigest).sort();
- };
 
  test("a whole set is carried with the sha256 of its manifest, for each medium", () => {
   for (const [id, mediums] of Object.entries(MEDIA_SETS)) {
@@ -500,31 +496,38 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
   expect(Object.keys(MEDIA_SETS).sort()).toEqual(media);
  });
 
- test("a byte of a worker module, the worker's request reader, the command table or a tool contract moves exactly the instruments that run through it, and no control digest", () => {
-  const picture = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "technique-starts-on-still"];
-  const cases: readonly (readonly [string, readonly string[]])[] = [
-   ["packages/bridge/inspection-worker/measure-picture-ops.ts", picture],
-   ["packages/bridge/inspection-worker/measure-sound-ops.ts", SOUND_INSTRUMENTS],
-   ["packages/bridge/inspection-worker/delivery-archive.ts", ["archive-matches-request"]],
-   ["packages/bridge/inspection-worker/delivery-package.ts", ["package-inspection"]],
-   ["packages/bridge/inspection-worker/measure-picture.ts", picture],
-   ["packages/bridge/inspection-worker/measure-sound.ts", SOUND_INSTRUMENTS],
-   ["packages/bridge/inspection-worker/measure-delivery.ts", ["archive-matches-request", "package-inspection"]],
-   ["packages/bridge/inspection-worker/decode.ts", [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
-   [SHARED_WORKER_FILES[0]!, [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
-   [WORKER_COMMAND_MODULES[0]!, [...picture, ...SOUND_INSTRUMENTS]],
-   [`${TOOLS_DIR}/whisper.json`, SOUND_INSTRUMENTS],
-   [`${TOOLS_DIR}/ffprobe.json`, [...picture, ...SOUND_INSTRUMENTS]],
-  ];
-  for (const [path, runs] of cases) {
-   const expected = Object.entries(INSTRUMENT_MODULES).filter(([id, module]) => Object.hasOwn(implementationClosure(id, module, readRepo), path)).map(([id]) => id).sort();
+ // The files each instrument's implementation digest covers, read once for every case below: an appended byte adds no import, so an
+ // instrument's closure is the same with it as without it.
+ let closures: Readonly<Record<string, Record<string, string>>> | undefined;
+ const closuresOf = (): Readonly<Record<string, Record<string, string>>> =>
+  closures ??= Object.fromEntries(Object.entries(INSTRUMENT_MODULES).map(([id, module]) => [id, implementationClosure(id, module, readRepo)]));
+ const picture = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "technique-starts-on-still"];
+ const cases: readonly (readonly [string, readonly string[]])[] = [
+  ["packages/bridge/inspection-worker/measure-picture-ops.ts", picture],
+  ["packages/bridge/inspection-worker/measure-sound-ops.ts", SOUND_INSTRUMENTS],
+  ["packages/bridge/inspection-worker/delivery-archive.ts", ["archive-matches-request"]],
+  ["packages/bridge/inspection-worker/delivery-package.ts", ["package-inspection"]],
+  ["packages/bridge/inspection-worker/measure-picture.ts", picture],
+  ["packages/bridge/inspection-worker/measure-sound.ts", SOUND_INSTRUMENTS],
+  ["packages/bridge/inspection-worker/measure-delivery.ts", ["archive-matches-request", "package-inspection"]],
+  ["packages/bridge/inspection-worker/decode.ts", [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
+  [SHARED_WORKER_FILES[0]!, [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
+  [WORKER_COMMAND_MODULES[0]!, [...picture, ...SOUND_INSTRUMENTS]],
+  [`${TOOLS_DIR}/whisper.json`, SOUND_INSTRUMENTS],
+  [`${TOOLS_DIR}/ffprobe.json`, [...picture, ...SOUND_INSTRUMENTS]],
+ ];
+ // A worker module, the worker's request reader, the command table or a tool contract: one test for each, and one release built in
+ // each, so that none of them comes near the suite's time limit.
+ for (const [path, runs] of cases) {
+  test(`a byte of ${path} moves exactly the instruments that run through it, and no control digest`, () => {
+   const expected = Object.entries(closuresOf()).filter(([, closure]) => Object.hasOwn(closure, path)).map(([id]) => id).sort();
    expect(expected, path).toEqual([...new Set([...expected, ...runs])].sort());
-   const input = appended(path);
-   expect(moved(input), path).toEqual(expected);
-   const changed = buildGateRelease(input);
+   const changed = buildGateRelease(appended(path));
+   const moved = Object.keys(BASE.instruments).filter((id) => changed.instruments[id]!.implementationDigest !== BASE.instruments[id]!.implementationDigest).sort();
+   expect(moved, path).toEqual(expected);
    for (const id of Object.keys(BASE.instruments)) expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
-  }
- });
+  });
+ }
 
  test("a model-read-only instrument runs no worker module, so a worker byte never moves it", () => {
   for (const id of ["still-forbidden-text", "still-plate-state"]) {
