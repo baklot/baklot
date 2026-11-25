@@ -26,10 +26,12 @@ export function createStudioLibraryInTransaction(tx: Pick<StateTransaction, "cre
   id: address.productionId, revision: 0, status: "active", state: { format: "studio-library-v1" }, updatedAtMs: now,
  } satisfies Production);
 }
-async function ensureAddress(db: StateDatabase, address: StudioAddress, format: "studio-library-v1" | "studio-checks-v1"): Promise<void> {
+async function ensureAddress(db: StateDatabase, address: StudioAddress, format: "studio-library-v1" | "studio-checks-v1", guard?: (tx: StateTransaction) => Promise<void>): Promise<void> {
  const path = hostedProductionPath(address.accountId, address.productionId);
  await db.transaction(async (tx) => {
   const current = await tx.get<Production>(path);
+  // The guard reads, so it runs before the first write, whether or not the address needs creating.
+  if (guard !== undefined) await guard(tx);
   if (current !== null) {
    if (format === "studio-library-v1" ? !isStudioLibrary(current) : !isStudioChecks(current)) throw new StateConflict("reserved studio address is occupied");
    return;
@@ -38,8 +40,9 @@ async function ensureAddress(db: StateDatabase, address: StudioAddress, format: 
   else tx.create(path, { id: address.productionId, revision: 0, status: "active", state: { format }, updatedAtMs: Date.now() } satisfies Production);
  });
 }
-export function ensureStudioLibrary(db: StateDatabase, accountId: string): Promise<void> {
- return ensureAddress(db, studioLibraryAddress(accountId), "studio-library-v1");
+/** Creates the account's library when it has none. A guard, when given, runs in the same transaction and refuses the creation by throwing. */
+export function ensureStudioLibrary(db: StateDatabase, accountId: string, guard?: (tx: StateTransaction) => Promise<void>): Promise<void> {
+ return ensureAddress(db, studioLibraryAddress(accountId), "studio-library-v1", guard);
 }
 export function ensureStudioChecks(db: StateDatabase, accountId: string): Promise<void> {
  return ensureAddress(db, studioChecksAddress(accountId), "studio-checks-v1");

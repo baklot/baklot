@@ -392,3 +392,66 @@ export function recordingRefusal(error: unknown): string {
   }
   return UNREACHABLE;
 }
+
+/** The mock's sentence when a kind that needs the client's own files has none (`file_required`). */
+export const FILES_FIRST = "Add the client's files first.";
+/** The one kind the studio makes from words and a file, said when another is chosen (`kind_not_made`). */
+export const KIND_NOT_MADE = "The studio can make characters and voices. It cannot make this kind yet.";
+/** The picture types the library takes. */
+export const PICTURE_TYPES = "Add a PNG, JPEG or WebP picture.";
+/** The sentence for a name the studio cannot use (`invalid_name`). */
+export const NAME_INVALID = "Use letters or numbers in the name.";
+/** The sentence for a file over the library's 20 MB limit (`too_large`, and the HTTP layer's `payload_too_large`). */
+export const FILE_TOO_LARGE = "A file can be at most 20 MB.";
+/** The sentence for a project that cannot hold a character (`holder_unavailable`). */
+export const HOLDER_UNAVAILABLE = "This project cannot hold a character.";
+
+/** What a refused library file says (POST /api/studio/library/files). */
+export function libraryFileRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "unsupported_type": return PICTURE_TYPES;
+      case "too_large":
+      case "payload_too_large": return FILE_TOO_LARGE;
+      case "invalid_name": return NAME_INVALID;
+      case "invalid_file": return "This file could not be read. Add another.";
+      case "library_unavailable": return "The library cannot take files right now. Try again.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+  }
+  return UNREACHABLE;
+}
+
+/** What a refused New shared asset says (POST /api/studio/shared/make). */
+export function assetMakeRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "kind_not_made": return KIND_NOT_MADE;
+      case "file_required": return FILES_FIRST;
+      case "invalid_name": return NAME_INVALID;
+      case "holder_unavailable": return HOLDER_UNAVAILABLE;
+      case "payload_too_large": return FILE_TOO_LARGE;
+      case "name_taken": return "Something shared there already has this name.";
+      case "busy": return "Something is already being made there. Try again once it is ready.";
+      case "view_changed": return "This changed. Reload and try again.";
+      case "invalid_body": return "The studio could not read this. Check what you entered and try again.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+  }
+  return UNREACHABLE;
+}
+
+/** What a refused quote approval or decline says. Anything not the quote's own is the passkey step's refusal. */
+export function feeRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "moved": return "The quote changed. Reload to see the new one.";
+      case "not_found": return "This quote is not open any more. Reload to see where it stands.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+  }
+  return passkeyRefusal(error);
+}

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { studioLayerSchema, type StudioLayer } from "../../../core/src/studio/shared-freeze.ts";
-import { hostedAccountKey, type StateTransaction } from "./production-state.ts";
+import { hostedAccountKey, StateConflict, type StateTransaction } from "./production-state.ts";
 
 export interface ArtifactSource { productionId: string; unitId: string; operation: string; sourceDigest?: string }
 export interface ArtifactProductionGrant { digest: string; productionId: string }
@@ -41,4 +41,19 @@ export async function hasArtifactProductionGrant(tx: Pick<StateTransaction, "get
 export async function hasArtifactSourceGrant(tx: StateTransaction, accountId: string, digest: string, source: Pick<ArtifactSource, "productionId" | "unitId" | "operation">): Promise<boolean> {
  const grant = await tx.get<ArtifactSourceGrant>(hostedArtifactSourceGrantPath(accountId, digest, source));
  return !!grant && grant.digest === digest && grant.productionId === source.productionId && grant.unitId === source.unitId && grant.operation === source.operation;
+}
+/**
+ * Grants a stored digest to one project layer for one request. The two reads come first, so a caller can run them before its
+ * first write, and the returned function makes the writes. A grant that exists for another digest, layer or request is a
+ * conflict, never replaced; one that already matches is left as it is.
+ */
+export async function prepareArtifactLayerGrant(tx: Pick<StateTransaction, "get" | "create">, accountId: string, digest: string, layer: StudioLayer, requestId: string): Promise<() => void> {
+ const grantPath = hostedArtifactLayerGrantPath(accountId, digest, layer), sourcePath = hostedArtifactLayerSourceGrantPath(accountId, digest, layer, requestId);
+ const grant = await tx.get<ArtifactLayerGrant>(grantPath), source = await tx.get<ArtifactLayerSourceGrant>(sourcePath);
+ if (grant && (grant.digest !== digest || grant.layer?.kind !== layer.kind || grant.layer.projectId !== layer.projectId)) throw new StateConflict("media layer grant conflict");
+ if (source && (source.digest !== digest || source.layer?.kind !== layer.kind || source.layer.projectId !== layer.projectId || source.requestId !== requestId)) throw new StateConflict("media layer source conflict");
+ return () => {
+  if (!grant) tx.create(grantPath, { digest, layer } satisfies ArtifactLayerGrant);
+  if (!source) tx.create(sourcePath, { digest, layer, requestId } satisfies ArtifactLayerSourceGrant);
+ };
 }
