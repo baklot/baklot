@@ -117,7 +117,7 @@ async function reopenBoard(db: StateDatabase): Promise<void> {
 }
 
 const recordAs = (world: World, challengeId: string, verifier: StudioAssertionVerifier) => studioRecordStageDecision(world.rt, address, {
-  person: world.input.person, stageId: "storyboard", challengeId, response: { challengeId, credentialId: CREDENTIAL }, access: world.input.access,
+  person: world.input.person, stageId: "storyboard", challengeId, response: { challengeId, credentialId: CREDENTIAL }, access: world.access,
 }, { verifier }).then(() => "recorded", (error: unknown) => error);
 const callLines = async (world: World, access: World["access"]): Promise<readonly string[]> =>
   (await readStudioNotesCalls(world.rt, access, world.options.reads, noGrants)).items.flatMap((item) => item.kind === "call" ? [item.text] : []);
