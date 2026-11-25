@@ -388,6 +388,8 @@ export interface StudioReviewArchiveInspection {
   readonly stale: readonly { readonly id: string; readonly state: StudioReviewMediaState }[];
   /** A launch whose execution may still exist: it was sent, and nothing shows it ended or that none was created. */
   readonly launchUnresolved?: boolean;
+  /** The reviews behind `launchUnresolved`, the tickets an operator looks for. */
+  readonly unresolvedLaunches?: readonly string[];
 }
 
 /** Inspect every indexed job and its claim in the archive transaction, before any writes. */
@@ -419,6 +421,7 @@ export async function inspectStudioReviewArchive(tx: Pick<StateTransaction, "get
   const stale: { id: string; state: StudioReviewMediaState }[] = [];
   let busy = livePermits.length > 0;
   let launchUnresolved = false;
+  const unresolvedLaunches: string[] = [];
   for (const document of documents) {
     const validated = validateReviewMediaState(document.state);
     if (!validated.valid || (validated.value.state !== "queued" && validated.value.state !== "running")) return notReady();
@@ -442,7 +445,7 @@ export async function inspectStudioReviewArchive(tx: Pick<StateTransaction, "get
     // A launch the platform refused, or whose execution ended without claiming, left nothing that can still start. Legacy
     // markers and sends with no such evidence remain busy: their execution may exist.
     const launched = launch !== null && !launchResolved(launch);
-    if (launch?.format === "studio-review-launch-v2" && launched && launch.consumed !== true) launchUnresolved = true;
+    if (launch?.format === "studio-review-launch-v2" && launched && launch.consumed !== true) { launchUnresolved = true; unresolvedLaunches.push(document.id); }
     if (permitLive || state.state === "running" || claim?.committed !== undefined || launched || !explicitlyUnlaunched(document.attempt)) {
       busy = true;
     } else if (now - updated <= RESTART_MS + 2 * skew) {
@@ -451,7 +454,7 @@ export async function inspectStudioReviewArchive(tx: Pick<StateTransaction, "get
       stale.push({ id: document.id, state });
     }
   }
-  return { state: busy ? "busy" : "clear", ids, stale, ...(launchUnresolved ? { launchUnresolved } : {}) };
+  return { state: busy ? "busy" : "clear", ids, stale, ...(launchUnresolved ? { launchUnresolved, unresolvedLaunches: [...unresolvedLaunches].sort() } : {}) };
 }
 
 /**

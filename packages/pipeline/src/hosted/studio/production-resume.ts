@@ -13,18 +13,17 @@ import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-work.ts";
 import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
-import { readStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioHoldFollowOn } from "./follow-on.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
+import { studioOutstandingWire } from "./outstanding-wire.ts";
 import type { StudioRendererWaitProjection } from "./generation.ts";
 import type { StudioIntentContinuationProjection } from "./loop.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { readStudioRendererWait } from "./renderer-wait.ts";
-import { inspectStudioReviewArchive } from "./review-media.ts";
 import { STUDIO_RESUME_APPROVAL_READ_LIMIT, STUDIO_RESUME_MANIFEST_MAX_BYTES, STUDIO_RESUME_MANIFEST_MAX_ENTRIES, readStudioResumeAct, readStudioResumeBalance, readStudioResumeHold, readStudioWorkFence, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath, type StudioResumeAgent, type StudioResumeAfterWork, type StudioResumeApprovalRead, type StudioResumeBalance, type StudioResumeGate, type StudioResumeHold, type StudioResumeIntent, type StudioResumeItem, type StudioResumeJournal, type StudioResumeRefusalCode, type StudioResumeRenderer, type StudioResumeView } from "./resume-hold.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
@@ -57,19 +56,6 @@ function limitsLink(address: StudioAddress): readonly { readonly text: string; r
   return [{ text: "Review limits", path: `/account/limits?${new URLSearchParams({ productionId: address.productionId })}` }];
 }
 
-/**
- * Whether a change send or review launch is outstanding that Archive would wait for. A hold the protocol made has none, since Pause
- * and Archive refuse while one exists; a compatibility hold for a legacy archive can have both. A record that cannot be read counts as outstanding.
- */
-async function outstandingWire(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<boolean> {
-  try {
-    if ((await readStudioChangeSendIndex(tx, address)).length > 0) return true;
-  } catch (error) {
-    if (error instanceof StateValueIntegrityError) return true;
-    throw error;
-  }
-  return (await inspectStudioReviewArchive(tx, address, now, skew)).state !== "clear";
-}
 function refusal(address: StudioAddress, code: StudioResumeRefusalCode, message?: string): StudioResumeRefused {
   const messages: Record<StudioResumeRefusalCode, string> = {
     archived: "Restore this production before reviewing its waiting work.",
@@ -596,7 +582,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   // whether the saved plan is stale cannot be proven, and the refusal stays.
   // The deferral releases the hold with nothing named, so it is also offered only when no change send or review launch is outstanding:
   // the hold a legacy archive was given at Restore is made from a readiness receipt and the fence, and never looked at either.
-  const deferral = planFailures !== null && planFailures.length > 0 && !unresolved && planInputsChanged !== null && !await outstandingWire(tx, address, now, skew) ? deferralOf(planFailures, planSharedEditable) : null;
+  const deferral = planFailures !== null && planFailures.length > 0 && !unresolved && planInputsChanged !== null && (await studioOutstandingWire(tx, address, now, skew)).state === "clear" ? deferralOf(planFailures, planSharedEditable) : null;
   const planMessage = planFailures === null ? undefined : (() => {
     const details = planFailures.slice(0, 3).map((failure) =>
       `${failure.artifactId ?? failure.field}: ${failure.reason}${failure.artifactId === undefined ? "" : ` (${failure.field})`}`).join("; ");

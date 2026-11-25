@@ -14,6 +14,7 @@ import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, t
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioCapturedHeldRoots, readStudioContinuationState, readStudioHeldRoots, type StudioHeldRoots } from "./follow-on.ts";
 import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
+import { studioOutstandingWire } from "./outstanding-wire.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
@@ -28,7 +29,13 @@ import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } 
 import { readStudioTitle } from "./views.ts";
 
 export const STUDIO_ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
-export const STUDIO_ARCHIVE_LAUNCH_UNCONFIRMED = "Studio has not yet confirmed that this production's review media job ended. Archive it after that is confirmed.";
+/** A launch the platform has not shown to have ended. It names the reviews, so the ticket can be found and reconciled by an operator. */
+export function studioLaunchUnconfirmedMessage(act: "Archive" | "Pause" | "Restore", reviews: readonly string[]): string {
+  const named = reviews.length === 0 ? "" : ` (review ${reviews.slice(0, 3).join(", ")}${reviews.length > 3 ? `, and ${reviews.length - 3} more` : ""})`;
+  return `Studio has not yet confirmed that this production's review media job ended${named}. ${act} it after that is confirmed.`;
+}
+/** A compatibility hold is made only from a state with no change send or review launch outstanding, as every hold the protocol makes is. */
+export const STUDIO_RESTORE_WORK_OUTSTANDING = "This production has unfinished change requests or review media from before it was archived. Restore it after that work is resolved.";
 export const STUDIO_ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
 /** Restore says its own thing: an archived production's work is not checked again, and Archive's sentence would say the wrong action. */
 export const STUDIO_RESTORE_NOT_READY = "Restore is unavailable until this production's existing work has been checked.";
@@ -218,7 +225,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean } | { recover: readonly string[]; epoch: string | null }> => {
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean; launches: readonly string[] } | { recover: readonly string[]; epoch: string | null }> => {
       if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
       const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
@@ -292,6 +299,9 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         || retired.length > 0 || changeSends.clear.length > 0 || changeSends.recover.length > 0)) throw new StudioArchiveRefused("busy");
       if (act === "pause") {
         // Unlike Archive's recovery loop, a refused Pause must not commit housekeeping or start recovery.
+        if (reviewMedia.state === "busy" && reviewMedia.launchUnresolved === true) {
+          throw new StudioArchiveRefused("busy", { message: studioLaunchUnconfirmedMessage("Pause", reviewMedia.unresolvedLaunches ?? []) });
+        }
         if (reviewMedia.state === "busy" || changeSends.recover.length > 0) throw new StudioArchiveRefused("busy");
         const documentCount = 2 + retired.length
           + (reviewMedia.stale.length === 0 ? 0 : reviewMedia.stale.length + 1)
@@ -338,7 +348,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         tx.create(eventPath, event);
         return "changed";
       }
-      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch, launchUnresolved: reviewMedia.launchUnresolved === true };
+      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch, launchUnresolved: reviewMedia.launchUnresolved === true, launches: reviewMedia.unresolvedLaunches ?? [] };
       if (retired.length > 0) {
         const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);
         assertStateMutationBudget(batch);
@@ -397,7 +407,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
           throw refusal;
         }
       }
-      throw result.launchUnresolved ? new StudioArchiveRefused("busy", { message: STUDIO_ARCHIVE_LAUNCH_UNCONFIRMED }) : new StudioArchiveRefused("busy");
+      throw result.launchUnresolved ? new StudioArchiveRefused("busy", { message: studioLaunchUnconfirmedMessage("Archive", result.launches) }) : new StudioArchiveRefused("busy");
     }
     if (typeof result === "object") {
       for (const requestId of result.recover) {
@@ -444,6 +454,14 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
       throw error;
     }
     const now = nowOf(rt);
+    if (entry.holdId === undefined) {
+      // The compatibility hold is made from a readiness receipt and the fence and looks at nothing else. Held work does not recover, and
+      // a plan that does not compile cannot be edited while held, so work still outstanding here could never be settled afterwards.
+      const wire = await studioOutstandingWire(tx, address, now, rt.maxClockSkewMs);
+      if (wire.state === "outstanding") {
+        throw new StudioArchiveRefused("busy", { message: wire.unconfirmedLaunches.length > 0 ? studioLaunchUnconfirmedMessage("Restore", wire.unconfirmedLaunches) : STUDIO_RESTORE_WORK_OUTSTANDING });
+      }
+    }
     const eventPath = await actPath(tx, address, now, "restore");
     const holdId = entry.holdId ?? randomUUID();
     const compatibilityHold: StudioResumeHold | null = entry.holdId === undefined ? {
