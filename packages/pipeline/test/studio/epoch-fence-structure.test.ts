@@ -408,6 +408,42 @@ function studioFacts(): FunctionFact[] {
   return sources.flatMap(({ file, text }) => functionFactsIn(file, text, epochTypes));
 }
 
+/**
+ * Writers that pin their fence to the work epoch a stored record names, not to whichever epoch is active when they write:
+ * the call that enforces the fence must pass that epoch. The decision engine does this for a passkey challenge
+ * (review.ts, `assertStudioWorkActive(..., preparedEpoch)`), and the history of a refused decision follows the same epoch.
+ */
+export interface PinnedWriter {
+  readonly file: string;
+  readonly enclosing: string;
+  readonly callee: string;
+  /** Index of the argument that carries the epoch. */
+  readonly argument: number;
+  readonly reason: string;
+}
+
+export const PINNED_WRITERS: readonly PinnedWriter[] = [
+  {
+    file: "packages/pipeline/src/hosted/studio/review-refusals.ts", enclosing: "recordStaleDecisionRefusal", callee: "assertStudioWorkActive", argument: 2,
+    reason: "the history of a refused decision is written under the work epoch its challenge was prepared under (review.ts recordStudioDecision), so a pause and a resume between the refusal and the audit write keep it out.",
+  },
+];
+
+/** The calls to one fence callee inside one named function, each marked explicit when it passes the epoch. */
+export function pinnedCallsIn(file: string, text: string, writer: PinnedWriter): Call[] {
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const entry: EntryPoint = { name: writer.callee, argument: writer.argument, form: "present" };
+  const found: Call[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && calleeName(node.expression) === writer.callee && enclosingName(node) === writer.enclosing) {
+      found.push({ file, line: source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1, callee: writer.callee, enclosing: writer.enclosing, explicit: passesEpoch(node, entry) });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
 describe("epoch fences on studio write entry points", () => {
   const calls = allCalls();
 
@@ -457,6 +493,15 @@ describe("epoch fences on studio write entry points", () => {
   test("every excuse states its reason", () => {
     for (const entry of EXCUSED) expect(entry.reason.trim().length).toBeGreaterThan(40);
     for (const entry of FORWARDED) expect(entry.reason.trim().length).toBeGreaterThan(40);
+  });
+
+  test("a writer that pins its fence to the epoch a record names passes that epoch in every fence call", () => {
+    for (const writer of PINNED_WRITERS) {
+      const found = pinnedCallsIn(writer.file, readFileSync(join(REPOSITORY, writer.file), "utf8"), writer);
+      expect(found.length).toBeGreaterThan(0);
+      expect(found.filter((call) => !call.explicit).map((call) => `${call.file}:${call.line} ${call.callee} in ${call.enclosing}`)).toEqual([]);
+      expect(writer.reason.trim().length).toBeGreaterThan(40);
+    }
   });
 });
 
@@ -565,5 +610,19 @@ describe("the epoch analyzer", () => {
     `;
     const facts = functionFactsIn("sample.ts", text, new Set(["StudioClockOptions"]));
     expect(shadowingReadsIn(facts).map((fact) => fact.name)).toEqual(["shadows", "named"]);
+  });
+
+  test("the pinned-writer rule flags a fence call without the record's epoch and accepts one that passes it", () => {
+    const text = `
+      async function pinned(db, address, challenge) { await assertStudioWorkActive(db, address, challenge.preparedWorkEpoch.epoch); }
+      async function unpinned(db, address) { await assertStudioWorkActive(db, address); }
+      async function undef(db, address) { await assertStudioWorkActive(db, address, undefined); }
+      async function other(db, address) { await assertStudioWorkActive(db, address); }
+    `;
+    const writer = (enclosing: string): PinnedWriter => ({ file: "sample.ts", enclosing, callee: "assertStudioWorkActive", argument: 2, reason: "sample" });
+    expect(pinnedCallsIn("sample.ts", text, writer("pinned")).map((call) => call.explicit)).toEqual([true]);
+    expect(pinnedCallsIn("sample.ts", text, writer("unpinned")).map((call) => call.explicit)).toEqual([false]);
+    expect(pinnedCallsIn("sample.ts", text, writer("undef")).map((call) => call.explicit)).toEqual([false]);
+    expect(pinnedCallsIn("sample.ts", text, writer("missing"))).toEqual([]);
   });
 });
