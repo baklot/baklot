@@ -9,7 +9,7 @@ import { NOT_AN_OWNER } from "./refusals.ts";
 import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
-import { MAKING_POLL, pollUntilChanged } from "./poll.ts";
+import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
@@ -514,9 +514,10 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
 /**
  * A shared asset's page: its one address, whichever production refers to it, so every inherited line opens it. Each call
  * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
- * grant is confirmed with the passkey.
+ * grant is confirmed with the passkey. `carried` is the poll of the make the page showed before this draw, when the poll
+ * itself caused the draw: a draw a person asked for, and a page just opened, carry none.
  */
-async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = "", mayRefresh = true): Promise<void> {
+async function renderAsset(context: RouteContext, signedIn: SessionView, reloaded = false, kept = "", mayRefresh = true, carried: PollProgress | null = null): Promise<void> {
   if (context.signal.aborted || session !== signedIn) return;
   if (signedIn.standing === "member") return showMessage(NOT_AN_OWNER);
   const address = { projectId: context.params.projectId ?? "", type: context.params.type ?? "", key: context.params.key ?? "" };
@@ -535,7 +536,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
     replaceChildren(main);
     if (!mayRefresh) throw new ApiError(401, "unauthenticated", {});
     checked = false;
-    return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false));
+    return guarded(context, (route, current) => renderAsset(route, current, reloaded, "", false, carried));
   }
   const view = read.view;
   const screens = await sharedScreens(context);
@@ -574,16 +575,18 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   // A make in progress moves on without a reload: the page reads the asset again, after a wait that grows, and draws it again
   // once what it says has changed, which is the quote arriving or the version being made. It stops with the page or the
   // session, and cancels the read it has in flight when it does. A make that is still going at the deadline is not read
-  // again on the page's own: the page says it is still working and offers Refresh.
+  // again on the page's own: the page says it is still working and offers Refresh. The deadline and the waits belong to the
+  // make, not to a draw: a read that fails draws the page again, and that draw carries them on, so failures cannot keep an
+  // unchanged make polling for good. A reload a person asks for, or another make, starts them over.
   const making = view.making;
   if (making !== null && (making.status === "pricing" || making.status === "approved")) {
-    pollUntilChanged(MAKING_POLL, context.signal, async (signal) => {
+    pollUntilChanged(MAKING_POLL, context.signal, pollProgress(MAKING_POLL, making.actionId, carried), async (signal) => {
       const next = await api.asset(address, signedIn.csrfToken, signal);
       if (session !== signedIn) throw new ApiError(401, "unauthenticated", {});
       return next.viewDigest === view.viewDigest;
     }, {
       // A changed page, or a read that failed, is drawn by the page's own read, which words every refusal.
-      changed: () => void renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+      changed: (progress) => void renderAsset(context, signedIn, true, "", true, progress).catch((error: unknown) => failed(error, context.signal)),
       timedOut: () => { if (session === signedIn) draw(true); },
     });
   }
