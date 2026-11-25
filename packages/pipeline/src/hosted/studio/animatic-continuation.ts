@@ -1,5 +1,5 @@
 import { StudioAnimaticRefused } from "./animatic.ts";
-import { readStudioStandingGreenlight } from "./animatic-greenlight.ts";
+import { animaticSpendStillAuthorized } from "./animatic-greenlight.ts";
 import { advanceStudioAnimatic, studioAnimaticCurrent, type StudioAnimaticProgress } from "./animatic-make.ts";
 import { studioAnimaticWorkPath } from "./animatic-record.ts";
 import type { StudioRuntime } from "./contract.ts";
@@ -21,7 +21,7 @@ import { StudioWorkStopped } from "./resume-hold.ts";
  * Starting is the owner's greenlight. The animatic spends on scratch narration and a temporary score, so it begins only once
  * the board's greenlight stands on the plan as it is now: a plan changed since voids it, and the animatic is made again after
  * the greenlight is. What is already under way, and what follows a made animatic (its review copy, its screening), needs no
- * greenlight: it never spends. Each paid source is queued in a transaction that re-checks the greenlight it was read at.
+ * greenlight: it never spends. Each paid source is queued, and admitted, only while the greenlight stands on the state read there.
  */
 
 /**
@@ -32,7 +32,7 @@ export async function studioAnimaticDue(rt: StudioRuntime, address: StudioAddres
   if (await rt.db.get<unknown>(studioAnimaticWorkPath(address)) !== null) return true;
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
   if (!state.plan.ok) return false;
-  return studioAnimaticCurrent(state) || await readStudioStandingGreenlight(rt.db, address, state) !== null;
+  return studioAnimaticCurrent(state) || await animaticSpendStillAuthorized(rt.db, address, state);
 }
 
 /**
@@ -45,7 +45,7 @@ export async function advanceStudioAnimaticAfterAct(rt: StudioRuntime, address: 
   if (media === undefined || rt.editorial === undefined || address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) return null;
   if (!await studioAnimaticDue(rt, address)) return null;
   try {
-    return await advanceStudioAnimatic({ ...rt, media }, address, { expectedEpoch, mayBuySources: (state) => readStudioStandingGreenlight(rt.db, address, state) });
+    return await advanceStudioAnimatic({ ...rt, media }, address, { expectedEpoch, requireGreenlight: true });
   } catch (error) {
     if (error instanceof StudioAnimaticRefused) return { kind: "held", reason: "sources_missing", detail: error.message };
     throw error;
@@ -61,7 +61,7 @@ export async function resumeStudioAnimatic(rt: StudioRuntime, address: StudioAdd
   if (media === undefined || rt.editorial === undefined) return "done";
   try {
     const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
-    await advanceStudioAnimatic({ ...rt, db: fenced.db, media }, address, { expectedEpoch: fenced.epoch, mayBuySources: (state) => readStudioStandingGreenlight(rt.db, address, state) });
+    await advanceStudioAnimatic({ ...rt, db: fenced.db, media }, address, { expectedEpoch: fenced.epoch, requireGreenlight: true });
     return "done";
   } catch (error) {
     if (error instanceof StudioWorkStopped) return "stopped";

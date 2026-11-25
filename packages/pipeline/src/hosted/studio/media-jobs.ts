@@ -25,6 +25,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
+import { assertAnimaticSpendStillAuthorized, StudioGreenlightGone } from "./animatic-greenlight.ts";
 import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
 import { isRecordedMadeAssetRefusal, proposeStudioMadeAsset } from "./asset-result.ts";
 import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
@@ -62,6 +63,8 @@ export interface StudioMediaJobInput {
  readonly studyAuthorization?: StudioStudyAuthorization;
  /** The animatic source's artifact input digest when it was planned: an enqueue over another graph digest is refused before anything is reserved. */
  readonly plannedInputDigest?: string | undefined;
+ /** A paid animatic source: queued, and admitted, only while the board's greenlight stands. Not part of the job's identity. */
+ readonly requiresGreenlight?: true | undefined;
 }
 
 export interface StudioMediaEnqueueOptions {
@@ -160,6 +163,7 @@ const jobSchema = z.object({
  priorOutcome: priorOutcomeSchema.optional(),
  studyAuthorization: studyAuthorizationSchema.optional(),
  plannedInputDigest: digestSchema.optional(),
+ requiresGreenlight: z.literal(true).optional(),
 }).strict();
 
 /** Library results live under their layer; production results keep their requested artifact id. */
@@ -223,6 +227,12 @@ async function boardStudyBinding(db: StateDatabase, address: StudioAddress, resu
  return { digest: binding.digest, inputs: [shot, constraints].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })) };
 }
 
+/** The animatic's scratch narration and temporary score: the paid sources its render is made from. */
+function isAnimaticSource(operationClass: string, result: StudioMediaResultTarget): boolean {
+ return (operationClass === "temp-score" && result.type === "temp-score" && result.artifactId === "temp-score")
+  || (operationClass === "scratch-narration" && result.type === "scratch-narration" && /^scratch-narration\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(result.artifactId));
+}
+
 /**
  * The artifact input digest a job's result is recorded under, from the dependency graph, with the inputs the result names.
  * A storyboard study binds to its shot and picture constraints. The animatic's scratch narration and temporary score (the
@@ -232,9 +242,7 @@ async function boardStudyBinding(db: StateDatabase, address: StudioAddress, resu
  */
 async function graphBinding(db: StateDatabase, address: StudioAddress, operationClass: string, result: StudioMediaResultTarget): Promise<{ readonly digest: string; readonly inputs: readonly ArtifactRef[] } | null> {
  if (operationClass === "board-study") return boardStudyBinding(db, address, result);
- const animaticSource = (operationClass === "temp-score" && result.type === "temp-score" && result.artifactId === "temp-score")
-  || (operationClass === "scratch-narration" && result.type === "scratch-narration" && /^scratch-narration\/[A-Za-z0-9][A-Za-z0-9._-]*$/.test(result.artifactId));
- if (!animaticSource) return null;
+ if (!isAnimaticSource(operationClass, result)) return null;
  const binding = studioArtifactInputDigest(await loadStudioBindingState(db, address), result.artifactId);
  if (!binding.ok) throw new StudioAdmissionHeld("prohibition", "The animatic inputs are unavailable. Nothing was sent or reserved.");
  return { digest: binding.digest, inputs: [] };
@@ -289,7 +297,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
  const { plannedInputDigest: _planned, ...unplanned } = value;
  const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
- const { priorOutcome: _priorOutcome, studyAuthorization, ...bindingInput } = normalized;
+ const { priorOutcome: _priorOutcome, studyAuthorization, requiresGreenlight: _requiresGreenlight, ...bindingInput } = normalized;
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
  const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });
  const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
@@ -345,15 +353,18 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  if (studioDocumentValidator(value.result.type) !== undefined) throw new StateConflict("a media job cannot write a document");
  if ((value.operationClass === "board-study") !== (value.result.type === "board-study")) throw new StateConflict("a storyboard study requires its own operation class");
  if (value.studyAuthorization !== undefined && !((value.operationClass === "board-study" && value.studyAuthorization.stageId === "shot-plan") || (value.operationClass === "poc-study" && value.studyAuthorization.stageId === "directions"))) throw new StateConflict("study authorization does not match this job");
+ if (value.requiresGreenlight === true && !isAnimaticSource(value.operationClass, value.result)) throw new StateConflict("a greenlight requirement does not match this job");
  const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
  const library = isStudioLibrary(production);
  if (production === null || (!library && !isStudioState(production.state)) || production.status !== "active") throw new StateConflict("media job address is not an active studio production or library");
  if (library) throw new StateConflict("library media job is not permitted without a verified asset generation request");
  if (value.stationId === null || value.scope !== null) throw new StateConflict("media job is not permitted at this address");
  if (definition.owningStation.kind === "fixed" && value.stationId !== definition.owningStation.station) throw new StateConflict("media job station does not own its class");
+ // The fence is read before anything it fences: the greenlight and the plan are read after it, so a decision or an artifact committed after this read moves the fence the transaction compares, and one committed before it is seen by them.
+ const fence = await studioCommitFence(db, address);
+ if (value.requiresGreenlight === true) await assertAnimaticSpendStillAuthorized(db, address, null);
  const planned = await planStudioMediaJob(db, address, value);
  const { logicalStepId, boardBinding, normalized, result, inputDigest, actionId } = planned;
- const fence = await studioCommitFence(db, address);
  if ((options.releaseHoldId === undefined) !== (options.studioStudySource === undefined)) throw new StateConflict("media release provenance is incomplete");
  if (options.studioStudySource !== undefined && (options.studioStudySource.logicalStepId !== logicalStepId || options.studioStudySource.inputDigest !== inputDigest
   || (options.studioStudySource.stageId === "storyboard") !== (value.operationClass === "board-study"))) throw new StateConflict("study source does not name this job");
@@ -552,6 +563,14 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   }
  }
  const fence = await studioCommitFence(db, address);
+ // A paid animatic source is bought only while the board's greenlight stands. Decided after the fence above is read: a decision committed after that read moves the fence the reservation compares, and one committed before it is seen here.
+ if (payload.requiresGreenlight === true) {
+  try { await assertAnimaticSpendStillAuthorized(db, address, runtime.release); }
+  catch (error) {
+   if (error instanceof StudioGreenlightGone) throw new StudioAdmissionHeld("prohibition", "The greenlight no longer stands. Nothing was sent or reserved.");
+   throw error;
+  }
+ }
  const bound = await graphBinding(db, address, payload.operationClass, payload.result);
  if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) {
   throw new StudioAdmissionHeld("prohibition", payload.operationClass === "board-study" ? "The storyboard inputs changed. Nothing was sent or reserved." : "The animatic inputs changed. Nothing was sent or reserved.");

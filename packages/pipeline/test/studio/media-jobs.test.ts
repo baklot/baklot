@@ -29,7 +29,7 @@ import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { hostedOperationPath, operationInputDigest, operationTransportDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { OperationRepository } from "../../src/hosted/operation-state.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused } from "../../src/hosted/studio/owner-acts.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
@@ -39,10 +39,10 @@ import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } 
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStageBinding } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
-import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
+import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
@@ -281,6 +281,54 @@ async function installProduceForTechniqueTest(db: StateDatabase): Promise<void> 
  };
  const current = await studioProduction(db, ADDRESS);
  await commitStudioTransition(db, ADDRESS, { expectedRevision: current.revision, expectedHead: { sequence: head.sequence, tailDigest: head.tailDigest }, eventId: `technique-fixture:${head.sequence}`, kind: "studio.lock", payload: { test: "install" }, run: next }, { maxClockSkewMs: 0, clock });
+}
+
+const BOARD_OWNER: Principal = { kind: "person", accountId: F3_OWNER_ID };
+const BOARD_APPROVER: Principal = { kind: "person", accountId: "f3-approver-1" };
+const boardVerifier = {
+ async verify({ challenge, response }: { readonly challenge: Json; readonly response: Json }) {
+  const request = typeof challenge === "object" && challenge !== null && !Array.isArray(challenge) ? challenge : {};
+  const reply = typeof response === "object" && response !== null && !Array.isArray(response) ? response : {};
+  if (reply["challengeId"] !== request["id"] || reply["credentialId"] !== "test-credential") throw new Error("wrong challenge");
+  return { credentialId: "test-credential" };
+ }
+};
+
+/** The approver's call on one board review version. */
+async function decideBoard(db: StateDatabase, version: number, decision: { readonly value: "approve" } | { readonly value: "reject"; readonly reason: string }): Promise<void> {
+ const prepared = await prepareStudioDecision(db, ADDRESS, { actor: BOARD_APPROVER, version, decision }, { clock: () => NOW });
+ await recordStudioDecision(db, ADDRESS, { challengeId: prepared.challengeId, actor: BOARD_APPROVER, response: { challengeId: prepared.challengeId, credentialId: "test-credential" } }, { verifier: boardVerifier, clock: () => NOW });
+}
+
+/** A placed production with its documents whose board the approver has approved: the state a paid animatic source is bought under. `board` is the approved version. */
+async function greenlitSources(): Promise<Harness & { readonly board: number }> {
+ const w = await world("temp-score", ["kie"]);
+ await placeStudioProduction(w.db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+ for (const doc of f3Documents()) await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Animatic source fixture" }, { clock: () => NOW });
+ const bound = studioGateBinding(await loadStudioBindingState(w.db, ADDRESS, f3Release()), INTENT_UNIT, "greenlight");
+ if (!bound.ok) throw new Error(`the greenlight is not bound: ${bound.reasons.join("; ")}`);
+ const production = await studioProduction(w.db, ADDRESS);
+ const version = await openStudioReviewVersion(w.db, ADDRESS, { stage: "board", subject: { kind: "production" }, binding: bound.binding, eligibleReviewersByRole: { owner: [BOARD_OWNER], approver: [BOARD_APPROVER] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock: () => NOW });
+ await decideBoard(w.db, version.version, { value: "approve" });
+ return { ...w, board: version.version };
+}
+
+/** The temporary score the animatic buys, as a purchase under the greenlight. */
+async function scoreSource(w: Harness): Promise<StudioMediaJobInput> {
+ const base = await inputFor(w, "temp-score");
+ return { ...base, unit: { kind: "score", id: "source-1" }, result: { artifactId: "temp-score", type: "temp-score", summary: "temp-score for the animatic", inputs: [] }, requiresGreenlight: true };
+}
+
+/** A database that runs `act` once, just before the `nth` read of a path it matches outside a transaction: the interleaving a concurrent writer makes between two reads. */
+function hookedDatabase(inner: StateDatabase, matches: (path: string) => boolean, nth: number, act: () => Promise<void>): { readonly db: StateDatabase; readonly fired: () => boolean } {
+ let seen = 0;
+ let fired = false;
+ const db = {
+  get: async (path: string) => { if (!fired && matches(path) && ++seen === nth) { fired = true; await act(); } return inner.get(path); },
+  listActions: (...args: Parameters<StateDatabase["listActions"]>) => inner.listActions(...args),
+  transaction: (body: Parameters<StateDatabase["transaction"]>[0]) => inner.transaction(body),
+ } as unknown as StateDatabase;
+ return { db, fired: () => fired };
 }
 
 async function publisherWorld() {
@@ -2252,4 +2300,70 @@ describe("studio media jobs", () => {
    expect(await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).toMatchObject({ outcome: { outcome: "result", artifactId } });
   }
  });
+
+ test("a paid animatic source is queued under the standing greenlight and runs; the requirement is no part of its identity", async () => {
+  const w = await greenlitSources();
+  const input = await scoreSource(w);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  expect(queued.payload.requiresGreenlight).toBe(true);
+  const { requiresGreenlight: _requirement, ...plain } = input;
+  expect((await studioMediaJobIdentity(w.db, ADDRESS, plain)).actionId).toBe(queued.actionId);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("a paid animatic source is refused at enqueue unless the greenlight stands, and a requirement on any other job is refused", async () => {
+  const w = await greenlitSources();
+  await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." });
+  await expect(enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW })).rejects.toThrow("the greenlight no longer stands");
+  expect(await w.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).toEqual([]);
+  const other = await world("poc-study", ["fal"]);
+  await expect(enqueueStudioMediaJob(other.db, ADDRESS, { ...await inputFor(other, "poc-study"), requiresGreenlight: true }, { clock: () => NOW })).rejects.toThrow("greenlight requirement does not match");
+  expect(await other.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).toEqual([]);
+ });
+
+ test("a paid animatic source queued under the greenlight is held at admission, not reserved or sent, once the board is sent back", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: "The greenlight no longer stands. Nothing was sent or reserved." });
+  expect(w.prepared).toEqual([]);
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+ });
+
+ test("a board replaced after the source was queued holds it at admission: the approval covers the board it was given", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "board-fixture", operation: "replacement" }, state: w.db, store: w.store });
+  const stored = await owned.put("a board the approval never covered", "image/png");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "board", type: "board", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Another board", inputs: [], inputDigest: studioDigest({ board: true }) }, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: "The greenlight no longer stands. Nothing was sent or reserved." });
+  expect(w.sent).toEqual([]);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+ });
+
+ test("no paid animatic source is sent after the board is sent back, whichever read of the review the rejection lands before", async () => {
+  const headPath = studioReviewHeadPath(ACCOUNT, ADDRESS.productionId);
+  let fired = 0;
+  let held = 0;
+  for (let nth = 1; nth <= 16; nth++) {
+   const w = await greenlitSources();
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+   let sentBefore = -1;
+   const hooked = hookedDatabase(w.db, (path) => path === headPath, nth, async () => { sentBefore = w.sent.length; await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }); });
+   // A reservation the fence refuses throws; either way, once the board has been sent back nothing more is sent.
+   try { await advanceStudioMediaJob(hooked.db, ADDRESS, queued.actionId, w.runtime); }
+   catch (error) { if (!(error instanceof StateConflict)) throw error; }
+   if (!hooked.fired()) break;
+   fired++;
+   expect(w.sent.length).toBe(sentBefore);
+   if ((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome === "held") held++;
+  }
+  expect(fired).toBeGreaterThanOrEqual(2);
+  expect(held).toBeGreaterThan(0);
+ }, 900_000);
 });

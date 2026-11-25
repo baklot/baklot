@@ -256,11 +256,17 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
   return jobs.length === 0 ? { kind: "complete" } : { kind: "jobs", jobs };
 }
 
-/** Enqueue the first source the animatic still needs. A finished job re-enters this function for the next, so none are outstanding together. */
-export async function makeStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: StudioMediaEnqueueOptions = {}): Promise<StudioAnimaticSourceProgress> {
+/**
+ * Enqueue the first source the animatic still needs. A finished job re-enters this function for the next, so none are outstanding together.
+ * `requireGreenlight` makes the source a purchase under the owner's greenlight: its enqueue is refused, and its admission holds, whenever the
+ * board's greenlight does not stand on the state read there. The requirement is not part of the source's identity.
+ */
+export async function makeStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: StudioMediaEnqueueOptions & { readonly requireGreenlight?: boolean } = {}): Promise<StudioAnimaticSourceProgress> {
   const plan = await planStudioAnimaticSources(rt, address);
   if (plan.kind === "waiting") return plan;
   if (plan.kind === "complete") return { kind: "complete" };
-  const queued = await enqueueStudioMediaJob(rt.db, address, plan.jobs[0]!.input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...options });
+  const { requireGreenlight, ...enqueue } = options;
+  const job = plan.jobs[0]!.input;
+  const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue });
   return { kind: "queued", actionId: queued.actionId };
 }

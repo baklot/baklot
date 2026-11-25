@@ -1,37 +1,43 @@
-import { StateConflict, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { readStudioCurrentGreenlight } from "./change.ts";
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StateDatabase } from "../production-state.ts";
 import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
-import { studioCommitFence, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import type { StudioAddress } from "./controller-core.ts";
 import { studioGateBinding } from "./graph.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "./review.ts";
 
-/** A greenlight that stands, with the review sequence it was read at. A review decision committed after it moves that sequence. */
-export interface StudioStandingGreenlight {
-  readonly reviewSequence: StudioCommitFence["reviewSequence"];
+/** A paid animatic source was refused because the board's greenlight does not stand. Nothing was queued, reserved or sent. */
+export class StudioGreenlightGone extends Error {
+  constructor() {
+    super("the greenlight no longer stands");
+    this.name = "StudioGreenlightGone";
+  }
 }
 
 /**
- * The board's greenlight as it stands now: the latest decision on the board's current review version is an approval (a board
- * sent back since an approval does not stand), bound to the live binding. The review sequence is read first, so a decision
- * committed after the read is seen as a moved sequence by `assertStudioGreenlightUnmoved`. Null when it does not stand.
+ * Whether the board's greenlight stands on this state: the board's current review version is bound to the greenlight the
+ * state computes now, so a board or a plan that changed since voids it even before a new version opens, and the latest
+ * decision on that version is an approval, so a board sent back since does not stand. The state is the caller's; the review
+ * records are read now.
  */
-export async function readStudioStandingGreenlight(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<StudioStandingGreenlight | null> {
-  const { reviewSequence } = await studioCommitFence(db, address);
+export async function animaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
   const live = studioGateBinding(state, INTENT_UNIT, "greenlight");
-  if (!live.ok) return null;
-  if (await readStudioCurrentGreenlight(db, address) === null) return null;
+  if (!live.ok) return false;
   const board = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
-  if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return null;
-  return { reviewSequence };
+  if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return false;
+  let latest: (typeof board.decisions)[number] | undefined;
+  for (const decision of board.decisions) if (decision.decision !== undefined && (latest === undefined || decision.committedSequence > latest.committedSequence)) latest = decision;
+  return latest?.decision === "approve";
 }
 
 /**
- * Runs inside the transaction that queues a paid source: refused when a review decision was committed since the greenlight
- * was read, or when the board's latest decision is no longer an approval. A rejection that lands between the read and the
- * queueing therefore queues nothing, and nothing is reserved for it.
+ * The gate a paid animatic source passes where it is queued and again where it is admitted: the greenlight stands on the
+ * state and the review records read now. The caller reads the studio commit fence first and compares it where it commits
+ * (the enqueue's transaction, the reservation), so a decision or an artifact committed after that read moves the fence and
+ * refuses the commit, and one committed before it is seen here. Throws `StudioGreenlightGone` when the greenlight does not stand.
  */
-export async function assertStudioGreenlightUnmoved(tx: StateTransaction, address: StudioAddress, standing: StudioStandingGreenlight): Promise<void> {
-  if ((await studioCommitFence(tx, address)).reviewSequence !== standing.reviewSequence) throw new StateConflict("the review moved before the source was queued");
-  const reader: StateDatabase = { get: tx.get.bind(tx), transaction: (body) => body(tx), listActions: async () => { throw new Error("actions are not read by a greenlight check"); } };
-  if (await readStudioCurrentGreenlight(reader, address) === null) throw new StateConflict("the greenlight no longer stands");
+export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<void> {
+  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE);
+  if (!await animaticSpendStillAuthorized(db, address, state)) throw new StudioGreenlightGone();
 }

@@ -3,7 +3,7 @@ import { z } from "zod";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { artifactRefSchema, digestSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioPointer, StudioRevision } from "../../../../core/src/studio/revision.ts";
-import { StateConflict, type StateTransaction } from "../production-state.ts";
+import { StateConflict } from "../production-state.ts";
 import type { StudioRenderJob } from "./agent-ports.ts";
 import { buildStudioAnimatic, studioAnimaticFrameSize, studioAnimaticMeasurement, studioAnimaticReviewSource, StudioAnimaticRefused, type StudioAnimaticBuild, type StudioAnimaticFile, type StudioAnimaticSources } from "./animatic.ts";
 import { parseStudioAnimaticEvidence, readStudioAnimaticEvidence, studioAnimaticEvidencePath, studioAnimaticWorkPath, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
@@ -21,12 +21,14 @@ import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioWorkFence, StudioWorkStopped } from "./resume-hold.ts";
 import { requestStudioReviewMedia, studioReviewMediaFor, type StudioReviewMediaRequestResult } from "./review-media.ts";
 import { StudioRoundRefused, studioRoundStanding } from "./rounds.ts";
-import { assertStudioGreenlightUnmoved, readStudioStandingGreenlight, type StudioStandingGreenlight } from "./animatic-greenlight.ts";
+import { StudioGreenlightGone } from "./animatic-greenlight.ts";
 import { openStudioScreening, SCREENING_ROUND } from "./screening.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
 
 /** How long the timeline file may take to reach the store: the same bound a render's own files have. */
 const STORE_WINDOW_MS = 10 * 60 * 1000;
+
+const GREENLIGHT_GONE: StudioAnimaticProgress = { kind: "waiting", detail: "The greenlight no longer stands, so no source is started." };
 
 export type StudioAnimaticMakeRuntime = StudioRuntime & { readonly media: StudioMediaRuntime };
 
@@ -38,8 +40,11 @@ export type StudioAnimaticMakeRuntime = StudioRuntime & { readonly media: Studio
  */
 export interface StudioAnimaticOptions {
   readonly expectedEpoch?: string | null | undefined;
-  /** Asked before the first paid source is started: the greenlight must still stand, and its answer names what the queueing is fenced to. Absent, nothing is asked. */
-  readonly mayBuySources?: ((state: StudioBindingState) => Promise<StudioStandingGreenlight | null>) | undefined;
+  /**
+   * Paid sources are bought only under the owner's greenlight: each is queued, and admitted, only while the greenlight stands on the
+   * state read there, so a board sent back or replaced after the maker read the production stops the purchase. Absent, nothing is asked.
+   */
+  readonly requireGreenlight?: boolean | undefined;
 }
 
 export interface StudioAnimaticRecordInput {
@@ -262,10 +267,12 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
   const needed = [...lines.map((line) => `scratch-narration/${line.id}`), "temp-score"];
   const stale = needed.filter((id) => state.artifacts.get(id) === undefined || !studioArtifactCurrency(state, id).current);
   if (stale.length > 0) {
-    const allowed = options.mayBuySources === undefined ? undefined : await options.mayBuySources(state);
-    if (allowed === null) return { kind: "waiting", detail: "The greenlight no longer stands, so no source is started." };
-    // The queueing re-checks, in its own transaction, that no review decision landed since the greenlight was read.
-    const started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch, ...(allowed === undefined ? {} : { guard: (tx: StateTransaction) => assertStudioGreenlightUnmoved(tx, address, allowed) }) });
+    let started: Awaited<ReturnType<typeof makeStudioAnimaticSources>>;
+    try { started = await makeStudioAnimaticSources(rt, address, { expectedWorkEpoch: epoch, requireGreenlight: options.requireGreenlight === true }); }
+    catch (error) {
+      if (error instanceof StudioGreenlightGone) return GREENLIGHT_GONE;
+      throw error;
+    }
     return started.kind === "queued" ? started : { kind: "held", reason: "sources_missing", detail: started.kind === "waiting" ? started.reason : `${stale.join(", ")} is not current.` };
   }
   const inputDigest = studioArtifactInputDigest(state, "animatic");
@@ -356,7 +363,7 @@ async function dropWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, w
  * The work item's next step, or null when the item is gone and the animatic is read from the production's state instead.
  * An item started under another epoch is dropped: no call under this one may record what the old epoch began.
  */
-async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, work: StudioAnimaticWork, epoch: string | null, mayBuySources: StudioAnimaticOptions["mayBuySources"]): Promise<StudioAnimaticProgress | null> {
+async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress, work: StudioAnimaticWork, epoch: string | null, requireGreenlight: StudioAnimaticOptions["requireGreenlight"]): Promise<StudioAnimaticProgress | null> {
   if (work.epoch !== epoch) {
     await dropWork(rt, address, work.workId, epoch);
     return null;
@@ -384,7 +391,7 @@ async function advanceWork(rt: StudioAnimaticMakeRuntime, address: StudioAddress
   if (recorded.kind === "settled") return null;
   // A source moved while the render ran: what it made answers older inputs. The item is dropped and the animatic is made again.
   await dropWork(rt, address, work.workId, epoch);
-  return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, mayBuySources });
+  return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, requireGreenlight });
 }
 
 /**
@@ -415,11 +422,11 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
   const epoch = await studioAnimaticEpoch(rt.db, address, options.expectedEpoch);
   const work = await readWork(rt.db, address);
   if (work !== null) {
-    const progress = await advanceWork(rt, address, work, epoch, options.mayBuySources);
+    const progress = await advanceWork(rt, address, work, epoch, options.requireGreenlight);
     if (progress !== null) return progress;
   }
   const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
-  if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, mayBuySources: options.mayBuySources });
+  if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, requireGreenlight: options.requireGreenlight });
   const animatic = state.artifacts.get("animatic")!;
   const copy = await reviewCopyOf(rt, address, animatic, epoch);
   if (copy === "failed") return { kind: "held", reason: "review_failed", detail: "The review copy of the animatic could not be made." };
@@ -466,7 +473,7 @@ export function studioAnimaticWake(runtime: () => StudioRuntime): (target: Studi
     if (render === null || render.subject.stageId !== "animatic") return;
     try {
       const address = { accountId: target.accountId, productionId: target.productionId };
-      await advanceStudioAnimatic({ ...rt, media: rt.media }, address, { expectedEpoch: render.workEpoch, mayBuySources: (state) => readStudioStandingGreenlight(rt.db, address, state) });
+      await advanceStudioAnimatic({ ...rt, media: rt.media }, address, { expectedEpoch: render.workEpoch, requireGreenlight: true });
     } catch (error) {
       if (!(error instanceof StudioWorkStopped)) throw error;
     }

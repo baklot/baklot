@@ -453,6 +453,8 @@ export interface StudioMediaActionPayload {
   /** Graph inputs captured for a board study, distinct from the action's idempotency digest. */
   readonly artifactInputDigest?: string;
   readonly studyAuthorization?: StudioStudyAuthorization;
+  /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
+  readonly requiresGreenlight?: true;
 }
 
 export type StudioMediaOutcome =
