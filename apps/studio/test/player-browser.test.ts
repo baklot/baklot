@@ -61,6 +61,8 @@ let fixture: ReviewFixture;
 let compared = "";
 /** The animatic at version 1, its copy made from a review source with no tracks. */
 let whole = "";
+/** The animatic at versions 1 and 2, each copy made from the fixture's review source: two shots, their lines and a join at frame 60. */
+let joined = "";
 /** The animatic at version 1, a picture at 30000/1001 frames a second, its copy held at the media tool's gate. */
 let held = "";
 let holding = true;
@@ -404,9 +406,16 @@ beforeAll(async () => {
 
   await seedAnimatic(whole, [fixture.versions[0].bytes]);
   const runtime = studioRuntimeOf(stack.deps) as StudioReviewRuntime;
-  const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [] };
+  const empty: StudioReviewSource = { ...fixture.versions[0].source(whole), tracks: [], markers: [], joins: null };
   const requested = await inRequestScope(() => requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: whole }, empty, null));
   expect(await settled(whole, "animatic", requested.id)).toBe("finished");
+
+  joined = await commissionProduction(stack, owner, "Player joined", "player-joined");
+  await seedAnimatic(joined, [fixture.versions[0].bytes, fixture.versions[1].bytes]);
+  for (const item of fixture.versions) {
+    const made = await inRequestScope(() => requestStudioReviewMedia(runtime, { accountId: owner.accountId, productionId: joined }, item.source(joined), null));
+    expect(await settled(joined, "animatic", made.id)).toBe("finished");
+  }
 
   const heldPicture = await ntscPicture(dir);
   heldDigest = `sha256:${createHash("sha256").update(heldPicture).digest("hex")}`;
@@ -558,6 +567,88 @@ describe("the player on real stage pages", () => {
       misses.push(...await capture(page, "animatic-note-answered", viewport, "cut-review-v2"));
     }
 
+    expect(misses).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+  }, BROWSER_TIMEOUT_MS);
+
+  test("the player's Next and Previous, timecode, markers, inspector, join loop and side by side, each measured at five viewports", async () => {
+    const page = browser.page;
+    const misses: string[] = [];
+    const root = ".made-player .player";
+    const at = async () => ({
+      scrub: await page.locator(`${root} input.player-scrub`).inputValue(),
+      timecode: await page.locator(`${root} output.player-tc`).innerText(),
+      caption: ((await page.locator(`${root} .viewer-caption`).textContent()) ?? "").replace(/\s+/g, " ").trim(),
+    });
+    const reach = (scrub: string) => page.waitForFunction((value) => document.querySelector<HTMLInputElement>(".made-player .player-scrub")?.value === value, scrub);
+
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      await visit(page, joined, "animatic");
+      await pictureSettled(page);
+
+      // One frame each way, and across the join from SH001 into SH002.
+      await seekTo(page, 14);
+      await page.click(`${root} [data-player="next"]`);
+      await reach("15");
+      expect((await at()).timecode).toBe("00:00:00:15");
+      await page.click(`${root} [data-player="prev"]`);
+      await reach("14");
+      expect((await at()).timecode).toBe("00:00:00:14");
+      await seekTo(page, 59);
+      await page.click(`${root} [data-player="next"]`);
+      await reach("60");
+      const across = await at();
+      expect({ timecode: across.timecode, shot: across.caption.slice(0, 5) }).toEqual({ timecode: "00:00:02:00", shot: "SH002" });
+      await page.click(`${root} [data-player="prev"]`);
+      await reach("59");
+      expect((await at()).caption.slice(0, 5)).toBe("SH001");
+      await pictureSettled(page);
+      misses.push(...await capture(page, "animatic-step", viewport, "cut-review-step"));
+
+      // A line marker puts the playhead on the frame it marks.
+      await page.click(`${root} [data-player="marker"][data-marker="line-2"]`);
+      await reach("60");
+      expect((await at()).timecode).toBe("00:00:02:00");
+      await pictureSettled(page);
+      misses.push(...await capture(page, "animatic-marker", viewport, "cut-review-marker"));
+
+      // The inspector opens on Timeline, lists the cue sheet on Markers and closes again.
+      await page.click(`${root} [data-player="inspector"]`);
+      await page.waitForSelector(`${root} .player-inspector`, { state: "visible" });
+      expect(await page.getAttribute(`${root} [data-player="tab:timeline"]`, "aria-selected")).toBe("true");
+      await page.click(`${root} [data-player="tab:markers"]`);
+      expect(await page.locator(`${root} .player-marker-list > li`).count()).toBe(4);
+      misses.push(...await capture(page, "animatic-inspector", viewport, "cut-review-inspector"));
+      await page.click(`${root} [data-player="inspector"]`);
+      await page.waitForSelector(`${root} .player-inspector`, { state: "hidden" });
+
+      // The join: selected, looped from its window clip, and played beside version 1.
+      await page.click(`${root} [data-player="join"][data-join="0"]`);
+      await reach("60");
+      expect(await page.locator(`${root} [data-player="loop"]`).innerText()).toBe("Loop this join");
+      expect((await page.locator(`${root} .player-join`).innerText()).replace(/\s+/g, " ")).toContain("Join SH001 to SH002");
+      misses.push(...await capture(page, "animatic-join", viewport, "cut-review-join"));
+      await page.click(`${root} [data-player="loop"]`);
+      await page.waitForFunction(() => {
+        const player = document.querySelector<HTMLElement>(".made-player .player");
+        const video = player?.querySelector<HTMLVideoElement>(".player-screen:first-child video");
+        return video?.loop === true && player?.dataset.state === "playing" && !video.paused;
+      }, undefined, { timeout: 30_000 });
+      expect((await at()).caption).toBe("Looping the join from SH001 to SH002");
+      expect(await page.locator(`${root} [data-player="loop"]`).innerText()).toBe("Stop looping");
+      await page.click(`${root} [data-player="side"]`);
+      await page.waitForFunction(() => {
+        const videos = Array.from(document.querySelectorAll<HTMLVideoElement>(".made-player .player-screen video"));
+        return videos.length === 2 && videos.every((video) => !video.paused && video.loop && video.readyState >= 2) && videos[1]?.muted === true;
+      }, undefined, { timeout: 30_000 });
+      expect((await page.locator(`${root} .player-screen-label`).allTextContents()).join("|")).toBe("Version 2|Version 1");
+      misses.push(...await capture(page, "animatic-side-by-side", viewport, "cut-review-side"));
+      await page.click(`${root} [data-player="side"]`);
+      await page.waitForFunction(() => document.querySelectorAll(".made-player .player-screen:not([hidden]) video").length === 1);
+      await page.click(`${root} [data-player="loop"]`);
+      await page.waitForFunction(() => document.querySelector<HTMLVideoElement>(".made-player .player-screen:first-child video")?.loop === false);
+    }
     expect(misses).toEqual([]);
     expect(browser.nonLoopbackRequests()).toEqual([]);
   }, BROWSER_TIMEOUT_MS);
