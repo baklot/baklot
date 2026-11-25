@@ -1,5 +1,5 @@
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioEditorialRuntime, StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { isLoopbackHost, type StudioConfig, type StudioProofEnvironment } from "./config.ts";
 import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
@@ -48,6 +48,8 @@ export interface StudioServerDeps {
   readonly catalog?: StudioRuntime["catalog"];
   readonly measure?: StudioRuntime["measure"];
   readonly media?: StudioMediaRuntime;
+  /** The editorial renders: the worker they read through and the job that runs them. Absent where none is configured. */
+  readonly editorial?: StudioEditorialRuntime;
   readonly sweeperEmail?: string;
   readonly pricing?: StudioPricing;
   readonly workDispatcher?: StudioRuntime["workDispatcher"];

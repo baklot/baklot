@@ -1,41 +1,52 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json",
-  "title": "Picture treatment (grade specification)",
-  "description": "The grade specification the graded render is derived from (phase 9, station 36; BUILD-3). It names a look and a grade intent for each shot, and optionally a LUT by digest. Keyed by shot id. Synthetic only: the episode has no grade, so every instance here is a labelled placeholder.",
+  "title": "Picture treatment",
+  "description": "One grade filter for the whole film.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schemaVersion", "grades"],
+  "required": ["schemaVersion", "look", "gradeIntent", "filter"],
   "properties": {
-    "schemaVersion": { "const": 1 },
-    "grades": {
+    "schemaVersion": { "const": 2 },
+    "look": { "type": "string", "minLength": 1, "maxLength": 300 },
+    "gradeIntent": { "type": "string", "minLength": 1, "maxLength": 600 },
+    "filter": { "$ref": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json#/$defs/pictureFilter" }
+  },
+  "$defs": {
+    "rgb": {
       "type": "object",
-      "minProperties": 1,
       "additionalProperties": false,
-      "description": "Keyed by shot id.",
-      "patternProperties": {
-        "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
+      "required": ["r", "g", "b"],
+      "properties": {
+        "r": { "type": "number", "minimum": -0.3, "maximum": 0.3, "multipleOf": 0.001 },
+        "g": { "type": "number", "minimum": -0.3, "maximum": 0.3, "multipleOf": 0.001 },
+        "b": { "type": "number", "minimum": -0.3, "maximum": 0.3, "multipleOf": 0.001 }
+      }
+    },
+    "pictureFilter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["colorbalance", "eq"],
+      "properties": {
+        "colorbalance": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["look", "gradeIntent"],
+          "required": ["shadows", "midtones", "highlights"],
           "properties": {
-            "look": {
-              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
-              "x-finding": {
-                "ref": "docs/plans/studio-application/stations/09-finishing.md field 1 and open item O15",
-                "status": "open",
-                "note": "The vocabulary of looks is not defined, so the value is free text."
-              }
-            },
-            "gradeIntent": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
-            "lutDigest": {
-              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
-              "x-finding": {
-                "ref": "docs/plans/studio-application/stations/09-finishing.md open item O3",
-                "status": "open",
-                "note": "Whether the grade specification references a LUT by digest is not stated in the foundation; the phase brief names it, so the digest form is the narrowest shape admitted."
-              }
-            }
+            "shadows": { "$ref": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json#/$defs/rgb" },
+            "midtones": { "$ref": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json#/$defs/rgb" },
+            "highlights": { "$ref": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json#/$defs/rgb" }
+          }
+        },
+        "eq": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["contrast", "brightness", "saturation", "gamma"],
+          "properties": {
+            "contrast": { "type": "number", "minimum": 0.7, "maximum": 1.3, "multipleOf": 0.001 },
+            "brightness": { "type": "number", "minimum": -0.1, "maximum": 0.1, "multipleOf": 0.001 },
+            "saturation": { "type": "number", "minimum": 0.6, "maximum": 1.4, "multipleOf": 0.001 },
+            "gamma": { "type": "number", "minimum": 0.8, "maximum": 1.25, "multipleOf": 0.001 }
           }
         }
       }

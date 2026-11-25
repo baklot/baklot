@@ -6,7 +6,7 @@ FROM oven/bun:1.4.4-slim AS assembler-root
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
+    ffmpeg=7:7.1.5-0+deb13u1 \
     curl \
     ca-certificates \
     fonts-liberation \
@@ -51,8 +51,10 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
+COPY contracts ./contracts
 COPY factories ./factories
 COPY manifests ./manifests
+COPY packages/identity/assets/fonts/*.woff2 packages/identity/assets/fonts/OFL-*.txt /opt/l-edit/fonts/
 
 RUN bun install
 RUN bun run packages/assembly/src/remotion/ensure-browser.ts

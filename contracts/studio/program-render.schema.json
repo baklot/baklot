@@ -1,0 +1,937 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/program-render.schema.json",
+  "title": "Studio program render",
+  "description": "A validated render plan or the worker outcome.",
+  "oneOf": [
+    {
+      "$ref": "https://backlot.local/contracts/studio/program-render.schema.json#/$defs/plan"
+    },
+    {
+      "$ref": "https://backlot.local/contracts/studio/program-render.schema.json#/$defs/outcome"
+    }
+  ],
+  "$defs": {
+    "plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "kind",
+        "profile",
+        "fps",
+        "width",
+        "height",
+        "frames",
+        "picture",
+        "sound",
+        "textFree",
+        "measure",
+        "archive",
+        "inputs"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "kind": {
+          "enum": [
+            "probe",
+            "pauses",
+            "cut",
+            "reel",
+            "graded",
+            "mix",
+            "titled",
+            "finished"
+          ]
+        },
+        "profile": {
+          "enum": [
+            "probe-v1",
+            "cut-v1",
+            "mix-v1",
+            "finished-v1"
+          ]
+        },
+        "fps": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120
+        },
+        "width": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 7680,
+              "multipleOf": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "height": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 16,
+              "maximum": 4320,
+              "multipleOf": 2
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "frames": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 216000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "picture": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "items",
+                "joins",
+                "titles"
+              ],
+              "properties": {
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "input",
+                      "inFrame",
+                      "outFrame",
+                      "grade"
+                    ],
+                    "properties": {
+                      "id": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                      },
+                      "input": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                      },
+                      "inFrame": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "outFrame": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "grade": {
+                        "anyOf": [
+                          {
+                            "$ref": "https://backlot.local/contracts/studio/documents/picture-treatment.schema.json#/$defs/pictureFilter"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  },
+                  "maxItems": 2000
+                },
+                "joins": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "after",
+                      "method",
+                      "frames"
+                    ],
+                    "properties": {
+                      "after": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "method": {
+                        "enum": [
+                          "cut",
+                          "dissolve"
+                        ]
+                      },
+                      "frames": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  }
+                },
+                "titles": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "text",
+                      "placement",
+                      "face",
+                      "size",
+                      "fromFrame",
+                      "toFrame"
+                    ],
+                    "properties": {
+                      "id": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                      },
+                      "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120
+                      },
+                      "placement": {
+                        "enum": [
+                          "upper-third",
+                          "center",
+                          "lower-third"
+                        ]
+                      },
+                      "face": {
+                        "enum": [
+                          "serif",
+                          "sans"
+                        ]
+                      },
+                      "size": {
+                        "enum": [
+                          "title",
+                          "credit"
+                        ]
+                      },
+                      "fromFrame": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "toFrame": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sound": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "placements",
+                "silences",
+                "duckRampFrames",
+                "stems",
+                "loudness"
+              ],
+              "properties": {
+                "placements": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "id",
+                      "kind",
+                      "input",
+                      "sourceInFrame",
+                      "startFrame",
+                      "durationInFrames",
+                      "volume",
+                      "duckTo",
+                      "fadeInFrames",
+                      "fadeOutFrames"
+                    ],
+                    "properties": {
+                      "id": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                      },
+                      "kind": {
+                        "enum": [
+                          "voice",
+                          "score",
+                          "bed",
+                          "effect"
+                        ]
+                      },
+                      "input": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                      },
+                      "sourceInFrame": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "startFrame": {
+                        "type": "integer"
+                      },
+                      "durationInFrames": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "volume": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": 4
+                      },
+                      "duckTo": {
+                        "anyOf": [
+                          {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": 4
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
+                      "fadeInFrames": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "fadeOutFrames": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "loop": {
+                        "type": "boolean"
+                      }
+                    },
+                    "description": "Beds carry loop. The mirror checks kind-specific fields and the fade span."
+                  },
+                  "maxItems": 2000
+                },
+                "silences": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "startFrame",
+                      "endFrame"
+                    ],
+                    "properties": {
+                      "startFrame": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "endFrame": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                },
+                "duckRampFrames": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 60
+                },
+                "stems": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "voice",
+                        "score",
+                        "bed",
+                        "effect"
+                      ],
+                      "properties": {
+                        "voice": {
+                          "type": "number",
+                          "minimum": -30,
+                          "maximum": 12,
+                          "multipleOf": 0.1
+                        },
+                        "score": {
+                          "type": "number",
+                          "minimum": -30,
+                          "maximum": 12,
+                          "multipleOf": 0.1
+                        },
+                        "bed": {
+                          "type": "number",
+                          "minimum": -30,
+                          "maximum": 12,
+                          "multipleOf": 0.1
+                        },
+                        "effect": {
+                          "type": "number",
+                          "minimum": -30,
+                          "maximum": 12,
+                          "multipleOf": 0.1
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "loudness": {
+                  "anyOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "rule",
+                        "targetLufs",
+                        "toleranceLu",
+                        "maxTruePeakDbfs",
+                        "maxLoudnessRangeLu"
+                      ],
+                      "properties": {
+                        "rule": {
+                          "enum": [
+                            "normalize",
+                            "linear"
+                          ]
+                        },
+                        "targetLufs": {
+                          "type": "number"
+                        },
+                        "toleranceLu": {
+                          "type": "number",
+                          "minimum": 0
+                        },
+                        "maxTruePeakDbfs": {
+                          "type": "number"
+                        },
+                        "maxLoudnessRangeLu": {
+                          "anyOf": [
+                            {
+                              "type": "number",
+                              "minimum": 0
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "program"
+              ],
+              "properties": {
+                "program": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                }
+              }
+            }
+          ]
+        },
+        "textFree": {
+          "type": "boolean"
+        },
+        "measure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frames",
+            "loudness",
+            "stems",
+            "levels",
+            "joins",
+            "spans",
+            "pauses",
+            "probe"
+          ],
+          "properties": {
+            "frames": {
+              "type": "boolean"
+            },
+            "loudness": {
+              "type": "boolean"
+            },
+            "stems": {
+              "type": "boolean"
+            },
+            "levels": {
+              "type": "boolean"
+            },
+            "joins": {
+              "type": "boolean"
+            },
+            "spans": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "of",
+                  "startFrame",
+                  "durationInFrames"
+                ],
+                "properties": {
+                  "id": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                  },
+                  "of": {
+                    "anyOf": [
+                      {
+                        "const": "program"
+                      },
+                      {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                      }
+                    ]
+                  },
+                  "startFrame": {
+                    "type": "integer"
+                  },
+                  "durationInFrames": {
+                    "type": "integer",
+                    "minimum": 1
+                  }
+                }
+              }
+            },
+            "pauses": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              }
+            },
+            "probe": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              }
+            }
+          }
+        },
+        "archive": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "timeline"
+              ],
+              "properties": {
+                "timeline": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "digest",
+              "mediaType",
+              "bytes"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "mediaType": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "maxItems": 256
+        }
+      },
+      "description": "Input digests are unique, cover the named inputs and total at most 4 GiB. Joins, spans and kind-specific fields are checked by the mirror."
+    },
+    "outcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "status",
+        "reason",
+        "detail",
+        "outputs",
+        "facts",
+        "measurements",
+        "probes",
+        "silences",
+        "tool",
+        "wallMs"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "refused",
+            "failed"
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "enum": [
+                "invalid_plan",
+                "input_mismatch",
+                "too_large",
+                "short_source",
+                "unsupported_join",
+                "render_failed",
+                "timeout"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "outputs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "digest",
+              "bytes",
+              "mediaType"
+            ],
+            "properties": {
+              "name": {
+                "enum": [
+                  "program",
+                  "preview",
+                  "text-free",
+                  "archive"
+                ]
+              },
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "bytes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "mediaType": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              }
+            }
+          }
+        },
+        "facts": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "frames",
+                "fps",
+                "width",
+                "height",
+                "videoCodec",
+                "audioCodec",
+                "sampleRate",
+                "channels"
+              ],
+              "properties": {
+                "frames": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "fps": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "width": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "height": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "videoCodec": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "audioCodec": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sampleRate": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "channels": {
+                  "anyOf": [
+                    {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "measurements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "command",
+              "argv",
+              "input",
+              "values"
+            ],
+            "properties": {
+              "id": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+              },
+              "command": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+              },
+              "argv": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "input": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "values": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Measurements are tool-specific values recorded by the named command."
+              }
+            }
+          }
+        },
+        "probes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "digest",
+              "frames",
+              "rate",
+              "durationSeconds",
+              "width",
+              "height",
+              "audio"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "frames": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "rate": {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "durationSeconds": {
+                "type": "number",
+                "minimum": 0
+              },
+              "width": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "height": {
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "audio": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "silences": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "digest",
+              "spans"
+            ],
+            "properties": {
+              "digest": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              "spans": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "start",
+                    "end"
+                  ],
+                  "properties": {
+                    "start": {
+                      "type": "number",
+                      "minimum": 0
+                    },
+                    "end": {
+                      "type": "number",
+                      "minimum": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tool": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "name",
+            "version"
+          ],
+          "properties": {
+            "name": {
+              "const": "ffmpeg"
+            },
+            "version": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        },
+        "wallMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

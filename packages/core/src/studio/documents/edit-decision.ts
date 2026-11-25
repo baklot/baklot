@@ -12,7 +12,7 @@ import { placementKindSchema } from "./sound-edit.ts";
 import { transitionEffectSchema } from "./timeline.ts";
 
 /** The sha256 of contracts/studio/documents/edit-decision.schema.json. The mirror agreement test checks this pin. */
-export const EDIT_DECISION_SCHEMA_SHA256 = "0665539b1ced4e0a19f911595bd03f2abe7bcd78fa8248fd5495393da0880fe9";
+export const EDIT_DECISION_SCHEMA_SHA256 = "17afdc44e53dfa7911b01ee7a5115cf4f57a4f2df52c6ea8863a8c4c498293c3";
 
 const takeSchema = z
   .object({
@@ -44,13 +44,26 @@ const placementSchema = z
     digest: digestSchema,
     startFrame: z.number().int(),
     durationInFrames: positiveIntegerSchema,
-    volume: z.number().min(0),
-    duckTo: z.number().min(0).optional(),
+    volume: z.number().min(0).max(4),
+    duckTo: z.number().min(0).max(4).optional(),
+    sourceInFrame: nonNegativeIntegerSchema,
+    fadeInFrames: nonNegativeIntegerSchema,
+    fadeOutFrames: nonNegativeIntegerSchema,
+    loop: z.boolean().optional(),
   })
   .strict()
   .superRefine((placement, ctx) => {
     if (placement.kind === "voice" && placement.duckTo === undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["duckTo"], message: "a voice placement states the music level under it" });
+    }
+    if (placement.kind !== "voice" && placement.duckTo !== undefined) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["duckTo"], message: "only voice sets a ducking level" });
+    }
+    if ((placement.kind === "bed") !== (placement.loop !== undefined)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["loop"], message: "only a bed states whether it loops" });
+    }
+    if (placement.fadeInFrames + placement.fadeOutFrames > placement.durationInFrames) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["fadeOutFrames"], message: "the combined fades cannot exceed the placement duration" });
     }
   });
 
@@ -100,10 +113,15 @@ function captionTimingDigest(placements: readonly Placement[]): string {
  */
 export const editDecisionSchema = z
   .object({
-    schemaVersion: z.literal(1),
+    schemaVersion: z.literal(2),
     takes: z.array(takeSchema),
     transitions: z.array(transitionSchema),
     placements: z.array(placementSchema),
+    intentionalSilences: z.array(z.object({
+      startFrame: nonNegativeIntegerSchema,
+      endFrame: positiveIntegerSchema,
+    }).strict().refine((silence) => silence.endFrame > silence.startFrame, { path: ["endFrame"], message: "the end follows the start" })),
+    duckRampFrames: z.number().int().min(1).max(60),
     captionTimingSource: captionTimingSourceSchema,
   })
   .strict()
@@ -131,13 +149,16 @@ export const editDecisionSchema = z
     decision.placements.forEach((placement, index) => {
       const previous = decision.placements[index - 1];
       if (previous === undefined) return;
-      const inOrder =
-        placement.startFrame > previous.startFrame || (placement.startFrame === previous.startFrame && placement.digest >= previous.digest);
+      const inOrder = placement.startFrame > previous.startFrame ||
+        (placement.startFrame === previous.startFrame && (
+          placement.digest > previous.digest ||
+          (placement.digest === previous.digest && placement.kind >= previous.kind)
+        ));
       if (!inOrder) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           path: ["placements", index, "startFrame"],
-          message: "placements are sorted by startFrame, then by digest",
+          message: "placements are sorted by startFrame, then digest, then kind",
         });
       }
     });
