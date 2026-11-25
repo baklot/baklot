@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { createServer } from "node:http";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { Readable } from "node:stream";
 import type { Storage } from "@google-cloud/storage";
 import type { ArtifactDigest } from "../../../packages/core/src/domain.ts";
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { GcsArtifactStore } from "../../../packages/core/src/gcs-store.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { createStudioServer } from "../server/app.ts";
+import { createStudioServer, studioRuntimeOf } from "../server/app.ts";
 import { readDeployedConfig } from "../server/config.ts";
 import type { StudioSecretReader } from "../server/deps.ts";
 import { studioCookieName, type StudioRouteModule } from "../server/http.ts";
@@ -244,6 +245,35 @@ describe("studio deployed entry", () => {
       expect(firestore.opened).toEqual([{ projectId: "backlot-studio", databaseId: "studio" }]);
     } finally {
       await studio.close();
+    }
+  });
+
+  test("the deployed runtime names its store, the commit, image and rollout it serves and the operator's attestation key, and with no key, no image or no rollout it accepts no attestation", async () => {
+    const holdKey = String(generateKeyPairSync("ed25519").publicKey.export({ type: "spki", format: "pem" }));
+    const image = `sha256:${"ab".repeat(32)}`;
+    const rollout = "c0123456789ab-9000000001-1";
+    const keyed = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_IMAGE_DIGEST: image, STUDIO_ROLLOUT_ID: rollout }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const imageless = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_ROLLOUT_ID: rollout }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const rolloutless = await deployedWith(deployedEnv({ PORT: String(await freePort()), STUDIO_HOLD_ATTESTATION_PUBLIC_KEY: holdKey, STUDIO_IMAGE_DIGEST: image }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    const bare = await deployedWith(deployedEnv({ PORT: String(await freePort()) }), fakeSecrets({ [MASTER]: MASTER_BYTES }), fakeFirestore());
+    try {
+      const database = studioDatabaseIdentity("backlot-studio", "studio");
+      expect(studioRuntimeOf(keyed.deps).identity).toEqual({ database, sourceRevision: REVISION, imageDigest: image, rolloutId: rollout, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(imageless.deps).identity).toEqual({ database, sourceRevision: REVISION, rolloutId: rollout, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(rolloutless.deps).identity).toEqual({ database, sourceRevision: REVISION, imageDigest: image, attestationPublicKey: holdKey.trim() });
+      expect(studioRuntimeOf(bare.deps).identity).toEqual({ database, sourceRevision: REVISION });
+      // Every response of a runtime that knows its image and rollout carries them, beside the commit; one that does not know them reports none.
+      const served = await loopbackRequest(keyed.port, { method: "GET", path: "/health" });
+      expect({ revision: served.headers["x-studio-revision"], image: served.headers["x-studio-image"], rollout: served.headers["x-studio-rollout"] }).toEqual({ revision: REVISION, image, rollout });
+      const unserved = await loopbackRequest(bare.port, { method: "GET", path: "/health" });
+      expect({ revision: unserved.headers["x-studio-revision"], image: unserved.headers["x-studio-image"], rollout: unserved.headers["x-studio-rollout"] }).toEqual({ revision: REVISION, image: undefined, rollout: undefined });
+      // No deployed environment variable sets the in-memory seam, so neither can open a hold through it.
+      expect(studioRuntimeOf(keyed.deps).testOnlySimulatedHoldWriterCutover).toBeUndefined();
+    } finally {
+      await keyed.close();
+      await imageless.close();
+      await rolloutless.close();
+      await bare.close();
     }
   });
 

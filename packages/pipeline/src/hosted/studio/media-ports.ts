@@ -1,3 +1,4 @@
+import type { StudioLaunchOutcome } from "../../../../bridge/src/cloud-run-job.ts";
 import type { GcsObjectMetadata, GcsSendBoundary } from "../../../../core/src/gcs-driver.ts";
 import type { ArtifactCapacity } from "../../../../core/src/gcs-store.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
@@ -10,6 +11,7 @@ import type { ArtifactWriteGuard } from "../artifact-registry-v2.ts";
 import type { StateTransaction } from "../production-state.ts";
 import type { PreparedJsonValues } from "../state-prepared-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
+export type { StudioLaunchOutcome };
 
 export interface StudioMediaOwner {
   readonly accountId: string;
@@ -83,6 +85,14 @@ export interface StudioReviewMediaTool {
   derive(input: { readonly owner: StudioMediaOwner; readonly program: StudioStoredMedia; readonly rate: number | null; readonly windows: readonly { readonly start: number; readonly duration: number }[]; readonly guard: (tx: StateTransaction) => Promise<void>; readonly send: StudioReviewSend }): Promise<ReviewMediaOutcome>;
   transcribe(input: { readonly source: StudioStoredMedia; readonly measuredDurationMs: number; readonly send: StudioReviewSend }): Promise<{ readonly outcome: TranscribeOutcome; readonly transcription: Transcription }>;
 }
+/**
+ * What one launch request established. A refused launch never reached an execution, so no execution exists; an
+ * unconfirmed one may have started one; an accepted one names its execution when the API's reply could be read.
+ */
+export type StudioMediaLaunchResult =
+  | { readonly delivery: "accepted"; readonly execution: string | null }
+  | { readonly delivery: "refused" }
+  | { readonly delivery: "unconfirmed" };
 export interface StudioMediaLaunch {
   readonly accountId: string;
   readonly productionId: string;
@@ -93,11 +103,37 @@ export interface StudioMediaLaunch {
   /** Rechecked after credentials are fetched, immediately before the launch request. */
   readonly authorize: () => Promise<void>;
   readonly now: () => number;
-  /** Only the matching wire attempt may record the response; an unconfirmed send stays retryable. */
-  readonly complete?: (accepted: boolean) => Promise<void>;
+  /** Only the matching wire attempt may record the response; an unconfirmed send stays retryable. A boolean is accepted or unconfirmed. */
+  readonly complete?: (result: boolean | StudioMediaLaunchResult) => Promise<void>;
+}
+export interface StudioMediaReconcileInput {
+  readonly attemptId: string;
+  /** The execution the launch's Operation named, or null when the reply was lost. */
+  readonly execution: string | null;
+  /** The execution a worker that claimed the launch ran in, as it recorded it. Absent until a worker claims the launch. */
+  readonly runner?: string;
+  readonly launchedAtMs: number;
+  /**
+   * True only when the launch is known to have been sent once under this attempt id. A ticket an earlier launcher wrote may have been
+   * sent more than once under one id, and then every execution that carries the id has to be accounted for.
+   */
+  readonly singleSend: boolean;
+}
+export interface StudioMediaReconciled {
+  readonly outcome: StudioLaunchOutcome;
+  readonly execution: string | null;
 }
 export interface StudioMediaJobs {
   start(target: StudioMediaLaunch): Promise<boolean>;
+  /** Like start, and says what the request established. A jobs port without it reports only accepted or unconfirmed. */
+  launch?(target: StudioMediaLaunch): Promise<StudioMediaLaunchResult>;
+  /** What the execution platform shows for one earlier launch. A jobs port without it cannot prove a launch ended. */
+  reconcile?(input: StudioMediaReconcileInput): Promise<StudioMediaReconciled>;
+  /**
+   * Whether no execution of the job is running, shown by a complete listing. It is the one evidence a legacy launch can
+   * have: its marker names no attempt and no execution, so only an idle job shows that nothing it started still runs.
+   */
+  idle?(): Promise<boolean>;
 }
 export interface StudioReviewOpened {
   readonly address: StudioAddress;

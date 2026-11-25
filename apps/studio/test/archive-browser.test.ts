@@ -46,6 +46,12 @@ const LOST_LINE = "The provider response was not saved. The original worker may 
 const LOSS_CLOSED_LINE = "The response was not saved. You stopped waiting. The recorded amount is $0.0012.";
 const CANCELLED = "No change was made. The passkey was cancelled.";
 const BRIEF = { id: "brief", label: "Brief", purpose: "What was asked for.", stamp: "waiting_human", word: "Waiting for you" } as const;
+/** A plan that does not compile, as Review waiting work says it: the compiler's findings, and what resuming without the plan update does. */
+const PLAN_REFUSAL = "Overnight, Episode 2's plan does not compile, so its waiting work cannot continue: script: names no beat of the beat map: missing-beat (lines[0].beatId); beats: a second finding with no document; and 2 more. The saved plan's inputs differ from the current documents. The plan blocker clears when it compiles, and while it is paused its documents cannot be changed. Archiving keeps its waiting work held, but may be blocked by other work or readiness checks. Resuming without the plan update starts nothing and keeps all of this waiting work held. Once the production is resumed you can correct the documents named here; then pause and resume it again to apply the corrected plan.";
+const PLAN_DEFERRAL: NonNullable<StudioResumePage["deferral"]> = {
+  failures: [{ artifactId: "script", field: "lines[0].beatId", reason: "names no beat of the beat map: missing-beat" }, { artifactId: null, field: "beats", reason: "a second finding with no document" }],
+  omitted: 2, sharedEditable: true,
+};
 
 interface Production {
   readonly productionId: string;
@@ -62,6 +68,8 @@ interface Production {
   followOn?: number;
   /** The follow-on steps its pause holds, as Review waiting work counts them. */
   heldFollowOn?: number;
+  /** Its plan does not compile: Review waiting work reads the compiler's findings and offers Resume without the plan update. */
+  planFailure?: boolean;
 }
 
 /** Two of the owner's own productions, one with a spending limit, and one another studio shares with them. */
@@ -135,7 +143,8 @@ function resumePage(entry: Production): StudioResumePage {
     ],
     budget: { spentMicros: 400_000, reservedMicros: 100_000, remainingMicros: resumeStub.changed ? 1_500_000 : 4_500_000 },
     amounts: { spent: "$0.40", reserved: "$0.10", remaining: resumeStub.changed ? "$1.50" : "$4.50" },
-    refusal: null,
+    refusal: entry.planFailure === true ? { code: "unresolved_work", message: PLAN_REFUSAL } : null,
+    deferral: entry.planFailure === true ? PLAN_DEFERRAL : null,
     followOn: entry.heldFollowOn ?? 0,
   };
 }
@@ -267,13 +276,15 @@ function stub(): StudioRouteModule {
       path: "/api/studio/productions/:id/resume",
       handle: (ctx: StudioContext) => {
         const productionId = ctx.params["id"] ?? "";
-        resumeStub.posts.push({ path: `/api/studio/productions/${productionId}/resume`, body: ctx.readJson(), csrf: ctx.headers["x-csrf-token"] });
+        const body = ctx.readJson();
+        resumeStub.posts.push({ path: `/api/studio/productions/${productionId}/resume`, body, csrf: ctx.headers["x-csrf-token"] });
         const refusal = resumeStub.refusals.shift();
         if (refusal !== undefined) return ctx.json(refusal.status, refusal.body);
         const entry = state.productions.get(productionId);
         if (entry === undefined || !entry.own || state.standing === "member") return ctx.json(404, { error: "not_found" });
         entry.paused = false;
-        ctx.json(200, { productionId, holdId: HOLD_ID, changed: true });
+        const deferred = typeof body === "object" && body !== null && "deferPlanUpdate" in body && body.deferPlanUpdate === true;
+        ctx.json(200, { productionId, holdId: HOLD_ID, changed: true, ...(deferred ? { deferred: true } : {}) });
       },
     },
     {
@@ -851,13 +862,61 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
       paused: document.querySelectorAll("main .paused-line").length,
-    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. Other work can wait behind a held check until then, and a step you approved can need another Resume if work you authorized is still running. Open it", open: "/studio/prod_night", paused: 0 });
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. Open it", open: "/studio/prod_night", paused: 0 });
     expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
 
     // A production that is not paused has nothing to resume.
     await open(page, "/studio/prod_night/resume", "resume");
     expect(await page.textContent("main .resume-not-paused")).toBe("This production is not paused. Its work runs as it was asked.");
     expect(await page.locator('main [data-action="resume"]').count()).toBe(0);
+  }, TIMEOUT_MS);
+
+  test("a plan that does not compile is read in the compiler's words, and Resume without the plan update sends the deferral and says nothing waiting started", async () => {
+    const page = session.page;
+    Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
+    Object.assign(production("prod_night"), { paused: true, heldFollowOn: 2, planFailure: true });
+    await open(page, "/studio/prod_night/resume", "resume");
+    // The refusal stays in the compiler's own words, with each finding named, and every piece of waiting work is listed as held.
+    expect(await page.textContent("main .resume-act .call-alert")).toBe(PLAN_REFUSAL);
+    expect(await page.$$eval("main .plan-failures li", (items) => items.map((item) => item.textContent))).toEqual([
+      "script: names no beat of the beat map: missing-beat (lines[0].beatId)",
+      "beats: a second finding with no document",
+    ]);
+    expect(await page.textContent("main .resume-defer .meta")).toBe("2 more findings are not listed.");
+    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => row.children[2]?.textContent))).toEqual(
+      Array.from({ length: 4 }, () => "HeldStays held. A later Resume, once the plan compiles, can start it."),
+    );
+    expect(await page.textContent("main .resume-act .meta")).toBe("Resuming without the plan update makes the production active again so its documents can be corrected. None of the waiting work listed here starts, and all of it stays held for a later Resume.");
+    expect(await page.locator('main [data-action="resume"]').count()).toBe(0);
+    expect(await page.$$eval("main .resume-act .toolbar button", (buttons) => buttons.map((button) => [button.getAttribute("data-action"), button.hasAttribute("data-primary")]))).toEqual([["resume-defer", true], ["resume-refresh", false]]);
+
+    // A refused press says why, in the server's words, and Refresh takes its place; nothing is resumed.
+    resumeStub.refusals.push({ status: 409, body: { error: "unresolved_work", message: "Some other earlier work also could not be verified." } });
+    await page.click('main [data-action="resume-defer"]');
+    await page.waitForSelector('main [data-action="resume-refresh"][data-primary]');
+    expect(await page.textContent("main .resume-act .call-alert")).toBe("Some other earlier work also could not be verified.");
+    expect(await page.locator('main [data-action="resume-defer"]').count()).toBe(0);
+    expect(production("prod_night").paused).toBe(true);
+    await page.click('main [data-action="resume-refresh"]');
+    await page.waitForSelector('main [data-action="resume-defer"]');
+
+    // Sent once, with the hold and the preview it read and the deferral; the page then says that nothing waiting started.
+    await page.dblclick('main [data-action="resume-defer"]');
+    await page.waitForSelector("main .page-notice[data-resumed]");
+    expect(await page.evaluate(() => ({
+      notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
+      deferred: document.querySelector("main .page-notice[data-resumed]")?.hasAttribute("data-deferred") ?? null,
+      open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
+    }))).toEqual({
+      notice: "Overnight, Episode 2 is resumed without the plan update. None of its waiting work has started, and all of it stays held for a later Resume. Correct the documents the plan failure named, then pause the production and resume it again so the corrected plan is reviewed before anything starts. Open it",
+      deferred: true, open: "/studio/prod_night",
+    });
+    const body = { holdId: HOLD_ID, previewDigest: `sha256:${"a".repeat(64)}`, deferPlanUpdate: true };
+    expect(resumeStub.posts).toEqual([
+      { path: "/api/studio/productions/prod_night/resume", body, csrf: CSRF },
+      { path: "/api/studio/productions/prod_night/resume", body, csrf: CSRF },
+    ]);
+    expect(production("prod_night").paused).toBe(false);
   }, TIMEOUT_MS);
 
   test("an invited member sees a paused production's status only: no link, no waiting work and no Resume", async () => {
@@ -1318,7 +1377,7 @@ describe("Pause in the browser", () => {
       notice: 0,
       act: [
         "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
-        "While a check waits for your next Resume, other work on this production can wait behind it until then, including work you approved, generation, locks and replans. A step you approved can also need another Resume if work you already authorized is still running.",
+        "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own.",
       ],
     });
     expect([resumeStub.reads, resumeStub.posts]).toEqual([1, []]);
