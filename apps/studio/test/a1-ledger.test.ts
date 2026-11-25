@@ -526,7 +526,7 @@ describe("A1 ledger: read through the production Firestore codec", () => {
     ];
     const ledger = { format: "studio-proof-a1-v1", limitMicros: 100_000_000, entries };
     expect(parseA1Ledger(nullPrototype(ledger))).toEqual(parseA1Ledger(ledger));
-    const settlement = { format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-1-1", spentMicros: 10, heldMicros: 5, evidence: DIGEST };
+    const settlement = { format: A1_SETTLEMENT_FORMAT, reservationId: "paid-routes-1-1", spentMicros: 10, heldMicros: 5, evidence: DIGEST } as const;
     expect(parseA1Settlement(nullPrototype(settlement), "paid-routes-1-1")).toEqual(settlement);
     class Entry { readonly kind = "open"; readonly database = "studio"; readonly by = "x"; readonly at = new Date(NOW).toISOString(); }
     expect(() => parseA1Ledger({ ...ledger, entries: [new Entry(), entries[1]] })).toThrow(A1Refused);

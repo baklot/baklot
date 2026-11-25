@@ -318,7 +318,7 @@ describe("A1's hold, end to end", () => {
    expect(report.outcomes[0]?.status === "unknown" || report.outcomes[0]?.status === "pending").toBe(true);
    const line = paidCapOf(plan, "fal-still");
    const row = report.evidence.ledger.find((entry) => entry.provider === "fal");
-   expect(row?.maximumMicros).toBe(line.quoteMicros);
+   expect(row?.maximumMicros).toBe(line.quoteMicros ?? undefined);
    expect(line.capMicros).toBe(2 * (line.quoteMicros ?? 0));
    expect(memory.settlements.at(-1)).toEqual({ spentMicros: 0, heldMicros: line.capMicros });
    expect(report.evidence).toMatchObject({ spentMicros: 0, heldMicros: line.capMicros });
