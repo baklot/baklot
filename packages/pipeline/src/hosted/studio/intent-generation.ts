@@ -202,12 +202,15 @@ export type StudioAnimaticSourceProgress =
  * Name the scratch narration and the temporary score the animatic still needs, in plan order, without enqueuing or writing
  * (X13: both run on L-PROV's media jobs, at the animatic station). A line or the score is needed when its artifact is
  * absent or no longer matches the script line, voice direction, cast, plan and direction it was made from.
+ *
+ * The state is loaded once, and every draft and the graph digest it is pinned to are that one snapshot's: an edit that lands
+ * after the load cannot give an old draft the new digest. `options.load` is the seam a test counts the loads through.
  */
-export async function planStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: { readonly preview?: true } = {}): Promise<StudioStudyPlan> {
+export async function planStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: { readonly preview?: true; readonly load?: typeof loadStudioBindingState } = {}): Promise<StudioStudyPlan> {
   if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
   const outstanding = await outstandingStudioActions(rt.db, address);
   if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+  const state = await (options.load ?? loadStudioBindingState)(rt.db, address, rt.release ?? null);
   if (!state.plan.ok) return { kind: "waiting", reason: "The shot plan is unavailable." };
   const plan = state.plan.plan;
   const castDocument = state.artifacts.get("cast");
