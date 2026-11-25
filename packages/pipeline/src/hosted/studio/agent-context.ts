@@ -62,12 +62,8 @@ function matches(id: string, pattern: string): boolean {
   return parts.length === expected.length && expected.every((part, index) => part === "*" || part === parts[index]);
 }
 
-/** Resolve a gate input to its applicable media owner: the stage whose own document it is, else the evidence node's station. */
+/** Resolve a gate input to its applicable media owner, preferring the evidence node's station. */
 export function studioAgentMediaOwner(registry: StudioStageRegistry, scope: StudioStageScope, station: string, artifactId: string): CreativeStation | null {
-  // A stage that only shows a document (the screening shows the animatic) never takes it from the stage whose document it is.
-  const made = registry.inPhaseOrder.find((entry) => studioStageNotApplicable(registry, entry.id, scope) === null
-    && effectiveStageDefinition(registry, entry.id, scope).definition.artifacts.primary === artifactId);
-  if (made !== undefined) return made.id;
   const stationId = studioEvidenceStation(registry, station, scope);
   let owner: CreativeStation | null = null;
   let ambiguous = false;
@@ -576,7 +572,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
       for (const ref of work.bases) {
         const artifact = source.snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
-        if (artifact?.content === null && binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) needs.push({ stageId: work.stageId, subject: { kind: "revision", ...ref }, kind: mediaKind });
+        if (artifact?.content === null && binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) needs.push({ stageId: studioAgentMediaOwner(registry, scope, work.stageId, ref.artifactId) ?? work.stageId, subject: { kind: "revision", ...ref }, kind: mediaKind });
       }
     }
   }

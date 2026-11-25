@@ -18,9 +18,7 @@
     "applies": "always"
   },
   "artifacts": {
-    "patterns": [
-      "animatic"
-    ],
+    "patterns": [],
     "primary": null
   },
   "maker": {
