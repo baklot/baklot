@@ -175,13 +175,28 @@ function checkedLaunch(value: unknown): ReviewLaunch | null {
   }
   return value as ReviewLaunch;
 }
-/** The platform showed that the launch never started an execution (it refused the request) or that its execution ended. A legacy marker never shows it. */
+/**
+ * The platform showed that the launch never started an execution (it refused the request), its execution ended, or an operator retired it
+ * on evidence. A legacy marker never shows it. A worker never claims a review through a launch that ended: the studio launches the review
+ * again by its own recovery, so a request that lands after the end finds nothing to claim (runStudioReviewMedia).
+ */
 function launchEnded(launch: ReviewLaunch | null): boolean {
   return launch?.format === "studio-review-launch-v2" && (launch.delivery === "refused" || launch.outcome !== undefined);
 }
 /** The launch's execution is over, or never existed, and no worker claimed it: nothing it started can still claim the review. */
 function launchResolved(launch: ReviewLaunch | null): boolean {
   return launch?.format === "studio-review-launch-v2" && launch.consumed !== true && launchEnded(launch);
+}
+/**
+ * How long after a launch's send permit lapsed an operator may retire it. The permit bounds the sender, not the platform: a request already
+ * on the wire when its sender stopped is handled by the Cloud Run API within seconds, and one handled after this margin is far outside
+ * anything the platform does. The margin is an assumption about that platform, not a guarantee from it, which is why a worker also refuses a
+ * launch its marker says ended: a request that lands after the retirement finds no work to claim.
+ */
+export const STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS = 60 * 60 * 1000;
+/** Everything a marker says, as one digest: a marker that differs in any member is another marker. */
+function launchMarkerDigest(launch: PermittedReviewLaunch): string {
+  return `sha256:${createHash("sha256").update(canonicalStateJson(launch), "utf8").digest("hex")}`;
 }
 interface ReviewLaunchPermitIndex {
   readonly format: "studio-review-launch-permits-v1";
@@ -498,13 +513,20 @@ export async function inventoryStudioReviewWork(reader: Pick<StateTransaction, "
   return issues;
 }
 
-/** A review whose latest launch may still have an execution: it was sent, no worker claimed it, and nothing recorded that the platform refused it or that its execution ended. */
+/**
+ * A review whose latest launch may still have an execution: it was sent, no worker claimed it, and nothing recorded that the platform refused
+ * it, that its execution ended, or that an operator retired it. `markerDigest` is every member of the marker, so a later read can tell that
+ * it is still this marker and not one that changed since.
+ */
 export interface StudioUnconfirmedReviewLaunch {
   readonly id: string;
   readonly attemptId: string;
   readonly wireNonce: string | null;
   readonly epoch: string | null;
   readonly deadlineMs: number;
+  /** The execution the marker names, or null when the send never established one: only that launch is lost rather than running. */
+  readonly execution: string | null;
+  readonly markerDigest: string;
 }
 
 /**
@@ -518,7 +540,7 @@ export async function readStudioUnconfirmedReviewLaunches(reader: Pick<StateTran
   for (const id of await readStudioReviewWorkIndex(reader, address)) {
     const launch = checkedLaunch(await reader.get<unknown>(launchPath(address, id)));
     if (launch?.format !== "studio-review-launch-v2" || launch.consumed === true || launchEnded(launch)) continue;
-    found.push({ id, attemptId: launch.attemptId, wireNonce: launch.wireNonce ?? null, epoch: launch.epoch, deadlineMs: launch.deadlineMs });
+    found.push({ id, attemptId: launch.attemptId, wireNonce: launch.wireNonce ?? null, epoch: launch.epoch, deadlineMs: launch.deadlineMs, execution: launch.execution ?? null, markerDigest: launchMarkerDigest(launch) });
   }
   return found;
 }
@@ -527,10 +549,13 @@ export type StudioReviewLaunchRetirement = "retired" | "changed";
 
 /**
  * Records that a review's launch ended, on an operator's evidence that no execution carries it and no request for it can still land
- * (reconcile-launches checks that evidence; this checks none of it). It writes the one marker and nothing else, in a transaction that reads
- * the work fence and the marker again: a production that is held, and a marker that is another attempt's, claimed, already ended, or whose
- * send permit has not lapsed, is left as it is. It sends and starts nothing. The studio's own recovery launches the review again once its
- * marker says that launch ended.
+ * (reconcile-launches checks that evidence; this checks the marker, the clock and the work fence). It writes the one marker and nothing
+ * else, in a transaction that reads the work fence, the state and the whole marker again. The marker must be exactly the one the operator
+ * evaluated, with every member, so a launch that changed since (an execution named, a delivery recorded, a retry scheduled) is left alone,
+ * and a launch that names an execution is never retired here: its execution is the studio's to reconcile. A production that is held, a
+ * marker that is another attempt's, claimed, already ended, or whose send permit lapsed less than STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS
+ * ago, and a review a worker has begun, are left as they are. It sends and starts nothing. The studio's own recovery launches the review
+ * again once its marker says that launch ended, and a worker never claims a review through a launch that ended.
  */
 export async function retireStudioReviewLaunch(
   db: Pick<StateDatabase, "transaction">,
@@ -547,7 +572,9 @@ export async function retireStudioReviewLaunch(
     if (fence.state !== "active" || fence.epoch !== expected.epoch || rawState === null) return "changed" as const;
     const launch = checkedLaunch(rawLaunch), state = checkedState(rawState);
     if (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== expected.attemptId || (launch.wireNonce ?? null) !== expected.wireNonce ||
-      launch.consumed === true || launchEnded(launch) || launch.deadlineMs + evidence.skewMs > evidence.atMs || state.state !== "queued") return "changed" as const;
+      launchMarkerDigest(launch) !== expected.markerDigest || launch.execution !== undefined || launch.delivery === "accepted" ||
+      launch.consumed === true || launchEnded(launch) || state.state !== "queued" ||
+      launch.deadlineMs + evidence.skewMs + STUDIO_REVIEW_LAUNCH_RETIRE_MARGIN_MS > evidence.atMs) return "changed" as const;
     const next = { ...launch, outcome: "cancelled", outcomeAtMs: evidence.atMs, retiredBy: evidence.by } satisfies PermittedReviewLaunch;
     assertStateMutationBudget([next]);
     tx.set(launchPath(address, expected.id), next);
@@ -1405,7 +1432,7 @@ export async function runStudioReviewMedia(rt: StudioReviewJobRuntime, address: 
     const record = checkedRecord(rawRecord, address, id), state = checkedState(rawState), now = clock(rt), document = checkedClaim(rawClaim);
     const launch = options.launchAttempt === undefined ? null : checkedLaunch(rawLaunch);
     if (fence.state !== "active" || fence.epoch !== (options.epoch ?? null) ||
-      (options.launchAttempt !== undefined && (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== options.launchAttempt || launch.epoch !== fence.epoch || launch.consumed === true))) {
+      (options.launchAttempt !== undefined && (launch?.format !== "studio-review-launch-v2" || launch.attemptId !== options.launchAttempt || launch.epoch !== fence.epoch || launch.consumed === true || launchEnded(launch)))) {
       return { record, state, claim: null, disposition: "busy" as const };
     }
     if (state.state === "finished") return { record, state, claim: null, disposition: "settled" as const };
