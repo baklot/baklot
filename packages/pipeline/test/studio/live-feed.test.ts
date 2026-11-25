@@ -92,7 +92,10 @@ describe("which stages a write touches", () => {
     }
     // The scan reads the source: it must see the families that are known to be there, or it proves nothing.
     for (const known of ["stageCalls", "stageNotes", "agentWork", "agentWorkIndex", "artifacts", "policy", "reviewVersions", "title"]) expect(found.has(known)).toBe(true);
-    expect([...found].filter(([family]) => !Object.hasOwn(STUDIO_LIVE_FAMILIES, family)).map(([family, file]) => `${family} (${file})`)).toEqual([]);
+    // Two families are left to the default on purpose: review-refusal-hook.test.ts pins which source files may name them, and this is not one.
+    const defaulted = ["reviewRefusals", "reviewRefusalHead"];
+    expect([...found].filter(([family]) => !Object.hasOwn(STUDIO_LIVE_FAMILIES, family) && !defaulted.includes(family)).map(([family, file]) => `${family} (${file})`)).toEqual([]);
+    for (const family of defaulted) expect(studioLiveTouchOf(`${production}/${family}/one`)).toEqual({ production: address, stages: "owner", kind: "work" });
     for (const [family, listed] of Object.entries(STUDIO_LIVE_FAMILIES)) expect([family, listed.reason.length > 20]).toEqual([family, true]);
   });
 

@@ -125,7 +125,6 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
     "calls", "callHeads", "challenges", "runs", "runHeads", "techniqueRuns", "editorialRenders", "editorialRenderIndex", "mediaFacts",
     "reviewMedia", "reviewMediaLaunchPermits", "reviewMediaWork", "escalationApplied", "releaseRefresh", "sourceLedger",
   ]),
-  ...family("owner", "work", "The owner's history of refused review decisions: only the owner's Notes and calls lists it (review-refusals.ts).", ["reviewRefusals", "reviewRefusalHead"]),
 ]);
 
 const UNLISTED: StudioLiveFamily = { scope: "owner", kind: "work", reason: "A family that is not listed is the owner's alone." };
