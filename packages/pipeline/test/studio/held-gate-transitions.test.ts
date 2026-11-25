@@ -181,7 +181,8 @@ describe("generation behind a held gate", () => {
       id: "held-gate-f3", productionId: F3.productionId, kind: "studio.gate", paid: false,
       payload: {
         format: "studio-gate-action-v1", authority: "instrument", cost: "free", gate: "plan", unitId: "intent", unitKind: "intent",
-        binding: { artifactDigest: "a", inputDigest: "b", rubricDigest: "c", configDigest: "d", controlDigest: "e", implementationDigest: "f" }, planRevision: 1, planDigest: "g",
+        binding: { artifactDigest: studioDigest("artifact"), inputDigest: studioDigest("input"), rubricDigest: studioDigest("rubric"), configDigest: studioDigest("config"), controlDigest: studioDigest("control"), implementationDigest: studioDigest("implementation") },
+        planRevision: 1, planDigest: studioDigest("plan"),
       } as unknown as Json,
       fingerprint: "held-gate-f3", status: "pending", epoch: 0, owner: null, claimId: null, expiresAtMs: null, createdAtMs: 1, updatedAtMs: 1, result: null,
     };

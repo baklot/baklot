@@ -138,6 +138,10 @@ describe("studioHeldInertGate: a gate whose payload cannot be recognized is neve
     ["an empty binding", { ...valid(), binding: {} }], ["a binding without a digest", bound({ controlDigest: undefined })], ["a binding digest that is empty", bound({ inputDigest: "" })], ["a binding digest that is not text", bound({ rubricDigest: 7 })],
     ["no plan revision", without("planRevision")], ["a plan revision that is not a whole number", { ...valid(), planRevision: 1.5 }], ["a negative plan revision", { ...valid(), planRevision: -1 }],
     ["no plan digest", without("planDigest")], ["a plan digest that is empty", { ...valid(), planDigest: "" }],
+    ["a binding digest that is not a digest", bound({ artifactDigest: "a" })], ["a binding digest in capitals", bound({ inputDigest: `sha256:${"A".repeat(64)}` })],
+    ["a binding digest one digit short", bound({ configDigest: `sha256:${"a".repeat(63)}` })], ["a binding digest of another algorithm", bound({ rubricDigest: `sha512:${"a".repeat(64)}` })],
+    ["a binding digest with text after it", bound({ controlDigest: `${DIGEST} ` })], ["an implementation digest that is not a digest", bound({ implementationDigest: "implementation" })],
+    ["a plan digest that is not a digest", { ...valid(), planDigest: "g" }], ["a plan digest one digit short", { ...valid(), planDigest: `sha256:${"a".repeat(63)}` }],
   ];
   for (const [name, payload] of unrecognized) {
     test(`${name} keeps the gate serializing, whatever its lease fields say`, () => {

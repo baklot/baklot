@@ -1,4 +1,4 @@
-import { engineGateSchema, unitKindSchema } from "../../../../core/src/studio/common.ts";
+import { digestSchema, engineGateSchema, unitKindSchema } from "../../../../core/src/studio/common.ts";
 import { StateConflict, type Action } from "../production-state.ts";
 import { studioUnitOf, type StudioGateActionPayload } from "./contract.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
@@ -8,13 +8,15 @@ import { studioReleaseScope, type StudioReviewedResumeAct } from "./resume-hold.
 
 const BINDING_DIGESTS = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"] as const;
 const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 500;
+/** A digest as the engine writes one, `sha256:` and 64 lowercase hex digits: the schema every other reader of a binding or plan digest uses. */
+const digest = (value: unknown): value is string => digestSchema.safeParse(value).success;
 
 /**
  * The payload of a stored Studio gate action, or null when it is not what the controller writes for one: the format, an authority a gate
  * can have, a unit the studio knows and the kind it carries, a gate the engine names, a cost the instruments use, the binding with every
- * digest, and the plan revision and digest the gate was admitted against. The store hands actions back without checking their payload,
- * so the lease fields of an action say nothing about what it is until the payload does. This is the one check the hold's classifier
- * and the Resume preview share, so what one calls a gate the other does too.
+ * digest, and the plan revision and digest the gate was admitted against. A digest is a sha256 digest, not any text. The store hands
+ * actions back without checking their payload, so the lease fields of an action say nothing about what it is until the payload does.
+ * This is the one check the hold's classifier and the Resume preview share, so what one calls a gate the other does too.
  */
 export function parseStudioGateActionPayload(payload: unknown): StudioGateActionPayload | null {
   if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
@@ -25,8 +27,8 @@ export function parseStudioGateActionPayload(payload: unknown): StudioGateAction
   if (unit === null || unit.kind !== gate.unitKind) return null;
   if (gate.cost !== undefined && gate.cost !== "free" && gate.cost !== "judged") return null;
   const binding = gate.binding;
-  if (binding === null || typeof binding !== "object" || Array.isArray(binding) || BINDING_DIGESTS.some((name) => !text((binding as Record<string, unknown>)[name]))) return null;
-  if (!Number.isSafeInteger(gate.planRevision) || (gate.planRevision as number) < 0 || !text(gate.planDigest)) return null;
+  if (binding === null || typeof binding !== "object" || Array.isArray(binding) || BINDING_DIGESTS.some((name) => !digest((binding as Record<string, unknown>)[name]))) return null;
+  if (!Number.isSafeInteger(gate.planRevision) || (gate.planRevision as number) < 0 || !digest(gate.planDigest)) return null;
   return payload as StudioGateActionPayload;
 }
 
