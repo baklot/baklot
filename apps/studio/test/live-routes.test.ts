@@ -317,6 +317,10 @@ describe("what a person is told is what they may see", () => {
     expect((await poll(owner)).seq).not.toBe(ownerBefore.seq);
     expect(await poll(approver, baseline.seq)).toEqual(polled);
     expect(await poll(approver)).toEqual(baseline);
+    // A stream opened after the note is told the same position: the hidden note is no more in `ready` than it is in the poll.
+    const lateStream = await open(events(), approver);
+    expect(seqOf(await lateStream.waitFor((frame) => frame.event === "ready"))).toBe(baseline.seq);
+    lateStream.close();
 
     // The next thing they may see arrives as the next entry, with nothing between: the hidden note was already past by then.
     await bump(["storyboard"], ["artifact"]);
