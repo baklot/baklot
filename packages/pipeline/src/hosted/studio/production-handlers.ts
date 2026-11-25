@@ -13,6 +13,7 @@ import type { StudioReviewVersionRecord } from "./review.ts";
 import { studioCurrentVersion, readStudioReviewChallenge, type PreparedStudioDecision, type StudioReviewState } from "./review.ts";
 import type { Json } from "../production-state.ts";
 import { studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { StudioAccessRefused } from "./access.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import {
@@ -20,13 +21,14 @@ import {
   StudioEscalationRefused, type StudioEscalationChoice,
 } from "./escalation.ts";
 import { readStudioProductionRead, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
-import { studioEscalationRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
+import { studioEscalationRoundStage, studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "./rounds.ts";
 import { StudioStageCallRefused, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import type { StudioReads } from "./views.ts";
 
 const TAKE_ROUND_NOTE = "A person is the check here: this check has no confirmed examples yet. Accept approves every take in this round. To send one back, pin a note to it first.";
+const STILL_ROUND_NOTE = "Accept approves every still in this round. To send one back, pin a note to it first.";
 const ESCALATION_NOTE = "Choose how this shot goes on. Accepting a take that failed is not a choice.";
 const NOTHING_OPEN = "Nothing is open for your call here yet.";
 
@@ -170,5 +172,46 @@ export const escalationDecision: StudioStageDecisionHandler = {
     } catch (error) {
       return asCallRefusal(error);
     }
+  },
+};
+
+/**
+ * The decision of Sources (L-PROD 3.1): the round of stills. One passkey accepts every still in the round or sends back the ones
+ * that carry a note. The round is opened by the driver when every still is made and checked; the handler only prepares and
+ * records the person's call.
+ */
+export const stillDecision: StudioStageDecisionHandler = {
+  id: "still",
+
+  async view(rt, address, person, reads) {
+    let view: Awaited<ReturnType<typeof studioRoundView>>;
+    try {
+      view = await studioRoundView(rt, address, person, studioStillRoundStage([]), reads);
+    } catch (error) {
+      // A viewer who is not a person of the account cannot make this call; the page says so and the stage still reads.
+      if (error instanceof StudioAccessRefused) return { ready: false, why: "You cannot make this call.", viewDigest: studioDigest({ refused: error.code }), current: null, heading: null, note: STILL_ROUND_NOTE, choices: null };
+      throw error;
+    }
+    return { ready: view.ready, why: view.why, viewDigest: view.viewDigest, current: view.current, heading: null, note: STILL_ROUND_NOTE, choices: null };
+  },
+
+  async prepare(rt, address, input): Promise<PreparedStudioDecision> {
+    if (input.choice !== undefined && input.choice !== null) throw new StudioStageCallRefused("invalid_body", "a still round has no choices");
+    return prepareStudioRoundCall(rt, address, studioStillRoundStage([]), { person: input.person, viewDigest: input.viewDigest, call: input.call, reason: input.reason });
+  },
+
+  async prepared(rt, address, challengeId) {
+    const challenge = await readStudioReviewChallenge(rt.db, address, challengeId);
+    const expires = challenge === null ? NaN : Date.parse(challenge.expiresAt);
+    if (challenge === null || challenge.challenge.stage !== "still" || !Number.isFinite(expires) || nowOf(rt) >= expires
+      || await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, challengeId)) !== null) return null;
+    return { call: challenge.challenge.vector?.some((item) => item.decision === "reject") ? "send_back" : "accept" };
+  },
+
+  async record(rt, address, input, options) {
+    const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
+    if (challenge === null) throw new StudioStageCallRefused("not_found", "no challenge of this actor has that id");
+    if (challenge.challenge.stage !== "still") throw new StudioStageCallRefused("not_a_decision", "this stage decides the round of stills");
+    return recordStudioRoundCall(rt, address, studioStillRoundStage([]), { person: input.person, challengeId: input.challengeId, response: input.response as Json }, options);
   },
 };

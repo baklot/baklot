@@ -29,7 +29,7 @@
     },
     "invalid-items-without-primary.json": {
       "class": "synthetic",
-      "sources": ["contracts/studio/agent-task.schema.json", "contracts/studio/stages/takes.json"],
+      "sources": ["contracts/studio/agent-task.schema.json", "contracts/studio/stages/shot-review.json"],
       "assumptions": ["The stage has no primary whose inputs can supply an item read."],
       "dropped": [],
       "rejects": { "layer": "mirror", "field": "reads[0].subjects" }

@@ -1213,7 +1213,7 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
 const NEVER_READ = "This read is advice and never decides. A person is the check here.";
 
 // These are presentation words for checks not registered until their lane's instrument ships.
-const CHECK_WORDS: Readonly<Record<string, { readonly name: string; readonly labels: Readonly<Record<string, string>> }>> = {
+export const CHECK_WORDS: Readonly<Record<string, { readonly name: string; readonly labels: Readonly<Record<string, string>> }>> = {
   "still-decode-dimensions": { name: "Checked with ffprobe", labels: { decodes: "Opens", size: "Size", shape: "Shape", blank: "Not blank" } },
   "still-forbidden-text": { name: "Read with Tesseract, then a vision model", labels: { text: "Text in the picture" } },
   "container-facts-ffprobe": { name: "Checked with ffprobe on the take", labels: { frames: "Length", rate: "Frame rate", size: "Size", sound: "Sound" } },
@@ -1258,7 +1258,7 @@ function measurementOf(value: unknown): { command: string; input: readonly strin
   };
 }
 
-function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
+export function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
   const words: Readonly<Record<string, string>> = {
     does_not_decode: "It does not open.", wrong_shape: "Its shape does not match the plan.", blank: "It is blank.",
     text_present: "There is text where the shot allows none.", abrupt_end: "The sound stops abruptly.",
