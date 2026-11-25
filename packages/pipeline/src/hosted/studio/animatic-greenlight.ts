@@ -16,6 +16,14 @@ export class StudioGreenlightGone extends Error {
 }
 
 /**
+ * The detail of the hold a paid animatic source ends in when the greenlight does not stand where it is admitted or dispatched. It
+ * marks a hold that was only about the greenlight: nothing was sent, and nothing stays reserved. A source held this way is queued
+ * again, as the next attempt of its step, when it is asked for under a standing greenlight; a source held for any other reason,
+ * or sent, is not.
+ */
+export const STUDIO_GREENLIGHT_HELD_DETAIL = "The greenlight no longer stands. Nothing was sent, and nothing stays reserved.";
+
+/**
  * Whether the board's greenlight stands on this state: the board's current review version is bound to the greenlight the
  * state computes now, so a board or a plan that changed since voids it even before a new version opens, and the latest
  * decision on that version is an approval, so a board sent back since does not stand. The state is the caller's; the review
