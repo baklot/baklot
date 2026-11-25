@@ -3,6 +3,7 @@ import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
+import { requireLoopbackOnly } from "./loopback.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
 import { fakeSpeech } from "../test/fake-speech.ts";
 
@@ -82,8 +83,7 @@ async function main(): Promise<void> {
       const lane: Lane = await import(new URL(file, directory).href);
       if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
       const lines = await lane.run(stack);
-      const external = session.nonLoopbackRequests();
-      if (external.length !== 0 || local.vendor.refused() !== 0) throw new Error(`lane proof made non-loopback requests: ${external.join(", ")}`);
+      requireLoopbackOnly(stack);
       for (const line of lines) console.log(`STUDIO LANE ${lane.name}: ${line}`);
       console.log(`STUDIO LANE ${lane.name} OK`);
     }
