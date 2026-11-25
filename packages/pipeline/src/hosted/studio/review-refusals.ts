@@ -70,6 +70,14 @@ export interface StudioReviewRefusals {
 
 const rootOf = (address: StudioAddress): string => hostedProductionPath(address.accountId, address.productionId);
 
+/** The record of one refusal, and the head that lists them, under the production. Tests name the records a refusal wrote by these. */
+export function studioReviewRefusalPath(address: StudioAddress, id: string): string {
+  return `${rootOf(address)}/reviewRefusals/${id}`;
+}
+export function studioReviewRefusalHeadPath(address: StudioAddress): string {
+  return `${rootOf(address)}/reviewRefusalHead`;
+}
+
 function parseStored<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
   const checked = schema.safeParse(value);
   if (!checked.success) throw new StateValueIntegrityError(`invalid studio ${what}`);
@@ -78,13 +86,13 @@ function parseStored<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
 
 /** Every refusal of the production, read through any reader. An invalid record is an integrity error, never skipped. */
 export async function readStudioReviewRefusals(reader: StudioReader, address: StudioAddress): Promise<StudioReviewRefusals> {
-  const stored = await reader.get<unknown>(`${rootOf(address)}/reviewRefusalHead`);
+  const stored = await reader.get<unknown>(studioReviewRefusalHeadPath(address));
   if (stored === null) return { head: null, refusals: [] };
   const head = parseStored(headSchema, stored, "review refusal head");
   if (head.productionId !== address.productionId) throw new StateValueIntegrityError("invalid studio review refusal head");
   const refusals: StudioReviewRefusal[] = [];
   for (const id of head.ids) {
-    const refusal = parseStored(refusalSchema, await reader.get<unknown>(`${rootOf(address)}/reviewRefusals/${id}`), "review refusal");
+    const refusal = parseStored(refusalSchema, await reader.get<unknown>(studioReviewRefusalPath(address, id)), "review refusal");
     if (refusal.id !== id || refusal.productionId !== address.productionId) throw new StateValueIntegrityError("invalid studio review refusal");
     refusals.push(refusal);
   }
@@ -126,13 +134,13 @@ export async function recordStaleDecisionRefusal(rt: Pick<StudioRuntime, "db" | 
       // The engine found the version superseded; the head must not contradict it.
       if (code === "version_superseded" && !challenge.subjectKeys.some((key) => current[key] !== challenge.challenge.version)) return;
       const id = `refusal-${studioDigest({ challengeId: input.challengeId, code }).slice("sha256:".length)}`;
-      if ((await tx.get(`${rootOf(address)}/reviewRefusals/${id}`)) !== null) return;
-      const stored = await tx.get<unknown>(`${rootOf(address)}/reviewRefusalHead`);
+      if ((await tx.get(studioReviewRefusalPath(address, id))) !== null) return;
+      const stored = await tx.get<unknown>(studioReviewRefusalHeadPath(address));
       const kept = stored === null
         ? { format: STUDIO_REVIEW_REFUSAL_HEAD_FORMAT, productionId: address.productionId, ids: [], overflowed: false } satisfies StudioReviewRefusalHead
         : parseStored(headSchema, stored, "review refusal head");
       if (kept.ids.length >= STUDIO_REVIEW_REFUSAL_LIMIT) {
-        if (!kept.overflowed) tx.set(`${rootOf(address)}/reviewRefusalHead`, { ...kept, overflowed: true });
+        if (!kept.overflowed) tx.set(studioReviewRefusalHeadPath(address), { ...kept, overflowed: true });
         return;
       }
       const refusal: StudioReviewRefusal = {
@@ -140,8 +148,8 @@ export async function recordStaleDecisionRefusal(rt: Pick<StudioRuntime, "db" | 
         version: challenge.challenge.version, subjectKeys: [...challenge.subjectKeys], current, actor: input.actor,
         attempted: attemptOf(challenge.challenge), code, challengeId: input.challengeId, at, authority: "none",
       };
-      tx.create(`${rootOf(address)}/reviewRefusals/${id}`, parseStored(refusalSchema, refusal, "review refusal"));
-      tx.set(`${rootOf(address)}/reviewRefusalHead`, { ...kept, ids: [...kept.ids, id] });
+      tx.create(studioReviewRefusalPath(address, id), parseStored(refusalSchema, refusal, "review refusal"));
+      tx.set(studioReviewRefusalHeadPath(address), { ...kept, ids: [...kept.ids, id] });
     });
   } catch (error) {
     console.error("Studio refused decision was not recorded", error instanceof Error ? error.name : typeof error);

@@ -90,3 +90,20 @@ export async function makeReviewFixture(dir: string): Promise<ReviewFixture> {
   await writeFile(path, bytes);
   return { versions: [first, second], still: { path, bytes, digest: digest(bytes) } };
 }
+
+/**
+ * Whether a picture's ground, read as [red, green, blue] at (20, 20), is version 2's past the join's cut: dark magenta (115, 0, 144 by
+ * BT.601 in limited range, as the CI browser decodes it; 129, 0, 152 by BT.709). It is read by its dominant channels, not by exact
+ * values, which differ by decode matrix and range. Before the cut both versions are red (178, 0, 0; 201, 0, 0), which is neither
+ * ground. A channel must lead the weakest by 40, the margin the compare test reads these grounds with.
+ */
+export function isMagentaGround(rgb: readonly number[]): boolean {
+  const [red = 0, green = 0, blue = 0] = rgb;
+  return red > green + 40 && blue > green + 40;
+}
+
+/** Whether a picture's ground is version 1's past the join's cut: dark green (0, 105, 0 by BT.601; 0, 66, 0 by BT.709). See {@link isMagentaGround}. */
+export function isGreenGround(rgb: readonly number[]): boolean {
+  const [red = 0, green = 0, blue = 0] = rgb;
+  return green > red + 40 && green > blue + 40;
+}

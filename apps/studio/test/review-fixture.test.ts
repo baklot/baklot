@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { validateReviewSource } from "../../../packages/core/src/studio/review-media.ts";
 import { encodePng } from "../proof/fixtures/png.ts";
-import { makeReviewFixture, type ReviewFixture } from "../proof/fixtures/review-media.ts";
+import { isGreenGround, isMagentaGround, makeReviewFixture, type ReviewFixture, type ReviewFixtureVersion } from "../proof/fixtures/review-media.ts";
 
 const WIDTH = 320, HEIGHT = 180, FRAME_BYTES = WIDTH * HEIGHT * 3 / 2;
 const FRAMES = [0, 1, 14, 15, 16, 59, 60, 75, 119, 120, 179];
@@ -89,6 +89,32 @@ describe("review proof fixtures", () => {
         }
       }
     }
+  });
+
+  test("a ground is read by its dominant channels: each version's decoded ground past the cut, and never the red before it", () => {
+    // The picture at (20, 20) of a decoded frame, which is the ground: the box that carries the counter is at x 128 to 191.
+    const ground = (version: ReviewFixtureVersion, frame: number): number[] => {
+      const rgb = command("ffmpeg", ["-nostdin", "-v", "error", "-i", version.path, "-vf", `select=eq(n\\,${frame})`, "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]);
+      const at = (20 * WIDTH + 20) * 3;
+      return [rgb[at]!, rgb[at + 1]!, rgb[at + 2]!];
+    };
+    const read = (frames: readonly number[]) => fixture.versions.map((version) => frames.map((frame) => ({ frame, rgb: ground(version, frame) })));
+    const [first, second] = read([0, 30, 59, 60, 90, 119]);
+    const reading = (grounds: readonly { frame: number; rgb: number[] }[]) =>
+      grounds.map(({ frame, rgb }) => ({ frame, magenta: isMagentaGround(rgb), green: isGreenGround(rgb) }));
+    // Past the cut each version's picture is its own ground and not the other's.
+    expect(reading(second!.slice(3))).toEqual([60, 90, 119].map((frame) => ({ frame, magenta: true, green: false })));
+    expect(reading(first!.slice(3))).toEqual([60, 90, 119].map((frame) => ({ frame, magenta: false, green: true })));
+    // Before the cut both versions are red, which is neither ground: a picture sampled there fails either side of a side by side.
+    for (const before of [first!, second!]) {
+      expect(reading(before.slice(0, 3))).toEqual([0, 30, 59].map((frame) => ({ frame, magenta: false, green: false })));
+    }
+    // The values a browser reads, by BT.601 in limited range as the CI browser decodes them and by BT.709, and what no ground is.
+    expect([[115, 0, 144], [129, 0, 152]].map((rgb) => [isMagentaGround(rgb), isGreenGround(rgb)])).toEqual([[true, false], [true, false]]);
+    expect([[0, 105, 0], [0, 66, 0]].map((rgb) => [isMagentaGround(rgb), isGreenGround(rgb)])).toEqual([[false, true], [false, true]]);
+    // Samples with one channel short of the others, and the margin itself: a strong red beside a green, or a strong blue beside one, is not version 1's ground.
+    const neither = [[178, 0, 0], [201, 0, 0], [0, 0, 0], [16, 16, 16], [0, 0, 144], [115, 0, 0], [0, 40, 0], [150, 100, 0], [0, 100, 150], []];
+    expect(neither.map((rgb) => [isMagentaGround(rgb), isGreenGround(rgb)])).toEqual(neither.map(() => [false, false]));
   });
 
   test("sources bind the actual program digests and carry two shots, their lines and one join at the cut", async () => {

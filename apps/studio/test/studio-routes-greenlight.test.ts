@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
+import { readStudioReviewRefusals, studioReviewRefusalHeadPath, studioReviewRefusalPath } from "../../../packages/pipeline/src/hosted/studio/review-refusals.ts";
 import { studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { pathsWithPrefix } from "./browser-acts.ts";
@@ -31,6 +32,17 @@ async function productionSnapshot(db: MemoryStateDatabase, accountId: string, pr
   const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).sort();
   const pairs = await Promise.all(paths.map(async (path) => [path, await db.get<Json>(path)] as const));
   return JSON.stringify(pairs);
+}
+
+/** The same records as a map from path to value, so a test can name exactly which records a refused request changed. */
+async function productionRecords(db: MemoryStateDatabase, accountId: string, productionId: string): Promise<ReadonlyMap<string, string>> {
+  const paths = pathsWithPrefix(db, hostedProductionPath(accountId, productionId)).sort();
+  return new Map(await Promise.all(paths.map(async (path) => [path, JSON.stringify(await db.get<Json>(path))] as const)));
+}
+
+/** The paths that were added, removed or changed between two reads of the production, in order. */
+function changedPaths(before: ReadonlyMap<string, string>, after: ReadonlyMap<string, string>): string[] {
+  return [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
 }
 
 interface Owner {
@@ -178,7 +190,7 @@ describe("a refused greenlight writes nothing to the production", () => {
     expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
   });
 
-  test("a record after the script moved answers binding_moved and writes no production record", async () => {
+  test("a record after the script moved answers binding_moved, decides nothing and adds only the owner's refusal history to the production", async () => {
     const { stack, db, session, auth, productionId } = await owner("greenlight-moved");
     const shown = await greenlightOf(stack, session, productionId);
     const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest));
@@ -188,15 +200,23 @@ describe("a refused greenlight writes nothing to the production", () => {
     expect(second.status).toBe(200);
     const accepted = await send(stack, "POST", `/api/studio/productions/${productionId}/proposals/${textOf(second, "proposalId")}/accept`, { ...session, json: {} });
     expect(accepted.status).toBe(200);
-    const before = await productionSnapshot(db, session.accountId, productionId);
+    const before = await productionRecords(db, session.accountId, productionId);
 
     // The assertion is valid. The verifier advances the passkey's counter before the decision refuses; that record lives
-    // under the passkey path, outside the production, so the production snapshot is what must not move.
+    // under the passkey path, outside the production, so only the production's own records are compared.
     const assertion = assertionFor(stack, auth, prepared.webAuthnChallenge);
     const recorded = await recordWith(stack, session, productionId, prepared.challengeId, assertion);
     expect(recorded.status).toBe(409);
     expect(jsonOf(recorded)).toEqual({ error: "binding_moved" });
-    expect(await productionSnapshot(db, session.accountId, productionId)).toBe(before);
+
+    // What the refusal protects: no decision, no consumed challenge, and no gate, artifact, review version or greenlight moved.
+    // The one thing the production gains is the owner-only history of the refused call (08 section 8 row 1): its record and the
+    // head that lists it.
+    const address = { accountId: session.accountId, productionId };
+    const kept = (await readStudioReviewRefusals(db, address)).refusals;
+    expect(kept.map(({ code, authority, challengeId }) => [code, authority, challengeId])).toEqual([["binding_moved", "none", prepared.challengeId]]);
+    expect(changedPaths(before, await productionRecords(db, session.accountId, productionId)))
+      .toEqual([studioReviewRefusalPath(address, kept[0]!.id), studioReviewRefusalHeadPath(address)].sort());
     expect((await greenlightOf(stack, session, productionId)).call.kind).not.toBe("made");
   });
 
