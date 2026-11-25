@@ -163,6 +163,66 @@ describe("bounded GCS writes", () => {
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
 
+ test("an early upload 412 is read to its end before the upload is stopped", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "gcs-412-order-"));
+  const waiting = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const events: string[] = [];
+  let completed = 0;
+  try {
+   const file = join(dir, "source");
+   await writeFile(file, Buffer.alloc(256 * 1024, 0x61));
+   // The fetch contract as Bun implements it: an upload that errors while the response is open terminates the exchange and
+   // errors the response body, and a response that finishes cancels what is left of the upload. Stopping the upload while the
+   // 412 is still open fails the request here every time, where the real transport only loses that race now and then.
+   const transport = async (_input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    if (!(init?.body instanceof ReadableStream)) throw new Error("expected a streamed upload");
+    const upload = init.body.getReader();
+    await upload.read();
+    let open = true, pulls = 0;
+    let response!: ReadableStreamDefaultController<Uint8Array>;
+    void upload.closed.catch((error: unknown) => {
+     if (!open) return;
+     events.push("upload-stopped-during-response");
+     response.error(error);
+    });
+    return new Response(new ReadableStream<Uint8Array>({
+     start(controller) { response = controller; },
+     async pull(controller) {
+      if (++pulls === 1) { controller.enqueue(new TextEncoder().encode("precondition ")); return; }
+      waiting.resolve();
+      await finish.promise;
+      try {
+       open = false;
+       events.push("response-finished");
+       controller.enqueue(new TextEncoder().encode("failed"));
+       controller.close();
+       await upload.cancel();
+      } catch { }
+     },
+    }, { highWaterMark: 0 }), { status: 412 });
+   };
+   const driver = new CloudGcsStorageDriver(undefined, { origin: "http://127.0.0.1:1", getAccessToken: async () => "fixture", fetch: transport });
+   const send = driver.guardedUploadFile("bucket", "review-staging/source", file, {
+    contentType: "application/json", precondition: { ifGenerationMatch: 0 },
+   }, {
+    authorize: async () => { }, signal: () => AbortSignal.timeout(10_000),
+    complete: async () => { completed++; events.push("permit-completed"); },
+   });
+   const result = send.then(() => null, (error: unknown) => error);
+   try {
+    await Promise.race([waiting.promise, result.then((error) => { throw error ?? new Error("upload ended before its response"); })]);
+    // Every step the driver could take to stop the upload is a next-tick or microtask hop. Let them all land first.
+    const turn = Promise.withResolvers<void>();
+    setImmediate(turn.resolve);
+    await turn.promise;
+    finish.resolve();
+    expect(await result).toBeInstanceOf(GcsPreconditionError);
+    expect(events).toEqual(["response-finished"]);
+    expect(completed).toBe(0);
+   } finally { finish.resolve(); await result; }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+ });
+
  test("a delete 412 drains its body and retains the permit when transport closure is unobservable", async () => {
   const responseHeaders = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
   const events: string[] = [];
