@@ -2307,7 +2307,8 @@ describe("studio media jobs", () => {
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
   expect(queued.payload.requiresGreenlight).toBe(true);
   const { requiresGreenlight: _requirement, ...plain } = input;
-  expect((await studioMediaJobIdentity(w.db, ADDRESS, plain)).actionId).toBe(queued.actionId);
+  // The action id is made from the step alone, so the input digest is what a requirement in the identity would move.
+  expect(await studioMediaJobIdentity(w.db, ADDRESS, plain)).toEqual({ actionId: queued.actionId, logicalStepId: queued.payload.logicalStepId, inputDigest: queued.payload.inputDigest });
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
   expect(w.sent).toHaveLength(1);
  });
