@@ -156,6 +156,21 @@ describe("the live connection uses the stream once the server says ready", () =>
     await w.advance(LIVE_READY_MS);
     expect(w.reads.length).toBe(1);
   });
+
+  test("an outage that fails again and again is a poll five seconds after its first failure, however often the browser tries", async () => {
+    const w = world();
+    startLive("prod", w.handlers, w.env);
+    w.sources[0]!.emit("ready", { seq: 1 });
+    w.sources[0]!.readyState = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      w.sources[0]!.onerror?.({});
+      await w.advance(1000);
+    }
+    expect(w.reads).toEqual([]);
+    w.sources[0]!.onerror?.({});
+    await w.advance(1000);
+    expect(w.reads.length).toBe(1);
+  });
 });
 
 describe("a connection that cannot be reached says so, and says when it is back", () => {

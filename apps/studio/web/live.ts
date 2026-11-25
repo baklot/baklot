@@ -197,9 +197,10 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
     });
     opened.onerror = () => {
       if (!mine()) return;
-      // The browser opens it again by itself unless it has given up; a stream that does not say ready again is a poll.
+      // The browser opens it again by itself unless it has given up, and says error each time it fails: the time a stream
+      // has to say ready again starts with the first error of an outage, and a later one does not start it over.
       if (opened.readyState === SOURCE_CLOSED) fallBack();
-      else {
+      else if (ready) {
         ready = false;
         expect();
       }
