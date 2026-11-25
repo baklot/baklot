@@ -8,7 +8,7 @@ import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence,
 import { STUDIO_LIBRARY_PRODUCTION_ID, ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "./library.ts";
 import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { checkStudioRaster } from "./raster-upload.ts";
+import { normalizeStudioRaster } from "./raster-upload.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
 import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
@@ -18,6 +18,7 @@ import { studioMoney } from "./stage-view.ts";
  * Freeform shared assets: the client's own files in, a bounded quote, the owner's passkey, then a generation on the
  * provider route that has a fetch row. Nothing here serves a file back out; SVG, PDF and 3D are refused at upload.
  */
+/** The pictures a client may send. Each is decoded and stored as a clean PNG, so what the library keeps is always a PNG. */
 export const STUDIO_LIBRARY_UPLOAD_TYPES = ["image/png", "image/jpeg", "image/webp"] as const;
 export type StudioLibraryUploadType = (typeof STUDIO_LIBRARY_UPLOAD_TYPES)[number];
 export const STUDIO_LIBRARY_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
@@ -116,8 +117,8 @@ function uploadFence(accountId: string, person: StudioAssetGenerationRequestInpu
 }
 
 /**
- * Keep one client file in the owner's library. The whole body is checked as the one clean picture it names before anything is
- * stored, and every write the upload commits runs under the owner's live standing.
+ * Keep one client file in the owner's library. The picture is decoded and written again as a clean PNG with one frame and no
+ * metadata, and that new file is what is stored. Every write the upload commits runs under the owner's live standing.
  */
 export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): Promise<StudioLibraryFileRecord> {
   const name = input.name.trim();
@@ -127,8 +128,10 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   if (input.bytes.length < 1) throw new StudioAssetNewRefused("invalid_file", "The file is empty.");
   if (input.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "A file can be at most 20 MB.");
   if (sniffStudioLibraryUpload(input.bytes) !== declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
-  // The leading bytes only name a format. The whole body must be that picture and nothing else: no markup, no second file, no stray bytes.
-  if (!(await checkStudioRaster(input.bytes, declaredType)).ok) throw new StudioAssetNewRefused("invalid_file", "The file is not one clean picture of its type.");
+  // The leading bytes only name a format. The picture is decoded and written again, so what is kept is a PNG that decodes, with one frame and no metadata.
+  const clean = await normalizeStudioRaster(input.bytes, declaredType);
+  if (!clean.ok) throw new StudioAssetNewRefused("invalid_file", "The file is not one whole picture the studio can open.");
+  if (clean.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "The picture is larger than 20 MB once it is cleaned. Add a smaller one.");
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
   const fence = uploadFence(accountId, person, ownerFence);
@@ -139,7 +142,7 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
     const { productionId } = studioLibraryAddress(accountId);
     const now = (rt.clock ?? Date.now)();
     const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
-    const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, input.bytes, declaredType, fence));
+    const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, clean.bytes, "image/png", fence));
     // The id follows the content, so the same bytes uploaded twice name one artifact.
     const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
     if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
@@ -147,14 +150,14 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
         await writeStudioArtifact(rt.db, {
           accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
           author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
-          inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: declaredType }),
+          inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: "image/png" }),
         }, { clock: () => now, expectedEpoch: null, guard: fence });
       } catch (error) {
         // A concurrent upload of the same bytes wrote the artifact first. The same digest is the same artifact; any other conflict is real.
         if (!(error instanceof StudioArtifactConflict) || (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }))?.revision.digest !== stored.digest) throw error;
       }
     }
-    const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: declaredType, bytes: input.bytes.length, name };
+    const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: "image/png", bytes: clean.bytes.length, name };
     const path = studioLibraryFilePath(accountId, artifactId);
     await rt.db.transaction(async (tx) => {
       await fence(tx);

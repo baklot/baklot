@@ -18,12 +18,15 @@ import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../s
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
-import { PNG_SIGNATURE, SVG_BODY, pngChunk, validJpeg, validPng, validWebp, webpChunk } from "./fixtures/raster.ts";
+import { normalizeStudioRaster } from "../../src/hosted/studio/raster-upload.ts";
+import { ANIMATED_PNG, PNG_SIGNATURE, SVG_BODY, pngChunk, pngChunkTypes, realJpeg, realWebp, validPng } from "./fixtures/raster.ts";
 
 interface World {
   readonly db: MemoryStateDatabase;
   readonly rt: StudioRuntime;
   readonly runtime: StudioMediaRuntime;
+  /** The bytes the studio's media store holds, by digest. */
+  readonly memory: MemoryArtifacts;
   /** Every request the fake provider accepted. */
   readonly sent: StudioMediaRequest[];
   setPrice(value: number): void;
@@ -38,6 +41,13 @@ const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from("fake-jpeg-b
 const WEBP = new Uint8Array([...Buffer.from("RIFF"), 0, 0, 0, 0, ...Buffer.from("WEBPVP8 fake")]);
 /** A clean picture: the upload checks the whole body, so the fake signatures above only prove the sniff. */
 const VALID_PNG = validPng(4, 3);
+/** The picture the library keeps for an upload: the upload decoded and written again as a PNG. */
+async function cleaned(bytes: Uint8Array, type: "image/png" | "image/jpeg" | "image/webp"): Promise<Uint8Array> {
+  const result = await normalizeStudioRaster(bytes, type);
+  if (!result.ok) throw new Error(`the fixture was refused: ${result.reason}`);
+  return result.bytes;
+}
+const CLEAN_PNG = await cleaned(VALID_PNG, "image/png");
 const digestOf = (bytes: Uint8Array): string => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const ownerFence: StudioAssetGenerationOwnerFence = async (tx, accountId, actor) => {
   const owner = await tx.get<{ accountId: string; active: boolean }>("fixture/owner");
@@ -94,7 +104,7 @@ async function world(): Promise<World> {
   // The studio's media store holds the same bytes the runtime later verifies, so the upload is the base the make reads.
   const media = studioMediaOver(db, memory);
   const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media } as unknown as StudioRuntime;
-  return { db, rt, runtime, sent, setPrice(value: number) { price = value; } };
+  return { db, rt, runtime, memory, sent, setPrice(value: number) { price = value; } };
 }
 
 const ownerOptions = { authority: personAccountAuthority, clock: () => NOW };
@@ -185,17 +195,14 @@ describe("shared asset uploads", () => {
     await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "big.png", declaredType: "image/png", bytes: oversized }, OWNER, ownerFence)).rejects.toMatchObject({ code: "too_large" });
   });
 
-  test("refuses a valid signature followed by an SVG, a script or stray bytes, as every declared type, and stores none of it", async () => {
+  test("refuses a valid signature followed by an SVG or a script, as every declared type, and stores none of it", async () => {
     const w = await world();
     const bodies: { readonly type: string; readonly bytes: Buffer }[] = [
       { type: "image/png", bytes: Buffer.concat([PNG_SIGNATURE, SVG_BODY]) },
       { type: "image/png", bytes: Buffer.concat([VALID_PNG, SVG_BODY]) },
-      { type: "image/png", bytes: validPng(4, 3, { extra: [pngChunk("tEXt", Buffer.from("Comment\0<svg xmlns='http://www.w3.org/2000/svg'/>"))] }) },
       { type: "image/jpeg", bytes: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), SVG_BODY]) },
-      { type: "image/jpeg", bytes: Buffer.concat([validJpeg(), SVG_BODY]) },
-      { type: "image/jpeg", bytes: validJpeg({ comment: "<html><script>alert(1)</script></html>" }) },
-      { type: "image/webp", bytes: Buffer.concat([validWebp(), SVG_BODY]) },
-      { type: "image/webp", bytes: validWebp({ extra: [webpChunk("EXIF", Buffer.from("<svg onload=alert(1)>"))] }) },
+      { type: "image/jpeg", bytes: Buffer.concat([realJpeg(), SVG_BODY]) },
+      { type: "image/webp", bytes: Buffer.concat([realWebp(), SVG_BODY]) },
     ];
     for (const { type, bytes } of bodies) {
       await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "disguised", declaredType: type, bytes }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
@@ -203,11 +210,29 @@ describe("shared asset uploads", () => {
     }
   });
 
-  test("keeps a clean PNG, JPEG and WebP", async () => {
+  test("keeps a PNG, a JPEG and a WebP as clean PNGs: the library stores the picture written again, never the bytes that arrived", async () => {
     const w = await world();
-    for (const [type, bytes] of [["image/png", VALID_PNG], ["image/jpeg", validJpeg()], ["image/webp", validWebp()]] as const) {
-      expect(await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "clean", declaredType: type, bytes }, OWNER, ownerFence)).toMatchObject({ format: "studio-library-file-v1", mediaType: type, bytes: bytes.length });
+    for (const [type, bytes] of [["image/png", VALID_PNG], ["image/jpeg", realJpeg()], ["image/webp", realWebp()]] as const) {
+      const clean = await cleaned(bytes, type);
+      const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "clean", declaredType: type, bytes }, OWNER, ownerFence);
+      expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png", bytes: clean.length, digest: digestOf(clean) });
+      expect(Buffer.from(w.memory.bytesOf(file.digest).bytes).equals(Buffer.from(clean))).toBe(true);
+      if (type !== "image/png") expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(bytes)))).toBeNull();
     }
+  });
+
+  test("what the library stores holds none of the picture's comment or metadata, and an animation is stored as its still", async () => {
+    const w = await world();
+    const noisy = validPng(4, 3, { extra: [pngChunk("tEXt", Buffer.from("Comment\0secret-comment")), pngChunk("pHYs", Buffer.from([0, 0, 0x0b, 0x13, 0, 0, 0x0b, 0x13, 1]))] });
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "noisy.png", declaredType: "image/png", bytes: noisy }, OWNER, ownerFence);
+    const bytes = w.memory.bytesOf(file.digest).bytes;
+    expect(Buffer.from(bytes).includes("secret-comment")).toBe(false);
+    expect(pngChunkTypes(bytes).every((type) => type === "IHDR" || type === "IDAT" || type === "IEND")).toBe(true);
+    const animated = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "animated.png", declaredType: "image/png", bytes: ANIMATED_PNG }, OWNER, ownerFence);
+    const still = pngChunkTypes(w.memory.bytesOf(animated.digest).bytes);
+    expect(still).not.toContain("acTL");
+    expect(still).not.toContain("fdAT");
+    expect(still.every((type) => type === "IHDR" || type === "IDAT" || type === "IEND")).toBe(true);
   });
 
   test("keeps a verified upload in the library with its type, and the file record names it", async () => {
@@ -236,10 +261,10 @@ describe("shared asset uploads", () => {
 });
 
 describe("an upload is fenced by the owner's live standing", () => {
-  const artifactId = `source/library/${digestOf(VALID_PNG).slice("sha256:".length, "sha256:".length + 24)}`;
+  const artifactId = `source/library/${digestOf(CLEAN_PNG).slice("sha256:".length, "sha256:".length + 24)}`;
   const recordPath = studioLibraryFilePath(ACCOUNT, artifactId);
   const pointerPath = studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, artifactId);
-  const grantPath = hostedArtifactProductionGrantPath(ACCOUNT, digestOf(VALID_PNG), ADDRESS.productionId);
+  const grantPath = hostedArtifactProductionGrantPath(ACCOUNT, digestOf(CLEAN_PNG), ADDRESS.productionId);
   const revoke = (db: MemoryStateDatabase) => db.transaction(async (tx) => tx.set("fixture/owner", { accountId: ACCOUNT, active: false }));
   const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
   /** A database that revokes the owner right after the first transaction that wrote a path the matcher names commits. */
@@ -261,7 +286,7 @@ describe("an upload is fenced by the owner's live standing", () => {
     };
   }
   const nothingCommitted = async (db: MemoryStateDatabase) => {
-    for (const path of [hostedArtifactPath(ACCOUNT, digestOf(VALID_PNG)), grantPath, pointerPath, recordPath]) expect(await db.get(path)).toBeNull();
+    for (const path of [hostedArtifactPath(ACCOUNT, digestOf(CLEAN_PNG)), grantPath, pointerPath, recordPath]) expect(await db.get(path)).toBeNull();
   };
 
   test("an owner revoked before the first write commits nothing: no library, grant, artifact or file record", async () => {
