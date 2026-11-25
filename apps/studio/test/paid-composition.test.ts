@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { enqueueStudioMediaJob, readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import type { VendorFetch } from "../server/deps.ts";
 import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { buildPaidQuotePlan, paidCapOf, paidJobOf, paidStep, type PaidQuotePlan } from "../proof/paid-plan.ts";
 import { runPaidRoutes, type PaidRunEvidence, type PaidRunReport, type PaidRunSink } from "../proof/paid-routes.ts";
@@ -260,6 +261,36 @@ describe("the send rule, end to end", () => {
    expect(report.complete).toBe(false);
   } finally {
    await close(run);
+   restore();
+  }
+ }, 300_000);
+});
+
+describe("A1's hold, end to end", () => {
+ test("a lost acknowledgement keeps the request's whole authorized cap in the settlement summary, not the studio's smaller quote, to the end", async () => {
+  const restore = injectPaidFetchPolicies();
+  const fakes = await createPaidFakes({});
+  const lost: VendorFetch = async (input, init) => {
+   const response = await fakes.network(input, init);
+   if ((init?.method ?? "GET") === "POST" && new URL(String(input)).hostname === "fal.run") throw new Error("the acknowledgement was lost after the vendor accepted the request");
+   return response;
+  };
+  const world = await createPaidWorld({ clock: steppedPaidClock(START), network: lost, keys: FAKE_KEYS });
+  const memory = memorySink();
+  try {
+   const plan = buildPaidQuotePlan();
+   const report = await runPaidRoutes({ world, plan, a1: A1, headSha: HEAD, sink: memory.sink, selected: ["fal-still"] });
+   expect(report.outcomes[0]).toMatchObject({ step: "fal-still" });
+   expect(report.outcomes[0]?.status === "unknown" || report.outcomes[0]?.status === "pending").toBe(true);
+   const line = paidCapOf(plan, "fal-still");
+   const row = report.evidence.ledger.find((entry) => entry.provider === "fal");
+   expect(row?.maximumMicros).toBe(line.quoteMicros);
+   expect(line.capMicros).toBe(2 * (line.quoteMicros ?? 0));
+   expect(memory.settlements.at(-1)).toEqual({ spentMicros: 0, heldMicros: line.capMicros });
+   expect(report.evidence).toMatchObject({ spentMicros: 0, heldMicros: line.capMicros });
+  } finally {
+   await world.dispose();
+   await fakes.close();
    restore();
   }
  }, 300_000);
