@@ -12,8 +12,9 @@ import {
  paidRequestCapMicros, PaidRoutesRefused, renderPaidQuotePlan, verifyPaidDryRun, type PaidQuotePlan,
 } from "../proof/paid-plan.ts";
 import { PAID_KEY_ENV_NAMES, paidRoutesMain, paidRunAdmission } from "../proof/paid-routes.ts";
-import { installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
+import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidEgress, paidProviderIo, paidResultHosts, steppedPaidClock, type PaidResultRecord } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
+import fetchPolicies from "../server/media-fetch-policies.json";
 
 const SHA = "b".repeat(40);
 const A1 = { reservationId: "paid-routes-1-1", reservedMicros: PAID_ROUTE_PLAN_MAX_MICROS, remainingBeforeMicros: 100_000_000 } as const;
@@ -227,11 +228,30 @@ describe("the egress guard", () => {
   expect(globalThis.fetch).toBe(original);
  });
 
+ test("a run's world points the process's own fetch at its guard until it is disposed", async () => {
+  const original = globalThis.fetch;
+  let reached = 0;
+  const world = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => { reached++; return new Response("ok"); }, keys: {} });
+  try {
+   expect(globalThis.fetch).not.toBe(original);
+   // An unresolvable name, so that a world that left the process's fetch alone would reach no real host.
+   await expect(fetch("https://evil.invalid/")).rejects.toBeInstanceOf(EgressRefused);
+   expect(reached).toBe(0);
+   expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+   expect(reached).toBe(1);
+  } finally {
+   await world.dispose();
+  }
+  expect(globalThis.fetch).toBe(original);
+ }, 120_000);
+
  test("the allowed hosts are the sendable routes' endpoint hosts and the sourced result hosts, and nothing for Oxen.ai", () => {
   const api = paidApiHosts();
   for (const host of ["fal.run", "queue.fal.run", "api.fal.ai", "api.kie.ai", "api.atlascloud.ai", "api.elevenlabs.io", "api.openai.com", "generativelanguage.googleapis.com"]) expect(api.has(host)).toBe(true);
   expect(api.has("hub.oxen.ai")).toBe(false);
-  expect(paidResultHosts()).toEqual([...paidResultHosts()].sort());
+  // The only hosts a result may come from, or be fed to a later route from, are the ones the sourced policies name: no host is added here.
+  const policies: Readonly<Record<string, { readonly hosts: readonly string[] }>> = fetchPolicies.policies;
+  expect(paidResultHosts()).toEqual([...new Set(Object.values(policies).flatMap((policy) => policy.hosts))].sort());
   expect(paidResultHosts()).toContain("v3.fal.media");
  });
 });
