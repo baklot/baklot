@@ -32,17 +32,49 @@ function memorySink(): MemorySink {
  };
 }
 
+/** What the fakes saw of the hold: each non-GET request a plan route can be told from, checked against the summary written when it arrived. */
+interface Receipts {
+ matched: number;
+ readonly violations: string[];
+}
+
+/**
+ * Inside the vendor's endpoint, at receipt: the latest settlement summary must already hold this request's whole cap on top of the
+ * one the previous step ended with. A route that drops its write-ahead hold, holds less than its cap, or moves it after the send
+ * fails here, whatever the final totals say. A request is told from its route by the model its url or body names.
+ */
+function watchReceipt(plan: PaidQuotePlan, settlements: readonly { readonly spentMicros: number; readonly heldMicros: number }[], url: string, body: string, receipts: Receipts): void {
+ const haystack = `${url} ${body}`;
+ const caps = plan.lines.flatMap((line) => [{ model: line.model, cap: line.capMicros }, ...(line.still === null ? [] : [{ model: line.still.model, cap: line.still.capMicros }])])
+  .filter((candidate) => haystack.includes(candidate.model.replace(/^atlas:/, "")));
+ if (caps.length === 0) return;
+ const cap = Math.min(...caps.map((candidate) => candidate.cap));
+ const latest = settlements.at(-1) ?? { spentMicros: 0, heldMicros: 0 };
+ const before = settlements.at(-2) ?? { spentMicros: 0, heldMicros: 0 };
+ receipts.matched++;
+ const raised = latest.spentMicros + latest.heldMicros - (before.spentMicros + before.heldMicros);
+ if (raised < cap) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held on top of the last step, below its cap ${cap}`);
+}
+
 interface Run {
  readonly fakes: PaidFakes;
  readonly world: PaidWorld;
  readonly plan: PaidQuotePlan;
  readonly memory: MemorySink;
+ readonly receipts: Receipts;
  report: PaidRunReport | null;
 }
 async function open(options: { readonly video?: "matching" | "black"; readonly runCapMicros?: number; readonly kieCredits?: number } = {}): Promise<Run> {
  const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }) });
- const world = await createPaidWorld({ clock: steppedPaidClock(START), network: fakes.network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
- return { fakes, world, plan: buildPaidQuotePlan(options.runCapMicros), memory: memorySink(), report: null };
+ const plan = buildPaidQuotePlan(options.runCapMicros);
+ const memory = memorySink();
+ const receipts: Receipts = { matched: 0, violations: [] };
+ const network: VendorFetch = async (input, init) => {
+  if ((init?.method ?? "GET").toUpperCase() !== "GET") watchReceipt(plan, memory.settlements, String(input), typeof init?.body === "string" ? init.body : "", receipts);
+  return fakes.network(input, init);
+ };
+ const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
+ return { fakes, world, plan, memory, receipts, report: null };
 }
 const close = async (run: Run): Promise<void> => { await run.world.dispose(); await run.fakes.close(); };
 const posts = (run: Run): number => run.fakes.fal.requests.length + run.fakes.kie.requests.length + run.fakes.atlas.requests.length;
@@ -129,6 +161,9 @@ describe("the whole composition on fakes", () => {
  });
 
  test("writes its settlement summary ahead of every send, never over the cap, and ends it at what the ledger says", () => {
+  expect(run.receipts.violations).toEqual([]);
+  // The fakes could tell most sends from their route: every model read, still, take, edit, voice and track the plan names.
+  expect(run.receipts.matched).toBeGreaterThanOrEqual(14);
   const { settlements } = run.memory;
   const { evidence } = reportOf();
   expect(settlements[0]).toEqual({ spentMicros: 0, heldMicros: 0 });
@@ -288,6 +323,8 @@ describe("A1's hold, end to end", () => {
    expect(line.capMicros).toBe(2 * (line.quoteMicros ?? 0));
    expect(memory.settlements.at(-1)).toEqual({ spentMicros: 0, heldMicros: line.capMicros });
    expect(report.evidence).toMatchObject({ spentMicros: 0, heldMicros: line.capMicros });
+   // Not only the last write: the one afterStep makes, and each between, keeps the whole cap while the cost is unknown.
+   for (const total of memory.settlements.slice(1)) expect(total.heldMicros).toBeGreaterThanOrEqual(line.capMicros);
   } finally {
    await world.dispose();
    await fakes.close();
