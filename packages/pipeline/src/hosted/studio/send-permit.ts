@@ -6,6 +6,12 @@ import type { StudioAddress } from "./controller-core.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 
 export type StudioSendKind = "count" | "files" | "gcs" | "decoder";
+/**
+ * Which index a permit is armed in. Board object writes have their own, so a run of failed or refused ones fills only
+ * their own capacity and can never refuse a model call, an interpretation or a review media send (#291). Archive and Pause
+ * read both: a live permit in either is a wire effect in flight.
+ */
+export type StudioSendCapacity = "send" | "board";
 interface StudioSendRecord {
   readonly id: string;
   readonly kind: StudioSendKind;
@@ -13,7 +19,8 @@ interface StudioSendRecord {
   readonly subjectDigest: string;
   readonly expiresAtMs: number;
 }
-interface StudioSendIndex { readonly format: "studio-send-permits-v1"; readonly entries: Readonly<Record<string, StudioSendRecord>> }
+interface StudioSendIndex { readonly format: StudioSendIndexFormat; readonly entries: Readonly<Record<string, StudioSendRecord>> }
+type StudioSendIndexFormat = "studio-send-permits-v1" | "studio-board-permits-v1";
 export interface StudioBoundedSendPermit {
   readonly id: string;
   readonly epoch: string | null;
@@ -35,30 +42,40 @@ export interface StudioSendPermitInput {
   readonly ttlMs: number;
   /** Read-only source, claim and nonce checks, called before any transaction write. */
   readonly guard?: (tx: StateTransaction) => Promise<void>;
+  /** Defaults to "send". A board capacity holds only object writes (`gcs`). */
+  readonly capacity?: StudioSendCapacity;
 }
 const MAX_PERMITS = 32;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const digest = /^sha256:[0-9a-f]{64}$/;
 const kinds: readonly StudioSendKind[] = ["count", "files", "gcs", "decoder"];
-
+const CAPACITIES: readonly StudioSendCapacity[] = ["send", "board"];
+const FORMATS: Readonly<Record<StudioSendCapacity, StudioSendIndexFormat>> = { send: "studio-send-permits-v1", board: "studio-board-permits-v1" };
+/** The send index holds every permit but a board object write's, `gcs` records for review staging and promotion included. */
 export function studioSendPermitsPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/sendPermits`;
 }
+export function studioBoardPermitsPath(address: StudioAddress): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/boardPermits`;
+}
+const pathOf = (address: StudioAddress, capacity: StudioSendCapacity): string =>
+  capacity === "board" ? studioBoardPermitsPath(address) : studioSendPermitsPath(address);
+
 function checkedTime(nowMs: number, skewMs: number): void {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isSafeInteger(skewMs) || skewMs < 0) throw new StateConflict("invalid send permit clock");
 }
-async function readIndex(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioSendIndex | null> {
-  const value = await reader.get<unknown>(studioSendPermitsPath(address));
+async function readIndex(reader: Pick<StateTransaction, "get">, address: StudioAddress, capacity: StudioSendCapacity): Promise<StudioSendIndex | null> {
+  const value = await reader.get<unknown>(pathOf(address, capacity));
   if (value === null) return null;
   if (typeof value !== "object" || Array.isArray(value) || value === null) throw new StateConflict("invalid studio send permits");
   const index = value as StudioSendIndex;
-  if (index.format !== "studio-send-permits-v1" || Object.keys(index).sort().join(",") !== "entries,format"
+  if (index.format !== FORMATS[capacity] || Object.keys(index).sort().join(",") !== "entries,format"
     || !index.entries || typeof index.entries !== "object" || Array.isArray(index.entries) || Object.keys(index.entries).length > MAX_PERMITS) {
     throw new StateConflict("invalid studio send permits");
   }
   for (const [key, record] of Object.entries(index.entries)) {
     if (!record || Object.keys(record).sort().join(",") !== "epoch,expiresAtMs,id,kind,subjectDigest" || record.id !== key || !uuid.test(key)
-      || !kinds.includes(record.kind) || (record.epoch !== null && (typeof record.epoch !== "string" || !uuid.test(record.epoch)))
+      || !kinds.includes(record.kind) || (capacity === "board" && record.kind !== "gcs") || (record.epoch !== null && (typeof record.epoch !== "string" || !uuid.test(record.epoch)))
       || typeof record.subjectDigest !== "string" || !digest.test(record.subjectDigest) || !Number.isSafeInteger(record.expiresAtMs) || record.expiresAtMs < 0) {
       throw new StateConflict("invalid studio send permit");
     }
@@ -66,11 +83,11 @@ async function readIndex(reader: Pick<StateTransaction, "get">, address: StudioA
   return index;
 }
 
-/** Archive must read this in the same transaction as the hold, before its first write. */
+/** Archive must read this in the same transaction as the hold, before its first write. It reads every capacity. */
 export async function studioSendPermitsBlockArchive(reader: Pick<StateTransaction, "get">, address: StudioAddress, nowMs: number, skewMs: number): Promise<boolean> {
   checkedTime(nowMs, skewMs);
-  const index = await readIndex(reader, address);
-  return Object.values(index?.entries ?? {}).some((entry) => entry.expiresAtMs > nowMs - skewMs);
+  const indexes = await Promise.all(CAPACITIES.map((capacity) => readIndex(reader, address, capacity)));
+  return indexes.some((index) => Object.values(index?.entries ?? {}).some((entry) => entry.expiresAtMs > nowMs - skewMs));
 }
 
 /** Arm before a wire effect; no payload or provider credential is persisted. */
@@ -78,12 +95,16 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
   const now = rt.clock ?? Date.now;
   const nowMs = now(), skew = rt.maxClockSkewMs;
   checkedTime(nowMs, skew);
-  if (!kinds.includes(input.kind) || !Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 2 * skew
+  const capacity = input.capacity ?? "send";
+  if (!kinds.includes(input.kind) || !CAPACITIES.includes(capacity) || (capacity === "board" && input.kind !== "gcs")
+    || !Number.isSafeInteger(input.ttlMs) || input.ttlMs <= 2 * skew
     || !Number.isSafeInteger(nowMs + input.ttlMs)) throw new StateConflict("invalid send permit duration");
+  const path = pathOf(address, capacity);
+  const format = FORMATS[capacity];
   const id = randomUUID(), subjectDigest = studioDigest(input.subject), expiresAtMs = nowMs + input.ttlMs;
   const safeCutoffMs = expiresAtMs - skew;
   await rt.db.transaction(async (tx) => {
-    const [index] = await Promise.all([readIndex(tx, address), assertStudioWorkActive(tx, address, input.expectedEpoch)]);
+    const [index] = await Promise.all([readIndex(tx, address, capacity), assertStudioWorkActive(tx, address, input.expectedEpoch)]);
     if (input.guard) await input.guard(tx);
     const current = now();
     checkedTime(current, skew);
@@ -92,9 +113,9 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
     for (const [key, entry] of Object.entries(index?.entries ?? {})) if (entry.expiresAtMs > current - skew) entries[key] = entry;
     if (Object.keys(entries).length >= MAX_PERMITS) throw new StateConflict("send permits full");
     entries[id] = { id, kind: input.kind, epoch: input.expectedEpoch, subjectDigest, expiresAtMs };
-    const next = { format: "studio-send-permits-v1", entries } satisfies StudioSendIndex;
+    const next = { format, entries } satisfies StudioSendIndex;
     assertStateMutationBudget([next]);
-    if (index === null) tx.create(studioSendPermitsPath(address), next); else tx.set(studioSendPermitsPath(address), next);
+    if (index === null) tx.create(path, next); else tx.set(path, next);
   });
   let authorized = false, signalled = false, completed = false;
   return {
@@ -102,7 +123,7 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
     async authorize() {
       if (completed) throw new StateConflict("send permit already completed");
       await rt.db.transaction(async (tx) => {
-        const [index, fence] = await Promise.all([readIndex(tx, address), readStudioWorkFence(tx, address)]);
+        const [index, fence] = await Promise.all([readIndex(tx, address, capacity), readStudioWorkFence(tx, address)]);
         const entry = index?.entries[id];
         if (fence.state !== "active" || fence.epoch !== input.expectedEpoch || !entry || entry.kind !== input.kind
           || entry.epoch !== input.expectedEpoch || entry.subjectDigest !== subjectDigest || entry.expiresAtMs !== expiresAtMs) {
@@ -128,17 +149,17 @@ export async function armStudioSendPermit(rt: Pick<StudioRuntime, "db" | "clock"
       if (!signalled || completed) throw new StateConflict("send permit has no completed wire request");
       completed = true;
       await rt.db.transaction(async (tx) => {
-        const [index, fence] = await Promise.all([readIndex(tx, address), readStudioWorkFence(tx, address)]);
+        const [index, fence] = await Promise.all([readIndex(tx, address, capacity), readStudioWorkFence(tx, address)]);
         const entry = index?.entries[id];
         if (fence.state !== "active" || fence.epoch !== input.expectedEpoch || !entry || entry.kind !== input.kind
           || entry.epoch !== input.expectedEpoch || entry.subjectDigest !== subjectDigest || entry.expiresAtMs !== expiresAtMs) return;
         const entries = { ...index!.entries };
         delete entries[id];
-        if (Object.keys(entries).length === 0) tx.delete(studioSendPermitsPath(address));
+        if (Object.keys(entries).length === 0) tx.delete(path);
         else {
-          const next = { format: "studio-send-permits-v1", entries } satisfies StudioSendIndex;
+          const next = { format, entries } satisfies StudioSendIndex;
           assertStateMutationBudget([next]);
-          tx.set(studioSendPermitsPath(address), next);
+          tx.set(path, next);
         }
       });
     },
