@@ -328,7 +328,8 @@ describe("an imported production is the owner's to read alone (08 row 9)", () =>
       const path = hostedProductionPath(owner.accountId, productionId);
       const stored = await tx.get<Production>(path);
       if (stored === null) throw new Error("the production is missing");
-      tx.set(path, { ...stored, state: { hostedAdmission: "imported-v1", stateFormat: "imported-state-v1" } });
+      // Only the kind changes: the policy version, the invitations and the grant stay, so what refuses the member is the kind.
+      tx.set(path, { ...stored, state: { ...(stored.state as Record<string, unknown>), hostedAdmission: "imported-v1", stateFormat: "imported-state-v1" } });
     });
     for (const path of [events(), changes(0), `/api/studio/productions/${productionId}`]) {
       const refused = await call("GET", path, screener);
