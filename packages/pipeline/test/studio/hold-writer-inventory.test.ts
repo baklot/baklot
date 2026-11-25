@@ -321,7 +321,54 @@ describe("the inventory analyzer", () => {
     expect(sharedStoreProblems(files(unrelated), [])).toEqual(["apps/studio/server/routes/r.ts writes the shared store in other outside the work fence, and that write site is not reviewed"]);
     const helper = `${own}export function helper(tx) { tx.create("b", 1); }\n`;
     expect(sharedStoreProblems(files(helper), [])).toEqual(["apps/studio/server/routes/r.ts writes the shared store in helper outside the work fence, and that write site is not reviewed"]);
-    expect(sharedStoreProblems(files(`${own}export function fenced(tx) { assertStudioWorkActive(tx, address); tx.create("b", 1); }\n`), [])).toEqual([]);
+    expect(sharedStoreProblems(files(`${own}export async function fenced(tx) { await assertStudioWorkActive(tx, address); tx.create("b", 1); }\n`), [])).toEqual([]);
+  });
+
+  test("a fence call is not enforcement: an ignored read, a read in a branch or on another handle, and an assertion that is late, unawaited or in a branch leave the write unfenced", () => {
+    const files = (text: string) => repo({ "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD, "apps/studio/server/routes/r.ts": text });
+    const around = (before: string, after = "") => `export function handler(rt) { return rt.db.transaction(async (tx) => { ${before} tx.set("studioWork/x", 1); ${after} }); }\n`;
+    const READS = "apps/studio/server/routes/r.ts writes the shared store in handler and reads the work fence without enforcing it on that write's transaction, and that write site is not reviewed";
+    const unenforced: readonly (readonly [string, string])[] = [
+      ["a read nothing uses", around("await readStudioWorkFence(tx, address);")],
+      ["a read in a nested branch", around("if (live) { await readStudioWorkFence(tx, address); }")],
+      ["a read whose result nothing refuses on", around("const fence = await readStudioWorkFence(tx, address); log(fence);")],
+      ["a read refused on only inside a branch", around(`const fence = await readStudioWorkFence(tx, address); if (live) { if (fence.state !== "active") throw new Error("stopped"); }`)],
+      ["a read whose branch does not refuse", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active") { log("stopped"); }`)],
+      ["a read of another database", around("await readStudioWorkFence(rt.db, address);")],
+      ["an assertion on another handle", around("await assertStudioWorkActive(other, address);")],
+      ["an assertion in a nested branch", around("if (live) { await assertStudioWorkActive(tx, address); }")],
+      ["an assertion in a try that swallows it", around("try { await assertStudioWorkActive(tx, address); } catch {}")],
+      ["an assertion that is not awaited", around("assertStudioWorkActive(tx, address);")],
+      ["an assertion in a list", around("await Promise.all([assertStudioWorkActive(tx, address)]);")],
+      ["an assertion in a closure nothing calls", around("const check = async () => { await assertStudioWorkActive(tx, address); };")],
+      ["an assertion after the write", around("", "await assertStudioWorkActive(tx, address);")],
+    ];
+    for (const [name, text] of unenforced) expect({ name, problems: sharedStoreProblems(files(text), []) }).toEqual({ name, problems: [READS] });
+    // The same writes are covered by an assertion on the write's own transaction, or by a read the body refuses on.
+    const enforced: readonly (readonly [string, string])[] = [
+      ["an awaited assertion", around("await assertStudioWorkActive(tx, address);")],
+      ["an assertion whose result is kept", around("const fence = await assertStudioWorkActive(tx, address, expectedEpoch);")],
+      ["a read the body refuses on", around(`const fence = await readStudioWorkFence(tx, address); if (fence.state !== "active") throw new StudioWorkStopped(fence);`)],
+      ["a destructured read the body refuses on", around(`const { state } = await readStudioWorkFence(tx, address); if (state !== "active") { throw new Error("stopped"); }`)],
+      ["an assertion before a write in a branch", `export function handler(rt) { return rt.db.transaction(async (tx) => { await assertStudioWorkActive(tx, address); if (live) { tx.set("studioWork/x", 1); } }); }\n`],
+    ];
+    for (const [name, text] of enforced) expect({ name, problems: sharedStoreProblems(files(text), []) }).toEqual({ name, problems: [] });
+  });
+
+  test("a site that reads the fence by hand is reviewed as a manual check with a note, and the note cannot outlive the read", () => {
+    const site = (body: string) => repo({
+      "apps/studio/server/main.ts": FENCED(), "apps/studio/server/guard.ts": GUARD,
+      "apps/studio/server/routes/r.ts": `export function handler(rt) { return rt.db.transaction(async (tx) => { ${body} tx.set("studioWork/x", 1); }); }\n`,
+    });
+    const review: StudioReviewedWriteSite = { file: "apps/studio/server/routes/r.ts", site: "handler", writes: 1, reason: "Writes one document that no work reads, and starts nothing of its own." };
+    const unnoted = ["apps/studio/server/routes/r.ts: handler reads the work fence without enforcing it on its write's transaction, so its review must say how that read refuses the write"];
+    const reading = site("await readStudioWorkFence(tx, address);");
+    expect(sharedStoreProblems(reading, [review])).toEqual(unnoted);
+    expect(sharedStoreProblems(reading, [{ ...review, manualFenceCheck: "checked" }])).toEqual(unnoted);
+    expect(sharedStoreProblems(reading, [{ ...review, manualFenceCheck: "The caller compares the epoch it read with the hold's before this transaction commits." }])).toEqual([]);
+    expect(sharedStoreProblems(site(""), [{ ...review, manualFenceCheck: "The caller compares the epoch it read with the hold's before this transaction commits." }])).toEqual([
+      "shared-store inventory: apps/studio/server/routes/r.ts handler is reviewed as a manual fence check, and no fence call is in its transaction",
+    ]);
   });
 
   test("a new write in a reviewed function, a new writing function in a reviewed file, and a review without a reason are each reported", () => {
@@ -417,8 +464,12 @@ describe("the studio's own writers", () => {
   });
 });
 
-/** The calls that read the work fence; the same names the inventory's fence writers must reach. */
+/** The calls that reach the work fence; the same names the inventory's fence writers must reach. */
 const SHARED_STORE_FENCES: readonly string[] = ["assertStudioWorkActive", "fenceStudioWorkDatabase", "readStudioWorkFence"];
+/** Throws unless the production is active: given a transaction, it enforces the fence on that transaction. */
+const FENCE_ASSERTION = "assertStudioWorkActive";
+/** Returns the fence and refuses nothing: it enforces the fence only where the body refuses on what it returned. */
+const FENCE_READ = "readStudioWorkFence";
 
 /** The name of the nearest named function around a node: a declaration, a method, or the variable or property a function expression is bound to. */
 function siteOf(node: ts.Node): string {
@@ -432,29 +483,92 @@ function siteOf(node: ts.Node): string {
   return "<module>";
 }
 
-/** Whether the node contains a call of the work fence, as a function or as the member of an object. */
+/** The name a call goes by: its identifier, or the member of an object. */
+function calleeName(call: ts.CallExpression): string {
+  const callee = call.expression;
+  return ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
+}
+
+/** Whether the node contains a call of the work fence in any form. A call shows that a site reads the fence; it does not show that the write is enforced. */
 function callsFence(node: ts.Node): boolean {
   let found = false;
   const visit = (child: ts.Node): void => {
-    if (ts.isCallExpression(child)) {
-      const callee = child.expression;
-      const name = ts.isIdentifier(callee) ? callee.text : ts.isPropertyAccessExpression(callee) ? callee.name.text : "";
-      if (SHARED_STORE_FENCES.includes(name)) found = true;
-    }
+    if (ts.isCallExpression(child) && SHARED_STORE_FENCES.includes(calleeName(child))) found = true;
     ts.forEachChild(child, visit);
   };
   visit(node);
   return found;
 }
 
-export interface StoreWriteSite { readonly file: string; readonly site: string; readonly writes: number }
+/** The names a declaration binds: an identifier, or every name inside a destructuring pattern. */
+function bindingNames(name: ts.BindingName): string[] {
+  if (ts.isIdentifier(name)) return [name.text];
+  const names: string[] = [];
+  for (const element of name.elements) if (ts.isBindingElement(element)) names.push(...bindingNames(element.name));
+  return names;
+}
+
+/**
+ * A statement that awaits a fence call on the handle, as `await fence(handle, ...)` or `const x = await fence(handle, ...)`, with the names
+ * it binds. Anything else says nothing about this transaction: a call in a branch, a loop, a try, a closure or a list may not run before
+ * the write, a call on another handle guards another transaction, and one that is not awaited settles after the write.
+ */
+function awaitedFenceCall(statement: ts.Statement, handle: string): { readonly name: string; readonly bound: readonly string[] } | null {
+  let expression: ts.Expression | undefined;
+  let bound: string[] = [];
+  if (ts.isExpressionStatement(statement)) expression = statement.expression;
+  else if (ts.isVariableStatement(statement) && statement.declarationList.declarations.length === 1) {
+    const declaration = statement.declarationList.declarations[0]!;
+    expression = declaration.initializer;
+    bound = bindingNames(declaration.name);
+  }
+  if (expression === undefined || !ts.isAwaitExpression(expression) || !ts.isCallExpression(expression.expression)) return null;
+  const call = expression.expression, first = call.arguments[0], name = calleeName(call);
+  if ((name !== FENCE_ASSERTION && name !== FENCE_READ) || first === undefined || !ts.isIdentifier(first) || first.text !== handle) return null;
+  return { name, bound };
+}
+
+/** An `if` on one of the names whose branch throws: what makes the result of a fence read refuse the write. */
+function refusesOn(statement: ts.Statement, names: readonly string[]): boolean {
+  if (!ts.isIfStatement(statement)) return false;
+  let mentioned = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && names.includes(node.text)) mentioned = true;
+    ts.forEachChild(node, visit);
+  };
+  visit(statement.expression);
+  const branch = statement.thenStatement;
+  return mentioned && (ts.isThrowStatement(branch) || (ts.isBlock(branch) && branch.statements.some((inner) => ts.isThrowStatement(inner))));
+}
+
+/**
+ * Whether the work fence is enforced on the write's own transaction: before the statement of the scope's body that holds the write, the body
+ * awaits `assertStudioWorkActive(handle, ...)`, or awaits `readStudioWorkFence(handle, ...)` and then refuses on what it returned. Both are
+ * plain statements of that body. A read that nothing refuses on enforces nothing, however it is reached.
+ */
+function enforcesFence(scope: ts.Node, handle: string, write: ts.Node): boolean {
+  const body = (scope as ts.FunctionLikeDeclaration).body;
+  if (body === undefined || !ts.isBlock(body)) return false;
+  const statements = body.statements;
+  const at = statements.findIndex((statement) => statement.pos <= write.pos && write.end <= statement.end);
+  for (let index = 0; index < at; index++) {
+    const fence = awaitedFenceCall(statements[index]!, handle);
+    if (fence === null) continue;
+    if (fence.name === FENCE_ASSERTION) return true;
+    if (fence.bound.length > 0 && statements.slice(index + 1, at).some((later) => refusesOn(later, fence.bound))) return true;
+  }
+  return false;
+}
+
+export interface StoreWriteSite { readonly file: string; readonly site: string; readonly writes: number; readonly readsFence: boolean }
 
 /**
  * The direct writes of a server file (`set`, `create` or `delete` on a transaction handle) that the work fence does not cover, counted by
- * the named function they sit in. A write inside a transaction callback is covered only when that callback calls the fence, and a write in
- * a helper that is handed the transaction (named tx) only when the helper does: a fence elsewhere in the function or in the file covers
- * nothing. Every handler, MCP tool and sweep helper of a process reaches the store through the database that process opened, so none of
- * them is an opener and nothing else would notice a new one.
+ * the named function they sit in. A write is covered only by enforcement on its own transaction (enforcesFence): the transaction's callback,
+ * or a helper that is handed the transaction (named tx), awaits the assertion, or the read it refuses on, before the write. A fence call
+ * elsewhere in the function or the file, in a branch or on another handle covers nothing. A site whose scope still calls the fence is
+ * marked as one that reads it, because a reviewer must say how. Every handler, MCP tool and sweep helper of a process reaches the store
+ * through the database that process opened, so none of them is an opener and nothing else would notice a new one.
  */
 export function unfencedWriteSites(file: string, text: string): StoreWriteSite[] {
   const source = sourceOf(file, text);
@@ -474,7 +588,7 @@ export function unfencedWriteSites(file: string, text: string): StoreWriteSite[]
     const parameter = callback.parameters[0];
     return parameter !== undefined && ts.isIdentifier(parameter.name) ? parameter.name.text : undefined;
   };
-  const counts = new Map<string, number>();
+  const counts = new Map<string, { writes: number; readsFence: boolean }>();
   for (const call of calls) {
     if (!ts.isPropertyAccessExpression(call.expression) || !["set", "create", "delete"].includes(call.expression.name.text) || !ts.isIdentifier(call.expression.expression)) continue;
     const handle = call.expression.expression.text;
@@ -485,24 +599,33 @@ export function unfencedWriteSites(file: string, text: string): StoreWriteSite[]
     let scope: ts.Node = source;
     if (callback !== undefined) scope = callback;
     else for (let parent: ts.Node | undefined = call.parent; parent !== undefined; parent = parent.parent) if (ts.isFunctionLike(parent)) { scope = parent; break; }
-    if (callsFence(scope)) continue;
-    const site = siteOf(call);
-    counts.set(site, (counts.get(site) ?? 0) + 1);
+    if (enforcesFence(scope, handle, call)) continue;
+    const site = siteOf(call), seen = counts.get(site);
+    counts.set(site, { writes: (seen?.writes ?? 0) + 1, readsFence: (seen?.readsFence ?? false) || callsFence(scope) });
   }
-  return [...counts].map(([site, writes]) => ({ file, site, writes }));
+  return [...counts].map(([site, { writes, readsFence }]) => ({ file, site, writes, readsFence }));
 }
 
 /**
  * What is wrong with the server's unfenced write sites against the reviewed list: a site that is not reviewed, one whose number of writes
- * is not the number reviewed, a review whose site no longer writes outside the fence, one given twice, or one without a reason.
+ * is not the number reviewed, a review whose site no longer writes outside the fence, one given twice, or one without a reason. A site that
+ * calls the fence without enforcing it on its write is reviewed as a manual check, whose note says how the read refuses the write; a note
+ * on a site that calls no fence is stale.
  */
 export function sharedStoreProblems(root: string, reviewed: readonly StudioReviewedWriteSite[]): string[] {
   const problems: string[] = [];
   const found = sourceFiles(root, ["apps/studio/server"]).flatMap((file) => unfencedWriteSites(file, readFileSync(join(root, file), "utf8")));
   for (const site of found) {
     const entry = reviewed.find((candidate) => candidate.file === site.file && candidate.site === site.site);
-    if (entry === undefined) problems.push(`${site.file} writes the shared store in ${site.site} outside the work fence, and that write site is not reviewed`);
-    else if (entry.writes !== site.writes) problems.push(`${site.file}: ${site.site} has ${site.writes} unfenced write${site.writes === 1 ? "" : "s"} and the review covers ${entry.writes}`);
+    if (entry === undefined) {
+      problems.push(site.readsFence
+        ? `${site.file} writes the shared store in ${site.site} and reads the work fence without enforcing it on that write's transaction, and that write site is not reviewed`
+        : `${site.file} writes the shared store in ${site.site} outside the work fence, and that write site is not reviewed`);
+      continue;
+    }
+    if (entry.writes !== site.writes) problems.push(`${site.file}: ${site.site} has ${site.writes} unfenced write${site.writes === 1 ? "" : "s"} and the review covers ${entry.writes}`);
+    if (site.readsFence && (entry.manualFenceCheck?.trim().length ?? 0) < 20) problems.push(`${site.file}: ${site.site} reads the work fence without enforcing it on its write's transaction, so its review must say how that read refuses the write`);
+    if (!site.readsFence && entry.manualFenceCheck !== undefined) problems.push(`shared-store inventory: ${site.file} ${site.site} is reviewed as a manual fence check, and no fence call is in its transaction`);
   }
   reviewed.forEach((entry, index) => {
     if (!found.some((site) => site.file === entry.file && site.site === entry.site)) problems.push(`shared-store inventory: ${entry.file} ${entry.site} no longer writes outside the fence, or is gone`);
