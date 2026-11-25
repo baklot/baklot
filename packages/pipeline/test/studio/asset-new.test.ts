@@ -9,7 +9,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioChargeWords, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
 import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
@@ -326,6 +326,26 @@ describe("an upload is fenced by the owner's live standing", () => {
     await expect(upload(rt)).rejects.toMatchObject({ code: "not_found" });
     expect(await w.db.get(pointerPath)).not.toBeNull();
     expect(await w.db.get(recordPath)).toBeNull();
+  });
+});
+
+describe("the charge sentence of a failed make", () => {
+  const approved = "You approved at most $0.0398.";
+  const words = (...rows: { readonly basis: string | null; readonly spentMicros: number }[]) => studioChargeWords(39_800, rows);
+  test("says what was approved and what was charged as two facts, in each state the charge can be in", () => {
+    expect(words()).toBe(`${approved} Nothing was sent, so nothing was charged.`);
+    expect(words({ basis: "pending", spentMicros: 0 })).toBe(`${approved} The provider's charge is not settled yet.`);
+    expect(words({ basis: null, spentMicros: 0 })).toBe(`${approved} The provider's charge is not settled yet.`);
+    expect(words({ basis: "provisional", spentMicros: 35_000 })).toBe(`${approved} The charge so far is $0.0350, from the listed rate, until the provider's bill settles it.`);
+    expect(words({ basis: "write_off", spentMicros: 39_800 })).toBe(`${approved} The charge was settled at the amount reserved, $0.0398.`);
+    expect(words({ basis: "actual", spentMicros: 35_000 })).toBe(`${approved} The provider charged $0.0350.`);
+    expect(words({ basis: "actual", spentMicros: 0 })).toBe(`${approved} Nothing was charged.`);
+  });
+
+  test("an unverified write-off is the studio's record, not a charge: it says the amount was recorded and the provider's charge is not confirmed", () => {
+    const sentence = words({ basis: "unverified", spentMicros: 39_800 });
+    expect(sentence).toBe(`${approved} The studio recorded $0.0398 when the owner wrote it off without confirmation. Whether the provider charged that amount is not confirmed.`);
+    expect(sentence).not.toContain("was charged");
   });
 });
 

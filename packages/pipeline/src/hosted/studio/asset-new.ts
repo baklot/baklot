@@ -277,24 +277,36 @@ function atMostAmount(micros: number): string {
   return "$" + (Math.ceil(micros / 100) / 10000).toFixed(4);
 }
 
+/** What the ledger says about one operation a make sent: how it was settled, and the amount recorded for it. */
+export interface StudioChargeRow {
+  readonly basis: string | null;
+  readonly spentMicros: number;
+}
+
 /**
- * The charge sentence of a failed make's page: the amount the owner approved, then what the provider charged. They are two
- * facts. The approval bounds what the studio sends, not the provider's invoice, and a settled invoice can exceed what was
- * reserved, so the approved amount is never called a ceiling on the charge. A charge that has not settled is said to be pending.
- * A make with no approved quote was never sent.
+ * The charge sentence of a failed make's page: the amount the owner approved, then what was charged. They are two facts. The
+ * approval bounds what the studio sends, not the provider's invoice, and a settled invoice can exceed what was reserved, so the
+ * approved amount is never called a ceiling on the charge. A charge that has not settled is said to be pending. A write-off
+ * without confirmation is the studio's own record: it proves the amount was recorded, not that the provider charged it, so the
+ * sentence says the provider's charge is not confirmed.
  */
-async function chargeSentence(db: StateDatabase, accountId: string, fee: StudioAssetFee | null): Promise<string> {
-  if (fee === null || fee.approval === null) return "Nothing was sent, so nothing was charged.";
-  const approved = `You approved at most ${atMostAmount(fee.quote.maximumMicros)}.`;
-  const history = new Set(fee.historyOperationIds);
-  const rows = (await readStudioLedger(db, studioLibraryAddress(accountId))).rows.filter((row) => history.has(row.operationId));
+export function studioChargeWords(approvedMicros: number, rows: readonly StudioChargeRow[]): string {
+  const approved = `You approved at most ${atMostAmount(approvedMicros)}.`;
   if (rows.length === 0) return `${approved} Nothing was sent, so nothing was charged.`;
   if (rows.some((row) => row.basis === "pending" || row.basis === null)) return `${approved} The provider's charge is not settled yet.`;
   const spent = rows.reduce((sum, row) => sum + row.spentMicros, 0);
-  if (rows.some((row) => row.basis === "unverified")) return `${approved} It was written off without confirmation, so the full reserved amount, ${studioMoney(spent)}, was charged.`;
+  if (rows.some((row) => row.basis === "unverified")) return `${approved} The studio recorded ${studioMoney(spent)} when the owner wrote it off without confirmation. Whether the provider charged that amount is not confirmed.`;
   if (rows.some((row) => row.basis === "write_off")) return `${approved} The charge was settled at the amount reserved, ${studioMoney(spent)}.`;
   if (rows.some((row) => row.basis === "provisional")) return `${approved} The charge so far is ${studioMoney(spent)}, from the listed rate, until the provider's bill settles it.`;
   return spent === 0 ? `${approved} Nothing was charged.` : `${approved} The provider charged ${studioMoney(spent)}.`;
+}
+
+/** The charge sentence for a make, read from its own fee and the ledger rows of the operations it sent. A make with no approved quote was never sent. */
+async function chargeSentence(db: StateDatabase, accountId: string, fee: StudioAssetFee | null): Promise<string> {
+  if (fee === null || fee.approval === null) return "Nothing was sent, so nothing was charged.";
+  const history = new Set(fee.historyOperationIds);
+  const rows = (await readStudioLedger(db, studioLibraryAddress(accountId))).rows.filter((row) => history.has(row.operationId));
+  return studioChargeWords(fee.quote.maximumMicros, rows);
 }
 
 /** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why, and the charge is shown. Anything else is the plain failure. */
