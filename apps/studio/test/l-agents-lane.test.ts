@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { EgressRefused } from "../server/deps.ts";
-import { run, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
+import { PROOF_AGENT_REDIRECT_URI } from "../proof/agent.ts";
+import { openBrowserSession } from "../proof/browser.ts";
+import { consentInBrowser, run, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
 import { createProviderLaneFakes } from "../proof/lanes/l-prov.ts";
 import { testBundleDirectory } from "./bundle.ts";
 
@@ -46,4 +48,80 @@ describe("the l-agents lane checks the browser and the server it drives itself",
   test("a vendor request that the lane's own server refuses fails the lane", async () => {
     await expect(runLane([reachVendor])).rejects.toThrow("lane proof made non-loopback requests: ; refused vendor requests 1");
   }, LANE_TIMEOUT_MS);
+});
+
+const BROWSER_TIMEOUT_MS = 60_000;
+const CALLBACK_URL = `${PROOF_AGENT_REDIRECT_URI}?code=fixture-code&state=fixture-state`;
+/**
+ * A consent page that behaves as the studio's does (web/screens/consent.ts): Allow posts the decision, and the browser goes to the
+ * agent's callback only when that answers. The click has returned before the navigation begins.
+ */
+const CONSENT_PAGE = `<!doctype html>
+<main data-screen="consent" data-ready="true"><section data-consent><button type="button" data-action="allow">Allow</button></section></main>
+<script>
+document.querySelector('[data-action="allow"]').addEventListener("click", () => {
+  fetch("/decide", { method: "POST" }).then((reply) => reply.json()).then((reply) => window.location.assign(reply.redirect));
+});
+</script>`;
+
+/** `count` turns of the event loop: what a promise chain started by an event does, it does within them. */
+async function eventLoopTurns(count: number): Promise<void> {
+  for (let turn = 0; turn < count; turn += 1) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setImmediate(resolve);
+    await promise;
+  }
+}
+
+describe("the connect-an-assistant step's consent flow", () => {
+  test("returns only once the browser has arrived on the agent's callback, so the step's next navigation is not interrupted by it", async () => {
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(request) {
+        const { pathname } = new URL(request.url);
+        if (pathname === "/consent") return new Response(CONSENT_PAGE, { headers: { "content-type": "text/html" } });
+        if (pathname === "/decide") return Response.json({ redirect: CALLBACK_URL });
+        if (pathname === "/next") return new Response('<!doctype html><main data-ready="true">next</main>', { headers: { "content-type": "text/html" } });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const origin = `http://127.0.0.1:${server.port}`;
+    const session = await openBrowserSession();
+    const release = Promise.withResolvers<void>();
+    try {
+      const { page } = session;
+      // The callback's request is held until the test lets it go, so the browser cannot arrive on it before then. This route is
+      // registered inside the authorize request, which the flow makes after it has registered its own route for the callback: it
+      // runs first, and hands the request on to the flow's route when it is let go.
+      await page.route(`${origin}/consent`, async (route) => {
+        await page.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), async (callback) => {
+          await release.promise;
+          await callback.fallback();
+        });
+        await route.fallback();
+      });
+      // Registered before the flow's own wait, so it hears the request first.
+      const seen = page.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
+      void seen.catch(() => undefined);
+      const flow = consentInBrowser(page)(`${origin}/consent`);
+      let returned = false;
+      void flow.then(() => { returned = true; }, () => { returned = true; });
+      // The flow's own failure ends this wait with its reason.
+      await Promise.race([seen, flow]);
+      // Every chance to return early: a flow that goes on the sight of the callback's request returns within the turns of the event
+      // loop that follow it. Nothing here waits on the clock, and the page cannot be asked anything while its navigation is held.
+      await eventLoopTurns(20);
+      expect(returned).toBe(false);
+      release.resolve();
+      expect(await flow).toBe(CALLBACK_URL);
+      expect(page.url()).toBe(CALLBACK_URL);
+      const next = await page.goto(`${origin}/next`, { waitUntil: "load" });
+      expect(next?.status()).toBe(200);
+    } finally {
+      release.resolve();
+      await session.close();
+      server.stop(true);
+    }
+  }, BROWSER_TIMEOUT_MS);
 });
