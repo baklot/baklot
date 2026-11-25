@@ -7,7 +7,7 @@ import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type St
 import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryChanged, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, readStudioSharedRecompileState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -203,10 +203,10 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     if (marker !== undefined && marker !== session.csrfToken) throw new HttpError(403, "csrf_refused");
     await guarded(async () => {
      const asset = assetOf(ctx), person = owner(session.accountId);
-     // A journaled recompile that an accept did not finish is replayed before the page reads the asset.
-     // The page reads the journal without writing it: a failed or unreadable entry is reported as waiting, never thrown, and never counted here.
-     const recompile = await readStudioSharedRecompileState(rt, session.accountId, asset).catch((error: unknown) => {
-      console.error("studio: shared recompile state unreadable", error instanceof Error ? error.message : String(error));
+     // A journaled recompile that an accept did not finish is replayed each time the page opens, before the page reads the asset.
+     // The retry counts no failure and never throws: a recompile that fails or a journal that cannot be read is reported as waiting, and the page still loads.
+     const recompile = await retryStudioSharedRecompiles(rt, session.accountId, asset).catch((error: unknown) => {
+      console.error("studio: shared recompile retry unavailable", error instanceof Error ? error.message : String(error));
       return { waiting: 1, reason: "The shared change's recompile record could not be read." };
      });
      if (recompile.reason !== null) console.error("studio: shared recompile waiting", recompile.reason);
@@ -418,7 +418,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     catch { throw new HttpError(400, "invalid_name"); }
     const declaredType = String(ctx.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
     await guarded(async () => {
-     const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body });
+     const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
+     if (ownerFence === undefined) throw new Error("the owner fence is missing");
+     const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body }, owner(session.accountId), ownerFence);
      ctx.json(200, { file: { artifactId: file.artifactId, digest: file.digest, mediaType: file.mediaType, bytes: file.bytes, name: file.name } });
     });
    },

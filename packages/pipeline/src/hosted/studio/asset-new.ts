@@ -1,14 +1,18 @@
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { localIdSchema } from "../../../../core/src/studio/common.ts";
-import { hostedProductionPath, StateConflict, type Production, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { readStudioAssetFee, type StudioAssetFee } from "./asset-fee-record.ts";
 import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput, type StudioCastGenerationContent } from "./asset-generation-request.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID, ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "./library.ts";
 import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
+import { readStudioLedger } from "./provider-views.ts";
+import { checkStudioRaster } from "./raster-upload.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
+import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
+import { studioMoney } from "./stage-view.ts";
 
 /**
  * Freeform shared assets: the client's own files in, a bounded quote, the owner's passkey, then a generation on the
@@ -64,6 +68,8 @@ export interface StudioAssetMakeInput {
 /** A make as the asset page reads it: where it stands, and the quote when there is one. */
 export interface StudioAssetMaking {
   readonly record: StudioAssetMakeRecord;
+  /** The version the quote binds: the cast's next document revision, which is 1 only for the first character of a project. */
+  readonly version: number;
   readonly status: "pricing" | "quote" | "approved" | "held" | "declined";
   readonly held: string | null;
   readonly why: string;
@@ -99,44 +105,67 @@ async function requireActiveLibrary(db: StateDatabase, accountId: string): Promi
   if (!isStudioLibrary(library) || library?.status !== "active") throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
 }
 
-/** Keep one client file in the owner's library. The bytes are verified against the declared type before anything is stored. */
-export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }): Promise<StudioLibraryFileRecord> {
+/**
+ * The owner's live standing, re-run inside each transaction an upload commits. A sign-out or a downgrade that lands after the
+ * route's own check refuses the write that follows it, so no grant, artifact or file record commits after it.
+ */
+function uploadFence(accountId: string, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): (tx: StateTransaction) => Promise<void> {
+  return async (tx) => {
+    if (typeof ownerFence !== "function" || !(await ownerFence(tx, accountId, person))) throw new StateConflict("asset upload requires the account owner");
+  };
+}
+
+/**
+ * Keep one client file in the owner's library. The whole body is checked as the one clean picture it names before anything is
+ * stored, and every write the upload commits runs under the owner's live standing.
+ */
+export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): Promise<StudioLibraryFileRecord> {
   const name = input.name.trim();
   if (name.length < 1 || Buffer.byteLength(name, "utf8") > 200 || !TEXT_LINE.test(name)) throw new StudioAssetNewRefused("invalid_name", "The file name is not valid.");
   if (!isStudioLibraryUploadType(input.declaredType)) throw new StudioAssetNewRefused("unsupported_type", "The studio takes PNG, JPEG or WebP files.");
+  const declaredType: StudioLibraryUploadType = input.declaredType;
   if (input.bytes.length < 1) throw new StudioAssetNewRefused("invalid_file", "The file is empty.");
   if (input.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "A file can be at most 20 MB.");
-  if (sniffStudioLibraryUpload(input.bytes) !== input.declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
+  if (sniffStudioLibraryUpload(input.bytes) !== declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
+  // The leading bytes only name a format. The whole body must be that picture and nothing else: no markup, no second file, no stray bytes.
+  if (!(await checkStudioRaster(input.bytes, declaredType)).ok) throw new StudioAssetNewRefused("invalid_file", "The file is not one clean picture of its type.");
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
-  // The owner's library is created on first use; ensureStudioLibrary is idempotent and writes nothing when it exists.
-  await ensureStudioLibrary(rt.db, accountId);
-  await requireActiveLibrary(rt.db, accountId);
-  const { productionId } = studioLibraryAddress(accountId);
-  const now = (rt.clock ?? Date.now)();
-  const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
-  const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, input.bytes, input.declaredType));
-  // The id follows the content, so the same bytes uploaded twice name one artifact.
-  const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
-  if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
-    try {
-      await writeStudioArtifact(rt.db, {
-        accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
-        author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
-        inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: input.declaredType }),
-      }, { clock: () => now, expectedEpoch: null });
-    } catch (error) {
-      // A concurrent upload of the same bytes wrote the artifact first. The same digest is the same artifact; any other conflict is real.
-      if (!(error instanceof StudioArtifactConflict) || (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }))?.revision.digest !== stored.digest) throw error;
+  const fence = uploadFence(accountId, person, ownerFence);
+  try {
+    // The owner's library is created on first use; ensureStudioLibrary is idempotent and writes nothing when it exists.
+    await ensureStudioLibrary(rt.db, accountId, fence);
+    await requireActiveLibrary(rt.db, accountId);
+    const { productionId } = studioLibraryAddress(accountId);
+    const now = (rt.clock ?? Date.now)();
+    const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
+    const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, input.bytes, declaredType, fence));
+    // The id follows the content, so the same bytes uploaded twice name one artifact.
+    const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
+    if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
+      try {
+        await writeStudioArtifact(rt.db, {
+          accountId, productionId, artifactId, type: "source", baseRevision: null, content: null, digest: stored.digest,
+          author: { kind: "person", accountId }, origin: "human_edit", summary: name, inputs: [],
+          inputDigest: studioDigest({ artifactId, digest: stored.digest, mediaType: declaredType }),
+        }, { clock: () => now, expectedEpoch: null, guard: fence });
+      } catch (error) {
+        // A concurrent upload of the same bytes wrote the artifact first. The same digest is the same artifact; any other conflict is real.
+        if (!(error instanceof StudioArtifactConflict) || (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }))?.revision.digest !== stored.digest) throw error;
+      }
     }
+    const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: declaredType, bytes: input.bytes.length, name };
+    const path = studioLibraryFilePath(accountId, artifactId);
+    await rt.db.transaction(async (tx) => {
+      await fence(tx);
+      if (await tx.get(path) === null) tx.create(path, record);
+      else tx.set(path, record);
+    });
+    return record;
+  } catch (error) {
+    if (error instanceof StateConflict && error.message.includes("requires the account owner")) throw new StudioAssetNewRefused("not_found", "Asset not found.");
+    throw error;
   }
-  const record: StudioLibraryFileRecord = { format: "studio-library-file-v1", artifactId, digest: stored.digest, mediaType: input.declaredType, bytes: input.bytes.length, name };
-  const path = studioLibraryFilePath(accountId, artifactId);
-  await rt.db.transaction(async (tx) => {
-    if (await tx.get(path) === null) tx.create(path, record);
-    else tx.set(path, record);
-  });
-  return record;
 }
 
 async function libraryFileOf(db: StateDatabase, accountId: string, ref: { readonly artifactId: string; readonly digest: string }): Promise<{ readonly artifactId: string; readonly digest: string; readonly mediaType: StudioLibraryUploadType; readonly revision: number; readonly name: string }> {
@@ -196,14 +225,19 @@ export async function makeStudioFreeformAsset(rt: StudioRuntime, accountId: stri
   try {
     enqueued = await enqueueStudioAssetGeneration(rt.db, accountId, request, {
       clock: () => now, ownerFence,
-      // The make record commits with the request, its slot and its action, so a make is never half-written.
-      alongside: (tx, created) => {
+      // The make record and its index entry commit with the request, its slot and its action, so a make is never half-written and
+      // the library lists it before it has a version. The index is read first, as the transaction requires; a replay never runs this.
+      alongside: async (tx, created) => {
+        const indexed = await prepareStudioSharedAssetIndex(tx, accountId, request.asset);
         const record: StudioAssetMakeRecord = {
           format: "studio-asset-make-v1", projectId: input.holderId, key, kind: STUDIO_ASSET_MAKE_KIND, name, words,
           file: { artifactId: file.artifactId, digest: file.digest }, requestId: created.requestId, actionId: created.actionId, createdAtMs: now,
         };
-        // A blind set creates the record when absent and replaces the record of an earlier make of this asset. A replay never runs this.
-        tx.set(studioAssetMakePath(accountId, input.holderId, key), record);
+        return () => {
+          indexed.commit();
+          // A blind set creates the record when absent and replaces the record of an earlier make of this asset.
+          tx.set(studioAssetMakePath(accountId, input.holderId, key), record);
+        };
       },
     });
   } catch (error) {
@@ -220,15 +254,18 @@ export async function readStudioAssetMaking(db: StateDatabase, accountId: string
   const job = await readStudioMediaJob(db, studioLibraryAddress(accountId), record.actionId);
   const fee = await readStudioAssetFee(db, accountId, record.actionId);
   const request = await readStudioAssetGenerationRequest(db, accountId, record.requestId);
+  // The version the quote is bound to, as the fee names it and else as the request does. It is the cast's next document revision, so a second character in a project binds version 2.
+  const version = fee?.identity.assetRef.version ?? request?.assetRef.version;
+  if (version === undefined) return null;
   const why = request?.content.pin ? "You pinned this model." : "The studio chose it from the models that can take this request.";
   const quote = fee === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, catalogRevision: fee.quote.catalogRevision, quotedAtMs: fee.quote.quotedAtMs };
   const outcome = job.outcome;
-  if (outcome !== null && outcome.outcome === "held") return { record, status: "held", held: outcome.detail, why, fee: quote };
-  if (fee !== null && fee.declined !== null) return { record, status: "declined", held: null, why, fee: quote };
-  if (job.state === "failed") return { record, status: "held", held: failedMakeWords(outcome, fee), why, fee: quote };
-  if (job.state === "waiting_approval" && fee !== null) return { record, status: "quote", held: null, why, fee: quote };
-  if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, status: "approved", held: null, why, fee: quote };
-  if (job.state === "queued" || job.state === "running") return { record, status: "pricing", held: null, why, fee: quote };
+  if (outcome !== null && outcome.outcome === "held") return { record, version, status: "held", held: outcome.detail, why, fee: quote };
+  if (fee !== null && fee.declined !== null) return { record, version, status: "declined", held: null, why, fee: quote };
+  if (job.state === "failed") return { record, version, status: "held", held: await failedMakeWords(db, accountId, outcome, fee), why, fee: quote };
+  if (job.state === "waiting_approval" && fee !== null) return { record, version, status: "quote", held: null, why, fee: quote };
+  if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, version, status: "approved", held: null, why, fee: quote };
+  if (job.state === "queued" || job.state === "running") return { record, version, status: "pricing", held: null, why, fee: quote };
   return null;
 }
 
@@ -237,16 +274,31 @@ function atMostAmount(micros: number): string {
   return "$" + (Math.ceil(micros / 100) / 10000).toFixed(4);
 }
 
-/** The charge sentence of a make's page. One approval sends once, so the charge is at most one amount. A make with no approved quote was never sent. */
-function chargeSentence(fee: StudioAssetFee | null): string {
+/**
+ * The charge sentence of a failed make's page: the amount the owner approved, then what the provider charged. They are two
+ * facts. The approval bounds what the studio sends, not the provider's invoice, and a settled invoice can exceed what was
+ * reserved, so the approved amount is never called a ceiling on the charge. A charge that has not settled is said to be pending.
+ * A make with no approved quote was never sent.
+ */
+async function chargeSentence(db: StateDatabase, accountId: string, fee: StudioAssetFee | null): Promise<string> {
   if (fee === null || fee.approval === null) return "Nothing was sent, so nothing was charged.";
-  return `If the provider charged for this attempt, it was at most ${atMostAmount(fee.quote.maximumMicros)}.`;
+  const approved = `You approved at most ${atMostAmount(fee.quote.maximumMicros)}.`;
+  const history = new Set(fee.historyOperationIds);
+  const rows = (await readStudioLedger(db, studioLibraryAddress(accountId))).rows.filter((row) => history.has(row.operationId));
+  if (rows.length === 0) return `${approved} Nothing was sent, so nothing was charged.`;
+  if (rows.some((row) => row.basis === "pending" || row.basis === null)) return `${approved} The provider's charge is not settled yet.`;
+  const spent = rows.reduce((sum, row) => sum + row.spentMicros, 0);
+  if (rows.some((row) => row.basis === "unverified")) return `${approved} It was written off without confirmation, so the full reserved amount, ${studioMoney(spent)}, was charged.`;
+  if (rows.some((row) => row.basis === "write_off")) return `${approved} The charge was settled at the amount reserved, ${studioMoney(spent)}.`;
+  if (rows.some((row) => row.basis === "provisional")) return `${approved} The charge so far is ${studioMoney(spent)}, from the listed rate, until the provider's bill settles it.`;
+  return spent === 0 ? `${approved} Nothing was charged.` : `${approved} The provider charged ${studioMoney(spent)}.`;
 }
 
 /** The page's sentence for a make whose action failed. A refused result, a moved cast or an exhausted proposal says why, and the charge is shown. Anything else is the plain failure. */
-function failedMakeWords(outcome: { readonly outcome: string; readonly code?: string } | null, fee: StudioAssetFee | null): string {
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return `The provider's result did not match the copy kept for it, so nothing was kept as the asset. ${chargeSentence(fee)}`;
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return `The cast changed while this was being kept, so nothing was kept as the asset. Make it again. ${chargeSentence(fee)}`;
-  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return `The make could not be kept after three tries, so nothing was kept as the asset. Make it again. ${chargeSentence(fee)}`;
-  return `The make failed before a result was kept, so nothing was kept as the asset. ${chargeSentence(fee)}`;
+async function failedMakeWords(db: StateDatabase, accountId: string, outcome: { readonly outcome: string; readonly code?: string } | null, fee: StudioAssetFee | null): Promise<string> {
+  const charge = await chargeSentence(db, accountId, fee);
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "result_mismatch") return `The provider's result did not match the copy kept for it, so nothing was kept as the asset. ${charge}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "cast_changed") return `The cast changed while this was being kept, so nothing was kept as the asset. Make it again. ${charge}`;
+  if (outcome !== null && outcome.outcome === "failed" && outcome.code === "proposal_refused") return `The make could not be kept after three tries, so nothing was kept as the asset. Make it again. ${charge}`;
+  return `The make failed before a result was kept, so nothing was kept as the asset. ${charge}`;
 }

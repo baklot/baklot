@@ -2,7 +2,7 @@ import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { validateCast, type Cast } from "../../../../core/src/studio/documents/cast.ts";
-import { hostedArtifactPath } from "../artifact-grants.ts";
+import { hostedArtifactPath, prepareArtifactLayerGrant } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
 import { hostedActionPath, type Action, type Json, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
@@ -74,7 +74,12 @@ async function proposeChecked(rt: StudioMadeAssetRuntime, accountId: string, inp
   summary: `Made ${character.name} from the words and the reference image.`,
   writes: [{ layer, artifactId: "cast", type: "cast", baseRevision: request.base?.revision ?? null, content: asJson({ schemaVersion: 1, members }) }],
   request: { words: character.visualIdentity, operations: [] },
-  within: (tx, proposalId) => markStudioAssetGenerationMadeInTransaction(tx, accountId, request.requestId, nowMs, proposalId),
+  within: async (tx, proposalId) => {
+   // The finished picture is the library production's. The owner sees it, before and after the call, through the exact project layer the asset lives in, and no other.
+   const grant = await prepareArtifactLayerGrant(tx, accountId, outcome.digest, layer, request.requestId);
+   await markStudioAssetGenerationMadeInTransaction(tx, accountId, request.requestId, nowMs, proposalId);
+   grant();
+  },
  });
  return proposal.proposalId;
 }

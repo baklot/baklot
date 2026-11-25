@@ -562,9 +562,10 @@ async function recompileSharedUsers(rt: StudioRuntime, accountId: string, produc
  }
  if (failed !== null) throw failed.error;
 }
+const RECOMPILE_UNREADABLE = "The shared change's recompile record could not be read.";
 /**
- * A read of the journal that recompiles nothing and writes nothing. The asset page calls it, so a page read never counts a failure.
- * An invalid journal is reported as waiting entries and a reason, not thrown, so the page still loads.
+ * A read of the journal that recompiles nothing and writes nothing. An invalid journal is reported as waiting entries and a
+ * reason, not thrown, so a page that shows it still loads.
  */
 export async function readStudioSharedRecompileState(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<{ readonly waiting: number; readonly reason: string | null }> {
  const path = recompileJournalPath(await rootFor(rt.db, accountId, asset), asset);
@@ -574,8 +575,17 @@ export async function readStudioSharedRecompileState(rt: StudioRuntime, accountI
   const failed = entries.find((entry) => (entry.failures ?? 0) > 0);
   return { waiting: entries.length, reason: failed?.reason ?? null };
  } catch {
-  return { waiting: 1, reason: "The shared change's recompile record could not be read." };
+  return { waiting: 1, reason: RECOMPILE_UNREADABLE };
  }
+}
+
+/** Takes one entry out of the journal. An entry that is already gone is left alone and nothing is written, so two replays of it agree. */
+async function dropRecompileEntry(rt: StudioRuntime, path: string, proposalId: string): Promise<void> {
+ await rt.db.transaction(async (tx) => {
+  const journal = recompileJournalOf(await tx.get(path));
+  if (journal.entries.every((item) => item.proposalId !== proposalId)) return;
+  tx.set(path, { format: SHARED_RECOMPILE_FORMAT, entries: journal.entries.filter((item) => item.proposalId !== proposalId) });
+ });
 }
 
 /**
@@ -598,12 +608,30 @@ export async function recoverStudioSharedRecompiles(rt: StudioRuntime, accountId
    });
    continue;
   }
-  await rt.db.transaction(async (tx) => {
-   const journal = recompileJournalOf(await tx.get(path));
-   tx.set(path, { format: SHARED_RECOMPILE_FORMAT, entries: journal.entries.filter((item) => item.proposalId !== entry.proposalId) });
-  });
+  await dropRecompileEntry(rt, path, entry.proposalId);
  }
  return { waiting: recompileJournalOf(await rt.db.get(path)).entries.length };
+}
+
+/**
+ * The retry an asset's page runs each time it opens, so an accept that stopped before its recompiles finished is finished
+ * by the next visit. It replays the journal as the accept's recovery does, and an entry leaves the journal once its
+ * productions recompiled, which is idempotent: a recompile that finds its plan current changes nothing. A recompile that
+ * fails leaves its entry exactly as it was. Only the accept's own recovery counts a failure, so reopening a page, or
+ * reading it twice at once, never changes a count. A journal that cannot be read, or a recompile that fails, is not
+ * thrown: the answer says how many entries still wait and why.
+ */
+export async function retryStudioSharedRecompiles(rt: StudioRuntime, accountId: string, asset: StudioAssetRef): Promise<{ readonly waiting: number; readonly reason: string | null }> {
+ const path = recompileJournalPath(await rootFor(rt.db, accountId, asset), asset);
+ let entries: readonly SharedRecompileEntry[];
+ try { entries = recompileJournalOf(await rt.db.get(path)).entries; }
+ catch { return { waiting: 1, reason: RECOMPILE_UNREADABLE }; }
+ for (const entry of entries) {
+  try { await recompileSharedUsers(rt, accountId, entry.productionIds); }
+  catch { continue; }
+  await dropRecompileEntry(rt, path, entry.proposalId);
+ }
+ return readStudioSharedRecompileState(rt, accountId, asset);
 }
 
 

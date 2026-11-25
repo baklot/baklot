@@ -395,8 +395,11 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
 export interface StudioAssetMediaEnqueueOptions extends StudioMediaEnqueueOptions {
  /** The authenticated server's owner and standing check, re-run inside the enqueue transaction. */
  readonly ownerFence: StudioAssetGenerationOwnerFence;
- /** Writes that commit with the request: runs in the enqueue transaction after the request, its slot and its action are created. */
- readonly alongside?: (tx: StateTransaction, created: { readonly requestId: string; readonly actionId: string }) => Promise<void> | void;
+ /**
+  * Records that commit with the request. Its reads run in the enqueue transaction once the request is prepared, before the
+  * transaction's first write, and it returns the writes, which run after the request, its slot and its action are created.
+  */
+ readonly alongside?: (tx: StateTransaction, created: { readonly requestId: string; readonly actionId: string }) => Promise<() => void>;
 }
 
 function assetMediaPayload(request: StudioAssetGenerationRequest): StudioMediaActionPayload {
@@ -446,9 +449,10 @@ export async function enqueueStudioAssetGeneration(db: StateDatabase, accountId:
     if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
     const actual = await prepareStudioAssetGenerationRequestInTransaction(tx, accountId, requestInput, options.ownerFence);
     if (!actual.created || studioDigest(actual.request) !== studioDigest(request)) throw new StateConflict("asset request moved before enqueue");
+    const writeAlongside = await options.alongside?.(tx, { requestId: actual.request.requestId, actionId: actual.request.actionId });
     await markStudioOpenWork(tx, address, clock());
     actual.commit();
-    await options.alongside?.(tx, { requestId: actual.request.requestId, actionId: actual.request.actionId });
+    writeAlongside?.();
    },
   });
  } catch (error) {

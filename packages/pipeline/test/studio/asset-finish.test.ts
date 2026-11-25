@@ -5,7 +5,8 @@ import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import type { StudioAssetRef } from "../../../core/src/studio/asset-ref.ts";
-import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { createOwnedArtifactStore, type ArtifactWriteGuard } from "../../src/hosted/artifact-registry-v2.ts";
+import { hasArtifactLayerGrant, hostedArtifactLayerSourceGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -30,6 +31,7 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/ti
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import { validPng } from "./fixtures/raster.ts";
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -56,7 +58,7 @@ const CAST_INDEX = `${studioLayerRoot(ACCOUNT, CAST_LAYER)}/sharedProposalIndex/
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("fake-png-body")]);
 const PNG_DIGEST = `sha256:${createHash("sha256").update(PNG).digest("hex")}`;
 /** The reference image the owner uploads. Its bytes differ from the made image, so the two digests never collide. */
-const REFERENCE = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("fake-reference-body")]);
+const REFERENCE = validPng(6, 5);
 const FAL_RESULT_URL = "https://v3.fal.media/files/fake/made-host.png";
 const model = "fal-ai/flux-pro/kontext";
 const unknown = { unknown: true } as const;
@@ -219,7 +221,7 @@ async function world(options: { readonly corruptResult?: boolean; readonly unrea
       return { bytes: new Uint8Array(PNG), mediaType: "image/png" };
     },
   };
-  const media = { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store }).put(bytes, mediaType) } };
+  const media = { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string, guard?: ArtifactWriteGuard) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store, ...(guard === undefined ? {} : { guard }) }).put(bytes, mediaType) } };
   const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, agentReadiness: fixedAgentReadiness(), release: STUDIO_GATE_RELEASE, media } as unknown as StudioRuntime;
   return { db, store, rt, runtime, sent, polls, downloads };
 }
@@ -231,7 +233,7 @@ async function decide(w: World, actionId: string, maximumMicros: number): Promis
 
 /** Make, quote, approve and send once. The job then waits for the fake provider's answer. Nothing here proposes the make. */
 async function sentMake(w: World, token: string) {
-  const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });
+  const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
   const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token, holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
   await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
   await decide(w, made.actionId, 100);
@@ -275,7 +277,7 @@ async function placeProduction(w: World): Promise<void> {
 describe("a finished freeform make becomes the made version of its character", () => {
   test("is proposed as version 1, accepted with the page's digests, read at version 1 with its settled cost, and read by a production under the same holder", async () => {
     const w = await world();
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
 
     // 1. The make, on the own project, which holds cast.
     const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-finish", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
@@ -335,6 +337,22 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(shared.groups.flatMap((group) => group.assets)).toMatchObject([{ asset: CAST, version: 1 }]);
   });
 
+  test("the proposal grants the finished picture to the asset's exact project layer, for its owner to see before and after the call, and to no other layer", async () => {
+    const w = await world();
+    const made = await sentMake(w, "make-host-grant");
+    expect(await hasArtifactLayerGrant(w.db, ACCOUNT, PNG_DIGEST, CAST_LAYER)).toBe(false);
+    // The advance that finishes the make proposes it, and the grant commits in the proposal's own transaction.
+    await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
+    expect((await readStudioAssetState(w.db, ACCOUNT, CAST)).pending).not.toBeNull();
+    expect(await hasArtifactLayerGrant(w.db, ACCOUNT, PNG_DIGEST, CAST_LAYER)).toBe(true);
+    expect(await hasArtifactLayerGrant(w.db, ACCOUNT, PNG_DIGEST, { kind: "project", projectId: "another-project" })).toBe(false);
+    expect(await w.db.get(hostedArtifactLayerSourceGrantPath(ACCOUNT, PNG_DIGEST, CAST_LAYER, made.requestId))).toEqual({ digest: PNG_DIGEST, layer: CAST_LAYER, requestId: made.requestId });
+    // Accepting the version changes nothing about the grant: the same picture is still the owner's, through the same layer.
+    const waiting = await readStudioAssetView(w.rt, ACCOUNT, OWNER, CAST);
+    await acceptStudioSharedProposal(w.rt, ACCOUNT, OWNER, { asset: CAST, proposalId: waiting.pending!.proposalId, viewDigest: waiting.viewDigest, acceptDigest: waiting.pending!.acceptDigest });
+    expect(await hasArtifactLayerGrant(w.db, ACCOUNT, PNG_DIGEST, CAST_LAYER)).toBe(true);
+  });
+
   test("a corrupted result is refused: the make is abandoned, the cast slot is free, and a second make in the same project proceeds", async () => {
     const w = await world({ corruptResult: true });
     const made = await sentMake(w, "make-host-corrupt");
@@ -345,13 +363,13 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toMatchObject({ status: "abandoned" });
     expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
     expect(await w.db.get(CAST_INDEX)).toBeNull();
-    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The provider's result did not match the copy kept for it, so nothing was kept as the asset. If the provider charged for this attempt, it was at most $0.0001." });
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", version: 1, held: "The provider's result did not match the copy kept for it, so nothing was kept as the asset. You approved at most $0.0001. The provider's charge is not settled yet." });
 
     // Advancing the settled action changes nothing and does not throw.
     expect(await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime)).toMatchObject({ kind: "nothing" });
 
     // The owner makes again in the same project: a second character is requested and quoted.
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     expect(second.asset).toEqual({ projectId: "own", type: "cast", key: "guide" });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);
@@ -416,11 +434,13 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toMatchObject({ status: "abandoned", proposalRefusals: 3 });
     expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
     expect(await w.db.get(CAST_INDEX)).toBeNull();
+    // A proposal that did not commit granted nothing.
+    expect(await hasArtifactLayerGrant(w.db, ACCOUNT, PNG_DIGEST, CAST_LAYER)).toBe(false);
     expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "failed", outcome: { outcome: "failed", code: "proposal_refused" } });
-    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. If the provider charged for this attempt, it was at most $0.0001." });
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: "The make could not be kept after three tries, so nothing was kept as the asset. Make it again. You approved at most $0.0001. The provider's charge is not settled yet." });
 
     // The owner makes again in the same project: the slot is free, and a second character is requested and quoted.
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE });
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
     const second = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-guide-after-refusals", holderId: "own", kind: "characters-voices", name: "Guide", words: "A guide in a green jacket.", file }, OWNER, ownerFence);
     expect(second.asset).toEqual({ projectId: "own", type: "cast", key: "guide" });
     await advanceStudioMediaJob(w.db, ADDRESS, second.actionId, w.runtime);

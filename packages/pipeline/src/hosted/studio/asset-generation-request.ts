@@ -126,6 +126,18 @@ function checkedRequest(value: unknown, accountId: string, requestId: string): S
 function inputDigestOf(request: Pick<StudioAssetGenerationRequest, "requestId" | "assetRef" | "mode" | "base" | "content" | "logicalStepId" | "resultArtifactId" | "attempt">): string {
  return studioDigest({ requestId: request.requestId, assetRef: request.assetRef, mode: request.mode, base: request.base, content: request.content, logicalStepId: request.logicalStepId, resultArtifactId: request.resultArtifactId, attempt: request.attempt });
 }
+/**
+ * What a token binds for good: the request's identity, its target, its content and its action. The lifecycle moves after
+ * the token is spent (its status, when it ended, the proposal a made request produced and its refusal count), so a replay
+ * of the same input never compares it.
+ */
+function immutableOf(request: StudioAssetGenerationRequest) {
+ return {
+  format: request.format, accountId: request.accountId, actor: request.actor, requestId: request.requestId, assetRef: request.assetRef, mode: request.mode,
+  base: request.base, layerArtifactId: request.layerArtifactId, content: request.content, actionId: request.actionId, logicalStepId: request.logicalStepId,
+  inputDigest: request.inputDigest, resultArtifactId: request.resultArtifactId, attempt: request.attempt,
+ };
+}
 async function requireOwner(tx: StateTransaction, accountId: string, actor: Extract<Principal, { kind: "person" }>, fence: StudioAssetGenerationOwnerFence): Promise<void> {
  if (!actor || !ownerSchema.safeParse(actor).success || actor.accountId !== accountId || typeof fence !== "function" || !(await fence(tx, accountId, actor))) throw new StateConflict("asset generation requires the account owner");
 }
@@ -201,7 +213,7 @@ export async function prepareStudioAssetGenerationRequestInTransaction(tx: State
  const candidate: StudioAssetGenerationRequest = { format: "studio-asset-generation-request-v1", accountId, actor: input.actor, ...binding, layerArtifactId: "cast", actionId, inputDigest: inputDigestOf(binding), createdAtMs: input.nowMs, status: "active", endedAtMs: null };
  if (previousRaw !== null) {
   const previous = checkedRequest(previousRaw, accountId, requestId);
-  if (!same({ ...previous, createdAtMs: 0, status: "active", endedAtMs: null }, { ...candidate, createdAtMs: 0 })) throw new StateConflict("asset generation token names a different request");
+  if (!same(immutableOf(previous), immutableOf(candidate))) throw new StateConflict("asset generation token names a different request");
   if (previous.status === "active") await checkedSlot(tx, accountId, previous);
   return { request: previous, created: false, commit() {} };
  }
@@ -318,6 +330,42 @@ export async function recoverDeclinedStudioAssetGeneration(db: StateDatabase, ac
  const membership = index === null ? undefined : await prepareActionOperationMembership(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, actionId);
  await db.transaction(async (tx) => {
   const close = await prepareDeclinedStudioAssetGenerationCloseInTransaction(tx, accountId, { requestId: fee.identity.requestId, nowMs, ...(membership === undefined ? {} : { membership }) });
+  if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
+  close.commit();
+ });
+}
+
+/** A worker can close only a finished action that kept no result, and only once every operation it reserved is settled. A request already closed is left as it is. */
+export async function prepareFinishedStudioAssetGenerationCloseInTransaction(tx: StateTransaction, accountId: string, input: { readonly requestId: string; readonly nowMs: number; readonly membership?: PreparedActionOperationMembership }): Promise<PreparedRequestClose> {
+ const request = checkedRequest(await tx.get(studioAssetGenerationRequestPath(accountId, input.requestId)), accountId, input.requestId);
+ if (request.status !== "active") return { request, commit() {} };
+ const action = await tx.get<Action>(hostedActionPath(accountId, request.actionId));
+ boundAction(action, request);
+ const outcome = action!.result as { readonly outcome?: unknown } | null;
+ if (outcome === null || typeof outcome !== "object" || outcome.outcome === "result") throw new StateConflict("a finished result is proposed, not abandoned");
+ return prepareTerminalClose(tx, accountId, request, { ...input, reason: "abandoned" });
+}
+
+/**
+ * Closes the request of a finished action, from the action alone. A signed decline closes through its own record. Any other
+ * end without a result (a definitive provider failure, a hold that finished the action, a send that was never made) ends the
+ * make as abandoned and frees its cast slot, once every operation it reserved is settled. While a liability is open this
+ * throws, so the after-work sweep comes back to it, and the owner's write-off or the provider's bill releases the slot. A
+ * finished result is proposed by its own path, and a request that is already closed is a no-op.
+ */
+export async function recoverFinishedStudioAssetGeneration(db: StateDatabase, accountId: string, actionId: string, nowMs: number): Promise<void> {
+ const fee = await readStudioAssetFee(db, accountId, actionId);
+ if (fee !== null && fee.declined !== null) return recoverDeclinedStudioAssetGeneration(db, accountId, actionId, nowMs);
+ const action = await db.get<Action>(hostedActionPath(accountId, actionId));
+ const payload = action?.payload;
+ const requestId = typeof payload === "object" && payload !== null && !Array.isArray(payload) ? payload.assetGenerationRequestId : undefined;
+ if (action === null || (action.status !== "succeeded" && action.status !== "failed") || typeof requestId !== "string") return;
+ const outcome = action.result as { readonly outcome?: unknown } | null;
+ if (outcome === null || typeof outcome !== "object" || outcome.outcome === "result") return;
+ const index = await db.get<ActionOperationIndex>(hostedActionOperationIndexPath(accountId, actionId));
+ const membership = index === null ? undefined : await prepareActionOperationMembership(db, accountId, STUDIO_LIBRARY_PRODUCTION_ID, actionId);
+ await db.transaction(async (tx) => {
+  const close = await prepareFinishedStudioAssetGenerationCloseInTransaction(tx, accountId, { requestId, nowMs, ...(membership === undefined ? {} : { membership }) });
   if (close.request.actionId !== actionId) throw new StateConflict("asset generation action changed");
   close.commit();
  });

@@ -1,21 +1,24 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
-import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { createOwnedArtifactStore, type ArtifactWriteGuard } from "../../src/hosted/artifact-registry-v2.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
 import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
-import { studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
+import { PNG_SIGNATURE, SVG_BODY, pngChunk, validJpeg, validPng, validWebp, webpChunk } from "./fixtures/raster.ts";
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -33,6 +36,9 @@ const NOW = Date.UTC(2026, 10, 23);
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("fake-png-body")]);
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from("fake-jpeg-body")]);
 const WEBP = new Uint8Array([...Buffer.from("RIFF"), 0, 0, 0, 0, ...Buffer.from("WEBPVP8 fake")]);
+/** A clean picture: the upload checks the whole body, so the fake signatures above only prove the sniff. */
+const VALID_PNG = validPng(4, 3);
+const digestOf = (bytes: Uint8Array): string => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const ownerFence: StudioAssetGenerationOwnerFence = async (tx, accountId, actor) => {
   const owner = await tx.get<{ accountId: string; active: boolean }>("fixture/owner");
   return owner?.active === true && owner.accountId === accountId && actor.accountId === accountId;
@@ -100,7 +106,7 @@ const verifier = {
 };
 
 async function uploadPng(w: World) {
-  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: PNG });
+  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
 }
 async function makeHost(w: World, file: { readonly artifactId: string; readonly digest: string }) {
   return makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-1", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence);
@@ -110,9 +116,9 @@ async function decide(w: World, actionId: string, kind: "approve_asset_fee" | "d
   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
 }
 
-/** The studio's media store over one database and one artifact memory: the same bytes the runtime later verifies. */
-function studioMediaOver(db: MemoryStateDatabase, memory: MemoryArtifacts) {
-  return { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: memory }).put(bytes, mediaType) } };
+/** The studio's media store over one database and one artifact memory: the same bytes the runtime later verifies. The guard reaches the registry write, as the real store passes it. */
+function studioMediaOver(db: StateDatabase, memory: MemoryArtifacts) {
+  return { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string, guard?: ArtifactWriteGuard) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store: memory, ...(guard === undefined ? {} : { guard }) }).put(bytes, mediaType) } };
 }
 
 /** A database whose first write to `path` throws inside its transaction, so that transaction does not commit. */
@@ -166,17 +172,42 @@ describe("shared asset uploads", () => {
   test("refuses SVG, PDF and 3D before anything is stored", async () => {
     const rt = { db: new MemoryStateDatabase(), clock: () => NOW, leaseMs: 1000 } as unknown as StudioRuntime;
     for (const declaredType of ["image/svg+xml", "application/pdf", "model/gltf-binary"]) {
-      await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "file", declaredType, bytes: PNG })).rejects.toMatchObject({ code: "unsupported_type" });
+      await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "file", declaredType, bytes: PNG }, OWNER, ownerFence)).rejects.toMatchObject({ code: "unsupported_type" });
     }
   });
 
   test("refuses bytes that do not match the declared type, empty files and oversized files", async () => {
     const rt = { db: new MemoryStateDatabase(), clock: () => NOW, leaseMs: 1000 } as unknown as StudioRuntime;
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "renamed.png", declaredType: "image/png", bytes: Buffer.from("<svg></svg>") })).rejects.toMatchObject({ code: "invalid_file" });
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "empty.png", declaredType: "image/png", bytes: new Uint8Array() })).rejects.toMatchObject({ code: "invalid_file" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "renamed.png", declaredType: "image/png", bytes: Buffer.from("<svg></svg>") }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "empty.png", declaredType: "image/png", bytes: new Uint8Array() }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
     const oversized = new Uint8Array(20 * 1024 * 1024 + 1);
     oversized.set(PNG);
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "big.png", declaredType: "image/png", bytes: oversized })).rejects.toMatchObject({ code: "too_large" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "big.png", declaredType: "image/png", bytes: oversized }, OWNER, ownerFence)).rejects.toMatchObject({ code: "too_large" });
+  });
+
+  test("refuses a valid signature followed by an SVG, a script or stray bytes, as every declared type, and stores none of it", async () => {
+    const w = await world();
+    const bodies: { readonly type: string; readonly bytes: Buffer }[] = [
+      { type: "image/png", bytes: Buffer.concat([PNG_SIGNATURE, SVG_BODY]) },
+      { type: "image/png", bytes: Buffer.concat([VALID_PNG, SVG_BODY]) },
+      { type: "image/png", bytes: validPng(4, 3, { extra: [pngChunk("tEXt", Buffer.from("Comment\0<svg xmlns='http://www.w3.org/2000/svg'/>"))] }) },
+      { type: "image/jpeg", bytes: Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), SVG_BODY]) },
+      { type: "image/jpeg", bytes: Buffer.concat([validJpeg(), SVG_BODY]) },
+      { type: "image/jpeg", bytes: validJpeg({ comment: "<html><script>alert(1)</script></html>" }) },
+      { type: "image/webp", bytes: Buffer.concat([validWebp(), SVG_BODY]) },
+      { type: "image/webp", bytes: validWebp({ extra: [webpChunk("EXIF", Buffer.from("<svg onload=alert(1)>"))] }) },
+    ];
+    for (const { type, bytes } of bodies) {
+      await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "disguised", declaredType: type, bytes }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
+      expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(bytes)))).toBeNull();
+    }
+  });
+
+  test("keeps a clean PNG, JPEG and WebP", async () => {
+    const w = await world();
+    for (const [type, bytes] of [["image/png", VALID_PNG], ["image/jpeg", validJpeg()], ["image/webp", validWebp()]] as const) {
+      expect(await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "clean", declaredType: type, bytes }, OWNER, ownerFence)).toMatchObject({ format: "studio-library-file-v1", mediaType: type, bytes: bytes.length });
+    }
   });
 
   test("keeps a verified upload in the library with its type, and the file record names it", async () => {
@@ -188,8 +219,9 @@ describe("shared asset uploads", () => {
 
   test("the first upload creates the owner's library when none exists", async () => {
     const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => tx.create("fixture/owner", { accountId: ACCOUNT, active: true }));
     const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media: studioMediaOver(db, new MemoryArtifacts()) } as unknown as StudioRuntime;
-    const file = await storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: PNG });
+    const file = await storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
     expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png" });
     expect(isStudioLibrary(await db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId)))).toBe(true);
   });
@@ -200,6 +232,75 @@ describe("shared asset uploads", () => {
     expect(second).toEqual(first);
     expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: ADDRESS.productionId, artifactId: first.artifactId }))?.pointer.revision).toBe(1);
     expect(await w.db.get(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, first.artifactId, 2))).toBeNull();
+  });
+});
+
+describe("an upload is fenced by the owner's live standing", () => {
+  const artifactId = `source/library/${digestOf(VALID_PNG).slice("sha256:".length, "sha256:".length + 24)}`;
+  const recordPath = studioLibraryFilePath(ACCOUNT, artifactId);
+  const pointerPath = studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, artifactId);
+  const grantPath = hostedArtifactProductionGrantPath(ACCOUNT, digestOf(VALID_PNG), ADDRESS.productionId);
+  const revoke = (db: MemoryStateDatabase) => db.transaction(async (tx) => tx.set("fixture/owner", { accountId: ACCOUNT, active: false }));
+  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  /** A database that revokes the owner right after the first transaction that wrote a path the matcher names commits. */
+  function revokingAfterWrite(db: MemoryStateDatabase, writes: (path: string) => boolean): StateDatabase {
+    let armed = true;
+    return {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+        let wrote = false;
+        const result = await db.transaction((tx) => body({
+          get: tx.get.bind(tx),
+          create: (path, value) => { wrote ||= writes(path); tx.create(path, value); },
+          set: (path, value) => { wrote ||= writes(path); tx.set(path, value); },
+          delete: tx.delete.bind(tx),
+        }));
+        if (armed && wrote) { armed = false; await revoke(db); }
+        return result;
+      },
+    };
+  }
+  const nothingCommitted = async (db: MemoryStateDatabase) => {
+    for (const path of [hostedArtifactPath(ACCOUNT, digestOf(VALID_PNG)), grantPath, pointerPath, recordPath]) expect(await db.get(path)).toBeNull();
+  };
+
+  test("an owner revoked before the first write commits nothing: no library, grant, artifact or file record", async () => {
+    const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => tx.create("fixture/owner", { accountId: ACCOUNT, active: false }));
+    const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media: studioMediaOver(db, new MemoryArtifacts()) } as unknown as StudioRuntime;
+    await expect(upload(rt)).rejects.toMatchObject({ code: "not_found" });
+    expect(await db.get(hostedProductionPath(ACCOUNT, ADDRESS.productionId))).toBeNull();
+    await nothingCommitted(db);
+  });
+
+  test("a revocation that lands after the library exists and before the grant commits nothing", async () => {
+    const w = await world();
+    // The library exists, so the first write the upload makes is the media registry's. Revoking just before it is what the fence inside it must catch.
+    const store = w.rt.media!.store;
+    const put = store.put.bind(store);
+    store.put = async (...args: Parameters<typeof put>) => { await revoke(w.db); return put(...args); };
+    await expect(upload(w.rt)).rejects.toMatchObject({ code: "not_found" });
+    await nothingCommitted(w.db);
+  });
+
+  test("a revocation after the grant commits refuses the artifact and the file record", async () => {
+    const w = await world();
+    const raced = revokingAfterWrite(w.db, (path) => path === grantPath);
+    const rt = { ...w.rt, db: raced, media: studioMediaOver(raced, new MemoryArtifacts()) } as unknown as StudioRuntime;
+    await expect(upload(rt)).rejects.toMatchObject({ code: "not_found" });
+    // The grant committed while the owner stood. Nothing after the revocation did.
+    expect(await w.db.get(grantPath)).not.toBeNull();
+    expect(await w.db.get(pointerPath)).toBeNull();
+    expect(await w.db.get(recordPath)).toBeNull();
+  });
+
+  test("a revocation after the artifact commits refuses the file record", async () => {
+    const w = await world();
+    const raced = revokingAfterWrite(w.db, (path) => path === pointerPath);
+    const rt = { ...w.rt, db: raced, media: studioMediaOver(raced, new MemoryArtifacts()) } as unknown as StudioRuntime;
+    await expect(upload(rt)).rejects.toMatchObject({ code: "not_found" });
+    expect(await w.db.get(pointerPath)).not.toBeNull();
+    expect(await w.db.get(recordPath)).toBeNull();
   });
 });
 
