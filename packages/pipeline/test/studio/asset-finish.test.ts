@@ -387,7 +387,7 @@ describe("a finished freeform make becomes the made version of its character", (
     // The advance that polls the provider reads its failure, which the studio attests, and finishes the action as failed.
     expect(await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime)).toMatchObject({ kind: "finished" });
     const job = await readStudioMediaJob(w.db, ADDRESS, made.actionId);
-    if (job.outcome?.outcome !== "failed" || job.outcome.operationId === undefined) throw new Error("the make did not fail with its operation");
+    if (job.outcome?.outcome !== "failed" || typeof job.outcome.operationId !== "string") throw new Error("the make did not fail with its operation");
     expect(job).toMatchObject({ state: "failed", outcome: { reason: FAL_FAILURE } });
 
     // What the send reserved is still open. The make keeps its slot, its page says the charge is not settled, and the sweep throws so it is tried again.
