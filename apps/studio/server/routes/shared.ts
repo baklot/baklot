@@ -1,13 +1,13 @@
-import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
-import { studioAssetRefSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
-import { studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
+import { artifactIdSchema, creativeStationSchema, digestSchema } from "../../../../packages/core/src/studio/common.ts";
+import { studioAssetRefSchema, studioProjectIdSchema, type StudioAssetRef } from "../../../../packages/core/src/studio/asset-ref.ts";
+import { studioProjectChain, studioProjectKindSchema } from "../../../../packages/core/src/studio/projects.ts";
 import type { Json, StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioArtifactRevisionPath, type StudioPerson, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryChanged, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import { createStudioProject, readStudioPlacement, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
+import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -18,19 +18,22 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { recoverStudioMadeAsset } from "../../../../packages/pipeline/src/hosted/studio/asset-result.ts";
+import type { AssetScreenView, SharedProject } from "../../web/api-shared.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
 import { serveSharedAssetImage, sharedAssetImage } from "../shared-image.ts";
-import { assetScreenView, libraryMediaKey, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
+import { assetScreenView, libraryMediaKey, makingScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
 import { loadSession, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
 const PROPOSAL_ID = /^prop_[a-f0-9]{32}$/;
-const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,200}$/;
+const CHALLENGE_ID = /^[A-Za-z0-9_:-]{1,200}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 const MEDIA_HEX = /^[a-f0-9]{64}$/;
 const WHOLE_BODY_LIMIT = 16 * 1024 * 1024;
@@ -38,6 +41,7 @@ const STATUS: Readonly<Record<string, number>> = {
  invalid_body: 400, invalid_document: 400, invalid_payload: 400, invalid_kind: 400, note_required: 400,
  not_author: 403, verifier_refused: 403, not_found: 404, not_studio: 404, not_owner: 404,
  view_changed: 409, moved: 409, consumed: 409, below_committed: 409, too_many_runs: 409, notes_open: 409, not_waiting: 409, blocked: 409, too_many_productions: 409, nothing_to_share: 409, not_open: 409, expired: 410,
+ unsupported_type: 415, too_large: 413, invalid_file: 400, invalid_name: 400, library_unavailable: 409, kind_not_made: 409, file_required: 409, name_taken: 409, busy: 409, holder_unavailable: 409,
 };
 
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
@@ -45,7 +49,7 @@ async function guarded<T>(fn: () => Promise<T>): Promise<T> {
  catch (error) {
   if (error instanceof StudioSharedRefused || error instanceof StudioViewRefused || error instanceof StudioOwnerActRefused
    || error instanceof StudioAccessRefused || error instanceof StudioProductionLibraryKindRefused || error instanceof StudioProductionLibraryChanged
-   || error instanceof StudioStageCallRefused) {
+   || error instanceof StudioStageCallRefused || error instanceof StudioAssetNewRefused) {
    const status = STATUS[error.code];
    if (status !== undefined) throw new HttpError(status, error.code === "not_studio" ? "not_found" : error.code);
   }
@@ -134,6 +138,12 @@ function delegateLibraryScope(rt: StudioRuntime, ctx: StudioContext, access: Stu
  };
 }
 
+/** The holder a make's page names: the last node of the project's chain, read the way the make reads it. The owner's own work is implicit and has no stored record. */
+async function holderNodeOf(db: StateDatabase, accountId: string, projectId: string) {
+  try { return studioProjectChain(await readStudioProjects(db, accountId), projectId).at(-1) ?? null; }
+  catch { return null; }
+}
+
 /** All project addresses belong to the session account. A member never gets an owner's project records. */
 export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
  const routes: StudioRouteModule = [
@@ -192,9 +202,31 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     const marker = ctx.headers["x-csrf-token"];
     if (marker !== undefined && marker !== session.csrfToken) throw new HttpError(403, "csrf_refused");
     await guarded(async () => {
-     const view = await readStudioAssetView(rt, session.accountId, owner(session.accountId), assetOf(ctx));
-     const [hasPasskey, image] = await Promise.all([hasStudioPasskey(rt.db, session.accountId), sharedAssetImage(rt, session.accountId, view)]);
-     const reply = assetScreenView(view, hasPasskey !== false, image, session.accountId);
+     const asset = assetOf(ctx), person = owner(session.accountId);
+     // A journaled recompile that an accept did not finish is replayed each time the page opens, before the page reads the asset.
+     // The retry counts no failure and never throws: a recompile that fails or a journal that cannot be read is reported as waiting, and the page still loads.
+     const recompile = await retryStudioSharedRecompiles(rt, session.accountId, asset).catch((error: unknown) => {
+      console.error("studio: shared recompile retry unavailable", error instanceof Error ? error.message : String(error));
+      return { waiting: 1, reason: "The shared change's recompile record could not be read." };
+     });
+     if (recompile.reason !== null) console.error("studio: shared recompile waiting", recompile.reason);
+     await recoverStudioMadeAsset(rt.db, session.accountId, asset, rt.clock ?? Date.now).catch(() => null);
+     const hasPasskey = (await hasStudioPasskey(rt.db, session.accountId)) !== false;
+     const making = await readStudioAssetMaking(rt.db, session.accountId, asset);
+     let reply: AssetScreenView;
+     try {
+      const view = await readStudioAssetView(rt, session.accountId, person, asset);
+      const image = await sharedAssetImage(rt, session.accountId, view);
+      reply = assetScreenView(view, hasPasskey, image, session.accountId, recompile.waiting);
+     } catch (error) {
+      if (making === null || !(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
+      // The asset has no version yet, so its page is its make; the holder is read from the project list.
+      const node = await holderNodeOf(rt.db, session.accountId, asset.projectId);
+      if (node === null) throw error;
+      const holderRow: SharedProject = { projectId: node.projectId, kind: node.kind, title: node.title, kindWord: `${node.kind.charAt(0).toUpperCase()}${node.kind.slice(1)}`, placeName: node.title };
+      const fileRecord = await rt.db.get<StudioLibraryFileRecord>(studioLibraryFilePath(session.accountId, making.record.file.artifactId));
+      reply = makingScreenView(session.accountId, asset, holderRow, making, fileRecord?.name ?? null, hasPasskey);
+     }
      await rt.db.transaction((tx) => assertResponseSession(ctx, session, tx));
      ctx.json(200, reply);
     });
@@ -206,8 +238,9 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     if (ctx.signal.aborted) return;
     const session = await requireBrowserSession(ctx), asset = assetOf(ctx);
     const hex = ctx.params.hex ?? "", productions = ctx.url.searchParams.getAll("production");
-    if (!MEDIA_HEX.test(hex) || productions.length !== 1 || !PRODUCTION_ID.test(productions[0]!)) throw new HttpError(404, "not_found");
-    const address = { accountId: session.accountId, productionId: productions[0]! };
+    // A picture is addressed by its production, or by none: a holder with no film yet shows its pictures by the layer grant alone.
+    if (!MEDIA_HEX.test(hex) || productions.length > 1 || (productions.length === 1 && !PRODUCTION_ID.test(productions[0]!))) throw new HttpError(404, "not_found");
+    const address = productions.length === 0 ? null : { accountId: session.accountId, productionId: productions[0]! };
     await guarded(() => serveSharedAssetImage(rt, ctx, session, asset, address, `sha256:${hex}`));
    },
   },
@@ -374,6 +407,74 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const actor = owner(session.accountId);
      await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
      ctx.json(200, { ok: true });
+    });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/library/files", bodyLimit: STUDIO_LIBRARY_UPLOAD_MAX_BYTES + 1024,
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    let name: string;
+    try { name = decodeURIComponent(String(ctx.headers["x-file-name"] ?? "")); }
+    catch { throw new HttpError(400, "invalid_name"); }
+    const declaredType = String(ctx.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+    await guarded(async () => {
+     const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
+     if (ownerFence === undefined) throw new Error("the owner fence is missing");
+     const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body }, owner(session.accountId), ownerFence);
+     ctx.json(200, { file: { artifactId: file.artifactId, digest: file.digest, mediaType: file.mediaType, bytes: file.bytes, name: file.name } });
+    });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/shared/make",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx), body = bodyOf(ctx, ["token", "holderId", "kind", "name", "words", "file"]);
+    const file = body.file as Record<string, unknown> | null | undefined;
+    if (body.file === null) throw new HttpError(409, "file_required");
+    if (typeof body.token !== "string" || typeof body.holderId !== "string" || !studioProjectIdSchema.safeParse(body.holderId).success
+     || typeof body.kind !== "string" || typeof body.name !== "string" || typeof body.words !== "string"
+     || typeof file !== "object" || file === null || typeof file.artifactId !== "string" || typeof file.digest !== "string"
+     || !artifactIdSchema.safeParse(file.artifactId).success || !digestSchema.safeParse(file.digest).success) throw new HttpError(400, "invalid_body");
+    await guarded(async () => {
+     const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
+     if (ownerFence === undefined) throw new Error("the owner fence is missing");
+     const made = await makeStudioFreeformAsset(rt, session.accountId, {
+      token: body.token as string, holderId: body.holderId as string, kind: body.kind as string, name: body.name as string, words: body.words as string,
+      file: { artifactId: file.artifactId as string, digest: file.digest as string },
+     }, owner(session.accountId), ownerFence);
+     ctx.json(200, made);
+    });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/shared/fee/:actionId/prepare",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx), actionId = ctx.params.actionId ?? "";
+    const body = bodyOf(ctx, ["decision", "revision", "maximumMicros"]);
+    if ((body.decision !== "approve" && body.decision !== "decline") || typeof body.revision !== "number" || !Number.isSafeInteger(body.revision) || body.revision < 1
+     || typeof body.maximumMicros !== "number" || !Number.isSafeInteger(body.maximumMicros) || body.maximumMicros < 1 || actionId.length < 1 || actionId.length > 500) throw new HttpError(400, "invalid_body");
+    await guarded(async () => {
+     const act = { kind: body.decision === "approve" ? "approve_asset_fee" as const : "decline_asset_fee" as const, actionId, revision: body.revision as number, maximumMicros: body.maximumMicros as number };
+     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act }, studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
+    });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/shared/fee/:actionId/record",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx), actionId = ctx.params.actionId ?? "";
+    const body = bodyOf(ctx, ["challengeId", "response"]);
+    if (typeof body.challengeId !== "string" || !CHALLENGE_ID.test(body.challengeId) || body.response === undefined) throw new HttpError(400, "invalid_body");
+    await guarded(async () => {
+     const challengeId = body.challengeId as string;
+     const challenge = await rt.db.get<OwnerActChallengeRecord>(ownerActChallengePath(session.accountId, challengeId));
+     const act = challenge?.act;
+     if (act === undefined || (act.kind !== "approve_asset_fee" && act.kind !== "decline_asset_fee") || act.actionId !== actionId) throw new HttpError(404, "not_found");
+     const actor = owner(session.accountId);
+     await recordOwnerAct(rt.db, session.accountId, { challengeId, actor, response: body.response as Json }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
+     ctx.json(200, { decision: act.kind === "approve_asset_fee" ? "approved" : "declined" });
     });
    },
   },

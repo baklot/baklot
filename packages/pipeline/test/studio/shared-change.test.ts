@@ -10,10 +10,12 @@ import { readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, Studio
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioReviewDecisionPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath, studioSubjectKey, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { readStudioLayerArtifact, studioLayerRoot, studioLayerStateScope, writeStudioLayerArtifacts, type StudioLayerWrite } from "../../src/hosted/studio/scope-store.ts";
-import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
+import { readStudioProjects, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
+import { PLAN_ARTIFACT } from "../../src/hosted/studio/controller-core.ts";
+import { seedStudioStarter, STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioSharedAssetIndex, studioSharedAssetIndexPath } from "../../src/hosted/studio/shared-asset-index.ts";
-import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall, sendBackStudioSharedProposal, studioSharedPreview, studioSharedStageLinks, withdrawStudioAssetNote, type StudioAssetState } from "../../src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, answerStudioAssetNote, pinStudioAssetNote, proposeStudioShareUp, proposeStudioSharedChange, readStudioAssetState, readStudioSharedCall, recoverStudioSharedRecompiles, sendBackStudioSharedProposal, studioSharedPreview, studioSharedStageLinks, withdrawStudioAssetNote, type StudioAssetState } from "../../src/hosted/studio/shared-change.ts";
 import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDelta, type StudioSharedAssetDelta } from "../../src/hosted/studio/shared-proposal-write.ts";
 import { readStudioSharedLibrary } from "../../src/hosted/studio/shared-views.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -40,6 +42,60 @@ const ids = ["episode-a", "episode-b"];
 const production = (productionId: string) => ({ accountId, productionId });
 /** The accept digest the owner's page shows for this state: Accept binds to it. */
 const acceptDigestOf = async (rt: StudioRuntime, item: StudioAssetRef, state: StudioAssetState): Promise<string> => (await readStudioSharedCall(rt, accountId, item, state))?.acceptDigest ?? "no-call";
+
+/** The recompile journal of one asset: a document per asset, in the asset's project layer (F2). */
+const recompileJournal = (item: StudioAssetRef): string => `${studioLayerRoot(accountId, { kind: "project", projectId: item.projectId })}/sharedRecompiles/${Buffer.from(`${item.type}/${item.key}`, "utf8").toString("base64url")}`;
+/**
+ * A database whose transactions fail while they write one production's plan pointer, so that production's recompile
+ * fails. Every other read and write passes. `disarm` lifts the fault.
+ */
+function failingPlanWrites(db: MemoryStateDatabase, productionId: string): { readonly db: StateDatabase; disarm(): void } {
+ const path = studioArtifactPointerPath(accountId, productionId, PLAN_ARTIFACT);
+ let armed = true;
+ const guard = (target: string): void => {
+  if (armed && target === path) throw new Error(`the plan of ${productionId} would not write`);
+ };
+ return {
+  db: {
+   get: db.get.bind(db),
+   listActions: db.listActions.bind(db),
+   transaction: <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => db.transaction((tx) => body({
+    get: tx.get.bind(tx),
+    create: (target, value) => { guard(target); tx.create(target, value); },
+    set: (target, value) => { guard(target); tx.set(target, value); },
+    delete: (target) => { guard(target); tx.delete(target); },
+   })),
+  },
+  disarm: () => { armed = false; },
+ };
+}
+
+/**
+ * Two starter productions in the starter series, whose plans compile, so a plan write can be made to fail. The first
+ * episode's state moves on to the second episode, as the shared preview's world does, so the two episode states do not conflict.
+ */
+async function starterSetup(): Promise<{ db: MemoryStateDatabase; rt: StudioRuntime }> {
+ const db = new MemoryStateDatabase();
+ await seedStudioStarter(db, { accountId, productionId: ids[0]! }, person, { clock });
+ await db.transaction(async (tx) => tx.create(studioTitlePath(accountId, ids[0]!), { format: STUDIO_TITLE_FORMAT, title: ids[0]! }));
+ const episode = await readStudioArtifact(db, { accountId, productionId: ids[0]!, artifactId: "series-state" });
+ if (episode === null || episode.content === null || typeof episode.content !== "object" || Array.isArray(episode.content)) throw new Error("the starter has no episode state");
+ await writeStudioLayerArtifacts(db, accountId, [{ layer: starterLayer, artifactId: "series-state/1", type: "series-state", baseRevision: null, content: episode.content, author: person, origin: "human_edit", summary: "Lock episode one" }], { clock });
+ await writeStudioArtifact(db, { accountId, productionId: ids[0]!, artifactId: "series-state", type: "series-state", baseRevision: episode.pointer.revision, content: { ...episode.content, episodeNumber: 2, inheritance: { kind: "locked", digest: episode.pointer.digest } }, author: person, origin: "human_edit", summary: "Make this the second episode" }, { clock });
+ await seedStudioStarter(db, { accountId, productionId: ids[1]! }, person, { clock });
+ await db.transaction(async (tx) => tx.create(studioTitlePath(accountId, ids[1]!), { format: STUDIO_TITLE_FORMAT, title: ids[1]! }));
+ return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };
+}
+const starterLayer = { kind: "project", projectId: STUDIO_STARTER.series.seriesId } as const;
+const starterCanon: StudioAssetRef = { projectId: STUDIO_STARTER.series.seriesId, type: "canon", key: "style" };
+const starterReference: StudioAssetRef = { projectId: STUDIO_STARTER.series.seriesId, type: "references", key: "references" };
+const starterMotif: Json = { key: "motif:shared-light", domain: "style", body: { description: "Light returns in every episode." } };
+const starterCanonWith = (motif: Json): Json => {
+ const canon = STUDIO_STARTER.series.canon;
+ if (canon === null || typeof canon !== "object" || Array.isArray(canon) || !("entries" in canon) || !Array.isArray(canon.entries)) throw new Error("the starter canon has no entries");
+ return { schemaVersion: 1, scope: "project", entries: [...canon.entries, motif] };
+};
+const starterReferences: Json = { schemaVersion: 1, scope: "project", seriesId: STUDIO_STARTER.series.seriesId, entries: [{ id: "source-one", claim: "A source", classification: "external_fact", location: "A location", revisionOrDigest: "Version 1", supportingPassage: "A passage", sourceAccess: "opened", useLimit: "Use with attribution" }] };
 
 async function setup(): Promise<{ db: MemoryStateDatabase; rt: StudioRuntime }> {
  const db = new MemoryStateDatabase();
@@ -488,6 +544,89 @@ test("a note pinned on a later key after the preflight holds the batch", async (
  expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
  await answerStudioAssetNote(db, accountId, { asset: later, noteId: note.noteId, author: person, body: "Reviewed.", proposalId: proposal.proposalId });
  await acceptStudioSharedProposal(rt, accountId, person, { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: await acceptDigestOf(rt, filed, state) });
+});
+
+/** A database that fails every transaction once an accept has committed its decision, as a crash between accept and recompile would. */
+function crashingAfterDecision(db: StateDatabase): { readonly db: StateDatabase; readonly state: { armed: boolean } } {
+ const state = { armed: false };
+ const wrapped: StateDatabase = {
+  get: db.get.bind(db),
+  listActions: db.listActions.bind(db),
+  transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
+   if (state.armed) throw new Error("crash after the accept committed");
+   let decided = false;
+   const result = await db.transaction((tx) => body({
+    get: tx.get.bind(tx),
+    create: (path, value) => {
+     decided ||= path.includes("/sharedProposalDecisions/");
+     tx.create(path, value);
+    },
+    set: tx.set.bind(tx),
+    delete: tx.delete.bind(tx),
+   }));
+   if (decided) state.armed = true;
+   return result;
+  },
+ };
+ return { db: wrapped, state };
+}
+
+test("a crash between an accept and its production recompiles is replayed by the next read", async () => {
+ const { db, rt } = await setup();
+ const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
+ await writeStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
+ const filed: StudioAssetRef = { projectId: seriesId, type: "cast", key: "narrator" };
+ const state = await readStudioAssetState(db, accountId, filed);
+ const input = { asset: filed, proposalId: proposal.proposalId, viewDigest: state.viewDigest, acceptDigest: await acceptDigestOf(rt, filed, state) };
+ const crashing = crashingAfterDecision(db);
+ await expect(acceptStudioSharedProposal({ ...rt, db: crashing.db }, accountId, person, input)).rejects.toThrow("crash after the accept committed");
+ // The decision is durable, so nothing is pending; the production recompile it owes is journaled, not lost.
+ expect((await readStudioAssetState(db, accountId, filed)).pending).toBeNull();
+ const journal = recompileJournal(filed);
+ expect(await db.get(journal)).toMatchObject({ format: "studio-shared-recompile-v1", entries: [{ proposalId: proposal.proposalId, productionIds: expect.arrayContaining([ids[0]]) }] });
+ crashing.state.armed = false;
+ await recoverStudioSharedRecompiles(rt, accountId, filed);
+ expect(await db.get(journal)).toEqual({ format: "studio-shared-recompile-v1", entries: [] });
+});
+
+test("one failing recompile among good entries: the good ones leave the journal, the bad one keeps a count and a reason, and recovery does not throw", async () => {
+ const { db, rt } = await starterSetup();
+ const journal = recompileJournal(starterCanon);
+ const proposal = (digit: string) => `prop_${digit.repeat(32)}`;
+ await db.transaction(async (tx) => tx.create(journal, { format: "studio-shared-recompile-v1", entries: [
+  { proposalId: proposal("1"), productionIds: [ids[0]!] },
+  { proposalId: proposal("2"), productionIds: [ids[1]!] },
+  { proposalId: proposal("3"), productionIds: [ids[0]!] },
+ ] }));
+ const faulty = failingPlanWrites(db, ids[1]!);
+ expect(await recoverStudioSharedRecompiles({ ...rt, db: faulty.db }, accountId, starterCanon)).toEqual({ waiting: 1 });
+ expect(await db.get(journal)).toEqual({ format: "studio-shared-recompile-v1", entries: [{ proposalId: proposal("2"), productionIds: [ids[1]!], failures: 1, reason: `the plan of ${ids[1]} would not write` }] });
+ faulty.disarm();
+ expect(await recoverStudioSharedRecompiles(rt, accountId, starterCanon)).toEqual({ waiting: 0 });
+ expect(await db.get(journal)).toEqual({ format: "studio-shared-recompile-v1", entries: [] });
+});
+
+test("a second asset in the same project accepts while the first asset's journal holds a persistently failing entry", async () => {
+ const { db, rt } = await starterSetup();
+ const faulty = failingPlanWrites(db, ids[1]!);
+ const firstRt = { ...rt, db: faulty.db };
+ const canonRevision = (await readStudioLayerArtifact(db, accountId, starterLayer, "canon"))!.pointer.revision;
+ const proposalId = (await proposeStudioSharedChange(firstRt, accountId, { asset: starterCanon, maker: { kind: "person" }, summary: "Add a motif.", writes: [{ layer: starterLayer, artifactId: "canon", type: "canon", baseRevision: canonRevision, content: starterCanonWith(starterMotif) }], request: null })).proposalId;
+ const state = await readStudioAssetState(db, accountId, starterCanon);
+ const first = await acceptStudioSharedProposal(firstRt, accountId, person, { asset: starterCanon, proposalId, viewDigest: state.viewDigest, acceptDigest: await acceptDigestOf(firstRt, starterCanon, state) });
+ // episode-b's plan write fails, so its entry waits and the accept counts it without throwing.
+ expect(first.recompileWaiting).toBe(1);
+ expect(await db.get(recompileJournal(starterCanon))).toMatchObject({ entries: [{ proposalId, productionIds: ids, failures: 1 }] });
+ // episode-b leaves the project. Its entry still names it and still fails; the second asset's own users no longer reach it.
+ const projects = await readStudioProjects(db, accountId);
+ await db.transaction(async (tx) => tx.set(studioProjectsPath(accountId), { ...projects, placements: projects.placements.filter((placement) => placement.productionId !== ids[1]) }));
+ const referenceId = (await proposeStudioSharedChange(firstRt, accountId, { asset: starterReference, maker: { kind: "person" }, summary: "Add a reference", writes: [{ layer: starterLayer, artifactId: "references", type: "references", baseRevision: null, content: starterReferences }], request: null })).proposalId;
+ const referenceState = await readStudioAssetState(db, accountId, starterReference);
+ const second = await acceptStudioSharedProposal(firstRt, accountId, person, { asset: starterReference, proposalId: referenceId, viewDigest: referenceState.viewDigest, acceptDigest: await acceptDigestOf(firstRt, starterReference, referenceState) });
+ expect(second).toEqual({ revisions: [{ artifactId: "references", revision: 1, digest: expect.any(String) }], recompileWaiting: 0 });
+ expect(await db.get(recompileJournal(starterCanon))).toMatchObject({ entries: [{ proposalId, failures: 1 }] });
 });
 
 test("changed identities come from compared entries", () => {

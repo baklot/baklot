@@ -18,7 +18,7 @@ import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-regis
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
-import { recoverDeclinedStudioAssetGeneration } from "./asset-generation-request.ts";
+import { recoverFinishedStudioAssetGeneration } from "./asset-generation-request.ts";
 import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -276,7 +276,8 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
         const library = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
         if (!isStudioLibrary(library) || action.kind !== STUDIO_MEDIA_ACTION_KIND) throw new StateConflict("finished library action unavailable");
         // Library jobs have no production intent. The sweep still settles their ledger and retains every open liability.
-        await recoverDeclinedStudioAssetGeneration(rt.db, address.accountId, act.actionId, (rt.clock ?? Date.now)());
+        // A signed decline, and any other finish that kept no result, closes its request and frees its slot once nothing it reserved is open.
+        await recoverFinishedStudioAssetGeneration(rt.db, address.accountId, act.actionId, (rt.clock ?? Date.now)());
         await assertStudioWorkActive(rt.db, address, epoch);
         return "delivered";
       }
