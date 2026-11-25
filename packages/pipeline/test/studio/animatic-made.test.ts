@@ -11,7 +11,8 @@ import { recordStudioAnimatic, type StudioAnimaticMakeRuntime } from "../../src/
 import { loadStudioArtifacts, readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest, type StudioEditorialRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
-import { editorialRenderFor, requestEditorialRender, runStudioEditorialRender } from "../../src/hosted/studio/editorial/renders.ts";
+import { editorialRenderFor, requestEditorialRender } from "../../src/hosted/studio/editorial/renders.ts";
+import { finishEditorialRender } from "./fixtures/finish-render.ts";
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
@@ -101,7 +102,7 @@ async function rendered(w: World, sources: StudioAnimaticSources, version: numbe
   const requested = await requestEditorialRender({ db: w.db, clock, media: w.rt.media, editorial: w.editorial }, ADDRESS, {
     kind: "cut", subject: { stageId: "animatic", version, candidateId: null }, plan: build.program, inputs: [], writes: null, timeline: null,
   });
-  const run = await runStudioEditorialRender({ db: w.db, clock, media: w.rt.media, editorial: { worker: localProgramRunner() } }, ADDRESS, requested.renderId, { runner: "animatic-made-test" });
+  const run = await finishEditorialRender({ db: w.db, clock, media: w.rt.media, editorial: { worker: localProgramRunner() } }, ADDRESS, requested.renderId, "animatic-made-test");
   return { build, requested, run };
 }
 
