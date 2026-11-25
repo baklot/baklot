@@ -111,9 +111,10 @@ function frame(event: string, data: unknown, id?: number): string {
   return `${id === undefined ? "" : `id: ${id}\n`}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function cursorOf(ctx: StudioContext, header: boolean): number {
+/** The cursor a request carries, or null when it carries none. A page that has seen nothing is not sent what happened before it opened. */
+function cursorOf(ctx: StudioContext, header: boolean): number | null {
   const text = ctx.url.searchParams.get("after") ?? (header ? ctx.headers["last-event-id"] : undefined);
-  if (text === undefined) return 0;
+  if (text === undefined) return null;
   if (typeof text !== "string" || !/^(0|[1-9][0-9]{0,15})$/.test(text)) throw new HttpError(400, "invalid_cursor");
   const value = Number(text);
   if (!Number.isSafeInteger(value)) throw new HttpError(400, "invalid_cursor");
@@ -268,9 +269,9 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
             cursor: head.seq, presence: "[]", wrote: opened, ended: false,
           };
           stream.write(`retry: ${RETRY_MS}\n\n${frame("ready", { seq: head.seq })}`);
-          const missed = studioLiveChangesFrom(head, after);
-          if (missed.reset) stream.write(frame("reset", { seq: head.seq }));
-          else for (const event of missed.events) {
+          const missed = after === null ? null : studioLiveChangesFrom(head, after);
+          if (missed?.reset === true) stream.write(frame("reset", { seq: head.seq }));
+          else for (const event of missed?.events ?? []) {
             const cut = cutTo(event, visible);
             if (cut !== null) stream.write(frame("change", cut, cut.seq));
           }
@@ -292,7 +293,7 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
         const session = await requireBrowserSession(ctx, { members: true });
         const who: Who = { accountId: session.accountId, email: session.email };
         const access = await accessOf(rt, ctx, who);
-        const after = cursorOf(ctx, false);
+        const after = cursorOf(ctx, false) ?? 0;
         const visible = await visibleOf(rt, access, inRequest);
         const [head, viewers] = await Promise.all([readStudioLiveHead(rt.db, access.address), readStudioPresence(rt.db, access.address, now())]);
         const changes = studioLiveChangesFrom(head, after);
