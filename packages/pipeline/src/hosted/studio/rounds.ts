@@ -89,10 +89,13 @@ function reviewersOf(round: StudioRoundStage, policy: StudioPolicySnapshot, revi
   return studioEligibleReviewers(policy, round.humanStage, accountId, round.independent === true ? decidersOutside(review, round.humanStage) : undefined);
 }
 
-/** An independent round is decided only by a person who decided no other stage of this production and whom the opened version names. */
-function independentReviewer(round: StudioRoundStage, review: StudioReviewState, record: StudioReviewVersionRecord | null, person: StudioPerson): boolean {
+/**
+ * An independent round is decided only by a person its opened version names. The version names the live policy's people less
+ * anyone who decided another stage of this production (`reviewersOf`), so a person who approved, was withdrawn and was
+ * invited again is not named, and a person added after it opened is not named until it opens again.
+ */
+function independentReviewer(round: StudioRoundStage, record: StudioReviewVersionRecord | null, person: StudioPerson): boolean {
   if (round.independent !== true || person.kind !== "person") return true;
-  if (decidersOutside(review, round.humanStage).has(person.accountId)) return false;
   return record === null || rosterOf(record.version.eligibleReviewersByRole).includes(person.accountId);
 }
 export function studioStillVector(input: {
@@ -278,7 +281,7 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const record = currentRound(review, round);
   const items = record === null ? [] : currentItems(review, record);
   const version = record?.version ?? null;
-  const eligible = canDecide(access, production.state.policy, round) && independentReviewer(round, review, record, person);
+  const eligible = canDecide(access, production.state.policy, round) && independentReviewer(round, record, person);
   const eligibleScreeners = reviewersOf(round, production.state.policy, review, address.accountId).screener ?? [];
   const decisions = record?.decisions.filter((decision) => decision.decision !== undefined
     && (version?.round === undefined || decision.subject.kind === "shot" && items.includes(decision.subject.shotId))) ?? [];
