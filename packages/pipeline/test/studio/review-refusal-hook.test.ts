@@ -7,16 +7,17 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, ProductionRepository, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioMemberIndexPath, type StudioAccess } from "../../src/hosted/studio/access.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { INTENT_UNIT, studioPolicyPath, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { INTENT_UNIT, studioDigest, studioPolicyPath, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision, type StudioPrepareStageDecisionInput } from "../../src/hosted/studio/front-door.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView } from "../../src/hosted/studio/greenlight.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
-import { loadStudioReviewState, openStudioReviewVersion } from "../../src/hosted/studio/review.ts";
+import { loadStudioReviewState, openStudioReviewVersion, StudioDecisionRefused } from "../../src/hosted/studio/review.ts";
 import { readStudioNotesCalls } from "../../src/hosted/studio/review-pages.ts";
-import { readStudioReviewRefusals } from "../../src/hosted/studio/review-refusals.ts";
+import { readStudioReviewRefusals, recordStaleDecisionRefusal } from "../../src/hosted/studio/review-refusals.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import type { StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
+import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
@@ -140,7 +141,8 @@ describe("the refusal hook at the front door", () => {
     // The stale call is refused with a stale code and kept: once, however often it is tried.
     const refused = await recordAs(world, stale.challengeId, accepting);
     expect(refused).toBeInstanceOf(Error);
-    expect(["version_superseded", "binding_moved", "view_changed"]).toContain(Reflect.get(refused as Error, "code"));
+    expect(refused).toBeInstanceOf(StudioDecisionRefused);
+    expect(["version_superseded", "binding_moved"]).toContain(Reflect.get(refused as Error, "code"));
     await recordAs(world, stale.challengeId, accepting);
     const kept = await readStudioReviewRefusals(world.db, address);
     expect(kept.refusals).toHaveLength(1);
@@ -160,6 +162,31 @@ describe("the refusal hook at the front door", () => {
     expect(owners).toHaveLength(1);
     expect(owners[0]).toStartWith(`Storyboard: a call by ${MEMBER_EMAIL} on an earlier version was refused, `);
     expect((await callLines(world, world.access)).filter((line) => line.includes("was refused"))).toEqual([]);
+  });
+
+  test("a record refused for a candidate mismatch is not kept as a decision attempt, though its version is stale", async () => {
+    const world = await memberWorld();
+    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
+    await reopenBoard(world.db);
+    const outcome = await studioRecordStageDecision(world.rt, address, {
+      person: world.input.person, stageId: "storyboard", challengeId: prepared.challengeId,
+      response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL }, access: world.access,
+      candidate: { candidateId: "candidate-none", viewDigest: studioDigest("no candidate") },
+    }, { verifier: accepting }).then(() => "recorded", (error: unknown) => error);
+    expect(outcome).toBeInstanceOf(StudioStageCallRefused);
+    expect(Reflect.get(outcome as Error, "code")).toBe("view_changed");
+    expect(await readStudioReviewRefusals(world.db, address)).toEqual({ head: null, refusals: [] });
+  });
+
+  test("a binding refusal is listed to the owner without claiming an earlier version", async () => {
+    const world = await memberWorld();
+    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
+    await recordStaleDecisionRefusal(world.rt, address, { challengeId: prepared.challengeId, actor: world.input.person, error: new StudioDecisionRefused("binding_moved", "the binding moved") });
+    expect((await readStudioReviewRefusals(world.db, address)).refusals.map(({ code }) => code)).toEqual(["binding_moved"]);
+    const owners = (await callLines(world, world.ownerAccess)).filter((line) => line.includes("was refused"));
+    expect(owners).toHaveLength(1);
+    expect(owners[0]).toStartWith(`Storyboard: a call by ${MEMBER_EMAIL} was refused because what it covered had changed, `);
+    expect(owners[0]).not.toContain("earlier version");
   });
 });
 

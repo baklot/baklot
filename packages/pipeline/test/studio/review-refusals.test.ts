@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import type { Principal } from "../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
@@ -84,7 +85,10 @@ async function refusedWith(attempt: Promise<unknown>): Promise<StudioDecisionRef
   }
   throw new Error("expected a refusal");
 }
-const refusalWithCode = (code: string): Error => Object.assign(new Error("refused"), { code });
+/** A refusal the review engine itself made: the only kind the history keeps. */
+const typed = (code: "version_superseded" | "binding_moved" | "invalid_assertion" | "challenge_consumed"): StudioDecisionRefused => new StudioDecisionRefused(code, "refused");
+/** An error that only carries a code, as any refusal in the studio does: not the engine's own stale check. */
+const withCode = (code: string): Error => Object.assign(new Error("refused"), { code });
 
 /** Runs a body with console.error captured, as the refusal module reports its own failures by name only. */
 async function logging<T>(body: () => Promise<T>): Promise<{ readonly result: T; readonly logged: readonly (readonly unknown[])[] }> {
@@ -109,6 +113,40 @@ async function replacedBoard(): Promise<{ readonly db: StateDatabase; readonly c
 
 const refusalHeadPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/reviewRefusalHead`;
 
+/** Counts every write a transaction makes, so a refusal can be shown to have written nothing. */
+function countingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: string[] } {
+  const writes: string[] = [];
+  return {
+    writes,
+    db: {
+      get: <T>(path: string) => db.get<T>(path),
+      listActions: (account, production) => db.listActions(account, production),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        get: <V>(path: string) => tx.get<V>(path),
+        create: (path, value) => { writes.push(path); tx.create(path, value); },
+        set: (path, value) => { writes.push(path); tx.set(path, value); },
+        delete: (path) => { writes.push(path); tx.delete(path); },
+      })),
+    },
+  };
+}
+
+/** A pause followed by its owner's resume. The released hold keeps its id, so the work epoch moves to that id. */
+async function pauseAndResume(db: StateDatabase): Promise<void> {
+  const holdId = randomUUID();
+  const archivedBy = person(ACCOUNT);
+  const source = { kind: "pause_act", id: "pause-control" };
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), { format: "studio-resume-hold-v1", holdId, archivedAt: NOW, archivedBy, source, state: "held" });
+  });
+  await db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), {
+      format: "studio-resume-hold-v1", holdId, archivedAt: NOW, archivedBy, source, state: "released",
+      release: { previewDigest: studioDigest({ preview: holdId }), at: NOW, by: archivedBy }, wake: "done",
+    } as Json);
+  });
+}
+
 describe("refused review decisions are kept as owner history", () => {
   test("a call prepared on a replaced version is kept, once, and carries no authority", async () => {
     const { db, challengeId, error } = await replacedBoard();
@@ -121,7 +159,7 @@ describe("refused review decisions are kept as owner history", () => {
       subjectKeys: [BOARD_KEY], current: { [BOARD_KEY]: 2 }, actor: APPROVER, attempted: { kind: "decision", value: "approve" },
       code: "version_superseded", challengeId, at: NOW, authority: "none",
     }]);
-    expect(kept.head).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids: [kept.refusals[0]!.id], omitted: 0 });
+    expect(kept.head).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids: [kept.refusals[0]!.id], overflowed: false });
     // Nothing a gate or a decision reads moved, and the challenge was not consumed.
     expect(await loadStudioReviewState(db, ADDRESS)).toEqual(before);
     expect(before.versions.flatMap((version) => version.decisions)).toEqual([]);
@@ -132,31 +170,33 @@ describe("refused review decisions are kept as owner history", () => {
     expect((await refusedWith(record(db, challengeId, APPROVER))).code).toBe("version_superseded");
   });
 
-  test("only the stale call of the person who made it is kept", async () => {
+  test("only the review engine's stale refusal of the person who made the call is kept", async () => {
     const db = await commissioned();
     await openBoard(db, "only board");
     const prepared = await prepareApproval(db, APPROVER, 1);
     const challengeId = prepared.challengeId;
     const keep = (actor: Principal, error: Error, id = challengeId) => recordStaleDecisionRefusal({ db, clock }, ADDRESS, { challengeId: id, actor, error });
     const kept = async () => (await readStudioReviewRefusals(db, ADDRESS)).refusals.map(({ code }) => code);
-    // The version is still current: a changed view, a superseded code with nothing superseded, and other refusals keep nothing.
-    await keep(APPROVER, refusalWithCode("view_changed"));
-    await keep(APPROVER, refusalWithCode("version_superseded"));
-    await keep(APPROVER, refusalWithCode("invalid_assertion"));
-    await keep(APPROVER, refusalWithCode("challenge_consumed"));
+    // Another engine refusal, an error that only carries a stale code or a changed view, and a stale code the head contradicts keep nothing.
+    await keep(APPROVER, typed("invalid_assertion"));
+    await keep(APPROVER, typed("challenge_consumed"));
+    await keep(APPROVER, withCode("version_superseded"));
+    await keep(APPROVER, withCode("binding_moved"));
+    await keep(APPROVER, withCode("view_changed"));
     await keep(APPROVER, new Error("no code"));
+    await keep(APPROVER, typed("version_superseded"));
     expect(await kept()).toEqual([]);
     // A moved binding on a current version is kept as that.
-    await keep(APPROVER, refusalWithCode("binding_moved"));
+    await keep(APPROVER, typed("binding_moved"));
     expect(await kept()).toEqual(["binding_moved"]);
     // The version is replaced: another person's call, and a challenge nobody prepared, keep nothing.
     await openBoard(db, "replacement board");
-    await keep(OTHER_APPROVER, refusalWithCode("version_superseded"));
-    await keep(APPROVER, refusalWithCode("version_superseded"), "challenge-nobody-prepared");
+    await keep(OTHER_APPROVER, typed("version_superseded"));
+    await keep(APPROVER, typed("version_superseded"), "challenge-nobody-prepared");
     expect(await kept()).toEqual(["binding_moved"]);
     // Its own person's call is kept as superseded: one record per challenge and code.
-    await keep(APPROVER, refusalWithCode("version_superseded"));
-    await keep(APPROVER, refusalWithCode("view_changed"));
+    await keep(APPROVER, typed("version_superseded"));
+    await keep(APPROVER, typed("version_superseded"));
     expect(await kept()).toEqual(["binding_moved", "version_superseded"]);
   });
 
@@ -166,7 +206,7 @@ describe("refused review decisions are kept as owner history", () => {
     const prepared = await prepareApproval(db, APPROVER, 1);
     await record(db, prepared.challengeId, APPROVER);
     await openBoard(db, "replacement board");
-    await recordStaleDecisionRefusal({ db, clock }, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER, error: refusalWithCode("version_superseded") });
+    await recordStaleDecisionRefusal({ db, clock }, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER, error: typed("version_superseded") });
     expect(await readStudioReviewRefusals(db, ADDRESS)).toEqual({ head: null, refusals: [] });
   });
 
@@ -199,14 +239,46 @@ describe("refused review decisions are kept as owner history", () => {
     expect(await readStudioReviewRefusals(db, ADDRESS)).toEqual({ head: null, refusals: [] });
   });
 
-  test("a production keeps a bounded number of refusals and counts the rest", async () => {
-    const { db, challengeId, error } = await replacedBoard();
+  test("a refusal is kept only under the work epoch its challenge was prepared under", async () => {
+    // Refused under the epoch before any hold, then a pause and a resume: the history is not written under the epoch that follows.
+    const stale = await replacedBoard();
+    await pauseAndResume(stale.db);
+    const { logged } = await logging(() => recordStaleDecisionRefusal({ db: stale.db, clock }, ADDRESS, { challengeId: stale.challengeId, actor: APPROVER, error: stale.error }));
+    expect(logged).toEqual([["Studio refused decision was not recorded", "StudioWorkStopped"]]);
+    expect(await readStudioReviewRefusals(stale.db, ADDRESS)).toEqual({ head: null, refusals: [] });
+    // Control: a call prepared after the resume belongs to the new epoch, and its refusal is kept.
+    const db = await commissioned();
+    await pauseAndResume(db);
+    await openBoard(db, "first board");
+    const prepared = await prepareApproval(db, APPROVER, 1);
+    await openBoard(db, "second board");
+    const error = await refusedWith(record(db, prepared.challengeId, APPROVER));
+    await recordStaleDecisionRefusal({ db, clock }, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER, error });
+    expect((await readStudioReviewRefusals(db, ADDRESS)).refusals.map(({ code }) => code)).toEqual(["version_superseded"]);
+  });
+
+  test("past the cap a refusal sets one overflow flag and every later one writes nothing", async () => {
+    const db = await commissioned();
+    await openBoard(db, "first board");
+    const [one, two] = [await prepareApproval(db, APPROVER, 1), await prepareApproval(db, APPROVER, 1)];
+    await openBoard(db, "second board");
     const ids = Array.from({ length: STUDIO_REVIEW_REFUSAL_LIMIT }, (_, index) => `refusal-${index.toString(16).padStart(64, "0")}`);
-    await db.transaction(async (tx) => tx.set(refusalHeadPath, { format: "review-refusal-head-v1", productionId: PRODUCTION, ids, omitted: 0 }));
-    await recordStaleDecisionRefusal({ db, clock }, ADDRESS, { challengeId, actor: APPROVER, error });
-    expect(await db.get(refusalHeadPath)).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids, omitted: 1 });
-    const id = `refusal-${studioDigest({ challengeId, code: "version_superseded" }).slice("sha256:".length)}`;
-    expect(await db.get(`${hostedProductionPath(ACCOUNT, PRODUCTION)}/reviewRefusals/${id}`)).toBeNull();
+    await db.transaction(async (tx) => tx.set(refusalHeadPath, { format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: false }));
+    const observed = countingWrites(db);
+    const keep = (challengeId: string) => recordStaleDecisionRefusal({ db: observed.db, clock }, ADDRESS, { challengeId, actor: APPROVER, error: typed("version_superseded") });
+    await keep(one.challengeId);
+    expect(observed.writes).toEqual([refusalHeadPath]);
+    expect(await db.get(refusalHeadPath)).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: true });
+    // The same challenge again and another stale one: nothing is written, so no read of the history can be invalidated by them.
+    observed.writes.length = 0;
+    await keep(one.challengeId);
+    await keep(two.challengeId);
+    expect(observed.writes).toEqual([]);
+    expect(await db.get(refusalHeadPath)).toEqual({ format: "review-refusal-head-v1", productionId: PRODUCTION, ids, overflowed: true });
+    for (const challengeId of [one.challengeId, two.challengeId]) {
+      const id = `refusal-${studioDigest({ challengeId, code: "version_superseded" }).slice("sha256:".length)}`;
+      expect(await db.get(`${hostedProductionPath(ACCOUNT, PRODUCTION)}/reviewRefusals/${id}`)).toBeNull();
+    }
   });
 
   test("a stored refusal or head that is not exactly ours is an integrity error", async () => {

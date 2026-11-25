@@ -220,7 +220,8 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
         if (refusal.stage !== record.stage.decision.humanStage) continue;
         const day = studioDayMonth(refusal.at, timeZone);
         const who = await actorWords(rt.db, access, refusal.actor);
-        items.push({ kind: "call", at: refusal.at, when: day, stage, text: `${stage.label}: a call${who} on an earlier version was refused, ${day}` });
+        const what = refusal.code === "version_superseded" ? "on an earlier version was refused" : "was refused because what it covered had changed";
+        items.push({ kind: "call", at: refusal.at, when: day, stage, text: `${stage.label}: a call${who} ${what}, ${day}` });
       }
     }
   }
