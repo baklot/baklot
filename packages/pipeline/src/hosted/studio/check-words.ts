@@ -46,7 +46,7 @@ export function studioRepairSteering(checks: readonly StudioInstrumentCheck[]): 
  for (const check of checks) {
   if (!technical.includes(check.instrument) || check.result !== "fail" || check.decides === false) continue;
   const label = CHECK_WORDS[check.instrument]?.labels[check.check];
-  if (label === undefined || check.reasons.length === 0 || check.measured === undefined) throw new Error("the failed check has no repair wording");
+  if (label === undefined || check.reasons.length === 0 || check.measured == null) throw new Error("the failed check has no repair wording");
   for (const reason of check.reasons) {
    const words = measurementReason(reason, check.measured.values);
    if (words === null) throw new Error("the failed check has no repair wording");
