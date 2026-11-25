@@ -17,6 +17,10 @@ import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts"
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { studioProductionVoiceLines } from "../../src/hosted/studio/production-audio.ts";
 import { studioReviewMediaFor } from "../../src/hosted/studio/review-media.ts";
+import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
+import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
+import type { StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { F3_ACCOUNT_ID, F3_PRODUCTION_ID, seedF3 } from "./fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 
@@ -144,5 +148,45 @@ describe("a recorded animatic", () => {
     expect(moved).toEqual({ kind: "stale" });
     expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))?.pointer.revision).toBe(version - 1);
     expect(w.reviewStarts).toEqual([]);
+  }, 240_000);
+
+  test("the animatic and screening stages show its player, and hand the review service the source its copy was asked for", async () => {
+    const w = await world();
+    const { sources, plan } = await sourcesOf(w);
+    const version = ((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))?.pointer.revision ?? 0) + 1;
+    const { build, requested } = await rendered(w, sources, version);
+    const recorded = await recordStudioAnimatic(w.rt, ADDRESS, { build, plan, renderId: requested.renderId, inputs: [] });
+    if (recorded.kind !== "recorded") throw new Error("the animatic was not recorded");
+
+    const animatic = STUDIO_STAGE_MODULES.animatic;
+    const read = await studioReviewMediaFor(w.db, ADDRESS, "animatic", version);
+    const source = await animatic.reviewSource?.(w.rt, ADDRESS, version, "animatic");
+    expect(source).not.toBeNull();
+    expect(studioDigest(source!)).toBe(read!.record.sourceDigest);
+    expect(await animatic.reviewSource?.(w.rt, ADDRESS, version - 1, "animatic")).toMatchObject({ version: version - 1, frames: null, programs: [{ key: "DEFAULT_MEDIA", mediaType: "video/mp4" }], tracks: [{ items: [{ id: "animatic" }] }] });
+
+    const state = await loadStudioBindingState(w.db, ADDRESS, w.rt.release!);
+    const primary = (await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" }))!;
+    const context = (definition: StudioStageContext["definition"]): StudioStageContext => ({
+      rt: w.rt, address: ADDRESS, person: { kind: "person", accountId: F3_ACCOUNT_ID }, reads: { release: w.rt.release!, agentGrants: [] },
+      definition, artifacts: [primary], primary, binding: state, placement: null, effective: null,
+      madeBy: { maker: { kind: "system", label: "studio.animatic" }, at: primary.revision.createdAt },
+    });
+    const registry = loadStudioStageRegistry().byId;
+    expect(await animatic.made(context(registry.animatic))).toMatchObject({ kind: "player", player: { stageId: "animatic", focus: "picture", current: version, state: "preparing" } });
+
+    const statePath = `${hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)}/reviewMedia/${read!.record.id}/state/current`;
+    await w.db.transaction(async (tx) => {
+      tx.set(statePath, {
+        schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(NOW).toISOString(), failure: null,
+        outputs: {
+          rate: 30, frames: build.frames, timeline: { digest: studioDigest("review timeline"), bytes: 100 },
+          proxies: [{ key: "DEFAULT_MEDIA", digest: studioDigest("review copy"), mediaType: "video/mp4", bytes: 100, frames: build.frames, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }],
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null,
+        },
+      });
+    });
+    expect(await animatic.made(context(registry.animatic))).toMatchObject({ kind: "player", player: { focus: "picture", current: version, state: "ready" } });
+    expect(await STUDIO_STAGE_MODULES.screening.made(context(registry.screening))).toMatchObject({ kind: "player", player: { stageId: "animatic", focus: "screening", current: version, state: "ready" } });
   }, 240_000);
 });
