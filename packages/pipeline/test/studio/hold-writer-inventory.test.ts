@@ -33,8 +33,15 @@ const WORK_STARTERS = [
   "requestAgentWorkDispatch", "requestStudioReviewMedia", "runProductionWork", "armStudioSendPermit", "startStudioCloudRunJob", "sendStudioChange",
 ] as const;
 const ATTESTATION_READER = "packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
-const ATTESTATION_REFERENCES: readonly string[] = [ATTESTATION_READER, "packages/pipeline/src/hosted/studio/change-send-index.ts", "scripts/studio-migrations/hold-readiness.ts"];
-const ATTESTATION_WRITER = "scripts/studio-migrations/hold-readiness.ts";
+const ATTESTATION_OPERATOR = "scripts/studio-migrations/hold-readiness.ts";
+const ATTESTATION_REVOKER = "scripts/studio-migrations/hold-attestation-revoke.ts";
+const ATTESTATION_REFERENCES: readonly string[] = [ATTESTATION_READER, "packages/pipeline/src/hosted/studio/change-send-index.ts", ATTESTATION_OPERATOR, ATTESTATION_REVOKER];
+/** Who may change the attestation document, and how: the operator creates, replaces and deletes it, and the deploy's revoke step only deletes it. */
+const ATTESTATION_WRITERS: Readonly<Record<string, readonly string[]>> = {
+  [ATTESTATION_OPERATOR]: ["create", "set", "delete"],
+  [ATTESTATION_REVOKER]: ["delete"],
+};
+const ATTESTATION_WRITERS_TEXT = Object.entries(ATTESTATION_WRITERS).map(([file, calls]) => `${file} (${calls.join(", ")})`).join(" and ");
 const RECEIPT_WRITERS: readonly string[] = ["packages/pipeline/src/hosted/studio/change-send-index.ts", "packages/pipeline/src/hosted/studio/commission.ts", "scripts/studio-migrations/hold-readiness.ts"];
 
 const posix = (path: string): string => path.split(sep).join("/");
@@ -167,8 +174,8 @@ export function documentWriterProblems(root: string): string[] {
       if (ts.isCallExpression(node)) {
         const callee = ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : ts.isIdentifier(node.expression) ? node.expression.text : "";
         const first = node.arguments[0];
-        if (["create", "set", "delete"].includes(callee) && first !== undefined && ts.isIdentifier(first) && first.text === "STUDIO_WRITER_ATTESTATION_PATH" && file !== ATTESTATION_WRITER) {
-          problems.push(`${file} writes the attestation; only ${ATTESTATION_WRITER} does`);
+        if (["create", "set", "delete"].includes(callee) && first !== undefined && ts.isIdentifier(first) && first.text === "STUDIO_WRITER_ATTESTATION_PATH" && !(ATTESTATION_WRITERS[file]?.includes(callee) ?? false)) {
+          problems.push(`${file} writes the attestation; only ${ATTESTATION_WRITERS_TEXT} do`);
         }
         if (callee === "writeStudioChangeSendReadiness" && !RECEIPT_WRITERS.includes(file)) problems.push(`${file} writes a readiness receipt; only ${RECEIPT_WRITERS.join(" and ")} do`);
       }
@@ -274,17 +281,27 @@ describe("the inventory analyzer", () => {
     expect(inventoryProblems(root, [writer({ id: "migrate", entry: "scripts/migrate.ts" })], [{ entry: "scripts/migrate.ts", reason: "reads" }])).toContain("reader scripts/migrate.ts is listed as a writer too");
   });
 
-  test("the attestation is written by the operator script alone, and a receipt by the create path and the operator", () => {
+  test("the operator script writes the attestation, the deploy's revoke script only deletes it, and a receipt is written by the create path and the operator", () => {
     const attestation = `export const STUDIO_WRITER_ATTESTATION_PATH = "studioHold/writerAttestation";\n`;
     const files = (extra: Record<string, string>) => repo({
       [ATTESTATION_READER]: `${attestation}export function read(tx) { return tx.get(STUDIO_WRITER_ATTESTATION_PATH); }\n`,
-      [ATTESTATION_WRITER]: `tx.create(STUDIO_WRITER_ATTESTATION_PATH, value);\n`, ...extra,
+      [ATTESTATION_OPERATOR]: `tx.create(STUDIO_WRITER_ATTESTATION_PATH, value);\n`, ...extra,
     });
+    const only = "only scripts/studio-migrations/hold-readiness.ts (create, set, delete) and scripts/studio-migrations/hold-attestation-revoke.ts (delete) do";
     expect(documentWriterProblems(files({}))).toEqual([]);
     expect(documentWriterProblems(files({ "apps/studio/server/routes/rogue.ts": `tx.set(STUDIO_WRITER_ATTESTATION_PATH, value);\n` }))).toEqual([
-      "apps/studio/server/routes/rogue.ts reaches the attestation document", "apps/studio/server/routes/rogue.ts writes the attestation; only scripts/studio-migrations/hold-readiness.ts does",
+      "apps/studio/server/routes/rogue.ts reaches the attestation document", `apps/studio/server/routes/rogue.ts writes the attestation; ${only}`,
+    ]);
+    // The revoke script deletes the document and does nothing else to it; no other file deletes it.
+    expect(documentWriterProblems(files({ [ATTESTATION_REVOKER]: `tx.delete(STUDIO_WRITER_ATTESTATION_PATH);\n` }))).toEqual([]);
+    for (const call of ["set", "create"]) {
+      expect({ call, problems: documentWriterProblems(files({ [ATTESTATION_REVOKER]: `tx.${call}(STUDIO_WRITER_ATTESTATION_PATH, value);\n` })) }).toEqual({ call, problems: [`${ATTESTATION_REVOKER} writes the attestation; ${only}`] });
+    }
+    expect(documentWriterProblems(files({ "scripts/studio-migrations/other.ts": `tx.delete(STUDIO_WRITER_ATTESTATION_PATH);\n` }))).toEqual([
+      "scripts/studio-migrations/other.ts reaches the attestation document", `scripts/studio-migrations/other.ts writes the attestation; ${only}`,
     ]);
     expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `await tx.delete("studioHold/writerAttestation");\n` }))).toEqual(["apps/studio/server/rogue.ts names the attestation's collection; only packages/pipeline/src/hosted/studio/hold-writer-cutover.ts does"]);
+    expect(documentWriterProblems(files({ [ATTESTATION_REVOKER]: `const path = "studioHold/writerAttestation";\n` }))).toEqual([`${ATTESTATION_REVOKER} names the attestation's collection; only packages/pipeline/src/hosted/studio/hold-writer-cutover.ts does`]);
     expect(documentWriterProblems(files({ "apps/studio/server/rogue.ts": `writeStudioChangeSendReadiness(tx, address, receipt);\n` }))).toEqual([
       "apps/studio/server/rogue.ts writes a readiness receipt; only packages/pipeline/src/hosted/studio/change-send-index.ts and packages/pipeline/src/hosted/studio/commission.ts and scripts/studio-migrations/hold-readiness.ts do",
     ]);
