@@ -22,6 +22,7 @@ import {
   DEPS, SIZE_LINE, WORK, acceptStage, acceptedWorld, exhaustedStillWorld, failTechnical, makeAll, passIntentGates, payloadOf, runAction, spend, studioRuntime,
   takesMade, variedStills, type World,
 } from "../../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { DESKTOP_VIEWPORT, measureStudioPage, STUDIO_VIEWPORTS } from "../measure.ts";
 import type { LaneStack } from "../lanes.ts";
 
 export const name = "l-prod";
@@ -123,6 +124,31 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
   const passed = decided.shots.filter((item) => item.gates.review === "passed").length;
   requireThat(passed === F3_SHOT_IDS.length, `${passed} review gates passed`);
   lines.push(`take round: opened and decided at the engine, not through the stage handler (it says "${waiting.why}"); ${F3_SHOT_IDS.length} takes approved with one passkey; ${passed} review gates passed`);
+
+  // D: the production stages' pages in the signed-in browser, on the stack's starter production. Its intent is not locked, so
+  // each page shows what a person sees before the stills are made: Sources a card to a shot that waits, the others nothing yet.
+  const { page } = stack.session;
+  const origin = stack.local.origin;
+  for (const stageId of ["sources", "takes", "shot-review"] as const) {
+    await page.goto(`${origin}/studio/${encodeURIComponent(stack.productionId)}/${stageId}`, { waitUntil: "load" });
+    await page.waitForSelector(`main[data-screen="${stageId}"][data-ready="true"]`);
+    const words = await page.evaluate(() => ({
+      title: document.querySelector(".stage-head h1")?.textContent?.trim() ?? "",
+      made: document.querySelector(".stage-made .made-by")?.textContent?.trim() ?? "",
+      round: document.querySelector(".still-round .still-round-line")?.textContent?.trim() ?? null,
+      cards: Array.from(document.querySelectorAll(".still-card")).map((card) => `${card.querySelector("h3")?.textContent ?? ""} ${card.querySelector(".shot-state .stamp")?.textContent ?? ""}: ${card.querySelector(".shot-state-line")?.textContent ?? ""}`),
+    }));
+    for (const viewport of STUDIO_VIEWPORTS) {
+      await page.setViewportSize(viewport);
+      const measured = await measureStudioPage(page, { keyboard: true });
+      requireThat(measured.failures.length === 0, `${stageId} at ${viewport.width}x${viewport.height}: ${measured.failures.join("; ")}`);
+    }
+    requireThat(words.title !== "" && words.made !== "", `${stageId} drew ${JSON.stringify(words)}`);
+    requireThat(stageId !== "sources" || (words.round !== null && words.cards.length > 0), `Sources drew no still round: ${JSON.stringify(words)}`);
+    const shown = words.round === null ? `"${words.made}"` : `"${words.round}" ${words.cards.length} ${words.cards.length === 1 ? "card" : "cards"} (${[...new Set(words.cards.map((card) => card.replace(/^\S+ /, "")))].join("; ")})`;
+    lines.push(`${words.title} page before the stills: ${shown}; measured at ${STUDIO_VIEWPORTS.length} viewports with the keyboard`);
+  }
+  await page.setViewportSize(DESKTOP_VIEWPORT);
 
   const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
   requireThat(external === 0, `the lane made ${external} non-loopback requests`);
