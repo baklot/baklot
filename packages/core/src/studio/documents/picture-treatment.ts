@@ -1,29 +1,27 @@
 import { z } from "zod";
-import { digestSchema, localIdSchema, nonEmptyStringSchema } from "../common.ts";
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
-/** The sha256 of contracts/studio/documents/picture-treatment.schema.json. The mirror agreement test checks this pin. */
-export const PICTURE_TREATMENT_SCHEMA_SHA256 = "5caa5fb8fbcdc2fd38fa9e0bd104d32dc7ab79a465693aea7b2a474536ee4af4";
+export const PICTURE_TREATMENT_SCHEMA_SHA256 = "9bb1fde2300788334f80c54f8e2edb6eb0a51265de4361b462e4b75b91c76b1a";
 
-const gradeSchema = z
-  .object({
-    look: nonEmptyStringSchema,
-    gradeIntent: nonEmptyStringSchema,
-    lutDigest: digestSchema.optional(),
-  })
-  .strict();
+const channel = z.number().min(-0.3).max(0.3).multipleOf(0.001);
+const rgb = z.object({ r: channel, g: channel, b: channel }).strict();
+export const pictureFilterSchema = z.object({
+  colorbalance: z.object({ shadows: rgb, midtones: rgb, highlights: rgb }).strict(),
+  eq: z.object({
+    contrast: z.number().min(0.7).max(1.3).multipleOf(0.001),
+    brightness: z.number().min(-0.1).max(0.1).multipleOf(0.001),
+    saturation: z.number().min(0.6).max(1.4).multipleOf(0.001),
+    gamma: z.number().min(0.8).max(1.25).multipleOf(0.001),
+  }).strict(),
+}).strict();
+export type PictureFilter = z.infer<typeof pictureFilterSchema>;
 
-/**
- * The grade specification the graded render derives from (phase 9, station 36; BUILD-3), keyed by shot id. The schema
- * states every rule a single document can check, so this mirror adds no refinement.
- */
-export const pictureTreatmentSchema = z
-  .object({
-    schemaVersion: z.literal(1),
-    grades: z.record(localIdSchema, gradeSchema).refine((grades) => Object.keys(grades).length > 0, "must name at least one shot grade"),
-  })
-  .strict();
-
+export const pictureTreatmentSchema = z.object({
+  schemaVersion: z.literal(2),
+  look: z.string().min(1).max(300),
+  gradeIntent: z.string().min(1).max(600),
+  filter: pictureFilterSchema,
+}).strict();
 export type PictureTreatment = z.infer<typeof pictureTreatmentSchema>;
 
 export function validatePictureTreatment(value: unknown): StudioValidationResult<PictureTreatment> {

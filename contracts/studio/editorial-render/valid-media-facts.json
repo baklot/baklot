@@ -1,0 +1,19 @@
+{
+  "format": "studio-media-facts-v1",
+  "schemaVersion": 1,
+  "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+  "mediaType": "video/mp4",
+  "frames": 90,
+  "rate": 30,
+  "durationSeconds": 3,
+  "width": 1920,
+  "height": 1080,
+  "audio": false,
+  "silences": null,
+  "renderId": "render_0326481ca0a7efc50f6224d7b5b86c1a",
+  "probedAt": "2026-11-16T12:00:00Z",
+  "tool": {
+    "name": "ffprobe",
+    "version": "7.1"
+  }
+}
