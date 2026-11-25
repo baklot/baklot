@@ -55,7 +55,7 @@ export interface StudioLiveRouteOptions {
   readonly stallMs?: number;
   /** A test shortens how long an ended stream is given to close. Production keeps 5 seconds. */
   readonly endGraceMs?: number;
-  /** A test stands in for the read of which stages a person may see, for the streams it opens. Production reads them from the person's own frame. */
+  /** A test stands in for the read of which stages a person may see, for the streams it opens and the polls it answers. Production reads them from the person's own frame. */
   readonly visible?: (access: StudioAccess) => Promise<StudioLiveVisible>;
 }
 
@@ -235,6 +235,7 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
   /** Whether the session the stream was opened with is still signed in, for the same person. */
   const signedIn = (client: Client): Promise<boolean> => stillSignedIn(client.deps, client.token, client.who);
   const visibleFor = options.visible ?? ((access: StudioAccess) => visibleOf(rt, access, inStream));
+  const visibleOnRequest = options.visible ?? ((access: StudioAccess) => visibleOf(rt, access, inRequest));
 
   /** Brings one client up to the feed: what concerns it after its position, then who is on the stages. */
   async function serve(client: Client, head: Awaited<ReturnType<typeof readStudioLiveHead>>, viewers: Awaited<ReturnType<typeof readStudioPresence>>, at: number): Promise<void> {
@@ -339,9 +340,12 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
         let hub: Hub | undefined;
         let client: Client | undefined;
         try {
-          const visible = await visibleFor(access);
-          const key = liveCursorKey(ctx.deps.vaultMaster, access.address.accountId, access.address.productionId, who.accountId);
+          // The log is read first, then who the person is and what they may see: a stage can leave their scope, and a note on it be
+          // written, between two reads, and what is replayed is then cut to a scope at least as new as the log it came from.
           const head = await readStudioLiveHead(rt.db, access.address);
+          const current = await inStream(() => accessOf(rt, ctx, who));
+          const visible = await visibleFor(current);
+          const key = liveCursorKey(ctx.deps.vaultMaster, current.address.accountId, current.address.productionId, who.accountId);
           if (ctx.signal.aborted) return;
           // Everything above awaited: the session may have been signed out meanwhile. Nothing is opened or sent for one that has,
           // and nothing is awaited between this check and the first frame.
@@ -351,7 +355,7 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
           const stream = ctx.stream(200, STREAM_HEADERS);
           const opened = now();
           client = {
-            who, deps: ctx.deps, token, key, stream, productionId: access.address.productionId, openedAt: opened, access, visible, checkedAt: opened,
+            who, deps: ctx.deps, token, key, stream, productionId: current.address.productionId, openedAt: opened, access: current, visible, checkedAt: opened,
             cursor: head.seq, presence: "[]", wrote: opened, backlogSince: null, ended: false,
           };
           // The stream starts at the cursor the page gave it, or at the newest entry that concerns it. `ready` carries that position
@@ -380,11 +384,13 @@ export function studioLiveRoutes(rt: StudioRuntime, options: StudioLiveRouteOpti
       handle: async (ctx) => {
         const session = await requireBrowserSession(ctx, { members: true });
         const who: Who = { accountId: session.accountId, email: session.email };
-        const access = await accessOf(rt, ctx, who);
+        // Who they are and what they may see are read after the log, so what is sent is cut to a scope at least as new as the entries.
+        const early = await accessOf(rt, ctx, who);
         const cursor = cursorOf(ctx, false);
-        const visible = await visibleOf(rt, access, inRequest);
+        const [head, viewers] = await Promise.all([readStudioLiveHead(rt.db, early.address), readStudioPresence(rt.db, early.address, now())]);
+        const access = await accessOf(rt, ctx, who);
+        const visible = await visibleOnRequest(access);
         const key = liveCursorKey(ctx.deps.vaultMaster, access.address.accountId, access.address.productionId, who.accountId);
-        const [head, viewers] = await Promise.all([readStudioLiveHead(rt.db, access.address), readStudioPresence(rt.db, access.address, now())]);
         const read = studioLiveRead(head, positionOfCursor(key, cursor, head.seq), visible);
         ctx.json(200, {
           seq: sealLiveCursor(key, read.position),

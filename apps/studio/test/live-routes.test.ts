@@ -557,7 +557,7 @@ describe("streams are bounded and end when access does", () => {
  * A stream whose socket takes nothing, which the server's own sockets cannot be made to do at a size a test can write. It is the
  * context a route is given, with a stream a test controls: how much is queued, and whether closing it is up to the server.
  */
-describe("a stream that stops accepting writes is let go", () => {
+describe("streams the test holds: they stop reading, and what their person may see changes", () => {
   class StalledStream implements StudioStream {
     readonly chunks: string[] = [];
     queued = 0;
@@ -589,10 +589,10 @@ describe("a stream that stops accepting writes is let go", () => {
   function routeWith(options: StudioLiveRouteOptions) {
     const route = studioLiveRoutes(studioRuntimeOf(deps), { tickMs: 5, ...options }).find((candidate) => candidate.method === "GET" && candidate.path.endsWith("/events"));
     if (route === undefined) throw new Error("no events route");
-    return (session: Session) => {
+    return (session: Session, search = "") => {
       const stream = new StalledStream();
       const context = {
-        method: "GET", url: new URL(`http://localhost${events()}`), params: { id: productionId }, headers: { cookie: session.cookie },
+        method: "GET", url: new URL(`http://localhost${events()}${search}`), params: { id: productionId }, headers: { cookie: session.cookie },
         signal: new AbortController().signal, remoteAddress: "127.0.0.1", body: Buffer.alloc(0), deps,
         readJson: () => { throw new Error("no body"); }, json: () => undefined, send: () => undefined, setCookie: () => undefined, setSessionCookie: () => undefined,
         stream: () => stream,
@@ -602,7 +602,25 @@ describe("a stream that stops accepting writes is let go", () => {
       return { stream, done: Promise.resolve().then(() => route.handle(ctx)) };
     };
   }
-  const streaming = (session: Session, options: StudioLiveRouteOptions) => routeWith(options)(session);
+  const streaming = (session: Session, options: StudioLiveRouteOptions, search = "") => routeWith(options)(session, search);
+  /** The poll route given a context a test holds, so what it answers is read from the call and not from a socket. */
+  function pollWith(options: StudioLiveRouteOptions) {
+    const route = studioLiveRoutes(studioRuntimeOf(deps), options).find((candidate) => candidate.method === "GET" && candidate.path.endsWith("/changes"));
+    if (route === undefined) throw new Error("no changes route");
+    return async (session: Session, search = ""): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> => {
+      const held: { answer: { readonly status: number; readonly body: Record<string, unknown> } | null } = { answer: null };
+      const context = {
+        method: "GET", url: new URL(`http://localhost${changes()}${search}`), params: { id: productionId }, headers: { cookie: session.cookie },
+        signal: new AbortController().signal, remoteAddress: "127.0.0.1", body: Buffer.alloc(0), deps,
+        readJson: () => { throw new Error("no body"); }, json: (status: number, body: Record<string, unknown>) => { held.answer = { status, body }; },
+        send: () => undefined, setCookie: () => undefined, setSessionCookie: () => undefined,
+        stream: () => { throw new Error("a poll opens no stream"); },
+      };
+      await route.handle(context as unknown as StudioContext);
+      if (held.answer === null) throw new Error("the poll answered nothing");
+      return held.answer;
+    };
+  }
   const ready = async (stream: StalledStream): Promise<void> => {
     while (!stream.chunks.some((chunk) => chunk.includes("event: ready"))) await turn();
   };
@@ -669,6 +687,56 @@ describe("a stream that stops accepting writes is let go", () => {
     expect(reads).toBeGreaterThan(opened);
     stream.destroy();
     await done;
+  });
+
+  /**
+   * Between the person's access and the log, a review is replaced so the brief is no longer theirs, and a note is written on the
+   * brief. What the route sends must be cut to the scope as it stands after the log was read, not to the one before it.
+   */
+  async function interleaved<T>(shown: { scope: StudioLiveVisible }, run: () => Promise<T>): Promise<T> {
+    const headPath = studioLiveHeadPath(ownerAddress());
+    const get = db.get.bind(db);
+    let done = false;
+    db.get = (async (path: string) => {
+      if (path === headPath && !done) {
+        done = true;
+        shown.scope = new Set(["storyboard"]);
+        await bump(["brief"], ["note"]);
+      }
+      return get(path);
+    }) as typeof db.get;
+    try {
+      const result = await run();
+      expect(done).toBe(true);
+      return result;
+    } finally {
+      db.get = get;
+    }
+  }
+
+  test("a stream reads the log before what the member may see, so a stage that left their scope meanwhile is not named in the replay", async () => {
+    const shown: { scope: StudioLiveVisible } = { scope: new Set(["storyboard", "brief"]) };
+    const seen = pollWith({ visible: async () => shown.scope });
+    const cursor = String((await seen(screener)).body["seq"]);
+    const { stream, done } = await interleaved(shown, async () => {
+      const opened = streaming(screener, { visible: async () => shown.scope }, `?after=${encodeURIComponent(cursor)}`);
+      await ready(opened.stream);
+      return opened;
+    });
+    expect(shown.scope).toEqual(new Set(["storyboard"]));
+    expect(stream.chunks.join("")).not.toContain("brief");
+    stream.destroy();
+    await done;
+  });
+
+  test("a poll reads the log before what the member may see too", async () => {
+    const shown: { scope: StudioLiveVisible } = { scope: new Set(["storyboard", "brief"]) };
+    const seen = pollWith({ visible: async () => shown.scope });
+    const cursor = String((await seen(screener)).body["seq"]);
+    const answered = await interleaved(shown, () => seen(screener, `?after=${encodeURIComponent(cursor)}`));
+    expect(answered.status).toBe(200);
+    expect(JSON.stringify(answered.body)).not.toContain("brief");
+    expect(answered.body["reset"]).toBe(false);
   });
 });
 

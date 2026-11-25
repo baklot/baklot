@@ -71,6 +71,10 @@ describe("which stages a write touches", () => {
     expect(studioLiveTouchOf(`${production}/imported/index`)).toEqual({ production: address, stages: "all", kind: "import" });
     expect(studioLiveTouchOf(`${production}/title/current`)).toEqual({ production: address, stages: "all", kind: "work" });
     expect(studioLiveTouchOf(`${production}/reviewVersions/00000000000000000002`)).toEqual({ production: address, stages: "all", kind: "work" });
+    expect(studioLiveTouchOf(`${production}/reviewDecisions/${b64("decision-one")}`)).toEqual({ production: address, stages: "all", kind: "work" });
+    // A person's private preparation is no change anyone should see: a passkey challenge, and the marker that consumes it, tell nobody.
+    expect(studioLiveTouchOf(`${production}/reviewChallenges/${b64("challenge-one")}`)).toBeNull();
+    expect(studioLiveTouchOf(`${production}/reviewChallenges/${b64("challenge-one")}/consumed/current`)).toBeNull();
     expect(studioLiveTouchOf(`${production}/invitations/inv_one`)).toEqual({ production: address, stages: "owner", kind: "team" });
     expect(studioLiveTouchOf(`${production}/changeRequests/${b64("one")}`)).toEqual({ production: address, stages: "owner", kind: "work" });
     expect(studioLiveTouchOf(`${production}/controller/current`)).toEqual({ production: address, stages: "all", kind: "work" });
@@ -97,6 +101,13 @@ describe("which stages a write touches", () => {
     expect([...found].filter(([family]) => !Object.hasOwn(STUDIO_LIVE_FAMILIES, family) && !defaulted.includes(family)).map(([family, file]) => `${family} (${file})`)).toEqual([]);
     for (const family of defaulted) expect(studioLiveTouchOf(`${production}/${family}/one`)).toEqual({ production: address, stages: "owner", kind: "work" });
     for (const [family, listed] of Object.entries(STUDIO_LIVE_FAMILIES)) expect([family, listed.reason.length > 20]).toEqual([family, true]);
+    // A family that is a person's private preparation (a challenge, a passkey, an assertion, a credential, a token, a session, a consumption
+    // marker) is never told to a member: it tells nobody or the owner alone. Found by name, so a family added later is held to it too.
+    const privateName = /challenge|passkey|assertion|credential|token|session|consumed/i;
+    const told = [...found.keys(), ...Object.keys(STUDIO_LIVE_FAMILIES)].filter((family) => privateName.test(family))
+      .filter((family) => !["none", "owner"].includes(STUDIO_LIVE_FAMILIES[family]?.scope ?? "owner"));
+    expect(told).toEqual([]);
+    expect(STUDIO_LIVE_FAMILIES["reviewChallenges"]?.scope).toBe("none");
   });
 
   test("the production's internal bookkeeping touches nothing, but the pause that a page shows is work", () => {
