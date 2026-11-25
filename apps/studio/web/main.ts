@@ -509,6 +509,9 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
   })]);
 }
 
+/** How often an asset page asks again while its make is being priced or made. */
+const MAKING_POLL_MS = 2000;
+
 /**
  * A shared asset's page: its one address, whichever production refers to it, so every inherited line opens it. Each call
  * and note is posted on the state the page shows, and the page is then read again where it was; withdrawing a rights
@@ -567,6 +570,22 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
     go: (path) => router.navigate(path, { replace: path === location.pathname }),
     reload: (typed) => renderAsset(context, signedIn, true, typed).catch((error: unknown) => failed(error, context.signal)),
   }, null, kept)], { keepScroll: reloaded });
+  // A make in progress moves on without a reload: the page reads the asset again every couple of seconds and draws it again
+  // once what it says has changed, which is the quote arriving or the version being made. It stops with the page or the session.
+  const making = view.making;
+  if (making !== null && (making.status === "pricing" || making.status === "approved")) {
+    let timer = 0;
+    const tick = async (): Promise<void> => {
+      if (context.signal.aborted || session !== signedIn) return;
+      const next = await api.asset(address, signedIn.csrfToken).catch(() => null);
+      if (context.signal.aborted || session !== signedIn) return;
+      // A changed page, or a read that failed, is drawn by the page's own read, which words every refusal.
+      if (next === null || next.viewDigest !== view.viewDigest) return renderAsset(context, signedIn, true).catch((error: unknown) => failed(error, context.signal));
+      timer = window.setTimeout(() => void tick(), MAKING_POLL_MS);
+    };
+    timer = window.setTimeout(() => void tick(), MAKING_POLL_MS);
+    context.signal.addEventListener("abort", () => window.clearTimeout(timer), { once: true });
+  }
 }
 
 /** A production's own address opens it on the stage that waits. */

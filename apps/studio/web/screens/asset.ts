@@ -277,7 +277,7 @@ function makingCall(view: AssetScreenView, making: AssetMakingView, actions: Pag
       approve.addEventListener("click", () => decide("approve"));
       decline.addEventListener("click", () => decide("decline"));
       return region(
-        h("p", { class: "call-question" }, `Approving starts ${view.name}, version 1: at most ${most} on your ${quote.provider} key.`),
+        h("p", { class: "call-question" }, `Approving starts ${view.name}, version ${making.version}: at most ${most} on your ${quote.provider} key.`),
         h("div", { class: "toolbar" }, approve, decline, making.hasPasskey ? null : h("a", { class: "button", href: `/account/passkey?next=${encodeURIComponent(assetPath(view.asset))}` }, "Add a passkey")),
         h(
           "div",

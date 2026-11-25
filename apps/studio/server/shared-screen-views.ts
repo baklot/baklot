@@ -71,13 +71,13 @@ export function makingScreenView(accountId: string, asset: StudioAssetRef, holde
  const again = making.status === "declined" ? { holderId: record.projectId, kind: record.kind, name: record.name, words: record.words, file: record.file } : null;
  return {
   accountId, asset, name: record.name, kindLabel: "Characters & voices", holder, craft: null,
-  purpose: "A character in this cast, made from the client's own reference image.", state: { kind: "making" },
+  purpose: "A character in this cast, made from the client's own reference image.", state: { kind: "making", status: making.status },
   call: { kind: "made", line: "", mayAsk: false }, madeBy: null, blocks: [], image: null,
   checked: { tools: [], reads: [], empty: "Nothing to check yet.", toolsEmpty: "No tool measures this.", agentsEmpty: "No agent has read this yet." },
   files: fileName === null ? [] : [{ name: fileName, line: `Added by you, ${studioDayMonth(new Date(record.createdAtMs).toISOString(), "UTC")}` }],
   versions: [], compare: null, uses: [], ifYouAccept: [], notes: [], withdraw: null, value: null, recompileWaiting: 0,
-  making: { actionId: record.actionId, status: making.status, quote, held: making.held, hasPasskey, again },
-  viewDigest: studioDigest({ asset, actionId: record.actionId, status: making.status, held: making.held, quote }),
+  making: { actionId: record.actionId, status: making.status, version: making.version, quote, held: making.held, hasPasskey, again },
+  viewDigest: studioDigest({ asset, actionId: record.actionId, status: making.status, version: making.version, held: making.held, quote }),
  };
 }
 
