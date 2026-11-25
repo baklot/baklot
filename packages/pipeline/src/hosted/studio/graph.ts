@@ -335,6 +335,27 @@ function passagePrevious(state: StudioBindingState, parsed: StudioSelector, para
  return "unavailable" in take ? take : { selector: text, entries: [take] };
 }
 
+/**
+ * The current revision of each artifact a selector's pattern matches. A gate that compares an artifact by its revision (a delivery
+ * manifest records the revision of each master specification) binds the revision as well as the content, since a write can raise a
+ * revision and leave the digest as it was. A revision is a number, so each entry's digest is the digest of that number.
+ */
+function artifactRevisions(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const resolved = resolveArtifactSelector(state, parsed, params, text);
+ if ("unavailable" in resolved) return resolved;
+ return { selector: text, entries: resolved.entries.map(({ id }) => ({ id, digest: studioDigest({ revision: state.artifacts.get(id)?.revision ?? null }) })) };
+}
+
+/** The current revision of the artifact the cut's locked edit decision names. */
+function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const locked = state.qualified?.get("locked")?.get(CUT_UNIT.id);
+ if (locked === undefined) return unavailable(`${text}: the locked edit decision is not available`);
+ if ("unavailable" in locked) return unavailable(`${text}: ${locked.unavailable}`);
+ const current = state.artifacts.get(locked.artifactId);
+ if (current === undefined) return unavailable(`${text}: ${locked.artifactId} has no current revision`);
+ return { selector: text, entries: [{ id: locked.artifactId, digest: studioDigest({ revision: current.revision }) }] };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
@@ -347,6 +368,8 @@ const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, p
  "constraints#picture": pictureFormat,
  "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
  "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
+ "master-spec#revision": artifactRevisions,
+ "edit-decision#locked-revision": lockedEditRevision,
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */
