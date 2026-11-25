@@ -9,8 +9,7 @@ import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/stu
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
@@ -65,7 +64,7 @@ export function studioRenderOutputStore(store: StudioMediaStore, address: Studio
  * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
  * that never asks a gate reads no file (L101).
  */
-export function studioRuntimeOf(deps: StudioServerDeps, db: StateDatabase = deps.db): StudioRuntime {
+export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   let predicate: IsProvenPredicate | undefined;
   const media = deps.media;
   const renderUrl = deps.renderUrl;
@@ -77,8 +76,8 @@ export function studioRuntimeOf(deps: StudioServerDeps, db: StateDatabase = deps
     },
   };
   return {
-    db,
-    ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
+    db: deps.db,
+    ...(studioLiveInner(deps.db) instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     clock: () => deps.clock.now(),
     leaseMs: LEASE_MS,
@@ -89,7 +88,7 @@ export function studioRuntimeOf(deps: StudioServerDeps, db: StateDatabase = deps
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);
     },
-    interpreter: studioChangeInterpreterOf(db === deps.db ? deps : { ...deps, db }, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
+    interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
@@ -118,11 +117,10 @@ export type StudioRequestListener = ((req: IncomingMessage, res: ServerResponse)
  * session through browserSessionOf, so an account comes from the session and never from the request.
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
-  // Every write the server makes to a production leaves an entry in its live feed (L-K 4.2). The runtime keeps the store
-  // it was given to decide on the test-only cutover, so that decision still reads the one under the feed.
+  // Every write the server makes to a production leaves an entry in its live feed (L-K 4.2).
   const live = withStudioLiveFeed(deps.db, { clock: () => deps.clock.now() });
   const served: StudioServerDeps = { ...deps, db: live };
-  const runtime = studioRuntimeOf(deps, live);
+  const runtime = studioRuntimeOf(served);
   const agentWork = createStudioAgentWorkAdapter({
     rt: runtime,
     taskFor: (stageId) => loadStudioAgentTasks()[stageId],

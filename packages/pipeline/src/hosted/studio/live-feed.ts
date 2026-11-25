@@ -245,9 +245,12 @@ async function bumpOrGiveUp(db: StateDatabase, entry: Touched, options: StudioLi
  * Puts the feed around `db`. `get` and `listActions` pass through. A transaction that commits schedules one entry per
  * production it wrote to, naming the union of the stages and kinds of the attempt that committed, and does not wait for it:
  * a page learning of a change late costs less than a write that waited. The entries go to the database underneath, so
- * they never record themselves.
+ * they never record themselves. A database that already has the feed is returned as it is, so a store is wrapped once however
+ * many layers are given it. The body a caller passes keeps its name when it reaches the store: a store, or a test that holds
+ * one, tells transactions apart by it.
  */
 export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock): StudioLiveDatabase {
+  if (WRAPPED.has(db)) return db as StudioLiveDatabase;
   const pending = new Set<Promise<void>>();
   const wrapped: StudioLiveDatabase = {
     inner: db,
@@ -255,11 +258,13 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
     listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
     transaction: async <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => {
       let touched = new Map<string, Touched>();
-      const result = await db.transaction(async (tx) => {
+      const attempt = async (tx: StateTransaction): Promise<T> => {
         // The store may run the body again; only the attempt that commits is kept.
         touched = new Map();
         return body(recording(tx, touched));
-      });
+      };
+      Object.defineProperty(attempt, "name", { value: body.name, configurable: true });
+      const result = await db.transaction(attempt);
       for (const entry of touched.values()) {
         const run: Promise<void> = bumpOrGiveUp(db, entry, options).finally(() => { pending.delete(run); });
         pending.add(run);

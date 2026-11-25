@@ -159,6 +159,25 @@ describe("the live feed around a database", () => {
     expect(lines[0]).not.toContain(address.productionId);
   });
 
+  test("the body a caller passes keeps its name at the store, and a store wrapped twice is wrapped once", async () => {
+    const db = new MemoryStateDatabase();
+    const names: string[] = [];
+    const watching: StateDatabase = {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: (body) => { names.push(body.name); return db.transaction(body); },
+    };
+    const live = withStudioLiveFeed(watching, { clock });
+    await live.transaction(async function pinStageNoteMutation(tx) { tx.set(`${production}/stageNotes/storyboard`, 1); });
+    await live.flushLive();
+    expect(names[0]).toBe("pinStageNoteMutation");
+    // The entry is itself a transaction at the store, under its own name, and records nothing.
+    expect(names.length).toBe(2);
+    expect(withStudioLiveFeed(live, { clock: () => 0 })).toBe(live);
+    await withStudioLiveFeed(live, { clock }).transaction(async (tx) => { tx.set(`${production}/stageNotes/sources`, 1); });
+    await live.flushLive();
+    expect((await entries(db)).map((event) => event.seq)).toEqual([1, 2]);
+  });
+
   test("what the feed wraps is still reachable, and a check on the kind of store sees through it", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });
