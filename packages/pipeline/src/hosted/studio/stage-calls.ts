@@ -540,7 +540,7 @@ export interface StageCallInput {
  */
 export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
  if (input.view.imported === true) throw new StateValueIntegrityError("a call on an import is recorded by recordImportedStageCall: it has no continuation");
- const recorded = await recordCall(rt, address, input);
+ const recorded = await recordCall(rt, address, input, input.expectedEpoch);
  if (recorded.continuation === null) throw new StateValueIntegrityError("a call on a studio production has a continuation");
  return { callId: recorded.callId, continuation: recorded.continuation, epoch: recorded.epoch };
 }
@@ -551,13 +551,13 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
  */
 export async function recordImportedStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly epoch: string | null }> {
  if (input.view.imported !== true) throw new StateValueIntegrityError("recordImportedStageCall records a call on an import");
- const { callId, epoch } = await recordCall(rt, address, input);
+ const { callId, epoch } = await recordCall(rt, address, input, input.expectedEpoch);
  return { callId, epoch };
 }
 
-async function recordCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly continuation: StudioActToken | null; readonly epoch: string | null }> {
+async function recordCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput, expectedEpoch: string | null | undefined): Promise<{ readonly callId: string; readonly continuation: StudioActToken | null; readonly epoch: string | null }> {
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
+ const workFence = await assertStudioWorkActive(rt.db, address, expectedEpoch).catch((error: unknown) => {
   if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
   throw error;
  });
