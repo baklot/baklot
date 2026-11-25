@@ -73,6 +73,8 @@ export interface StudioAssetMaking {
   readonly version: number;
   readonly status: "pricing" | "quote" | "approved" | "held" | "declined";
   readonly held: string | null;
+  /** Whether nothing was sent and the make can be made again as it stands: a declined quote, or a make the studio did not start. */
+  readonly retry: boolean;
   readonly why: string;
   readonly fee: null | { readonly revision: number; readonly maximumMicros: number; readonly provider: string; readonly model: string; readonly catalogRevision: string; readonly quotedAtMs: number };
 }
@@ -249,6 +251,9 @@ export async function makeStudioFreeformAsset(rt: StudioRuntime, accountId: stri
   return { asset: request.asset, actionId: enqueued.actionId, requestId: enqueued.requestId };
 }
 
+/** The page's sentence for a make whose action ended with nothing sent to the provider and no decline: its dispatch was refused or it was cancelled. */
+const NOT_STARTED = "The studio did not send this to the provider, so the make has not started and nothing was charged. Make it again.";
+
 /** Where a make stands on its page. Null once the asset has its own version, or when no make is recorded for it. */
 export async function readStudioAssetMaking(db: StateDatabase, accountId: string, asset: StudioAssetRef): Promise<StudioAssetMaking | null> {
   if (!studioAssetRefSchema.safeParse(asset).success || asset.type !== "cast") return null;
@@ -263,12 +268,14 @@ export async function readStudioAssetMaking(db: StateDatabase, accountId: string
   const why = request?.content.pin ? "You pinned this model." : "The studio chose it from the models that can take this request.";
   const quote = fee === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, catalogRevision: fee.quote.catalogRevision, quotedAtMs: fee.quote.quotedAtMs };
   const outcome = job.outcome;
-  if (outcome !== null && outcome.outcome === "held") return { record, version, status: "held", held: outcome.detail, why, fee: quote };
-  if (fee !== null && fee.declined !== null) return { record, version, status: "declined", held: null, why, fee: quote };
-  if (job.state === "failed") return { record, version, status: "held", held: await failedMakeWords(db, accountId, outcome, fee), why, fee: quote };
-  if (job.state === "waiting_approval" && fee !== null) return { record, version, status: "quote", held: null, why, fee: quote };
-  if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, version, status: "approved", held: null, why, fee: quote };
-  if (job.state === "queued" || job.state === "running") return { record, version, status: "pricing", held: null, why, fee: quote };
+  if (outcome !== null && outcome.outcome === "held") return { record, version, status: "held", held: outcome.detail, retry: false, why, fee: quote };
+  if (fee !== null && fee.declined !== null) return { record, version, status: "declined", held: null, retry: true, why, fee: quote };
+  // An action that ended with nothing sent and no decline (its dispatch was refused, or it was cancelled) stays on its page as a make that did not start.
+  if (outcome !== null && outcome.outcome === "not_submitted") return { record, version, status: "held", held: NOT_STARTED, retry: true, why, fee: quote };
+  if (job.state === "failed") return { record, version, status: "held", held: await failedMakeWords(db, accountId, outcome, fee), retry: false, why, fee: quote };
+  if (job.state === "waiting_approval" && fee !== null) return { record, version, status: "quote", held: null, retry: false, why, fee: quote };
+  if ((job.state === "queued" || job.state === "running") && fee !== null && fee.approval !== null) return { record, version, status: "approved", held: null, retry: false, why, fee: quote };
+  if (job.state === "queued" || job.state === "running") return { record, version, status: "pricing", held: null, retry: false, why, fee: quote };
   return null;
 }
 

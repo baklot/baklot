@@ -13,6 +13,7 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
+import { dispatchRefusedOnce } from "./fixtures/refuse-dispatch.ts";
 import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
 import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload } from "../../src/hosted/studio/asset-new.ts";
 import { proposeStudioMadeAsset, recoverStudioMadeAsset } from "../../src/hosted/studio/asset-result.ts";
@@ -467,6 +468,31 @@ describe("a finished freeform make becomes the made version of its character", (
     expect(await replayOf(refused, "make-host-replay-ended")).toEqual(ended);
     expect(await requestOf(refused, ended.requestId)).toMatchObject({ status: "abandoned" });
     expect(await refused.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
+  });
+
+  test("a make whose dispatch permit was refused stays on its page as one that did not start, is listed as held, and can be made again once the sweep frees its slot", async () => {
+    const w = await world();
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
+    const made = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-refused", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
+    await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
+    await decide(w, made.actionId, 100);
+    const restore = dispatchRefusedOnce(w.db);
+    await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
+    restore();
+    // The authority refused, the reservation was cancelled and nothing was sent. The action is over, without a decline.
+    expect(w.sent).toHaveLength(0);
+    expect(await readStudioMediaJob(w.db, ADDRESS, made.actionId)).toMatchObject({ state: "done", outcome: { outcome: "not_submitted" } });
+    // The page and the library keep the make, as held, and offer it again. Before, both dropped it.
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", retry: true, held: "The studio did not send this to the provider, so the make has not started and nothing was charged. Make it again." });
+    const listed = async () => (await readStudioSharedLibrary(w.rt, ACCOUNT, OWNER, "own")).groups.flatMap((group) => group.assets);
+    expect(await listed()).toMatchObject([{ asset: CAST, word: "Held", state: { kind: "making", status: "held" } }]);
+    // The sweep ends the request and frees the slot, and the owner makes the same thing again as a new attempt, which is quoted.
+    expect(await afterStudioAct(w.rt, ADDRESS, { kind: "action_finished", actionId: made.actionId })).toBe("delivered");
+    expect(await w.db.get(studioAssetGenerationRequestPath(ACCOUNT, made.requestId))).toMatchObject({ status: "abandoned" });
+    expect(await w.db.get(studioAssetGenerationSlotPath(ACCOUNT, CAST_LAYER, "cast"))).toBeNull();
+    const again = await makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-again", holderId: "own", kind: "characters-voices", name: "Host", words: WORDS, file }, OWNER, ownerFence);
+    await advanceStudioMediaJob(w.db, ADDRESS, again.actionId, w.runtime);
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, again.asset)).toMatchObject({ status: "quote", retry: false });
   });
 
   test("the identical request after the character is accepted returns the same make, with its original base, and makes nothing new", async () => {

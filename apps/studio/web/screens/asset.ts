@@ -229,6 +229,17 @@ export function dollars(micros: number): string {
   return micros % 10_000 === 0 ? `$${(micros / 1_000_000).toFixed(2)}` : `$${(Math.ceil(micros / 100) / 10_000).toFixed(4)}`;
 }
 
+/** Makes the make's own inputs again as a new attempt when the button is pressed. A refusal is shown and the button comes back. */
+function bindMakeAgain(button: HTMLButtonElement, again: NonNullable<AssetMakingView["again"]>, actions: PageActions, show: (words: string) => void): void {
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    actions.makeAgain(again).then((asset) => actions.go(assetPath(asset))).catch((error: unknown) => {
+      show(assetMakeRefusal(error));
+      button.disabled = false;
+    });
+  });
+}
+
 /**
  * A freeform make's call (decision 0019 items 9 and 10, the mock's fee call): the studio getting its quote; the bounded
  * quote with Approve and Decline, each confirmed with the passkey; the approved make; a held make in the server's words;
@@ -239,8 +250,13 @@ function makingCall(view: AssetScreenView, making: AssetMakingView, actions: Pag
   switch (making.status) {
     case "pricing":
       return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."));
-    case "held":
-      return region(h("p", { class: "call-question" }, making.held ?? "This is held. Nothing was sent and nothing was reserved."));
+    case "held": {
+      // A make the studio never sent can be made again as it stands; one that ended after a send cannot, because the charge for it is not settled.
+      const again = making.again;
+      const retry = again === null ? null : h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "make-again" }, "Make it again");
+      if (retry !== null && again !== null) bindMakeAgain(retry, again, actions, show);
+      return region(h("p", { class: "call-question" }, making.held ?? "This is held. Nothing was sent and nothing was reserved."), retry === null ? null : h("div", { class: "toolbar" }, retry));
+    }
     case "approved":
       return region(
         h("p", { class: "call-question" }, "When it is ready, you will be asked whether it should be used."),
@@ -249,15 +265,7 @@ function makingCall(view: AssetScreenView, making: AssetMakingView, actions: Pag
     case "declined": {
       const again = making.again;
       const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "fee-requote", disabled: again === null }, "Get a new quote");
-      if (again !== null) {
-        button.addEventListener("click", () => {
-          button.disabled = true;
-          actions.makeAgain(again).then((asset) => actions.go(assetPath(asset))).catch((error: unknown) => {
-            show(assetMakeRefusal(error));
-            button.disabled = false;
-          });
-        });
-      }
+      if (again !== null) bindMakeAgain(button, again, actions, show);
       return region(h("p", { class: "call-question" }, "You declined the quote. Nothing was made and nothing was spent."), h("div", { class: "toolbar" }, button));
     }
     case "quote": {

@@ -68,7 +68,7 @@ export function assetScreenView(view: StudioAssetView, hasPasskey: boolean, imag
 export function makingScreenView(accountId: string, asset: StudioAssetRef, holder: SharedProject, making: StudioAssetMaking, fileName: string | null, hasPasskey: boolean): AssetScreenView {
  const fee = making.fee, record = making.record;
  const quote = fee === null ? null : { revision: fee.revision, maximumMicros: fee.maximumMicros, provider: fee.provider, model: fee.model, why: making.why, quotedOn: studioDayMonth(new Date(fee.quotedAtMs).toISOString(), "UTC"), catalogRevision: fee.catalogRevision };
- const again = making.status === "declined" ? { holderId: record.projectId, kind: record.kind, name: record.name, words: record.words, file: record.file } : null;
+ const again = making.retry ? { holderId: record.projectId, kind: record.kind, name: record.name, words: record.words, file: record.file } : null;
  return {
   accountId, asset, name: record.name, kindLabel: "Characters & voices", holder, craft: null,
   purpose: "A character in this cast, made from the client's own reference image.", state: { kind: "making", status: making.status },
