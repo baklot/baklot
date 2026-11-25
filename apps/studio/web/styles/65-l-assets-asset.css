@@ -5,6 +5,12 @@
 
 /* The call sits in its own pane, not in a stage head's grid area. */
 .asset-call { grid-area: auto; margin: 0; padding: 20px 28px 22px 30px; border-top: 0; }
+/* A freeform make's quote: what it is priced on, as rule rows under the call's buttons. */
+.asset-call .quote-rules { margin-top: 18px; }
+.asset-call .quote-rules > .rule:first-child { border-top: 0; padding-top: 0; }
+/* New shared asset: the dialog's words and the client's file. */
+.new-asset-form textarea { min-height: 7.5em; }
+.new-asset-form .hint { margin-top: 2px; color: var(--ink-2); }
 .asset-page :is(.stage-made, .stage-evidence, .stage-notes) a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; }
 .asset-details { margin-top: 18px; border-top: 1px solid var(--hair); }
 .asset-details-body > * + * { margin-top: 14px; }

@@ -280,6 +280,17 @@ export async function studioGrantedMediaFrom(tx: Pick<StateTransaction, "get">, 
   return granted ? { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null } : null;
 }
 
+/** Resolve a layer-granted picture's metadata from the caller's state snapshot: the exact layer's own grant and a project that still exists. */
+export async function studioLayerMediaFrom(tx: Pick<StateTransaction, "get">, accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null> {
+  if (!DIGEST.test(digest) || !studioLayerSchema.safeParse(layer).success) return null;
+  const record = await tx.get<OwnedMedia>(hostedArtifactPath(accountId, digest));
+  if (!validOwnedMedia(record, digest) || record.productionId !== undefined ||
+    !await hasArtifactLayerGrant(tx, accountId, digest, layer)) return null;
+  const projects = await readStudioProjects(tx, accountId);
+  try { studioProjectChain(projects, layer.projectId); } catch { return null; }
+  return { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null };
+}
+
 /** Each subscriber can leave without canceling work still needed by another subscriber. */
 async function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T | typeof ABORTED> {
   if (signal === undefined) return work;
@@ -912,15 +923,7 @@ export function createStudioMediaStore(input: {
   }
 
   async function statLayer(accountId: string, layer: StudioLayer, digest: string): Promise<StudioStoredMedia | null> {
-    if (!DIGEST.test(digest) || !studioLayerSchema.safeParse(layer).success) return null;
-    return storageCall(() => db.transaction(async (tx) => {
-      const record = await tx.get<OwnedMedia>(hostedArtifactPath(accountId, digest));
-      if (!validOwnedMedia(record, digest) || record.productionId !== undefined ||
-        !await hasArtifactLayerGrant(tx, accountId, digest, layer)) return null;
-      const projects = await readStudioProjects(tx, accountId);
-      try { studioProjectChain(projects, layer.projectId); } catch { return null; }
-      return { digest, bytes: record.bytes, mediaType: record.mediaType, durationSeconds: record.durationSeconds ?? null };
-    }));
+    return storageCall(() => db.transaction((tx) => studioLayerMediaFrom(tx, accountId, layer, digest)));
   }
 
   /** A board object is uploaded only under a send permit for its work epoch, so a Pause cannot commit between the check and the write. */

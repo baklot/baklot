@@ -43,10 +43,10 @@ describe("lane runner selection", () => {
     expect(() => selectLaneFiles(files, ["--lane"])).toThrow("usage:");
     expect(() => selectLaneFiles([], [])).toThrow("no lane proofs found");
   });
-  test("over the real lanes directory, the default skips study-hold and keeps the other nine, and --lane study-hold still selects it", async () => {
+  test("over the real lanes directory, the default skips study-hold and keeps the other ten, and --lane study-hold still selects it", async () => {
     const names = await readdir(new URL("../proof/lanes/", import.meta.url));
     expect(names).toContain("study-hold.ts");
-    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-prov.ts"]);
+    expect(selectLaneFiles(names, [])).toEqual(["archive-resume.ts", "frame.ts", "l-agents.ts", "l-assets-2.ts", "l-assets.ts", "l-auth.ts", "l-edit-render.ts", "l-f.ts", "l-front.ts", "l-prov.ts"]);
     expect(selectLaneFiles(names, ["--lane", "study-hold"])).toEqual(["study-hold.ts"]);
   });
 });
