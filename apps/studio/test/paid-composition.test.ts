@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { readStudioLedger } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
+import { readStudioLedger, type LedgerRow } from "../../../packages/pipeline/src/hosted/studio/provider-views.ts";
 import { enqueueStudioMediaJob, readStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import type { VendorFetch } from "../server/deps.ts";
 import { nudgeStudioWork } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
@@ -37,37 +37,124 @@ function memorySink(): MemorySink {
  };
 }
 
-/** What the fakes saw of the hold: each non-GET request a plan route can be told from, checked against the summary written when it arrived. */
+/** What the fakes saw of the money: every non-GET request that reached a vendor, told from the plan's routes by its endpoint and the model on the wire. */
 interface Receipts {
- matched: number;
+ /** Each paid request, in arrival order, as `step: wire`: the step the run had armed when it arrived, and the endpoint and model it sent. */
+ readonly paid: string[];
+ /** The requests that move no money, by kind: a price quote, a token count, an upload, a delete. */
+ readonly free: Record<string, number>;
+ /** Everything the run did that the table, the armed step or the hold cannot account for. */
  readonly violations: string[];
 }
 
+interface WireRequest {
+ readonly method: string;
+ readonly host: string;
+ readonly path: string;
+ readonly body: Record<string, unknown> | null;
+}
+const recordOf = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
+const bodyOf = (raw: string): Record<string, unknown> | null => { try { return recordOf(JSON.parse(raw)); } catch { return null; } };
+const catalogModel = (model: string): string => model.replace(/^atlas:/, "");
+
+const ATLAS = "api.atlascloud.ai";
+const GEMINI = "generativelanguage.googleapis.com";
+const atlas = (path: string, model: string) => (request: WireRequest): boolean => request.method === "POST" && request.host === ATLAS && request.path === path && request.body?.["model"] === model;
+const kie = (model: string) => (request: WireRequest): boolean => request.method === "POST" && request.host === "api.kie.ai" && request.path === "/api/v1/jobs/createTask" && request.body?.["model"] === model;
+
 /**
- * Inside the vendor's endpoint, at receipt: the latest settlement summary must already hold this request on top of the one the
- * previous step ended with, at the lower of its reviewed ceiling and twice the quote the studio bound for it, and no more than its
- * ceiling where twice the quote is below it. A route that drops its write-ahead hold, holds less than its bound, or leaves the
- * table's estimate standing over a smaller quote fails here, whatever the final totals say. A request is told from its route by the
- * model its url or body names.
+ * Every request that spends, as it is on the wire: the billable endpoint and the model it carries. `model` is the catalog model the
+ * plan names for the route. KIE's music is `ai-music-api/generate` with the model V6 in its input, not `suno/v6`, and a take, a
+ * still, an edit, a voice and a track each have an endpoint of their own.
  */
-async function watchReceipt(plan: PaidQuotePlan, memory: MemorySink, world: PaidWorld | null, url: string, body: string, receipts: Receipts): Promise<void> {
- const haystack = `${url} ${body}`;
- const caps = plan.lines.flatMap((line) => [{ model: line.model, cap: line.capMicros }, ...(line.still === null ? [] : [{ model: line.still.model, cap: line.still.capMicros }])])
-  .filter((candidate) => haystack.includes(candidate.model.replace(/^atlas:/, "")));
- if (caps.length === 0) return;
- const cap = Math.min(...caps.map((candidate) => candidate.cap));
+const PAID_WIRES: readonly { readonly wire: string; readonly model: string; readonly is: (request: WireRequest) => boolean }[] = [
+ { wire: "fal.run /fal-ai/flux/schnell", model: "fal-ai/flux/schnell", is: (r) => r.method === "POST" && r.host === "fal.run" && r.path === "/fal-ai/flux/schnell" },
+ { wire: "queue.fal.run /fal-ai/flux-pro/kontext", model: "fal-ai/flux-pro/kontext", is: (r) => r.method === "POST" && r.host === "queue.fal.run" && r.path === "/fal-ai/flux-pro/kontext" },
+ { wire: "atlas generateImage black-forest-labs/flux-dev", model: "black-forest-labs/flux-dev", is: atlas("/api/v1/model/generateImage", "black-forest-labs/flux-dev") },
+ { wire: "atlas generateImage black-forest-labs/flux-2-pro/edit", model: "black-forest-labs/flux-2-pro/edit", is: atlas("/api/v1/model/generateImage", "black-forest-labs/flux-2-pro/edit") },
+ { wire: "atlas generateVideo kwaivgi/kling-v3.0-pro/image-to-video", model: "kwaivgi/kling-v3.0-pro/image-to-video", is: atlas("/api/v1/model/generateVideo", "kwaivgi/kling-v3.0-pro/image-to-video") },
+ { wire: "atlas generateVideo alibaba/wan-2.7/video-edit", model: "alibaba/wan-2.7/video-edit", is: atlas("/api/v1/model/generateVideo", "alibaba/wan-2.7/video-edit") },
+ { wire: "atlas generateAudio elevenlabs/v3/text-to-speech", model: "elevenlabs/v3/text-to-speech", is: atlas("/api/v1/model/generateAudio", "elevenlabs/v3/text-to-speech") },
+ { wire: "atlas generateAudio suno/chirp-v6", model: "suno/chirp-v6", is: atlas("/api/v1/model/generateAudio", "suno/chirp-v6") },
+ { wire: "kie createTask kling-3.0/video", model: "kling-3.0/video", is: kie("kling-3.0/video") },
+ { wire: "kie createTask volcengine/video-to-video-lip-sync", model: "volcengine/video-to-video-lip-sync", is: kie("volcengine/video-to-video-lip-sync") },
+ { wire: "kie createTask ai-music-api/generate V6", model: "suno/v6", is: (r) => kie("ai-music-api/generate")(r) && recordOf(r.body?.["input"])?.["model"] === "V6" },
+ { wire: "elevenlabs text-to-speech eleven_flash_v2_5", model: "eleven_flash_v2_5", is: (r) => r.method === "POST" && r.host === "api.elevenlabs.io" && r.path.startsWith("/v1/text-to-speech/") && r.body?.["model_id"] === "eleven_flash_v2_5" },
+ { wire: "gemini generateContent gemini-3.5-flash-lite", model: "gemini-3.5-flash-lite", is: (r) => r.method === "POST" && r.host === GEMINI && r.path === "/v1beta/models/gemini-3.5-flash-lite:generateContent" },
+];
+/** The requests a route makes that move no money: they are not counted as sends, and nothing else is let past unclassified. */
+const FREE_WIRES: readonly { readonly kind: string; readonly is: (request: WireRequest) => boolean }[] = [
+ { kind: "atlas calculate", is: (r) => r.method === "POST" && r.host === ATLAS && r.path === "/api/v1/model/calculate" },
+ { kind: "gemini countTokens", is: (r) => r.method === "POST" && r.host === GEMINI && /^\/v1beta\/models\/[^/:]+:countTokens$/.test(r.path) },
+ { kind: "gemini upload", is: (r) => r.method === "POST" && r.host === GEMINI && /^\/upload\/v1beta\/files(\/[^/]+)?$/.test(r.path) },
+ { kind: "gemini delete file", is: (r) => r.method === "DELETE" && r.host === GEMINI && /^\/v1beta\/files\/[^/]+$/.test(r.path) },
+];
+
+/** What the watcher reads of the studio's ledger: the row of the request that is being sent is the one in dispatching. */
+type ReceiptRow = Pick<LedgerRow, "state" | "model" | "maximumMicros">;
+
+/** One non-GET request as it arrived at the vendor's endpoint, with the run's state at that moment. */
+interface Arrival {
+ readonly method: string;
+ readonly url: string;
+ readonly rawBody: string;
+ /** The step the run had armed when the request arrived: the run arms each step's authorization before the step can send. */
+ readonly armedStep: string | null;
+ /** The studio's ledger when the request arrived. */
+ readonly rows: readonly ReceiptRow[];
+}
+
+/**
+ * At receipt. A request is told from its route by its endpoint and the model on the wire, and one that is neither a known send nor a
+ * known free request fails. A send must arrive under the step the run armed, and for a model that step sends; the studio must already
+ * have admitted it; and the latest settlement summary must already hold it on top of the one the previous step ended with, at the
+ * lower of its reviewed ceiling and twice the quote the studio bound for it, and below its ceiling where twice the quote is below it.
+ * A route that drops its write-ahead hold, holds less than its bound, or leaves the table's estimate standing over a smaller quote
+ * fails here, whatever the final totals say.
+ */
+function classifyReceipt(plan: PaidQuotePlan, memory: Pick<MemorySink, "settlements" | "stepEnds">, arrival: Arrival, receipts: Receipts): void {
+ const target = new URL(arrival.url);
+ const request: WireRequest = { method: arrival.method, host: target.hostname, path: target.pathname, body: bodyOf(arrival.rawBody) };
+ const where = `${arrival.method} ${target.hostname}${target.pathname}`;
+ const paid = PAID_WIRES.filter((candidate) => candidate.is(request));
+ const free = FREE_WIRES.filter((candidate) => candidate.is(request));
+ if (paid.length + free.length !== 1) {
+  receipts.violations.push(paid.length + free.length === 0 ? `an unclassified request arrived: ${where}` : `an ambiguous request arrived: ${where} is ${[...paid.map((wire) => wire.wire), ...free.map((wire) => wire.kind)].join(" and ")}`);
+  return;
+ }
+ if (free[0] !== undefined) {
+  receipts.free[free[0].kind] = (receipts.free[free[0].kind] ?? 0) + 1;
+  return;
+ }
+ const wire = paid[0]!;
+ const step = arrival.armedStep;
+ const line = plan.lines.find((candidate) => candidate.step === step);
+ if (step === null || line === undefined) {
+  receipts.violations.push(`${where} arrived with no armed step to pay for it`);
+  return;
+ }
+ const own = catalogModel(line.model) === wire.model;
+ const still = line.still !== null && catalogModel(line.still.model) === wire.model;
+ receipts.paid.push(`${step}: ${wire.wire}`);
+ if (own === still) {
+  receipts.violations.push(`${where} arrived under ${step}, which does not send ${wire.model}`);
+  return;
+ }
+ const cap = own ? line.capMicros : line.still?.capMicros ?? 0;
  // The request the studio is sending has its own ledger row, in dispatching, before the request can leave: its quote is what the hold is bound to.
- const rows = world === null ? [] : (await readStudioLedger(world.db, world.address)).rows;
- const sending = rows.find((row) => row.state === "dispatching" && haystack.includes(row.model.replace(/^atlas:/, "")));
- const bound = sending === undefined ? cap : Math.min(cap, 2 * sending.maximumMicros);
+ const sending = arrival.rows.find((row) => row.state === "dispatching" && catalogModel(row.model) === wire.model);
+ if (sending === undefined) {
+  receipts.violations.push(`${where} arrived before the studio had admitted it`);
+  return;
+ }
+ const bound = Math.min(cap, 2 * sending.maximumMicros);
  const zero = { spentMicros: 0, heldMicros: 0 };
  const latest = memory.settlements.at(-1) ?? zero;
  const endIndex = memory.stepEnds.at(-1);
  const before = endIndex === undefined ? zero : memory.settlements[endIndex] ?? zero;
- receipts.matched++;
  const raised = latest.spentMicros + latest.heldMicros - (before.spentMicros + before.heldMicros);
- if (raised < bound) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held on top of the last step, below its bound ${bound}`);
- if (sending !== undefined && bound < cap && raised >= cap) receipts.violations.push(`${url.split("?")[0]} arrived with ${raised} held, not bound below its ceiling ${cap} to twice its quote ${sending.maximumMicros}`);
+ if (raised < bound) receipts.violations.push(`${where} arrived under ${step} with ${raised} held on top of the last step, below its bound ${bound}`);
+ if (bound < cap && raised >= cap) receipts.violations.push(`${where} arrived under ${step} with ${raised} held, not bound below its ceiling ${cap} to twice its quote ${sending.maximumMicros}`);
 }
 
 interface Run {
@@ -82,10 +169,17 @@ async function open(options: { readonly video?: "matching" | "black"; readonly r
  const fakes = await createPaidFakes({ ...(options.video === undefined ? {} : { video: options.video }), ...(options.kieCredits === undefined ? {} : { kieCredits: options.kieCredits }), ...(options.geminiThoughtsTokens === undefined ? {} : { geminiThoughtsTokens: options.geminiThoughtsTokens }) });
  const plan = buildPaidQuotePlan(options.runCapMicros);
  const memory = memorySink();
- const receipts: Receipts = { matched: 0, violations: [] };
+ const receipts: Receipts = { paid: [], free: {}, violations: [] };
  const holder: { world: PaidWorld | null } = { world: null };
  const network: VendorFetch = async (input, init) => {
-  if ((init?.method ?? "GET").toUpperCase() !== "GET") await watchReceipt(plan, memory, holder.world, String(input), typeof init?.body === "string" ? init.body : "", receipts);
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") {
+   const at = holder.world;
+   classifyReceipt(plan, memory, {
+    method, url: String(input), rawBody: typeof init?.body === "string" ? init.body : "",
+    armedStep: at?.gate.current()?.step ?? null, rows: at === null ? [] : (await readStudioLedger(at.db, at.address)).rows,
+   }, receipts);
+  }
   return fakes.network(input, init);
  };
  const world = await createPaidWorld({ clock: steppedPaidClock(START), network, keys: FAKE_KEYS, ...(options.runCapMicros === undefined ? {} : { runCapMicros: options.runCapMicros }) });
@@ -207,10 +301,34 @@ describe("the whole composition on fakes", () => {
 
  test("writes its settlement summary ahead of every send, never over the cap, and ends it at what the ledger says", () => {
   expect(run.receipts.violations).toEqual([]);
-  // The fakes could tell most sends from their route: every model read, still, take, edit, voice and track the plan names.
-  expect(run.receipts.matched).toBeGreaterThanOrEqual(14);
   const { settlements } = run.memory;
   const { evidence } = reportOf();
+  // Every request that spends arrived under the step that sends it, once for each ledger row: the 15 routes the plan sends and the two stills its shots send first.
+  expect([...run.receipts.paid].sort()).toEqual([
+   "atlas-shot-edit: atlas generateVideo alibaba/wan-2.7/video-edit",
+   "atlas-shot: atlas generateImage black-forest-labs/flux-dev",
+   "atlas-shot: atlas generateVideo kwaivgi/kling-v3.0-pro/image-to-video",
+   "atlas-speech: atlas generateAudio elevenlabs/v3/text-to-speech",
+   "atlas-still-edit: atlas generateImage black-forest-labs/flux-2-pro/edit",
+   "atlas-still: atlas generateImage black-forest-labs/flux-dev",
+   "atlas-music: atlas generateAudio suno/chirp-v6",
+   "elevenlabs-speech: elevenlabs text-to-speech eleven_flash_v2_5",
+   "fal-still-edit: queue.fal.run /fal-ai/flux-pro/kontext",
+   "fal-still: fal.run /fal-ai/flux/schnell",
+   "gemini-audio-read: gemini generateContent gemini-3.5-flash-lite",
+   "gemini-image-read: gemini generateContent gemini-3.5-flash-lite",
+   "gemini-video-read: gemini generateContent gemini-3.5-flash-lite",
+   "kie-lip-sync: kie createTask volcengine/video-to-video-lip-sync",
+   "kie-music: kie createTask ai-music-api/generate V6",
+   "kie-shot: fal.run /fal-ai/flux/schnell",
+   "kie-shot: kie createTask kling-3.0/video",
+  ].sort());
+  expect(run.receipts.paid).toHaveLength(evidence.ledger.length);
+  // A price quote, a token count, an upload and a delete are classified as free and are not counted as sends; nothing else reached a vendor unclassified.
+  expect(Object.keys(run.receipts.free).sort()).toEqual(["atlas calculate", "gemini countTokens", "gemini delete file", "gemini upload"]);
+  for (const count of Object.values(run.receipts.free)) expect(count).toBeGreaterThan(0);
+  const free = Object.values(run.receipts.free).reduce((sum, count) => sum + count, 0);
+  expect(run.world.egress.requests.filter((request) => request.method !== "GET")).toHaveLength(run.receipts.paid.length + free);
   expect(settlements[0]).toEqual({ spentMicros: 0, heldMicros: 0 });
   for (const total of settlements) expect(total.spentMicros + total.heldMicros).toBeLessThanOrEqual(run.world.runCapMicros);
   expect(settlements.some((total) => total.heldMicros >= paidCapOf(run.plan, "kie-shot").capMicros)).toBe(true);
@@ -283,7 +401,7 @@ describe("the checked-in fetch-policy table", () => {
    expect(run.fakes.sent()).toBe(0);
    expect(run.memory.settlements).toEqual([]);
    expect(run.memory.outputs.size).toBe(0);
-   expect(run.receipts.matched).toBe(0);
+   expect(run.receipts).toEqual({ paid: [], free: {}, violations: [] });
   } finally {
    await close(run);
   }
@@ -393,4 +511,70 @@ describe("A1's hold, end to end", () => {
    restore();
   }
  }, 300_000);
+});
+
+describe("the receipts watcher fails on what it exists to catch", () => {
+ const plan = buildPaidQuotePlan();
+ const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+ const KIE_URL = "https://api.kie.ai/api/v1/jobs/createTask";
+ const arrival = (overrides: Partial<Arrival> = {}): Arrival => ({
+  method: "POST", url: GEMINI_URL, rawBody: "{}", armedStep: "gemini-video-read", rows: [{ state: "dispatching", model: "gemini-3.5-flash-lite", maximumMicros: 651 }], ...overrides,
+ });
+ /** A summary the previous step ended at, and the write-ahead summary that adds `held` to it. */
+ const summaries = (held: number): Pick<MemorySink, "settlements" | "stepEnds"> => ({ settlements: [{ spentMicros: 100, heldMicros: 200 }, { spentMicros: 100, heldMicros: 200 + held }], stepEnds: [0] });
+ const watched = (input: Arrival, memory: Pick<MemorySink, "settlements" | "stepEnds">): Receipts => {
+  const receipts: Receipts = { paid: [], free: {}, violations: [] };
+  classifyReceipt(plan, memory, input, receipts);
+  return receipts;
+ };
+ const read = paidCapOf(plan, "gemini-video-read");
+
+ test("accepts a send that arrives under its step, admitted, and held at the lower of its ceiling and twice its quote", () => {
+  expect(read.capMicros).toBe(20_000);
+  expect(watched(arrival(), summaries(1_302))).toEqual({ paid: ["gemini-video-read: gemini generateContent gemini-3.5-flash-lite"], free: {}, violations: [] });
+  // A quote that is above the ceiling is held at the ceiling.
+  expect(watched(arrival({ rows: [{ state: "dispatching", model: "gemini-3.5-flash-lite", maximumMicros: 30_000 }] }), summaries(20_000)).violations).toEqual([]);
+ });
+
+ test("fails a hold below its bound by one micro-USD, and one left at the table's ceiling over a smaller quote", () => {
+  expect(watched(arrival(), summaries(1_301)).violations).toEqual([expect.stringContaining("with 1301 held on top of the last step, below its bound 1302")]);
+  expect(watched(arrival(), summaries(0)).violations).toHaveLength(1);
+  expect(watched(arrival(), summaries(20_000)).violations).toEqual([expect.stringContaining("not bound below its ceiling 20000 to twice its quote 651")]);
+ });
+
+ test("fails a send no step had armed, one the armed step does not send, and one the studio had not admitted", () => {
+  expect(watched(arrival({ armedStep: null }), summaries(1_302)).violations).toEqual([expect.stringContaining("no armed step")]);
+  expect(watched(arrival({ armedStep: "not-a-step" }), summaries(1_302)).violations).toEqual([expect.stringContaining("no armed step")]);
+  expect(watched(arrival({ armedStep: "fal-still" }), summaries(1_302)).violations).toEqual([expect.stringContaining("under fal-still, which does not send gemini-3.5-flash-lite")]);
+  expect(watched(arrival({ rows: [] }), summaries(1_302)).violations).toEqual([expect.stringContaining("before the studio had admitted it")]);
+  expect(watched(arrival({ rows: [{ state: "settled", model: "gemini-3.5-flash-lite", maximumMicros: 651 }] }), summaries(1_302)).violations).toEqual([expect.stringContaining("before the studio had admitted it")]);
+ });
+
+ test("tells KIE's music by its wire, ai-music-api/generate with the model V6, and fails one it cannot place", () => {
+  const music = (input: unknown): Arrival => arrival({ url: KIE_URL, armedStep: "kie-music", rawBody: JSON.stringify(input), rows: [{ state: "dispatching", model: "suno/v6", maximumMicros: 60_000 }] });
+  const sent = watched(music({ model: "ai-music-api/generate", input: { model: "V6" } }), summaries(120_000));
+  expect(sent).toEqual({ paid: ["kie-music: kie createTask ai-music-api/generate V6"], free: {}, violations: [] });
+  // What the catalog calls it is not what it sends, and another model of the same endpoint is not this route.
+  for (const body of [{ model: "suno/v6", input: { model: "V6" } }, { model: "ai-music-api/generate", input: { model: "V5" } }, { model: "ai-music-api/generate" }, "not json"]) {
+   const other = watched(music(body), summaries(120_000));
+   expect({ body, paid: other.paid, violations: other.violations.length }).toEqual({ body, paid: [], violations: 1 });
+  }
+ });
+
+ test("counts a price quote, a token count, an upload and a delete as free, and fails any other non-GET request, and a model it does not know", () => {
+  const free = (method: string, url: string): Receipts => watched(arrival({ method, url, armedStep: null, rows: [] }), summaries(0));
+  const quoted = free("POST", "https://api.atlascloud.ai/api/v1/model/calculate");
+  expect(quoted).toEqual({ paid: [], free: { "atlas calculate": 1 }, violations: [] });
+  expect(free("POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:countTokens").free).toEqual({ "gemini countTokens": 1 });
+  expect(free("POST", "https://generativelanguage.googleapis.com/upload/v1beta/files").free).toEqual({ "gemini upload": 1 });
+  expect(free("DELETE", "https://generativelanguage.googleapis.com/v1beta/files/fake-1").free).toEqual({ "gemini delete file": 1 });
+  for (const [method, url] of [
+   ["POST", "https://api.kie.ai/api/v1/jobs/recordInfo"], ["DELETE", "https://api.atlascloud.ai/api/v1/model/generateImage"], ["PUT", "https://fal.run/fal-ai/flux/schnell"],
+   ["POST", "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent"],
+   ["POST", "https://api.atlascloud.ai/api/v1/model/generateImage"],
+  ] as const) {
+   const unknown = free(method, url);
+   expect({ method, url, paid: unknown.paid, violations: unknown.violations.length }).toEqual({ method, url, paid: [], violations: 1 });
+  }
+ });
 });
