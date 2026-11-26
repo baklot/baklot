@@ -8,7 +8,8 @@ import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioPr
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
-import { askStudioSharedChange, sendBackStudioSharedWork } from "../../../../packages/pipeline/src/hosted/studio/shared-work.ts";
+import { askStudioSharedChange, createStudioSharedAsset, sendBackStudioSharedWork, studioSharedAssetOfKind, StudioSharedWorkRefused } from "../../../../packages/pipeline/src/hosted/studio/shared-work.ts";
+import { STUDIO_SHARED_ASSET_KINDS, type StudioSharedAssetKind } from "../../../../packages/core/src/studio/shared-request.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -19,7 +20,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
-import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_ASSET_MAKE_KIND, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
 import { recoverStudioMadeAsset } from "../../../../packages/pipeline/src/hosted/studio/asset-result.ts";
 import type { AssetScreenView, SharedProject } from "../../web/api-shared.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
@@ -432,17 +433,39 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
    handle: async (ctx) => {
     const session = await requireSignedInWrite(ctx), body = bodyOf(ctx, ["token", "holderId", "kind", "name", "words", "file"]);
     const file = body.file as Record<string, unknown> | null | undefined;
-    if (body.file === null) throw new HttpError(409, "file_required");
+    // The studio makes a character from a reference image itself. Every other kind is work for the person's connected assistant.
+    const hosted = body.kind === STUDIO_ASSET_MAKE_KIND;
+    if (hosted && body.file === null) throw new HttpError(409, "file_required");
     if (typeof body.token !== "string" || typeof body.holderId !== "string" || !studioProjectIdSchema.safeParse(body.holderId).success
      || typeof body.kind !== "string" || typeof body.name !== "string" || typeof body.words !== "string"
-     || typeof file !== "object" || file === null || typeof file.artifactId !== "string" || typeof file.digest !== "string"
-     || !artifactIdSchema.safeParse(file.artifactId).success || !digestSchema.safeParse(file.digest).success) throw new HttpError(400, "invalid_body");
+     || (file !== null && (typeof file !== "object" || typeof file.artifactId !== "string" || typeof file.digest !== "string"
+      || !artifactIdSchema.safeParse(file.artifactId).success || !digestSchema.safeParse(file.digest).success))) throw new HttpError(400, "invalid_body");
     await guarded(async () => {
+     if (!hosted) {
+      const kind = body.kind as string, name = body.name as string, words = (body.words as string).trim();
+      const asset = STUDIO_SHARED_ASSET_KINDS.includes(kind as StudioSharedAssetKind) ? studioSharedAssetOfKind(kind, body.holderId as string, name) : null;
+      if (asset === null) throw new StudioAssetNewRefused("kind_not_made", "The studio does not make this kind of shared asset yet.");
+      let files: { name: string; digest: string; mediaType: string; bytes: number }[] = [];
+      if (file !== null && file !== undefined) {
+       const record = await rt.db.get<StudioLibraryFileRecord>(studioLibraryFilePath(session.accountId, file.artifactId as string));
+       if (record === null || record.digest !== file.digest) throw new StudioAssetNewRefused("file_required", "Add the client's files first.");
+       files = [{ name: record.name, digest: record.digest, mediaType: record.mediaType, bytes: record.bytes }];
+      }
+      try {
+       const made = await createStudioSharedAsset(rt, session.accountId, owner(session.accountId), { asset, kind: kind as StudioSharedAssetKind, name, words: words === "" ? null : words, files });
+       ctx.json(200, { asset, actionId: null, requestId: made.requestId, workId: made.work.workId });
+      } catch (error) {
+       // The page already words these four refusals; the work's own codes become the ones it knows.
+       if (error instanceof StudioSharedWorkRefused) throw new StudioAssetNewRefused(error.code === "name_empty" ? "invalid_name" : error.code === "files_needed" ? "file_required" : error.code === "not_built" ? "kind_not_made" : "invalid_body", error.message);
+       throw error;
+      }
+      return;
+     }
      const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
      if (ownerFence === undefined) throw new Error("the owner fence is missing");
      const made = await makeStudioFreeformAsset(rt, session.accountId, {
       token: body.token as string, holderId: body.holderId as string, kind: body.kind as string, name: body.name as string, words: body.words as string,
-      file: { artifactId: file.artifactId as string, digest: file.digest as string },
+      file: { artifactId: (file as Record<string, unknown>).artifactId as string, digest: (file as Record<string, unknown>).digest as string },
      }, owner(session.accountId), ownerFence);
      ctx.json(200, made);
     });
