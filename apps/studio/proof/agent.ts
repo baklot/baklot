@@ -288,6 +288,11 @@ export async function revokeProofAgent(agent: ConnectedProofAgent): Promise<void
   if (probe.status !== 401) throw new Error(`the revoked token was not refused: /mcp answered ${probe.status}, not 401`);
 }
 
+/** The studio's own list of the work a connected agent could claim on a production: the parsed answer of studio_work_list. */
+export async function listProductionWork(client: Client, productionId: string): Promise<unknown> {
+  return parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId } }));
+}
+
 /** Lists the production's Script review work and reads its subject over MCP. */
 export async function readBoundPlan(client: Client, productionId: string): Promise<BoundPlanRead> {
   const listed = parseToolResult(await client.callTool({ name: "studio_work_list", arguments: { productionId } }));
