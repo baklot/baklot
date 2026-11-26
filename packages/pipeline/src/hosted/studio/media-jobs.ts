@@ -38,6 +38,7 @@ import { loadStudioBindingState } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { StudioRightsHeld } from "./rights-ledger.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
@@ -891,7 +892,8 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
   if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
   const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
   if (declined) await armDeclinedAssetCompletion(db, address, lease, revision, runtime);
-  const finished = await finish(db, address, lease, revision, runtime, { outcome: "not_submitted", operationId: operation.id }, declined);
+  // The reservation was released unsent. A grant withdrawn since it was made is a hold with the sentence, not a bare not-submitted.
+  const finished = await finish(db, address, lease, revision, runtime, error instanceof StudioRightsHeld && !declined ? { outcome: "held", reason: error.reason, detail: error.detail } : { outcome: "not_submitted", operationId: operation.id }, declined);
   if (declined) await closeDeclinedAsset(db, address, payload, lease.actionId, runtime);
   return finished;
  }
@@ -1030,7 +1032,7 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  };
  const remaining = fee?.approval ? Math.max(0, fee.approval.maximumMicros - history.usedMicros) : 0;
  if (fee === null || fee.approval === null || !sameAssetQuoteBinding(fee.quote, quote) || quote.maximumMicros > remaining) {
-  await db.transaction(async (tx) => {
+  try { await db.transaction(async (tx) => {
    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
    const action = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
@@ -1042,7 +1044,11 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
    const next = await prepareStudioAssetFeeQuoteInTransaction(tx, address.accountId, { requestId, quote, expectedRevision: fee?.revision ?? null, ...(membership === undefined ? {} : { membership }) });
    next.commit();
    if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
-  });
+  }); } catch (error) {
+   // The make's source licence was withdrawn while it was quoted: nothing was quoted for the owner to sign, so the make is held with the sentence.
+   if (error instanceof StudioRightsHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+   throw error;
+  }
   return release(db, address, lease, revision, runtime, "nothing");
  }
  if (fee.approval.operationIds.length > 0) {
@@ -1058,7 +1064,13 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
   if (index === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
   if (action.result !== null) tx.set(hostedActionPath(address.accountId, lease.actionId), { ...action, result: null });
  });
- const result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ let result;
+ try { result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }); }
+ catch (error) {
+  // A withdrawal that lands before the reservation stops it inside the transaction: nothing was reserved, so the make is held with the sentence.
+  if (error instanceof StudioRightsHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+  throw error;
+ }
  if (result.disposition !== "send") throw new StateConflict("media operation is already in flight");
  return dispatch(db, address, lease, revision, runtime, payload, result.operation, prepared);
 }
@@ -1076,7 +1088,13 @@ async function admitAndDispatch(db: StateDatabase, address: StudioAddress, lease
   const path = hostedActionOperationIndexPath(address.accountId, lease.actionId);
   if ((await tx.get(path)) === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
  });
- const result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ let result;
+ try { result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }); }
+ catch (error) {
+  // A withdrawal that lands before the reservation stops it inside the transaction: nothing was reserved, so the work is held with the sentence.
+  if (error instanceof StudioRightsHeld) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+  throw error;
+ }
  if (result.disposition !== "send") throw new StateConflict("media operation is already in flight");
  return dispatch(db, address, lease, revision, runtime, payload, result.operation, prepared);
 }

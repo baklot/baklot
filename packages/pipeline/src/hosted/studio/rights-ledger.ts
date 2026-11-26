@@ -251,6 +251,18 @@ export interface StudioRightsHold {
 }
 
 /**
+ * Paid work lost the rights it relies on between its preparation and its reservation, its fee approval or its dispatch. It is
+ * a StateConflict, so a caller that only knows conflicts refuses as it always did, and it is typed, so a worker that knows it
+ * holds the work with the sentence instead of failing it or retrying it.
+ */
+export class StudioRightsHeld extends StateConflict {
+ constructor(readonly reason: "rights_missing" | "rights_withdrawn", readonly detail: string) {
+  super(`${reason}: ${detail}`);
+  this.name = "StudioRightsHeld";
+ }
+}
+
+/**
  * The uses a production relies on now: every recorded use that no later use replaces by name. A use is replaced only by the
  * explicit link of a use of the same kind, subject and scope, which is how a use is recorded under a new grant. Another use,
  * under another grant or in another territory, never ends it. Uses are create-only, so a replaced use stays in the ledger as history.
@@ -278,9 +290,9 @@ export function studioRightsHold(records: readonly RightsRecord[], at: string): 
  return missing;
 }
 
-/** The detail of a held admission: which grant, and addendum 79's sentence when it was withdrawn. */
-export function studioRightsHoldDetail(hold: StudioRightsHold): string {
- const what = `${KIND_WORDS[hold.use.kind]} grant for ${hold.use.subject}`;
+/** The detail of a held admission: which grant, and addendum 79's sentence when it was withdrawn. `subject` words the file or person the grant is for when the record's own subject would not read. */
+export function studioRightsHoldDetail(hold: StudioRightsHold, subject: string = hold.use.subject): string {
+ const what = `${KIND_WORDS[hold.use.kind]} grant for ${subject}`;
  if (hold.reason === "rights_withdrawn") {
   const on = hold.grant?.withdrawnAt ?? null;
   const day = on === null ? "" : ` on ${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(on))}`;

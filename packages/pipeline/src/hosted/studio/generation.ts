@@ -29,6 +29,7 @@ import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperat
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { StudioRightsHeld } from "./rights-ledger.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
@@ -521,7 +522,11 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
  const prepared = (await base.prepare?.({ productionId, operationId: payload.logicalStepId, expectedRevision: claim.expectedRevision, lease: claim.lease, phase: "begin" })) as PreparedStudioAdmission | undefined | null;
  if (prepared === undefined || prepared === null) refuse("studio admission was not prepared", []);
  const once: OperationAuthority = { ...base, prepare: async (input) => (input.phase === "begin" ? prepared : ((await base.prepare?.(input)) ?? null)) };
- const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
+  // A grant withdrawn between the preparation and the reservation stops the spend inside the transaction: nothing was reserved, so the work is held with the sentence.
+  if (error instanceof StudioRightsHeld) throw new StudioAdmissionHeld(error.reason, error.detail);
+  throw error;
+ });
  if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);
  return { operation: begun.operation, prepared };
 }
@@ -744,6 +749,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
    const current = await operations.getOperation(operation.id);
    if (current === null || current.state !== "reserved") throw new StateConflict("another execution holds this operation's dispatch");
    if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+   if (error instanceof StudioRightsHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
    return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
   }
  }
@@ -751,6 +757,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
  } catch (error) {
   if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+  if (error instanceof StudioRightsHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
   return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
  }
 

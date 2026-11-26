@@ -11,6 +11,7 @@ import { hostedActionPath, StateConflict, type Action, type StateTransaction } f
 import { assertStateMutationBudget } from "../state-values.ts";
 import { assertStudioAssetGenerationRequestCurrent, type StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { assertStudioAssetRights } from "./production-rights.ts";
 import { readStudioAssetFee, sameStudioAssetFeeValue as same, studioAssetFeeDecisionSchema, studioAssetFeePath, studioAssetFeeQuoteSchema, verifyStudioAssetFeeApprovalInTransaction, type StudioAssetFee, type StudioAssetFeeIdentity, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
 
 export type StudioAssetFeeDecisionInput = { readonly actionId: string; readonly revision: number; readonly maximumMicros: number; readonly actId: string; readonly atMs: number; readonly membership?: PreparedActionOperationMembership };
@@ -162,7 +163,9 @@ export async function prepareStudioAssetFeeQuoteInTransaction(tx: StateTransacti
 export async function prepareStudioAssetFeeApprovalInTransaction(tx: StateTransaction, accountId: string, input: StudioAssetFeeDecisionInput): Promise<StudioAssetFeePreparation> {
  const fee = await readStudioAssetFee(tx, accountId, input.actionId);
  if (fee === null || fee.revision !== input.revision || fee.quote.maximumMicros !== input.maximumMicros || fee.approval !== null || fee.declined !== null || !studioAssetFeeDecisionSchema.safeParse({ revision: input.revision, maximumMicros: input.maximumMicros, actId: input.actId, atMs: input.atMs }).success) throw new StateConflict("asset fee approval moved");
- await currentRequest(tx, accountId, fee.identity);
+ const request = await currentRequest(tx, accountId, fee.identity);
+ // The owner signs for a make whose source the grants on record still cover; a withdrawal stops the approval before it is written.
+ await assertStudioAssetRights(tx, accountId, request, input.atMs);
  await currentCap(tx, accountId, fee.quote.operationClass, fee.quote.maximumMicros);
  await history(tx, accountId, fee, input.membership, "admit");
  const approved: StudioAssetFee = { ...fee, approval: { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, actId: input.actId, atMs: input.atMs, operationIds: [] } };

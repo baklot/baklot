@@ -8,6 +8,8 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
+import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -596,4 +598,82 @@ describe("freeform asset fee worker", () => {
    expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, id))).toMatchObject({ status: "settled", actualMicros: 100 });
   });
  }
+});
+
+describe("rights a Shared library make relies on", () => {
+ const SENTENCE = "The source licence grant for this file was withdrawn on 18 November. Productions that relied on it are held until each use is recorded under a new grant.";
+ const sourceGrant = (w: World): RightsRecord => ({
+  schemaVersion: 1, useId: "source_grant", kind: "source_licence", subject: w.input.content.draft.base.digest, scope: "project", scopeId: "own",
+  evidenceDigest: `sha256:${"a".repeat(64)}`, terms: { commercialUse: "allowed" }, recordedBy: OWNER, recordedAt: new Date(NOW - 86_400_000).toISOString(),
+  status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
+ });
+ async function withdrawGrant(w: World): Promise<void> {
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind: "withdraw_rights_grant", layer: LAYER, recordId: "source_grant" } }, ownerOptions);
+  await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
+ }
+ /** A library world with the source's grant on record and a make quoted, waiting for the owner. */
+ async function quoted() {
+  const w = await world();
+  await recordStudioRights(w.db, ACCOUNT, LAYER, sourceGrant(w));
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "waiting_approval" });
+  return { w, job };
+ }
+ async function approved() {
+  const made = await quoted();
+  await signDecision(made.w, (await prepareDecision(made.w, made.job.actionId, "approve_asset_fee", 1, 100)).challengeId);
+  return made;
+ }
+ const heldWith = { state: "held", outcome: { outcome: "held", reason: "rights_withdrawn", detail: SENTENCE } };
+
+ test("the owner's approval is refused in the sentence once the source licence is withdrawn, and writes nothing", async () => {
+  const { w, job } = await quoted();
+  const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
+  await withdrawGrant(w);
+  await expect(signDecision(w, approval.challengeId)).rejects.toThrow(SENTENCE);
+  expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toMatchObject({ approval: null });
+ });
+
+ test("an approved make is held with the sentence when the licence was withdrawn before admission, and nothing is reserved or sent", async () => {
+  const { w, job } = await approved();
+  await withdrawGrant(w);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ ...heldWith, fee: { status: "approved" } });
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a withdrawal that lands after admission stops the reservation in its transaction, and the make is held with the sentence", async () => {
+  const { w, job } = await approved();
+  let withdrawn = false;
+  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!withdrawn) { withdrawn = true; await withdrawGrant(w); } return w.runtime.quotes.quote(input); } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, runtime);
+  expect(withdrawn).toBe(true);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ ...heldWith, fee: { status: "approved" } });
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a withdrawal that lands after the reservation stops the permit, releases the unsent reservation and holds the make with the sentence", async () => {
+  const { w, job } = await approved();
+  const runtime: StudioMediaRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, async forOperation() { await withdrawGrant(w); return "fake-key"; } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(heldWith);
+  const rows = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId);
+  expect(rows).toHaveLength(1);
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, rows[0]!.operationId))).toMatchObject({ state: "not_submitted", dispatchNonce: null, actualMicros: 0, accounting: { basis: "proven_not_submitted" } });
+  expect(await w.db.get<Reservation>(reservationPath(ACCOUNT, rows[0]!.operationId))).toMatchObject({ status: "settled", actualMicros: 0, settlementEvidence: "hosted:cancelled-before-dispatch" });
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a licence that is still active changes nothing, and a make with no grant on record for its file is not held", async () => {
+  const { w, job } = await approved();
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(w.sent).toHaveLength(1);
+  const bare = await world();
+  const bareJob = await enqueueStudioAssetGeneration(bare.db, ACCOUNT, bare.input, bare.options);
+  await advanceStudioMediaJob(bare.db, ADDRESS, bareJob.actionId, bare.runtime);
+  expect(await readStudioMediaJob(bare.db, ADDRESS, bareJob.actionId)).toMatchObject({ state: "waiting_approval" });
+ });
 });

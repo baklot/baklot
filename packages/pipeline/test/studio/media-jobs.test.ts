@@ -47,6 +47,8 @@ import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
+import type { RightsRecord } from "../../../core/src/studio/rights.ts";
+import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDENCE_FORMAT } from "../../src/hosted/studio/quotes.ts";
 import { clearStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
@@ -2223,5 +2225,68 @@ describe("studio media jobs", () => {
   expect(long.expiresAtMs - NOW).toBeGreaterThanOrEqual(day);
   expect(short.url).not.toBe(long.url);
   expect(short.expiresAtMs - NOW).toBe(15 * 60_000);
+ });
+});
+
+describe("rights a production's recorded use relies on, at the media worker", () => {
+ const own = { kind: "project", projectId: "own" } as const;
+ const production = { kind: "production", productionId: ADDRESS.productionId } as const;
+ const account = { kind: "person", accountId: ACCOUNT } as const;
+ const SENTENCE = "The likeness grant for Host was withdrawn on 16 November. Productions that relied on it are held until each use is recorded under a new grant.";
+ const entry = (useId: string, extra: Partial<RightsRecord>): RightsRecord => ({
+  schemaVersion: 1, useId, kind: "likeness", subject: "Host", scope: "project", scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
+  terms: { commercialUse: "allowed" }, recordedBy: account, recordedAt: new Date(NOW - 86_400_000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null, ...extra,
+ });
+ /** A poc-study world whose production relies on a grant of its client through one recorded use of the host's likeness. */
+ async function relied() {
+  const w = await world("poc-study", ["fal"]);
+  await placeStudioProduction(w.db, ADDRESS, account, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+  await recordStudioRights(w.db, ACCOUNT, own, entry("grant_a", {}));
+  await recordStudioRights(w.db, ACCOUNT, production, entry("use_a", { scope: "shot", scopeId: "SH02", cites: "grant_a", recordedAt: new Date(NOW - 3_600_000).toISOString() }));
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "poc-study"), { clock: () => NOW });
+  return { w, queued };
+ }
+ /** The writes the owner's withdrawal makes: the grant as it was goes to history, and the record becomes withdrawn. */
+ async function withdraw(w: Harness): Promise<void> {
+  const grant = await readStudioRightsRecord(w.db, ACCOUNT, own, "grant_a");
+  if (grant === null) throw new Error("the grant is missing");
+  await w.db.transaction(async (tx) => {
+   tx.create(studioRightsHistoryPath(ACCOUNT, own, "grant_a", 1), grant);
+   tx.set(studioRightsPath(ACCOUNT, own, "grant_a"), { ...grant, status: "withdrawn", withdrawnAt: new Date(NOW).toISOString(), withdrawnBy: account });
+  });
+ }
+ const held = { outcome: "held", reason: "rights_withdrawn", detail: SENTENCE } as const;
+
+ test("a grant withdrawn before admission holds the job with the sentence and reserves nothing", async () => {
+  const { w, queued } = await relied();
+  await withdraw(w);
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a grant withdrawn after admission and before the reservation holds the job with the sentence instead of failing the worker", async () => {
+  const { w, queued } = await relied();
+  let landed = false;
+  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!landed) { landed = true; await withdraw(w); } return w.runtime.quotes.quote(input); } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  expect(landed).toBe(true);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a grant withdrawn after the reservation releases only the unsent reservation and holds the job with the sentence, not a bare not-submitted", async () => {
+  const { w, queued } = await relied();
+  const runtime: StudioMediaRuntime = { ...w.runtime, credentials: { ...w.runtime.credentials, forOperation: async () => { await withdraw(w); return "test-key"; } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toEqual(held);
+  const rows = await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId);
+  expect(rows).toHaveLength(1);
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, rows[0]!.operationId))).toMatchObject({ state: "not_submitted", dispatchNonce: null, actualMicros: 0 });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
  });
 });
