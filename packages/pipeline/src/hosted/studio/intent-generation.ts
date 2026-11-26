@@ -3,6 +3,7 @@ import { validateConstraints } from "../../../../core/src/studio/documents/const
 import { validateDirections } from "../../../../core/src/studio/documents/directions.ts";
 import { validatePremise } from "../../../../core/src/studio/documents/premise.ts";
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
+import { validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import { hostedActionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
@@ -13,6 +14,7 @@ import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
+import { studioProductionMusicDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
 import { sentFeedback } from "./study-feedback.ts";
@@ -190,4 +192,82 @@ export async function makeStudioStudies(rt: StudioRuntime, address: StudioAddres
   const { stageId: _stageId, ...options } = input;
   const queued = await enqueueStudioMediaJob(rt.db, address, first.input, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...options });
   return { kind: "queued", actionId: queued.actionId, boardRevision: null };
+}
+
+export type StudioAnimaticSourceProgress =
+  | { readonly kind: "waiting"; readonly reason: string }
+  | { readonly kind: "queued"; readonly actionId: string }
+  | { readonly kind: "complete" };
+
+/**
+ * Name the scratch narration and the temporary score the animatic still needs, in plan order, without enqueuing or writing
+ * (X13: both run on L-PROV's media jobs, at the animatic station). A line or the score is needed when its artifact is
+ * absent or no longer matches the script line, voice direction, cast, plan and direction it was made from.
+ *
+ * The state is loaded once, and every draft and the graph digest it is pinned to are that one snapshot's: an edit that lands
+ * after the load cannot give an old draft the new digest. `options.load` is the seam a test counts the loads through.
+ */
+export async function planStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: { readonly preview?: true; readonly load?: typeof loadStudioBindingState } = {}): Promise<StudioStudyPlan> {
+  if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
+  const outstanding = await outstandingStudioActions(rt.db, address);
+  if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  const state = await (options.load ?? loadStudioBindingState)(rt.db, address, rt.release ?? null);
+  if (!state.plan.ok) return { kind: "waiting", reason: "The shot plan is unavailable." };
+  const plan = state.plan.plan;
+  const castDocument = state.artifacts.get("cast");
+  const cast = castDocument?.content == null ? null : validateCast(castDocument.content);
+  if (cast === null || !cast.valid) return { kind: "waiting", reason: "The cast is unavailable." };
+  const jobs: StudioStudyJobPlan[] = [];
+  for (const line of studioProductionVoiceLines(plan)) {
+    if (line.startFrame === null) continue;
+    const artifactId = `scratch-narration/${line.id}`;
+    const current = state.artifacts.get(artifactId);
+    if (current !== undefined && studioArtifactCurrency(state, artifactId).current) continue;
+    const draft = studioProductionSpeechDraft(line, cast.value);
+    if (draft.kind === "held") return { kind: "waiting", reason: draft.detail };
+    const binding = studioArtifactInputDigest(state, artifactId);
+    if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
+    const input: StudioMediaJobInput = {
+      operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
+      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: binding.digest,
+      result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
+    };
+    jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });
+  }
+  const score = state.artifacts.get("temp-score");
+  if (score === undefined || !studioArtifactCurrency(state, "temp-score").current) {
+    const directions = state.artifacts.get("directions");
+    const checked = directions?.content == null ? null : validateDirections(directions.content);
+    if (!checked?.valid || checked.value.chosen === undefined) return { kind: "waiting", reason: "The temporary score needs a chosen direction." };
+    const chosen = checked.value.alternatives[checked.value.chosen];
+    if (!chosen) throw new StateValueIntegrityError("the chosen direction is unavailable");
+    const frames = plan.shots.reduce((sum, shot) => sum + shot.targetFrames, 0);
+    const seconds = Math.max(5, Math.ceil(frames / plan.fps));
+    if (seconds > 240) return { kind: "waiting", reason: "The temporary score is longer than the music route makes." };
+    const binding = studioArtifactInputDigest(state, "temp-score");
+    if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
+    const input: StudioMediaJobInput = {
+      operationClass: "temp-score", unit: { kind: "score", id: `score-${studioDigest({ artifactId: "temp-score", binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
+      draft: studioProductionMusicDraft(plan, { number: 1, startFrame: 0, endFrame: frames, durationSeconds: seconds }, chosen.text, null),
+      technique: null, pin: null, attempt: (score?.revision ?? 0) + 1, plannedInputDigest: binding.digest,
+      result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the animatic", inputs: [] },
+    };
+    jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });
+  }
+  return jobs.length === 0 ? { kind: "complete" } : { kind: "jobs", jobs };
+}
+
+/**
+ * Enqueue the first source the animatic still needs. A finished job re-enters this function for the next, so none are outstanding together.
+ * `requireGreenlight` makes the source a purchase under the owner's greenlight: its enqueue is refused, and its admission holds, whenever the
+ * board's greenlight does not stand on the state read there. The requirement is not part of the source's identity.
+ */
+export async function makeStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: StudioMediaEnqueueOptions & { readonly requireGreenlight?: boolean } = {}): Promise<StudioAnimaticSourceProgress> {
+  const plan = await planStudioAnimaticSources(rt, address);
+  if (plan.kind === "waiting") return plan;
+  if (plan.kind === "complete") return { kind: "complete" };
+  const { requireGreenlight, ...enqueue } = options;
+  const job = plan.jobs[0]!.input;
+  const queued = await enqueueStudioMediaJob(rt.db, address, requireGreenlight === true ? { ...job, requiresGreenlight: true } : job, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...enqueue });
+  return { kind: "queued", actionId: queued.actionId };
 }

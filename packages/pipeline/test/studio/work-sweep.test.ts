@@ -15,6 +15,7 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { readStudioRendererWait, studioRendererWaitPath, type StudioRendererWaitEntry } from "../../src/hosted/studio/renderer-wait.ts";
 import { clearStudioOpenWork, nudgeStudioWork, readStudioOpenWork, refreshStudioReleases, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
+import { studioAnimaticWorkPath } from "../../src/hosted/studio/animatic-record.ts";
 import { markStudioOpenWork, prepareStudioOpenWorkBatch } from "../../src/hosted/studio/open-work-index.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
@@ -1495,6 +1496,26 @@ describe("reservation recovery and clear", () => {
   expect(await readStudioOpenWork(h.db)).toEqual([]);
   expect(await h.db.get(journalPath)).toEqual(journal);
   expect((await h.db.get<Action>(hostedActionPath(a.accountId, "still-pending")))?.status).toBe("pending");
+ });
+
+ test("an animatic render in flight keeps its production in the work index, the sweep hands it to the animatic port, and the entry clears once the item is gone", async () => {
+  const h = harness(), a = address("animatic-in-flight");
+  await production(h, a);
+  await h.db.transaction((tx) => markStudioOpenWork(tx, a, INITIAL));
+  await h.db.transaction(async (tx) => { tx.create(studioAnimaticWorkPath(a), { format: "studio-animatic-work-v2" }); });
+  expect(await clearStudioOpenWork(h.db, a)).toBe(false);
+  expect((await readStudioOpenWork(h.db)).map((entry) => entry.productionId)).toEqual([a.productionId]);
+  const resumed: string[] = [];
+  const rt = h.runtime({
+   async resumeAnimatic(target, epoch) {
+    resumed.push(`${target.productionId}:${epoch}`);
+    await h.db.transaction(async (tx) => { tx.delete(studioAnimaticWorkPath(a)); });
+    return "done";
+   },
+  });
+  await sweepStudioWork(rt, { budgetMs: 60_000 });
+  expect(resumed).toEqual([`${a.productionId}:null`]);
+  expect(await readStudioOpenWork(h.db)).toEqual([]);
  });
 
  test("clear cannot erase an enqueue which races its outside-transaction reads", async () => {
