@@ -30,10 +30,17 @@
  *     digest, so once its new intent was approved an old press still matched the hold and retried under inputs the person never saw.
  * 11. A Try again pressed while an agent's read or another owner's action was outstanding passed the preflight, and the driver, which stops
  *     at any such action and keeps nothing, dropped it: the route answered 200 though nothing ran.
+ *
+ * Eighth review
+ * 12. A Try again was carried to every step its completion brought: the driver queued another shot's first try under the id the person
+ *     pressed for one held step, because only a held step was checked against it. It is the authority for the shot and the kind its record
+ *     names, repairs of that step included, and nothing else is queued under it.
+ * 13. The blocker classified one list of outstanding actions against a second list: another owner's action that finished between the two
+ *     reads was taken for held work, and the person was told to Resume though nothing was held.
  */
 import { describe, expect, test } from "bun:test";
 import { hostedActionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
-import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
@@ -47,13 +54,13 @@ import { lockStudioIntent } from "../../src/hosted/studio/lock.ts";
 import { studioActPaths, studioRetryNamesHold, studioRetryOffer, type StudioRetryRecord } from "../../src/hosted/studio/production-authority.ts";
 import type { StudioProductionAct } from "../../src/hosted/studio/production-ports.ts";
 import { studioRetryHeldStep } from "../../src/hosted/studio/production-retry.ts";
-import { advanceStudioProduction, type StudioProductionDeps } from "../../src/hosted/studio/production-work.ts";
+import { advanceStudioProduction, studioProductionBlocker, type StudioProductionDeps } from "../../src/hosted/studio/production-work.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 import { armStudioActionAfterWork, readStudioAfterWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { ACCOUNT, ADDRESS, LEASE_MS, OPTIONS, OWNER, SKEW_MS, claimAction, clock, person } from "./fixtures/produce-flow.ts";
 import {
-  DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, passIntentGates, payloadOf, releaseHold, runAction, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
+  DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, passIntentGates, payloadOf, releaseHold, runAction, runCalls, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
 } from "./fixtures/l-prod-world.ts";
 
 /**
@@ -442,6 +449,120 @@ describe("a Try again names the inputs it would run under, and is never answered
     expect(stepped.held.map((item) => [item.unit, item.reason])).toEqual([["production", "not_started"]]);
     expect(stepped.held[0]!.detail).toContain("Try again once it has finished");
     expect(await rt.production!.afterAct(rt, ADDRESS, { kind: "work_finished" })).toEqual({ enqueued: [], opened: [], held: [] });
+  });
+
+  test("the blocker classifies the one list of outstanding actions it read: another owner's action that finished since is not held work", async () => {
+    const { world } = await stillsHeldWorld();
+    const request = await leaveInterpretation(world);
+    // The request ends the moment the list is read, before anything else can look at the production again.
+    let lists = 0;
+    const db: StateDatabase = {
+      transaction: (body) => world.db.transaction(body),
+      get: (path) => world.db.get(path),
+      listActions: async (accountKey, productionId) => {
+        const listed = await world.db.listActions(accountKey, productionId);
+        if (lists++ === 0) await world.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, request.id), { ...request, status: "succeeded", result: {} as Json }); });
+        return listed;
+      },
+    };
+    const blocker = await studioProductionBlocker({ ...world.rt, db }, ADDRESS);
+    // It was another owner's action when the list was read: the person is told to try again once it has finished, never to Resume.
+    expect(blocker).toMatchObject({ code: "busy" });
+    expect(blocker!.line).not.toContain("Resume");
+    // That was the only list the classification read.
+    expect(lists).toBe(1);
+  });
+});
+
+describe("a Try again is the authority for the one step its record names, and for no other", () => {
+  const queueOf = (world: World, shotId: string, artifact: "shot-still" | "take", authority: StudioGenerationAuthority) =>
+    enqueueStudioGeneration(world.db, ADDRESS, { shotId, artifact, authority }, { release: world.release, clock });
+
+  const generating = async (world: World) =>
+    Promise.all((await outstandingStudioActions(world.db, ADDRESS)).filter((action) => action.kind === STUDIO_GENERATE_ACTION_KIND).map((action) => payloadOf(world.db, action.id)));
+
+  /** SH01's still made, SH02's and SH03's held, and SH04's not tried yet: the driver was not called again after SH03's hold. The cap is back. */
+  async function untriedWorld() {
+    const world = await ownedWorld();
+    await acceptStage(world.db, "references");
+    await setOperationCaps(world.db, { "shot-video": 8_000_000 }, 2);
+    const first = await runCalls(world, { kind: "stage_call", stageId: "references", callId: "call_references" }, 4);
+    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
+    return { world, first };
+  }
+
+  test("the completion of a Try again goes on under it for the step it names only: the next shot that is due is made as the production's own work", async () => {
+    const { world, first } = await untriedWorld();
+    expect(first.ended).toEqual({ "shot-still:SH01": "result", "shot-still:SH02": "held", "shot-still:SH03": "held" });
+    const rt = served(world);
+    const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    const [open] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH03", artifact: "shot-still", authority: { kind: "retry", retryId: retry.retryId } });
+    expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("result");
+    // The completion goes on under the Try again. SH04 was never tried and is due: it is queued, but not under an id the person pressed for SH03.
+    await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: open!.id });
+    expect((await generating(world)).map((payload) => [payload.shotId, payload.artifact, payload.authority])).toEqual([["SH04", "shot-still", { kind: "work_finished" }]]);
+    // The press spent nothing on SH04, and SH02, which is held under a hold of its own, was not started by it.
+    expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "retry", stageId: "sources", retryId: retry.retryId }, "SH04", "still"))).toBeNull();
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+  });
+
+  test("a held shot beside it is made under its own Try again only: the first one's completion starts none of it", async () => {
+    const { world } = await stillsHeldWorld();
+    const rt = served(world);
+    const cards = await sourcesCards(world);
+    const retryOf = (shotId: string) => cards.get(shotId)!.retry!.retryId;
+    const press = (shotId: string) => studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId, retryId: retryOf(shotId) });
+    await press("SH03");
+    const [first] = await outstandingStudioActions(world.db, ADDRESS);
+    // SH04's press waits behind SH03's work and is kept.
+    await press("SH04");
+    const [kept] = await retriesKept(world);
+    expect((await runAction(world.db, world.runtime, first!.id)).outcome.outcome).toBe("result");
+    // SH03's completion goes on under SH03's Try again: SH04's step is held, and that Try again names another one.
+    await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: first!.id });
+    expect(await generating(world)).toEqual([]);
+    expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "retry", stageId: "sources", retryId: retryOf("SH03") }, "SH04", "still"))).toBeNull();
+    // SH04's own Try again is delivered: its step is queued under it.
+    expect(await deliverStudioJournalAct({ ...rt, clock: () => clock() + 120_000 }, ADDRESS, { key: kept!.key, tokenId: kept!.tokenId }, null)).toBe("delivered");
+    expect((await generating(world)).map((payload) => [payload.shotId, payload.authority])).toEqual([["SH04", { kind: "retry", stageId: "sources", retryId: retryOf("SH04") }]]);
+  });
+
+  test("the queue takes a Try again for the shot and the kind its record names and for no other step, held or not", async () => {
+    const { world } = await untriedWorld();
+    const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+    // Recorded and delivered on a runtime with no driver: it queues nothing.
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    const act = { kind: "retry", stageId: "sources", retryId: retry.retryId } as const;
+    const refusedFor = async (shotId: string, artifact: "shot-still" | "take") => {
+      const error = await queueOf(world, shotId, artifact, act).then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(StudioControllerRefused);
+      return (error as StudioControllerRefused).message;
+    };
+    // SH04 was never tried: nothing about it is held, and the press was not made for it.
+    expect(await refusedFor("SH04", "shot-still")).toContain("names another step");
+    // SH03's take is another kind of step than the still the press was made for.
+    expect(await refusedFor("SH03", "take")).toContain("names another step");
+    // SH02 is held too, under a hold of its own.
+    expect(await refusedFor("SH02", "shot-still")).toContain("names another step");
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    // The step it names is queued.
+    const covered = await queueOf(world, "SH03", "shot-still", act);
+    expect(await payloadOf(world.db, covered.actionId)).toMatchObject({ shotId: "SH03", artifact: "shot-still", authority: act });
+  });
+
+  test("admission holds an action that carries a Try again for another step, even when the queue did not write it", async () => {
+    const { world } = await untriedWorld();
+    const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+    const act = { kind: "retry", stageId: "sources", retryId: retry.retryId } as const;
+    // SH04's still is queued as the production's own work, and the request it stored is then made to carry SH03's Try again.
+    const queued = await queueOf(world, "SH04", "shot-still", { kind: "work_finished" });
+    const stored = (await world.db.get<Action>(hostedActionPath(ACCOUNT, queued.actionId)))!;
+    await world.db.transaction(async (tx) => { tx.set(hostedActionPath(ACCOUNT, stored.id), { ...stored, payload: { ...(stored.payload as Record<string, Json>), authority: act } }); });
+    expect((await runAction(world.db, world.runtime, queued.actionId)).outcome.outcome).toBe("held");
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH04/1" })).toBeNull();
   });
 });
 

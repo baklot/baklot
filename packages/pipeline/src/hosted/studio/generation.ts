@@ -32,7 +32,7 @@ import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { approvedStartFrame, createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
-import { STUDIO_ACT_USE_FORMAT, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
+import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import {
  assertActive,
  asJson,
@@ -314,6 +314,9 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const act = target.authority !== undefined && studioPersonsAct(target.authority) ? target.authority : null;
  const lastTry = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind).at(-1);
  const heldNow = lastTry !== undefined && studioAttemptHeld(lastTry);
+ // A Try again is the owner's call on one step. Its record names the shot and the kind of step, and it is no authority for any other, held or
+ // not: another shot's first try, or the step that follows the one it covered, is the production's own work and is queued as finished work.
+ if (act !== null && act.kind === "retry" && !(await studioActCoverage(db, address, review, act)).has(coverageKey(target.shotId, kind))) refuse(`this Try again names another step than the ${target.artifact} of ${target.shotId}`, [unit.id]);
  if (target.endFrame !== undefined) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
  const steering = target.steering ?? [];
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);

@@ -685,12 +685,16 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
 
  // A step that ended held or unsent is spent on again only under an act whose call, decision or Try again covers this shot and this kind of spend,
  // and only by the one action that tried the step under it: the use record the queue wrote names that action, so a second action under the
- // same act, one the queue did not write, is held.
+ // same act, one the queue did not write, is held. A Try again names one step and covers no other, held or not: an action that carries one
+ // for another shot or another kind of step, one the queue did not write, is held too.
  const priorKind = payload.artifact === "shot-still" ? "still" : "take";
  const prior = (context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === priorKind).at(-1);
- if (payload.authority !== undefined && prior !== undefined && (prior.outcome === "held" || prior.outcome === "not_submitted")) {
+ const priorHeld = prior !== undefined && (prior.outcome === "held" || prior.outcome === "not_submitted");
+ if (payload.authority !== undefined && (priorHeld || payload.authority.kind === "retry")) {
   const covered = await studioActCoverage(db, { accountId, productionId }, context.review, payload.authority);
-  if (!covered.has(coverageKey(payload.shotId, priorKind))) throw new StudioAdmissionHeld("spend_refused", "no call, decision or Try again of yours covers trying this step again");
+  if (!covered.has(coverageKey(payload.shotId, priorKind))) throw new StudioAdmissionHeld("spend_refused", priorHeld ? "no call, decision or Try again of yours covers trying this step again" : "no Try again of yours names this step");
+ }
+ if (payload.authority !== undefined && priorHeld) {
   const spent = studioActUseOf(await db.get<unknown>(studioActPaths.use({ accountId, productionId }, payload.authority, payload.shotId, priorKind)), { accountId, productionId }, payload.authority, payload.shotId, priorKind);
   if (spent === null || spent.actionId !== actionId) throw new StudioAdmissionHeld("spend_refused", "that call, decision or Try again has already tried this step");
  }

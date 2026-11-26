@@ -25,7 +25,7 @@ import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalatio
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
-import { outstandingStudioActions, studioSerializingActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio, gateAuthorized } from "./loop.ts";
@@ -135,6 +135,12 @@ function lastAttempt(run: StudioRunValue, unitId: string, kind: "still" | "take"
   return (run.attempts ?? []).filter((item) => item.unitId === unitId && item.kind === kind).at(-1) ?? null;
 }
 
+/** The `<shot>:<still|take>` keys the act the call carries covers, read once for the read of the production it was asked about. */
+function coveredBy(ctx: Context, read: StudioProductionRead, authority: StudioGenerationAuthority): Promise<ReadonlySet<string>> {
+  if (ctx.coverage?.read !== read) ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, authority) };
+  return ctx.coverage.covered;
+}
+
 /**
  * A step that ended held or unsent is retried only by an act whose call or decision names this shot and this kind of spend
  * (production-authority.ts). Finished work, an agent request, and a call that starts no such spend cover nothing: nothing
@@ -150,10 +156,7 @@ async function retryBlocked(ctx: Context, read: StudioProductionRead, shotId: st
   const inputDigest = read.shots.find((item) => item.shot.id === shotId)?.attempts?.[kind].inputDigest ?? null;
   if (!studioRetryNamesHold(authority, read.view.run!, shotId, kind, inputDigest)) return true;
   if (studioActUsedOnStep(read.view.run!, shotId, kind, authority)) return true;
-  if (ctx.coverage?.read !== read) {
-    ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, authority) };
-  }
-  return !(await ctx.coverage.covered).has(coverageKey(shotId, kind));
+  return !(await coveredBy(ctx, read, authority)).has(coverageKey(shotId, kind));
 }
 
 /** The act the driver ran under, as the generation it queues records it. Finished work goes on under the act its generation ran under. */
@@ -165,6 +168,18 @@ function authorityOf(act: StudioProductionAct): StudioGenerationAuthority {
     case "agent_request": return { kind: "agent_request", stageId: act.stageId, candidateId: act.candidateId };
     case "work_finished": return act.covering ?? { kind: "work_finished" };
   }
+}
+
+/**
+ * The authority a generation of this shot's still or take is queued under. A Try again is the owner's call on one step, and its record names
+ * the shot and the kind: it is recorded on that step, repairs of it included, and on nothing else. What the call goes on to make beyond
+ * it (another shot's first try, the take a retried still leads to) is the production's own work, queued as finished work, never under an
+ * id the person pressed for another step. Any other act is carried as it was.
+ */
+async function authorityFor(ctx: Context, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<StudioGenerationAuthority> {
+  const authority = authorityOf(ctx.act);
+  if (authority.kind !== "retry") return authority;
+  return (await coveredBy(ctx, read, authority)).has(coverageKey(shotId, kind)) ? authority : { kind: "work_finished" };
 }
 
 /** The instrument groups of one gate that have no evidence on their live binding. Judged groups spend, so they are left out. */
@@ -368,7 +383,7 @@ async function stepTakes(ctx: Context, read: StudioProductionRead): Promise<bool
   for (const item of read.shots) {
     const next = nextTake(ctx, read, item);
     if (next === null || await retryBlocked(ctx, read, item.shot.id, "take")) continue;
-    if (await enqueue(ctx, item.shot.id, "take", next.steering)) return true;
+    if (await enqueue(ctx, read, item.shot.id, "take", next.steering)) return true;
   }
   return false;
 }
@@ -403,15 +418,16 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   for (const item of read.shots) {
     if (!stillDue(ctx, read, item) || await retryBlocked(ctx, read, item.shot.id, "still")) continue;
-    if (await enqueue(ctx, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
+    if (await enqueue(ctx, read, item.shot.id, "shot-still", stillRepairSteering(item))) return true;
   }
   return false;
 }
 
-/** Enqueues one generation. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
-async function enqueue(ctx: Context, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
+/** Enqueues one generation under the authority that covers its step. A shot whose enqueue the engine refuses is left for a later act and the next shot is tried. */
+async function enqueue(ctx: Context, read: StudioProductionRead, shotId: string, artifact: "shot-still" | "take", steering: readonly string[] = []): Promise<boolean> {
   try {
-    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority: authorityOf(ctx.act) }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
+    const authority = await authorityFor(ctx, read, shotId, artifact === "take" ? "take" : "still");
+    const enqueued = await enqueueStudioGeneration(ctx.rt.db, ctx.address, { shotId, artifact, ...(steering.length === 0 ? {} : { steering }), authority }, { release: ctx.reads.release, ...(ctx.rt.clock === undefined ? {} : { clock: ctx.rt.clock }) });
     ctx.result.enqueued.push(enqueued.actionId);
     return true;
   } catch (error) {
@@ -583,7 +599,8 @@ async function runnable(rt: StudioRuntime, address: StudioAddress, epoch: string
  * Where the outstanding actions stand for this driver: a free check of its own that the loop will claim (`check`), production work that
  * the sweep will run (`work`), work that neither will run (`retained`: held for a later Resume, a never-run gate a hold left included),
  * and an action of another owner that serializes work (`foreign`: an agent's read, a check of the intent), which the driver stops at and
- * does not wait for.
+ * does not wait for. Every action is classified from the one list it is handed: an action that finished after that list was read is
+ * still what that list says it was, and is never taken for held work because a second list no longer shows it.
  */
 async function standing(rt: StudioRuntime, address: StudioAddress, epoch: string | null, outstanding: readonly Action[]): Promise<{ readonly check: boolean; readonly work: boolean; readonly retained: boolean; readonly foreign: boolean }> {
   let check = false;
@@ -600,7 +617,7 @@ async function standing(rt: StudioRuntime, address: StudioAddress, epoch: string
       continue;
     }
     // Another owner's action. A never-run gate a hold left does not serialize work and is held for a later Resume; any other one stops the driver.
-    serializing ??= new Set((await studioSerializingActions(rt.db, address)).map((item) => item.id));
+    serializing ??= new Set((await studioSerializingAmong(rt.db, address, outstanding, epoch)).map((item) => item.id));
     if (serializing.has(action.id)) foreign = true;
     else retained = true;
   }
