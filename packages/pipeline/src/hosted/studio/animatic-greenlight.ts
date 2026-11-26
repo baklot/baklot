@@ -1,0 +1,51 @@
+import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import type { StateDatabase } from "../production-state.ts";
+import { INTENT_UNIT, type StudioBindingState } from "./contract.ts";
+import { loadStudioBindingState } from "./controller.ts";
+import type { StudioAddress } from "./controller-core.ts";
+import { studioGateBinding } from "./graph.ts";
+import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "./review.ts";
+
+/** A paid animatic source was refused because the board's greenlight does not stand. Nothing was queued, reserved or sent. */
+export class StudioGreenlightGone extends Error {
+  constructor() {
+    super("the greenlight no longer stands");
+    this.name = "StudioGreenlightGone";
+  }
+}
+
+/**
+ * The detail of the hold a paid animatic source ends in when the greenlight does not stand where it is admitted or dispatched. It
+ * marks a hold that was only about the greenlight: nothing was sent, and nothing stays reserved. A source held this way is queued
+ * again, as the next attempt of its step, when it is asked for under a standing greenlight; a source held for any other reason,
+ * or sent, is not.
+ */
+export const STUDIO_GREENLIGHT_HELD_DETAIL = "The greenlight no longer stands. Nothing was sent, and nothing stays reserved.";
+
+/**
+ * Whether the board's greenlight stands on this state: the board's current review version is bound to the greenlight the
+ * state computes now, so a board or a plan that changed since voids it even before a new version opens, and the latest
+ * decision on that version is an approval, so a board sent back since does not stand. The state is the caller's; the review
+ * records are read now.
+ */
+export async function animaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, state: StudioBindingState): Promise<boolean> {
+  const live = studioGateBinding(state, INTENT_UNIT, "greenlight");
+  if (!live.ok) return false;
+  const board = studioCurrentVersion(await loadStudioReviewState(db, address), "board", { kind: "production" });
+  if (board === null || !HUMAN_CURRENCY_KEYS.every((key) => board.version.binding[key] === live.binding[key])) return false;
+  let latest: (typeof board.decisions)[number] | undefined;
+  for (const decision of board.decisions) if (decision.decision !== undefined && (latest === undefined || decision.committedSequence > latest.committedSequence)) latest = decision;
+  return latest?.decision === "approve";
+}
+
+/**
+ * The gate a paid animatic source passes where it is queued and again where it is admitted: the greenlight stands on the
+ * state and the review records read now. The caller reads the studio commit fence first and compares it where it commits
+ * (the enqueue's transaction, the reservation), so a decision or an artifact committed after that read moves the fence and
+ * refuses the commit, and one committed before it is seen here. Throws `StudioGreenlightGone` when the greenlight does not stand.
+ */
+export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<void> {
+  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE);
+  if (!await animaticSpendStillAuthorized(db, address, state)) throw new StudioGreenlightGone();
+}
