@@ -30,7 +30,8 @@ import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
-import { coverageKey, studioActCoverage } from "./production-authority.ts";
+import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { coverageKey, studioActCoverage, studioActUsed, studioAttemptHeld, studioRetryNamesHold } from "./production-authority.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
@@ -77,7 +78,7 @@ const MAX_STEPS = 32;
 
 type Held = StudioProductionStepResult["held"][number];
 type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-type Result = Mutable<{ enqueued: string[]; opened: string[]; held: Held[] }>;
+type Result = Mutable<{ enqueued: string[]; opened: string[]; held: Held[]; waiting?: true }>;
 
 interface Context {
   readonly rt: StudioRuntime;
@@ -97,7 +98,8 @@ const MAX_CONTINUATIONS = 64;
 /**
  * The port a server installs on its runtime. A call that ran a free check ends there (K19: one outbox write each), and a finished
  * check is finished work: nothing else brings the next call in this process, so the port delivers it under the same act, one call at
- * a time. The act that authorizes a retry is carried, so a check that comes first never strands the call a person made.
+ * a time. The act that authorizes a retry is carried, so a check that comes first never strands the call a person made. A call that
+ * could not look at the production (`waiting`) says so, and the server keeps the act it was delivered for.
  */
 export function createStudioProductionPort(deps: StudioProductionDeps = {}): StudioProductionPort {
   return {
@@ -110,7 +112,7 @@ export function createStudioProductionPort(deps: StudioProductionDeps = {}): Stu
         total.opened.push(...step.opened);
         for (const item of step.held) if (!total.held.some((seen) => seen.unit === item.unit && seen.reason === item.reason && seen.detail === item.detail)) total.held.push(item);
       }
-      return total;
+      return step.waiting === true ? { ...total, waiting: true } : total;
     },
   };
 }
@@ -137,20 +139,26 @@ function lastAttempt(run: StudioRunValue, unitId: string, kind: "still" | "take"
  */
 async function retryBlocked(ctx: Context, read: StudioProductionRead, shotId: string, kind: "still" | "take"): Promise<boolean> {
   const last = lastAttempt(read.view.run!, shotUnit(shotId).id, kind);
-  if (last === null || (last.outcome !== "held" && last.outcome !== "not_submitted")) return false;
+  if (last === null || !studioAttemptHeld(last)) return false;
+  const authority = authorityOf(ctx.act);
+  // A Try again covers the hold the person saw. An act carried through its generations' completions covers one try of a step: a step it
+  // already tried, and that ended held again, waits for a new act (a call delivered again by a person is the person's to repeat).
+  if (!studioRetryNamesHold(authority, read.view.run!, shotId, kind)) return true;
+  if (ctx.act.kind === "work_finished" && studioActUsed(last, authority)) return true;
   if (ctx.coverage?.read !== read) {
-    ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, read.shots.map((item) => item.shot.id), authorityOf(ctx.act)) };
+    ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, authority) };
   }
   return !(await ctx.coverage.covered).has(coverageKey(shotId, kind));
 }
 
-/** The act the driver ran under, as the generation it queues records it. */
+/** The act the driver ran under, as the generation it queues records it. Finished work goes on under the act its generation ran under. */
 function authorityOf(act: StudioProductionAct): StudioGenerationAuthority {
   switch (act.kind) {
     case "stage_call": return { kind: "stage_call", stageId: act.stageId, callId: act.callId };
     case "decision": return { kind: "decision", stageId: act.stageId, decisionIds: [...act.decisionIds] };
+    case "retry": return { kind: "retry", stageId: act.stageId, retryId: act.retryId };
     case "agent_request": return { kind: "agent_request", stageId: act.stageId, candidateId: act.candidateId };
-    case "work_finished": return { kind: "work_finished" };
+    case "work_finished": return act.covering ?? { kind: "work_finished" };
   }
 }
 
@@ -539,9 +547,27 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
 }
 
 /**
+ * Whether an outstanding action ends this call, and whether the call must be delivered again because of it (`waiting`). A free check
+ * nothing else will run, because its claim lapsed or another invocation started it and stopped, is run here. A check still
+ * outstanding wakes nothing when it ends, so the call keeps its act and waits. Work in flight wakes the production when it finishes,
+ * so only a call that carries a person's act waits for it: that act is the only record that the person covered a held step.
+ */
+async function blockedByOutstanding(ctx: Context): Promise<boolean> {
+  let outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
+  if (outstanding.some((action) => action.kind === STUDIO_GATE_ACTION_KIND)) {
+    await runGates(ctx);
+    outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
+  }
+  if (outstanding.length === 0) return false;
+  // What this call enqueued itself is its own work in flight, not something it waits for.
+  if (ctx.result.enqueued.length === 0 && (outstanding.some((action) => action.kind === STUDIO_GATE_ACTION_KIND) || authorityOf(ctx.act).kind !== "work_finished")) ctx.result.waiting = true;
+  return true;
+}
+
+/**
  * Runs the driver's steps in order until one writes an outbox action or none is due. The `act` says what brought the call:
- * a person's call or decision, or work that finished. It never widens what may start: only a person's act retries a step
- * that ended held.
+ * a person's call, decision or Try again, or work that finished. It never widens what may start: only a person's act retries a
+ * step that ended held. A call that finds an action it cannot clear outstanding decides nothing and says `waiting`.
  */
 export async function advanceStudioProduction(rt: StudioRuntime, address: StudioAddress, act: StudioProductionAct, deps: StudioProductionDeps = {}): Promise<StudioProductionStepResult> {
   const result: Result = { enqueued: [], opened: [], held: [] };
@@ -550,7 +576,7 @@ export async function advanceStudioProduction(rt: StudioRuntime, address: Studio
   const release = rt.release ?? STUDIO_GATE_RELEASE;
   const ctx: Context = { rt, address, act, deps, reads: { release, agentGrants: [] }, epoch: fence.epoch, result };
   for (let step = 0; step < (deps.maxSteps ?? MAX_STEPS); step++) {
-    if ((await outstandingStudioActions(rt.db, address)).length > 0) break;
+    if (await blockedByOutstanding(ctx)) break;
     const read = await readStudioProductionRead(rt, address, ctx.reads);
     if (read.view.head === null || read.view.run === null || read.view.evaluation === null || read.plan === null) break;
     if (await advanceOnce(ctx, read) !== "progressed") break;

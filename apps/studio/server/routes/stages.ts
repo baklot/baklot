@@ -19,6 +19,7 @@ import {
   studioWithdrawStageNote,
   type StudioRuntime,
 } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { studioRetryHeldStep } from "../../../../packages/pipeline/src/hosted/studio/production-retry.ts";
 import { StudioGreenlightRefused, studioWebAuthnChallenge } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
@@ -34,6 +35,8 @@ import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
+const SHOT_ID = /^[A-Za-z0-9_.-]{1,100}$/;
+const RETRY_ID = /^retry_[a-f0-9]{32}$/;
 const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const DIGEST_MAX_LENGTH = 2000;
 
@@ -290,6 +293,23 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);
+      },
+    },
+    {
+      // A person's Try again on one shot's held still (Sources) or take (Takes). The retry id is the hold the page showed: the consent.
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/retry",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
+          const body = objectBody(ctx, ["shotId", "retryId"]);
+          const shotId = body["shotId"];
+          const retryId = body["retryId"];
+          if (typeof shotId !== "string" || !SHOT_ID.test(shotId) || typeof retryId !== "string" || !RETRY_ID.test(retryId)) throw new HttpError(400, "invalid_body");
+          ctx.json(200, await studioRetryHeldStep(rt, address, { person: personOf(session.accountId), stageId, shotId, retryId, expectedEpoch }));
+        });
       },
     },
     {

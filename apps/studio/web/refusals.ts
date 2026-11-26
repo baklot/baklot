@@ -319,6 +319,8 @@ export function stageRefusal(error: unknown): string {
         return NOTE_REQUIRED;
       case "not_waiting":
         return "There is nothing to make a call on yet.";
+      case "not_open":
+        return "That step is not held now. Reload to see where it stands.";
       case "passkey_required":
         return "This call needs your passkey. Reload and make the call again.";
       case "not_a_decision":

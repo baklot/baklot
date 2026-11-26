@@ -12,7 +12,7 @@ export const stage: StudioClientStageModule = {
   made(ctx) {
     const made = ctx.view.made;
     if (made.kind !== "table" && made.kind !== "document") return genericStage.made(ctx);
-    const drawn = made.blocks.map((block) => (block.type === "stills" ? stillsBlock(ctx.view, block) : genericBlock(block)));
+    const drawn = made.blocks.map((block) => (block.type === "stills" ? stillsBlock(ctx.view, block, ctx.actions) : genericBlock(block)));
     return [h("div", { class: "made-doc glass-page l-prod-sources", "data-artifact": true }, drawn)];
   },
 };

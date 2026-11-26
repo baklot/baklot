@@ -9,6 +9,7 @@ import { studioArtifactCurrency } from "../graph.ts";
 import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
+import { studioRetryOffer } from "../production-authority.ts";
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
@@ -43,6 +44,10 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       const still = await imageRefOf(ctx, "sources", judged);
       if (still !== null) earlier.push({ still, reason: reject.reason, date: dayMonthOf(decision.createdAt) });
     }
+    // A step that ended held started nothing and charged no try: only a person's Try again starts it again. An approved shot's first take is held, never its still.
+    const approved = item.gates.still === "passed";
+    const retry = read.view.run === null ? null
+      : studioRetryOffer(read.view.run, shotId, approved ? "take" : "still");
     const words = studioStillCardWords({
       gate: item.gates.still, stillMade: stillId !== null,
       approvedBy: approval === null ? null : await personNameOf(ctx, approval.actor.accountId),
@@ -50,6 +55,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       round: round !== null && round.shotIds.includes(shotId) ? round.n : null,
       exhausted: item.attempts?.escalation.required === true,
       heldLine: heldLineOf(read, item, "still"), failedWords: failedWordsOf(item, "still"),
+      heldStep: retry === null ? null : approved ? "take" : "still",
     });
     return {
       shotId, says: says.get(shotId) ?? "",
@@ -57,7 +63,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       sketch: studioArtifactCurrency(ctx.binding, sketchId).current ? await imageRefOf(ctx, "storyboard", sketchId) : null,
       contract: studioShotContractRows(item.shot, plan),
       source: studioStillSourceWords(item.shot.stillSource), ...words,
-      tries: studioTriesLine(item.attempts?.still.used ?? 0, item.attempts?.still.budget ?? budget), earlier,
+      tries: studioTriesLine(item.attempts?.still.used ?? 0, item.attempts?.still.budget ?? budget), earlier, retry,
     };
   }));
   const open = round === null ? null : { n: round.n, count: round.shotIds.length };

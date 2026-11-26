@@ -1,20 +1,24 @@
 /**
- * What a person's act covers (L-PROD). A step that ended held or unsent is retried only by an act whose call or decision names that
- * shot and that kind of spend: the same words the page showed before the passkey (Sources, Accept starts the takes; Sources, Send
- * back starts the sent-back stills; a Takes or Shot review send back starts the noted takes; a model chosen on an escalation starts
- * that shot's still or take). Accepting Takes reads takes and starts no video. Finished work, an agent request and a call on any
- * other stage cover nothing.
+ * What a person's act covers (L-PROD). A step that ended held or unsent is retried only by an act whose call, decision or Try again
+ * names that shot and that kind of spend: the same words the page showed before the act. A Sources still decision covers the shots
+ * it judged (Approve starts that shot's take, Reject its new still); a Takes or Shot review send back starts the noted takes; a model
+ * chosen on an escalation starts that shot's still or take; and the person's own Try again (`retry`) names one shot's held still or
+ * take, which no round can name while the shot has no still or no take to judge. Accepting Takes reads takes and starts no video.
+ * Finished work, an agent request and a call on any other stage cover nothing.
  *
- * Read from the durable call, its notes and the recorded decisions, so the driver (which queues the retry) and admission (which
- * spends on it) ask the same question of the same records. Admission is on a technique's import closure, which the release data
- * digests and may not reach (gate-release.ts), so this module reads the records by their paths and imports neither the stage
- * calls nor the anchors module; `production-review.test.ts` pins its paths and its shot rule to those modules'.
+ * An act covers one try of each step it names. The attempt a generation records carries the digest of the act it ran under (`by`),
+ * so a step that ended held again under this act has used it, and only a new act covers the next try (`studioActUsed`).
+ *
+ * Read from the durable call, its notes, the recorded decisions and the retry record, so the driver (which queues the retry) and
+ * admission (which spends on it) ask the same question of the same records. Admission is on a technique's import closure, which the
+ * release data digests and may not reach (gate-release.ts), so this module reads the records by their paths and imports neither the
+ * stage calls nor the anchors module; `production-review.test.ts` pins its paths and its shot rule to those modules'.
  */
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedProductionPath } from "../production-state.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
-import type { StudioGenerationAuthority } from "./contract.ts";
+import { shotUnit, studioDigest, type StudioAttempt, type StudioGenerationAuthority, type StudioRunValue } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import type { StudioReviewState } from "./review.ts";
 
@@ -22,11 +26,13 @@ export const coverageKey = (shotId: string, kind: "still" | "take"): string => `
 
 const CALL_ID = /^call_[A-Za-z0-9_-]{1,123}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
+const RETRY_ID = /^retry_[a-f0-9]{32}$/;
 
-/** Where a stage's calls and notes are kept (stage-calls.ts: studioStageCallPath, studioStageNotePath). */
+/** Where a stage's calls and notes are kept (stage-calls.ts: studioStageCallPath, studioStageNotePath), and where a Try again is kept. */
 export const studioActPaths = {
   call: (address: StudioAddress, stageId: string, callId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageCalls/${stageId}/records/${callId}`,
   note: (address: StudioAddress, stageId: string, noteId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageNotes/${stageId}/records/${noteId}`,
+  retry: (address: StudioAddress, retryId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/retries/${retryId}`,
 } as const;
 
 /** The shot a note is pinned to (anchors.ts: studioAnchorShot). */
@@ -40,11 +46,78 @@ export function studioActAnchorShot(anchor: StageNoteAnchor): string | null {
   }
 }
 
+/** The stages a Try again is pressed on, and the step each retries: Sources makes the stills, Takes the takes. */
+export const STUDIO_RETRY_STAGES = { sources: "still", takes: "take" } as const;
+export type StudioRetryStage = keyof typeof STUDIO_RETRY_STAGES;
+
+export const STUDIO_RETRY_FORMAT = "studio-retry-v1";
+
+/** A person's Try again on one held step, as it is kept. The id is derived from the hold the person saw, so a new hold is a new retry. */
+export interface StudioRetryRecord {
+  readonly format: typeof STUDIO_RETRY_FORMAT;
+  readonly id: string;
+  readonly productionId: string;
+  readonly stageId: StudioRetryStage;
+  readonly shotId: string;
+  readonly kind: "still" | "take";
+  /** When the held attempt the person saw ended, and how many attempts of this kind the run held then. */
+  readonly heldAt: string;
+  readonly tries: number;
+  readonly actor: { readonly kind: "person"; readonly accountId: string };
+  readonly createdAt: string;
+}
+
+/** The shot's newest still or take attempt, and how many of that kind the run holds. */
+export function studioLastAttempt(run: StudioRunValue, shotId: string, kind: "still" | "take"): { readonly attempt: StudioAttempt; readonly tries: number } | null {
+  const unitId = shotUnit(shotId).id;
+  const attempts = (run.attempts ?? []).filter((item) => item.unitId === unitId && item.kind === kind);
+  const attempt = attempts.at(-1);
+  return attempt === undefined ? null : { attempt, tries: attempts.length };
+}
+
+/** A step is held when its newest attempt ended held or unsent: nothing was charged, and only an act that covers it tries it again. */
+export const studioAttemptHeld = (attempt: StudioAttempt): boolean => attempt.outcome === "held" || attempt.outcome === "not_submitted";
+
+/** The Try again a page offers for a shot's held step: the stage it is pressed on and the id of the hold shown, or null while that step is not held. */
+export function studioRetryOffer(run: StudioRunValue, shotId: string, kind: "still" | "take"): { readonly stageId: StudioRetryStage; readonly retryId: string } | null {
+  const held = studioLastAttempt(run, shotId, kind);
+  if (held === null || !studioAttemptHeld(held.attempt)) return null;
+  const stageId: StudioRetryStage = kind === "still" ? "sources" : "takes";
+  return { stageId, retryId: studioRetryId({ stageId, shotId, kind, heldAt: held.attempt.at, tries: held.tries }) };
+}
+
+/**
+ * Whether this act already made the attempt: the one try a carried act covers is spent, and the step ended held again. Only an act carried
+ * through its generations' completions is held to it; a call delivered again by a person's act is the person's to repeat.
+ */
+export const studioActUsed = (attempt: StudioAttempt, act: StudioGenerationAuthority): boolean => attempt.by !== undefined && attempt.by === studioDigest(act);
+
+/** Whether a Try again names the hold the run is in now: a retry covers the hold the person saw, never a later one. Any other act names no hold. */
+export function studioRetryNamesHold(act: StudioGenerationAuthority, run: StudioRunValue, shotId: string, kind: "still" | "take"): boolean {
+  return act.kind !== "retry" || studioRetryOffer(run, shotId, kind)?.retryId === act.retryId;
+}
+
+/** The id of a Try again on this held step: the same hold is the same retry, so a repeated press records and delivers it once. */
+export function studioRetryId(input: { readonly stageId: StudioRetryStage; readonly shotId: string; readonly kind: "still" | "take"; readonly heldAt: string; readonly tries: number }): string {
+  return `retry_${studioDigest(input).slice("sha256:".length, "sha256:".length + 32)}`;
+}
+
+/** The retry record at an id, or null when it is missing or does not read as written. */
+export function studioRetryRecordOf(value: unknown, address: StudioAddress, retryId: string): StudioRetryRecord | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Partial<Record<keyof StudioRetryRecord, unknown>>;
+  const stage = record.stageId;
+  if (record.format !== STUDIO_RETRY_FORMAT || record.id !== retryId || record.productionId !== address.productionId) return null;
+  if (typeof stage !== "string" || !Object.hasOwn(STUDIO_RETRY_STAGES, stage) || record.kind !== STUDIO_RETRY_STAGES[stage as StudioRetryStage]) return null;
+  if (typeof record.shotId !== "string" || record.shotId.length === 0 || typeof record.heldAt !== "string" || !Number.isSafeInteger(record.tries)) return null;
+  return value as StudioRetryRecord;
+}
+
 interface RecordedCall { readonly id?: unknown; readonly stageId?: unknown; readonly call?: unknown; readonly noteIds?: unknown }
 interface RecordedNote { readonly id?: unknown; readonly anchor?: StageNoteAnchor | null }
 
 /** The `<shot>:<still|take>` keys the act covers. A record that is missing or does not read as written covers nothing. */
-export async function studioActCoverage(db: StudioReader, address: StudioAddress, review: StudioReviewState, shotIds: readonly string[], act: StudioGenerationAuthority): Promise<ReadonlySet<string>> {
+export async function studioActCoverage(db: StudioReader, address: StudioAddress, review: StudioReviewState, act: StudioGenerationAuthority): Promise<ReadonlySet<string>> {
   const covered = new Set<string>();
   if (act.kind === "decision") {
     const ids = new Set(act.decisionIds);
@@ -62,24 +135,23 @@ export async function studioActCoverage(db: StudioReader, address: StudioAddress
     }
     return covered;
   }
-  if (act.kind !== "stage_call" || !CALL_ID.test(act.callId)) return covered;
-  const stageId = act.stageId as CreativeStation;
-  const call = await db.get<RecordedCall>(studioActPaths.call(address, stageId, act.callId));
-  if (call === null || call.id !== act.callId || call.stageId !== stageId || (call.call !== "accept" && call.call !== "send_back")) return covered;
-  const noted = new Set<string>();
-  if (call.call === "send_back" && Array.isArray(call.noteIds)) {
-    for (const noteId of call.noteIds) {
-      if (typeof noteId !== "string" || !NOTE_ID.test(noteId)) continue;
-      const note = await db.get<RecordedNote>(studioActPaths.note(address, stageId, noteId));
-      const shotId = note === null || note.id !== noteId || note.anchor == null ? null : studioActAnchorShot(note.anchor);
-      if (shotId !== null) noted.add(shotId);
-    }
+  if (act.kind === "retry") {
+    if (!RETRY_ID.test(act.retryId)) return covered;
+    const record = studioRetryRecordOf(await db.get<unknown>(studioActPaths.retry(address, act.retryId)), address, act.retryId);
+    if (record !== null && record.stageId === act.stageId) covered.add(coverageKey(record.shotId, record.kind));
+    return covered;
   }
-  if (stageId === "sources") {
-    // Accept starts a take for every shot; Send back starts a new still for each noted shot and takes for the rest.
-    for (const shotId of shotIds) covered.add(coverageKey(shotId, noted.has(shotId) ? "still" : "take"));
-  } else if (stageId === "takes" || stageId === "shot-review") {
-    for (const shotId of noted) covered.add(coverageKey(shotId, "take"));
+  if (act.kind !== "stage_call" || !CALL_ID.test(act.callId)) return covered;
+  // Sources is a decision stage, so its round is covered by the decisions above, never by a call.
+  const stageId = act.stageId as CreativeStation;
+  if (stageId !== "takes" && stageId !== "shot-review") return covered;
+  const call = await db.get<RecordedCall>(studioActPaths.call(address, stageId, act.callId));
+  if (call === null || call.id !== act.callId || call.stageId !== stageId || call.call !== "send_back" || !Array.isArray(call.noteIds)) return covered;
+  for (const noteId of call.noteIds) {
+    if (typeof noteId !== "string" || !NOTE_ID.test(noteId)) continue;
+    const note = await db.get<RecordedNote>(studioActPaths.note(address, stageId, noteId));
+    const shotId = note === null || note.id !== noteId || note.anchor == null ? null : studioActAnchorShot(note.anchor);
+    if (shotId !== null) covered.add(coverageKey(shotId, "take"));
   }
   return covered;
 }

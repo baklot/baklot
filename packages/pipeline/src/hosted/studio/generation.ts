@@ -686,7 +686,10 @@ async function finish(
 }
 
 function attemptOf(payload: StudioGenerateActionPayload, fields: Pick<StudioAttempt, "mode" | "operationId" | "artifactId" | "outcome">, at: number): StudioAttempt {
- return { unitId: payload.unitId, kind: payload.artifact === "take" ? "take" : "still", n: payload.attempt, inputDigest: payload.contextDigest ?? payload.inputDigest, at: iso(at), ...fields };
+ return {
+  unitId: payload.unitId, kind: payload.artifact === "take" ? "take" : "still", n: payload.attempt, inputDigest: payload.contextDigest ?? payload.inputDigest, at: iso(at), ...fields,
+  ...(payload.authority === undefined ? {} : { by: studioDigest(payload.authority) }),
+ };
 }
 
 function messageOf(error: unknown): string {

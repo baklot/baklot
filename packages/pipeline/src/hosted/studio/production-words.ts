@@ -50,10 +50,23 @@ export interface StudioStillCardState {
  readonly exhausted: boolean;
  readonly heldLine: string | null;
  readonly failedWords: string | null;
+ /** The step of this shot that ended held, which the person's Try again starts again. Absent or null while none is. */
+ readonly heldStep?: "still" | "take" | null;
 }
+
+/** What a step that was not started asks of the person. */
+const HELD_STEP_ASK = "Check your keys and limits, then try again.";
 
 /** The stamp, the word and the line of a still card. */
 export function studioStillCardWords(state: StudioStillCardState): { readonly stamp: StageStamp; readonly word: string; readonly line: string } {
+ const words = stillGateWords(state);
+ // A step that ended held was not started. A still with no approval is held, and an approved shot says its take was not started beside the approval.
+ if (state.heldStep === "still" && state.gate !== "passed") return { stamp: "held", word: "Held", line: `Its still was not started. ${HELD_STEP_ASK}` };
+ if (state.heldStep === "take") return { ...words, line: `${words.line} Its take was not started. ${HELD_STEP_ASK}` };
+ return words;
+}
+
+function stillGateWords(state: StudioStillCardState): { readonly stamp: StageStamp; readonly word: string; readonly line: string } {
  switch (state.gate) {
   case null: return { stamp: "pending", word: "Not started", line: "Waits for the screening." };
   case "passed": return {

@@ -1,5 +1,7 @@
-import type { StudioBlock, StudioStageView } from "../api.ts";
+import { api, type StudioBlock, type StudioStageView } from "../api.ts";
 import { h } from "../dom.ts";
+import { stageRefusal } from "../refusals.ts";
+import type { StageScreenActions } from "../screens/stage.ts";
 import { linkedLine, stagePath } from "../stage/head.ts";
 
 type StillsBlock = Extract<StudioBlock, { readonly type: "stills" }>;
@@ -29,7 +31,25 @@ export function shotState(view: StudioStageView, stamp: string, word: string, li
   return h("p", { class: "shot-state" }, h("span", { class: "stamp", "data-status": stamp }, word), h("span", { class: "shot-state-line" }, linkedLine(line, links)));
 }
 
-function stillCard(view: StudioStageView, card: StillCard): HTMLElement {
+/**
+ * A held step's Try again (L-PROD 7.3): the person's own call that starts the shot's held still or take again. The press names the hold
+ * the card showed, so a hold that moved is refused and the page is read again; the page is read again after a call that was accepted.
+ */
+function retryRegion(view: StudioStageView, card: StillCard, retry: NonNullable<StillCard["retry"]>, actions: StageScreenActions): HTMLElement {
+  const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
+  const button = h("button", { type: "button", class: "lit", "data-action": "try-again", "data-shot": card.shotId }, "Try again");
+  button.addEventListener("click", () => {
+    button.disabled = true;
+    void api.retryHeldStep(view.productionId, retry.stageId, { shotId: card.shotId, retryId: retry.retryId }).then(() => actions.reload()).catch((error: unknown) => {
+      alert.textContent = stageRefusal(error);
+      alert.hidden = false;
+      button.disabled = false;
+    });
+  });
+  return h("div", { class: "shot-retry" }, h("div", { class: "toolbar" }, button), alert);
+}
+
+function stillCard(view: StudioStageView, card: StillCard, actions: StageScreenActions): HTMLElement {
   const id = `still-${card.shotId}`;
   return h(
     "article",
@@ -47,6 +67,7 @@ function stillCard(view: StudioStageView, card: StillCard): HTMLElement {
     ),
     shotContract(card.contract),
     shotState(view, card.stamp, card.word, card.line),
+    card.retry === null ? null : retryRegion(view, card, card.retry, actions),
     h("p", { class: "meta" }, `${card.tries}. ${card.source}`),
     card.earlier.length === 0 ? null : h(
       "details",
@@ -66,11 +87,11 @@ function stillCard(view: StudioStageView, card: StillCard): HTMLElement {
  * Sources' still round (L-PROD 7.3): the line over the cards, then one card to a shot in plan order. A still a person can
  * pin a note to carries its anchor attributes, so the stage page puts L-F's region picker under it.
  */
-export function stillsBlock(view: StudioStageView, block: StillsBlock): HTMLElement {
+export function stillsBlock(view: StudioStageView, block: StillsBlock, actions: StageScreenActions): HTMLElement {
   return h(
     "section",
     { class: "still-round", "aria-label": "Stills", "data-round": block.round === null ? null : block.round.version },
     h("p", { class: "still-round-line read" }, block.line),
-    block.cards.length === 0 ? null : h("div", { class: "still-cards" }, block.cards.map((card) => stillCard(view, card))),
+    block.cards.length === 0 ? null : h("div", { class: "still-cards" }, block.cards.map((card) => stillCard(view, card, actions))),
   );
 }

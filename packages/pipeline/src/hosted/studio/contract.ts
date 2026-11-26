@@ -322,14 +322,21 @@ export type StudioAttempt = {
   readonly artifactId: string | null;
   readonly outcome: "result" | "failed" | "not_submitted" | "held";
   readonly at: string;
+  /**
+   * The digest of the person's act the action ran under, when it recorded one (`StudioGenerationAuthority`). A held step is
+   * retried once by an act: an attempt this act already made, ended held again, is that retry used.
+   */
+  readonly by?: string;
 };
 
 /**
- * The act that covers a generation, as the driver ran under it: a person's call or decision on a stage, or work that finished.
- * It is recorded on the action so what was spent can be traced to the act that allowed it.
+ * The act that covers a generation, as the driver ran under it: a person's call or decision on a stage, a person's Try again on one
+ * shot, or work that finished. It is recorded on the action so what was spent can be traced to the act that allowed it, and so the
+ * generation's completion goes on under the same act for the next shot that act covers.
  */
 export type StudioGenerationAuthority =
   | { readonly kind: "stage_call"; readonly stageId: string; readonly callId: string }
+  | { readonly kind: "retry"; readonly stageId: string; readonly retryId: string }
   | { readonly kind: "decision"; readonly stageId: string; readonly decisionIds: readonly string[] }
   | { readonly kind: "agent_request"; readonly stageId: string; readonly candidateId: string }
   | { readonly kind: "work_finished" };

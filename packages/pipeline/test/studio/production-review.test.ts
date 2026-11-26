@@ -5,7 +5,10 @@
  * call that kept writing after its first outbox write, and a forecast that left the handles out. Second review: the passkey and the
  * ceiling the page displayed, a production stranded after its first check, retries bound to the shot and the kind of spend, the
  * escalation's choices on a stage that is not waiting, a choice signed before a limit was raised, and a taken-over render claim.
- * The forecast is pinned in production-starts.test.ts, the render claim in production-work.test.ts.
+ * Third review: the held steps are retried by the acts a person can really make (a still decision, a Takes send back, a Try again),
+ * never by a Sources call, which the front door refuses. The forecast is pinned in production-starts.test.ts, the render claim in
+ * production-work.test.ts, and the authorizing act carried through serialized retries, the check that is still outstanding and the
+ * Try again in production-retry.test.ts.
  */
 import { describe, expect, test } from "bun:test";
 import { studioDigest, studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
@@ -26,32 +29,15 @@ import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { escalationDecision } from "../../src/hosted/studio/production-handlers.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { advanceStudioProduction, createStudioProductionPort, stillRoundShots, takeRoundShots } from "../../src/hosted/studio/production-work.ts";
+import { studioRetryHeldStep } from "../../src/hosted/studio/production-retry.ts";
 import { ACCOUNT, ADDRESS, APPROVER, CREDENTIAL, OWNER, RoutedTransport, TAKE_PRICES, clock, decide, latestVersion, person, quotesOf, runtimeOf, seedWorld, verifier } from "./fixtures/produce-flow.ts";
 import { F3_SHOT_IDS } from "./fixtures/produce-production.ts";
 import {
   DEPS, SIZE_LINE, WORK, acceptStage, acceptedWorld, driveStudioProduction, exhaustedStillWorld, failStill, failTechnical, makeAll, makeNext, passIntentGates, payloadOf, runAction, sendBackStage,
-  setOperationCaps, spend, stillRounds, studioRuntime, takesMade, variedStills, type World,
+  setOperationCaps, served, sourcesCards, spend, stillRounds, stillsHeldWorld, studioRuntime, takesHeldWorld, takesMade, variedStills, type World,
 } from "./fixtures/l-prod-world.ts";
 
 const reads = (world: World) => ({ release: world.release, agentGrants: [] });
-
-/** What each shot's generation ended as and the act it ran under, one call of the driver and one run of its action at a time. */
-async function runCalls(world: World, first: Parameters<typeof advanceStudioProduction>[2], calls: number) {
-  const ended: Record<string, string> = {};
-  const under: Record<string, unknown> = {};
-  for (let call = 0; call < calls; call += 1) {
-    const stepped = await advanceStudioProduction(world.rt, ADDRESS, call === 0 ? first : WORK, DEPS);
-    if (stepped.enqueued.length === 0) {
-      // A call that ran a check ends there; the finished check brings the next call.
-      if (stepped.opened.some((item) => item.startsWith("gate:"))) continue;
-      break;
-    }
-    const payload = await payloadOf(world.db, stepped.enqueued[0]!);
-    under[`${payload.artifact}:${payload.shotId}`] = payload.authority;
-    ended[`${payload.artifact}:${payload.shotId}`] = (await runAction(world.db, world.runtime, stepped.enqueued[0]!)).outcome.outcome;
-  }
-  return { ended, under };
-}
 
 /** The model of another provider the passkey chooses, the choices shown with its ceiling, and the call prepared for it. */
 async function chooseModel(stuck: Awaited<ReturnType<typeof exhaustedStillWorld>>, rt = stuck.rt) {
@@ -94,56 +80,45 @@ describe("a deployed production is not stranded after a free check", () => {
 });
 
 describe("paid work is bound to the act that covers it: this shot and this kind of spend", () => {
-  /** F3 with the still cap taken away: SH01's still is made from the board and costs nothing, the generated shots' are held. */
-  async function stillsHeld() {
-    const world = await acceptedWorld();
-    await acceptStage(world.db, "references");
-    await setOperationCaps(world.db, { "shot-video": 8_000_000 }, 2);
-    const accepted = { kind: "stage_call", stageId: "references", callId: "call_references" } as const;
-    const first = await runCalls(world, accepted, 12);
-    expect(first.ended).toEqual({ "shot-still:SH01": "result", "shot-still:SH02": "held", "shot-still:SH03": "held", "shot-still:SH04": "held" });
-    expect(first.under).toEqual({ "shot-still:SH01": accepted, "shot-still:SH02": WORK, "shot-still:SH03": WORK, "shot-still:SH04": WORK });
-    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
-    return world;
-  }
-  /** F3 with every still approved and the take cap taken away: SH01's take is a composite and costs nothing, the generated shots' are held. */
-  async function takesHeld() {
-    const world = await acceptedWorld();
-    await acceptStage(world.db, "references");
-    await acceptStage(world.db, "shot-plan");
-    await makeAll(world, DEPS);
-    await decide(world.db, world.release, APPROVER, await latestVersion(world.db), { vector: F3_SHOT_IDS.map((shotId) => ({ shotId, decision: "approve" as const })) });
-    await setOperationCaps(world.db, { "shot-still": 1_000_000 }, 2);
-    expect((await runCalls(world, WORK, 12)).ended).toEqual({ "take:SH01": "result", "take:SH02": "held", "take:SH03": "held", "take:SH04": "held" });
-    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
-    return world;
-  }
   const unrelated = [
     WORK,
     { kind: "stage_call", stageId: "brief", callId: "call_brief" },
     { kind: "decision", stageId: "storyboard", decisionIds: ["decision-unrelated"] },
     { kind: "agent_request", stageId: "sources", candidateId: "candidate-1" },
+    // A Try again with no record of the person's press covers nothing.
+    { kind: "retry", stageId: "sources", retryId: `retry_${"0".repeat(32)}` },
   ] as const;
 
-  test("a held still is retried only by the call that names its shot, and the request records that act", async () => {
-    const world = await stillsHeld();
-    await acceptStage(world.db, "sources");
-    await acceptStage(world.db, "takes");
-    // Finished work, an agent, a call that names nothing, and Accepts that start takes or reads (not a still) spend on none of them.
-    for (const other of [...unrelated, { kind: "stage_call", stageId: "sources", callId: "call_sources" }, { kind: "stage_call", stageId: "takes", callId: "call_takes" }] as const) {
+  test("a held still is retried only by the person's Try again that names its shot, and the request records that act", async () => {
+    const { world, first, accepted } = await stillsHeldWorld();
+    expect(first.ended).toEqual({ "shot-still:SH01": "result", "shot-still:SH02": "held", "shot-still:SH03": "held", "shot-still:SH04": "held" });
+    expect(first.under).toEqual({ "shot-still:SH01": accepted, "shot-still:SH02": WORK, "shot-still:SH03": WORK, "shot-still:SH04": WORK });
+    // Finished work, an agent, a call that names nothing, and a retry nobody pressed spend on none of them: restoring the cap starts nothing.
+    for (const other of [...unrelated, { kind: "stage_call", stageId: "takes", callId: "call_takes" }] as const) {
       expect(await advanceStudioProduction(world.rt, ADDRESS, other, DEPS)).toMatchObject({ enqueued: [] });
     }
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
-    // Sources, Send back with a note on SH03 starts SH03's still and no other.
-    const act = { kind: "stage_call", stageId: "sources", callId: await sendBackStage(world.db, "sources", ["SH03"]) } as const;
-    const retried = await driveStudioProduction(world, DEPS, act);
-    expect(retried.enqueued).toHaveLength(1);
-    const payload = await payloadOf(world.db, retried.enqueued[0]!);
-    expect([payload.shotId, payload.artifact, payload.authority]).toEqual(["SH03", "shot-still", act]);
+    // The page offers a Try again on each held still and on no other, and says what is held.
+    const cards = await sourcesCards(world);
+    expect(cards.get("SH01")?.retry).toBeNull();
+    for (const shotId of ["SH02", "SH03", "SH04"]) {
+      const card = cards.get(shotId)!;
+      expect(card).toMatchObject({ stamp: "held", word: "Held", retry: { stageId: "sources" } });
+      // Read apart from the match above: an asymmetric matcher inside a match overwrites the value it matched in the received object.
+      expect(card.retry!.retryId).toMatch(/^retry_[0-9a-f]{32}$/);
+    }
+    // The person's press on SH03 starts SH03's still and no other.
+    const retry = cards.get("SH03")!.retry!;
+    expect(await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId })).toEqual({ retryId: retry.retryId });
+    const open = await outstandingStudioActions(world.db, ADDRESS);
+    expect(open).toHaveLength(1);
+    expect(await payloadOf(world.db, open[0]!.id)).toMatchObject({ shotId: "SH03", artifact: "shot-still", authority: { kind: "retry", stageId: "sources", retryId: retry.retryId } });
+    expect((await runAction(world.db, world.runtime, open[0]!.id)).outcome.outcome).toBe("result");
   });
 
-  test("a held take is not retried by Accepting Takes, which reads takes and starts no video, but by the send back that names its shot and by Sources' Accept", async () => {
-    const world = await takesHeld();
+  test("a held take is not retried by Accepting Takes, which reads takes and starts no video, but by the send back that names its shot, by the still round's approvals and by a Try again", async () => {
+    const { world, first } = await takesHeldWorld();
+    expect(first.ended).toEqual({ "take:SH01": "result", "take:SH02": "held", "take:SH03": "held", "take:SH04": "held" });
     await acceptStage(world.db, "takes");
     for (const other of [...unrelated, { kind: "stage_call", stageId: "takes", callId: "call_takes" }] as const) {
       expect(await advanceStudioProduction(world.rt, ADDRESS, other, DEPS)).toMatchObject({ enqueued: [] });
@@ -154,21 +129,38 @@ describe("paid work is bound to the act that covers it: this shot and this kind 
     expect(retried.enqueued).toHaveLength(1);
     expect(await payloadOf(world.db, retried.enqueued[0]!)).toMatchObject({ shotId: "SH03", artifact: "take", authority: back });
     expect((await runAction(world.db, world.runtime, retried.enqueued[0]!)).outcome.outcome).toBe("result");
-    // Sources, Accept starts a take for every shot: the first held shot's is retried.
-    await acceptStage(world.db, "sources");
-    const accept = { kind: "stage_call", stageId: "sources", callId: "call_sources" } as const;
+    // The still round's approvals are Sources' Accept: each starts the take of the shot it approved, and the first held shot's is retried.
+    const approvals = (await loadStudioReviewState(world.db, ADDRESS)).versions.flatMap((record) => record.decisions)
+      .filter((decision) => decision.stage === "still" && decision.decision === "approve").map((decision) => decision.id);
+    expect(approvals).toHaveLength(F3_SHOT_IDS.length);
+    const accept = { kind: "decision", stageId: "sources", decisionIds: approvals } as const;
     const next = await driveStudioProduction(world, DEPS, accept);
     expect(next.enqueued).toHaveLength(1);
     expect(await payloadOf(world.db, next.enqueued[0]!)).toMatchObject({ shotId: "SH02", artifact: "take", authority: accept });
+    // A held take's Try again is offered on its card and made on Takes.
+    expect((await runAction(world.db, world.runtime, next.enqueued[0]!)).outcome.outcome).toBe("result");
+    const card = (await sourcesCards(world)).get("SH04")!;
+    expect(card).toMatchObject({ stamp: "passed", word: "Approved", retry: { stageId: "takes" } });
+    expect(card.line).toContain("Its take was not started.");
+    await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH04", retryId: card.retry!.retryId });
+    const [open] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH04", artifact: "take", authority: { kind: "retry", stageId: "takes", retryId: card.retry!.retryId } });
   });
 
   test("admission refuses a retry whose recorded act does not cover it, even when the driver did not queue it", async () => {
-    const world = await stillsHeld();
-    const queue = (authority: StudioGenerationAuthority) => enqueueStudioGeneration(world.db, ADDRESS, { shotId: "SH02", artifact: "shot-still", authority }, { release: world.release, clock });
-    const uncovered = await queue({ kind: "work_finished" });
+    const { world } = await stillsHeldWorld();
+    // SH03's Try again is pressed on a runtime with no driver, so it is recorded and delivered and queues nothing.
+    const sh03 = (await sourcesCards(world)).get("SH03")!.retry!;
+    await studioRetryHeldStep(world.rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: sh03.retryId });
+    const queue = (shotId: string, authority: StudioGenerationAuthority) => enqueueStudioGeneration(world.db, ADDRESS, { shotId, artifact: "shot-still", authority }, { release: world.release, clock });
+    const uncovered = await queue("SH02", { kind: "work_finished" });
     expect((await runAction(world.db, world.runtime, uncovered.actionId)).outcome.outcome).toBe("held");
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
-    const covered = await queue({ kind: "stage_call", stageId: "sources", callId: await sendBackStage(world.db, "sources", ["SH02"]) });
+    // A Try again on SH03 covers SH03 and no other shot.
+    const elsewhere = await queue("SH02", { kind: "retry", stageId: "sources", retryId: sh03.retryId });
+    expect((await runAction(world.db, world.runtime, elsewhere.actionId)).outcome.outcome).toBe("held");
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+    const covered = await queue("SH03", { kind: "retry", stageId: "sources", retryId: sh03.retryId });
     expect((await runAction(world.db, world.runtime, covered.actionId)).outcome.outcome).toBe("result");
   });
 });
