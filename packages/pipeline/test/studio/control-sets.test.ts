@@ -187,7 +187,7 @@ describe("check confirmation records", () => {
   expect(studioCheckStanding({ node, medium, release, confirmed, judgeModel: null }), nextCall).toEqual({ holds: "confirmation_missing" });
   expect(studioCheckStanding({ node: { ...node, decides: "when_armed" }, medium, release, confirmed, judgeModel: null }), nextCall).toEqual({ decides: false, line: STUDIO_UNCONFIRMED_CHECK });
   if (nextCall === "accept") {
-   const currentRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry, armed: { image: { ...armed, confirmation: { callId: latest.callId, recordDigest: latest.recordDigest } } } } } };
+   const currentRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry, armed: { image: { ...armed, checks: [...armed.checks], confirmation: { callId: latest.callId, recordDigest: latest.recordDigest } } } } } };
    expect(await readStudioCheckArming(s.db, { node, medium, release: currentRelease })).not.toBeNull();
   }
  });

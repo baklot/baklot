@@ -715,6 +715,6 @@ describe("confirmation-bound release arming", () => {
 
  test("the committed floor sits where the studio image copies it and is read from there", () => {
   expect(COVERAGE_FLOOR_PATH).toBe("contracts/studio/coverage-floor.json");
-  expect(parseCoverageFloor(JSON.parse(readFileSync(resolve(REPO_ROOT, COVERAGE_FLOOR_PATH), "utf8")))).toEqual(BASE_INPUT.coverageFloor);
+  expect(parseCoverageFloor(JSON.parse(readFileSync(resolve(REPO_ROOT, COVERAGE_FLOOR_PATH), "utf8")))).toEqual(parseCoverageFloor(BASE_INPUT.coverageFloor));
  });
 });
