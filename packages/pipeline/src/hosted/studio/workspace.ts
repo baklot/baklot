@@ -196,6 +196,20 @@ export function studioCheckpointStatus(checkpoint: StudioCheckpointId, station: 
   return { stamp: "pending", word: "Not started", line: "Not started." };
 }
 
+/**
+ * A delegate's checkpoint status, from the rows the delegate is shown and nothing else. The engine's station verdict is the whole
+ * production's, and a review the delegate was not named for is masked in their rows, so a verdict taken from the station could
+ * disclose it (a rejection of a masked review fails the station). Here a failed or held row decides, a checkpoint whose every row
+ * is passed or not needed has passed, and anything else is read from how far the rows have got.
+ */
+export function studioScopedCheckpointStatus(checkpoint: StudioCheckpointId, stages: readonly CheckpointStage[]): { readonly stamp: StageStamp; readonly word: string; readonly line: string } {
+  if (stages.some((stage) => stage.stamp === "failed")) return { stamp: "failed", word: "Failed", line: "A check did not pass." };
+  if (stages.some((stage) => stage.stamp === "held")) return { stamp: "held", word: "Held", line: "" };
+  const needed = stages.filter((stage) => stage.word !== "Not needed");
+  if (needed.length > 0 && needed.every((stage) => stage.stamp === "passed")) return { stamp: "passed", word: "Passed", line: PASSED_LINES[checkpoint] };
+  return studioCheckpointStatus(checkpoint, null, stages);
+}
+
 /** A checkpoint: where the engine's station stands and the stages of its phases, for the owner and a delegate. */
 export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAccess, checkpoint: StudioCheckpointId, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioCheckpointView> {
   assertWorkspaceReader(access);
@@ -219,5 +233,5 @@ export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAcce
     .map(({ id, label, stamp, word }) => ({ id, label, stamp, word }));
   const station = workflow.graph?.stations.find((candidate) => candidate.id === checkpoint) ?? null;
   await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
-  return { productionId: address.productionId, title: frame.title, checkpoint, heading, ...studioCheckpointStatus(checkpoint, station, stages), stages };
+  return { productionId: address.productionId, title: frame.title, checkpoint, heading, ...(access.viewer.kind === "member" ? studioScopedCheckpointStatus(checkpoint, stages) : studioCheckpointStatus(checkpoint, station, stages)), stages };
 }

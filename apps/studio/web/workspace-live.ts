@@ -1,6 +1,6 @@
 import { ApiError } from "./api.ts";
 import { connectionLines } from "./live-page.ts";
-import { browserLiveEnv, coalescedRefresh, startLive, type LiveEvent, type LiveState } from "./live.ts";
+import { browserLiveEnv, coalescedRefresh, LIVE_POLL_MS, startLive, type LiveEnv, type LiveEvent, type LiveState } from "./live.ts";
 
 /** What a workspace page holds its live connection with. */
 export interface WorkspaceLivePage {
@@ -16,60 +16,101 @@ export interface WorkspaceLivePage {
   readonly shown: unknown;
   /** Draws the page again from fresh reads. When the person's access has ended those reads are refused, and the page says so in the refusal view. */
   readonly redraw: () => void;
+  /** The connection and the connection lines, when a test supplies its own. A page leaves both out. */
+  readonly env?: LiveEnv;
+  readonly lines?: { readonly onState: (state: LiveState) => void; readonly stop: () => void };
 }
 
 /** A page asks again for a change at most this often. */
 const REREAD_MS = 500;
+/** A refused read is asked again this many times, this far apart, before the page believes its access has ended. */
+const CONFIRMATIONS = 2;
+const CONFIRM_MS = 300;
 
 let letGo: (() => void) | null = null;
 
 /**
  * Keeps a workspace page current while it is open (L-K 4.2): when the studio says something changed, the page reads again (at
  * most once in 500 ms) and is drawn again only when what it says is different. The connection says so when it is lost and when
- * it is back. When the person's access ends (the studio ends the stream, or a read is refused with 404 or 403) the page is drawn
- * again at once, which reads the refusal and replaces what was on screen. It lets go of the page before it, and of itself with
- * the page's `signal`.
+ * it is back.
+ *
+ * A read the studio refuses (403 or 404) does not end the subscription: a membership change elsewhere moves the policy under a
+ * valid person's read and refuses it once. The read is asked again twice, and only when every fresh read is refused does the page
+ * let go and draw itself again, which reads the refusal and replaces what was on screen. A 401 means the session ended and goes
+ * straight there. While the connection is lost the page asks every poll interval, so a person removed during an outage is found
+ * as soon as the studio answers, and a transport failure is never taken for a refusal. It lets go of the page before it, and of
+ * itself with the page's `signal`.
  */
 export function holdWorkspaceLive(page: WorkspaceLivePage): void {
   letGo?.();
+  const env = page.env ?? browserLiveEnv(page.csrfToken);
+  const lines = page.lines ?? connectionLines();
   const shown = JSON.stringify(page.shown);
-  const lines = connectionLines();
-  let refused = false;
-  const revoked = (): void => {
-    if (refused) return;
-    refused = true;
+  let ended = false;
+  let lost = false;
+  let cancelProbe = (): void => undefined;
+  const pause = (ms: number): Promise<void> => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    env.after(ms, resolve);
+    return promise;
+  };
+  const attempt = async (): Promise<"same" | "changed" | "refused" | "session" | "unknown"> => {
+    try {
+      return JSON.stringify(await page.read()) === shown ? "same" : "changed";
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) return "session";
+      if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return "refused";
+      return "unknown";
+    }
+  };
+  const finish = (): void => {
+    if (ended) return;
+    ended = true;
     stop();
     if (!page.signal.aborted) page.redraw();
   };
   const check = async (): Promise<void> => {
-    if (page.signal.aborted || refused) return;
-    try {
-      const now = await page.read();
-      if (!page.signal.aborted && JSON.stringify(now) !== shown) page.redraw();
-    } catch (error) {
-      if (error instanceof ApiError && (error.status === 404 || error.status === 403)) revoked();
-      // Any other failed read says nothing about the page: the connection says so when it is lost.
+    if (page.signal.aborted || ended) return;
+    let answer = await attempt();
+    for (let confirmation = 0; answer === "refused" && confirmation < CONFIRMATIONS; confirmation++) {
+      await pause(CONFIRM_MS);
+      if (page.signal.aborted || ended) return;
+      answer = await attempt();
     }
+    if (page.signal.aborted || ended) return;
+    if (answer === "changed") page.redraw();
+    else if (answer === "refused" || answer === "session") finish();
   };
-  const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: browserLiveEnv(page.csrfToken).after });
+  const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
   const shows = (event: LiveEvent): boolean => page.kinds === "all" || event.kinds.some((kind) => page.kinds.includes(kind));
+  const probe = (): void => {
+    cancelProbe();
+    if (!lost || ended) return;
+    cancelProbe = env.after(LIVE_POLL_MS, () => {
+      refresh.touch(true);
+      probe();
+    });
+  };
   const onState = (state: LiveState): void => {
     lines.onState(state);
-    // A connection that is lost may be one whose access ended: ask, and the refusal says so.
-    if (state === "lost") refresh.touch(true);
+    lost = state === "lost";
+    // A connection that is lost may be one whose access ended: ask now and at every poll interval until it is not lost.
+    if (lost) refresh.touch(true);
+    probe();
   };
   const live = startLive(page.productionId, {
     onChange: (event) => { if (shows(event)) refresh.touch(true); },
     onPresence: () => undefined,
     onState,
     onReset: () => refresh.touch(true),
-    onRevoked: revoked,
-  }, browserLiveEnv(page.csrfToken), { after: page.baseline });
+    onRevoked: () => refresh.touch(true),
+  }, env, { after: page.baseline });
   live.setStage(null);
   function stop(): void {
     live.stop();
     refresh.stop();
     lines.stop();
+    cancelProbe();
     if (letGo === stop) letGo = null;
   }
   letGo = stop;

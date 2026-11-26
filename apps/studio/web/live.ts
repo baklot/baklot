@@ -217,12 +217,8 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
       if (!mine()) return;
       const reason = read<{ readonly reason?: string } | null>(event)?.reason;
       closeStream();
-      // The studio ended the stream because the person no longer has access: a page that asked to hear it says so instead of reconnecting.
-      if (reason === "access" && handlers.onRevoked !== undefined) {
-        stopped = true;
-        handlers.onRevoked();
-        return;
-      }
+      // The studio ended the stream because the person no longer has access: a page that asked to hear it checks the access, and the stream is opened again either way (a refusal ends it again).
+      if (reason === "access") handlers.onRevoked?.();
       openStream();
     });
     opened.onerror = () => {

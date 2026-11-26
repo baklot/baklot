@@ -776,6 +776,29 @@ async function renderHistory(context: RouteContext): Promise<void> {
   show("history", `History · ${frame.title}`, [frameShell(frame, null, historyScreen(frame, view))]);
 }
 
+/** A read that is refused stays an error: a redraw asks again before it believes the refusal. */
+function rethrown(error: unknown): never {
+  throw error;
+}
+
+/**
+ * Draws a workspace page again. A membership change elsewhere moves the policy under a valid person's read and refuses it once, so
+ * a refused redraw (403 or 404) is asked again twice, a moment apart, before the refusal is the page's to show.
+ */
+async function renderStable(context: RouteContext, render: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await render();
+    } catch (error) {
+      if (attempt >= 2 || context.signal.aborted || !(error instanceof ApiError && (error.status === 403 || error.status === 404))) throw error;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      window.setTimeout(resolve, 300);
+      await promise;
+      if (context.signal.aborted) return;
+    }
+  }
+}
+
 /** A production page's view, or null when the server answers 404: the owner's pages are not found for anyone else. */
 function unlessNotFound(error: unknown): null {
   if (error instanceof ApiError && error.status === 404) return null;
@@ -865,10 +888,11 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
   const productionId = context.params.productionId ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
-  const view = await workspaceApi.team(productionId).catch(unlessNotFound);
+  // A redraw lets a refused read throw, so it is asked again (renderStable) before the person is told the page is not theirs.
+  const view = await workspaceApi.team(productionId).catch(keepScroll ? rethrown : unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
-  const again = (said: string): void => void renderTeam(context, signedIn, said, true).catch((error: unknown) => failed(error, context.signal));
+  const again = (said: string): void => void renderStable(context, () => renderTeam(context, signedIn, said, true)).catch((error: unknown) => failed(error, context.signal));
   drawChrome({ place: null, frame });
   show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
     remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
@@ -885,7 +909,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   const productionId = context.params.productionId ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
-  const view = await workspaceApi.settings(productionId).catch(unlessNotFound);
+  const view = await workspaceApi.settings(productionId).catch(keepScroll ? rethrown : unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
@@ -893,7 +917,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async () => ({ view: await workspaceApi.settings(productionId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
-    redraw: () => void renderSettings(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+    redraw: () => void renderStable(context, () => renderSettings(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
   });
 }
 
@@ -903,7 +927,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   const checkpoint = context.params.checkpoint ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
-  const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(unlessNotFound);
+  const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(keepScroll ? rethrown : unlessNotFound);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
@@ -911,7 +935,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async () => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
-    redraw: () => void renderCheckpoint(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+    redraw: () => void renderStable(context, () => renderCheckpoint(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
   });
 }
 
