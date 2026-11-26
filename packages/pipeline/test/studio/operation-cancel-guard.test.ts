@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, OperationRepository, operationTransportDigest, type OperationAuthority, type OperationTransport, type ProviderOperation, type TrustedQuote } from "../../src/hosted/operation-state.ts";
 import { ProductionRepository, StateConflict } from "../../src/hosted/production-state.ts";
 
-/** S7 review: the optional guard and unconsumed-permit option of `cancelReservedOperation`. No network, no spend. */
+/** S7 review: the optional guard and unconsumed-permit option of `cancelReservedOperation`; and the refused-before-wire release of a consumed permit by its holder. No network, no spend. */
 
 const ACCOUNT = "guard-account";
 const BIG = 1_000_000;
@@ -46,7 +46,7 @@ async function reserved() {
   return { db, budgets, operations, lease, operationId: begun.operation.id };
 }
 
-describe("cancelReservedOperation: the guard and the unconsumed-permit option (S7 review)", () => {
+describe("cancelReservedOperation: the guard, the unconsumed-permit option (S7 review) and the refused-before-wire release", () => {
   test("a guard that refuses cancels nothing: the operation stays reserved and the reservation stays held", async () => {
     const r = await reserved();
     await expect(
@@ -75,5 +75,31 @@ describe("cancelReservedOperation: the guard and the unconsumed-permit option (S
     await r.operations.consumeDispatch({ permit, productionId: "film", expectedRevision: 1, lease: r.lease, transport: TRANSPORT });
     await expect(r.operations.cancelReservedOperation(r.operationId, { unconsumedDispatch: true })).rejects.toThrow("already dispatched");
     expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId)))!.state).toBe("dispatching");
+  });
+
+  test("a consumed dispatch is released only by the holder of its permit that proves its request never reached the wire: the permit's nonce and the option are both required", async () => {
+    const r = await reserved();
+    const permit = await r.operations.authorizeDispatch({ operationId: r.operationId, productionId: "film", expectedRevision: 1, lease: r.lease });
+    await r.operations.consumeDispatch({ permit, productionId: "film", expectedRevision: 1, lease: r.lease, transport: TRANSPORT });
+    await expect(r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: { ...permit, nonce: "another-nonce" } })).rejects.toThrow("already dispatched");
+    await expect(r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: { ...permit, operationId: "another-operation" } })).rejects.toThrow("already dispatched");
+    expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId)))!.state).toBe("dispatching");
+    expect((await r.budgets.getProductionBudget("film"))!.reservedMicros).toBe(QUOTE.maximumMicros);
+    await r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: permit, reason: "greenlight_gone" });
+    expect(await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId))).toMatchObject({ state: "not_submitted", actualMicros: 0, costEvidenceDigest: "hosted:refused-before-wire", notSubmittedReason: "greenlight_gone", accounting: { basis: "proven_not_submitted" } });
+    expect((await r.budgets.getProductionBudget("film"))!.reservedMicros).toBe(0);
+    // The same release asked for again changes nothing.
+    await r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: permit, reason: "greenlight_gone" });
+    expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId)))!.state).toBe("not_submitted");
+});
+
+  test("the refused-before-wire option releases only a consumed permit of its own: a reserved operation and an unconsumed permit stay as they are", async () => {
+    const r = await reserved();
+    await expect(r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: { operationId: r.operationId, nonce: "no-permit" } })).rejects.toThrow("already dispatched");
+    expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId)))!.state).toBe("reserved");
+    const permit = await r.operations.authorizeDispatch({ operationId: r.operationId, productionId: "film", expectedRevision: 1, lease: r.lease });
+    await expect(r.operations.cancelReservedOperation(r.operationId, { refusedBeforeWire: permit })).rejects.toThrow("already dispatched");
+    expect((await r.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, r.operationId)))!.state).toBe("dispatching");
+    expect((await r.budgets.getProductionBudget("film"))!.reservedMicros).toBe(QUOTE.maximumMicros);
   });
 });
