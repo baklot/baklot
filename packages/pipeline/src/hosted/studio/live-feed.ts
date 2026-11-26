@@ -136,7 +136,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
     "assetNoteIndex", "assetNoteWithdrawals", "studioSharedFreeze", "studioProviderAssets", "studioProviderAssetVersions",
   ]),
   ...family("owner", "work", OPERATING, [
-    "calls", "callHeads", "challenges", "runs", "runHeads", "techniqueRuns", "editorialRenders", "editorialRenderIndex", "mediaFacts",
+    "calls", "callHeads", "challenges", "runs", "runHeads", "techniqueRuns", "editorialRenders", "editorialRenderIndex", "mediaFacts", "animaticWork",
     "reviewMedia", "reviewMediaLaunchPermits", "reviewMediaWork", "escalationApplied", "releaseRefresh", "sourceLedger",
   ]),
 ]);
