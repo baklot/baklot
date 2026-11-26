@@ -15,6 +15,13 @@ import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwne
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import type { StudioResumeDeferral, StudioResumeItem, StudioResumeRefusalCode, StudioResumeView } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import type { StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView, StudioChecksView } from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
+
+/** The Checks screens' views (checks-view.ts), as the server's types. */
+export type {
+  StudioCheckAbsentView, StudioCheckExampleMedia, StudioCheckExampleView, StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView,
+  StudioChecksFileRef, StudioChecksGroupName, StudioChecksRow, StudioChecksView, StudioChecksWord,
+} from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
@@ -109,6 +116,11 @@ export interface SessionView {
   readonly standing: "owner" | "member";
   readonly fresh: boolean;
   readonly csrfToken: string;
+  /**
+   * Whether the person is a confirmer, who alone reaches Checks (L-G 11.2). A server that does not send it is read as
+   * false, so the link is drawn only when the session says so.
+   */
+  readonly canCheck?: boolean;
 }
 
 /** A refusal or failure from the server. `code` is the server's error code; `body` is the whole JSON answer. */
@@ -290,6 +302,33 @@ export const api = {
   shareStage: (csrfToken: string, productionId: string, input: { readonly stageId: StageId; readonly viewDigest: string }) =>
     postJson<{ readonly proposalId: string; readonly assetPath: string }>(`${productionPath(productionId)}/shared/share`, input, csrfToken),
 };
+
+/**
+ * The Checks screens' calls (L-G 11.2), for a confirmer only: anyone else is answered 404 on every one. Every write passes
+ * the CSRF token the session reported (L69), as the provider screens' calls do.
+ */
+export const checksApi = {
+  list: (signal?: AbortSignal) => getJson<StudioChecksView>(CHECKS_PATH, undefined, signal),
+  set: (instrument: string, medium: string, signal?: AbortSignal) => getJson<StudioCheckSetView>(checkSetPath(instrument, medium), undefined, signal),
+  /** Sends one example file's bytes, addressed by their SHA-256, with the media type the view names for it. */
+  putFile: async (csrfToken: string, sha256: string, mediaType: string, bytes: ArrayBuffer): Promise<{ readonly stored: true }> => {
+    const headers: Record<string, string> = { accept: "application/json", "content-type": mediaType, "x-csrf-token": csrfToken };
+    const response = await fetch(`${CHECKS_PATH}/files/sha256/${encodeURIComponent(sha256)}`, { method: "PUT", credentials: "same-origin", headers, body: bytes });
+    return answer<{ readonly stored: true }>(response);
+  },
+  run: (csrfToken: string, instrument: string, medium: string, body: StudioCheckRunRequest) =>
+    postJson<{ readonly runId: string }>(`${checkSetPath(instrument, medium)}/runs`, body, csrfToken),
+  prepare: (csrfToken: string, instrument: string, medium: string, body: StudioCheckPrepareRequest) =>
+    postJson<{ readonly challengeId: string; readonly webAuthnChallenge: string }>(`${checkSetPath(instrument, medium)}/calls/prepare`, body, csrfToken),
+  record: (csrfToken: string, instrument: string, medium: string, challengeId: string, response: unknown) =>
+    postJson<{ readonly callId: string }>(`${checkSetPath(instrument, medium)}/calls/record`, { challengeId, response }, csrfToken),
+};
+
+const CHECKS_PATH = "/api/studio/checks";
+
+function checkSetPath(instrument: string, medium: string): string {
+  return `${CHECKS_PATH}/${encodeURIComponent(instrument)}/${encodeURIComponent(medium)}`;
+}
 
 /**
  * The CSRF token of the session the page last read. The stage calls take no token argument: the page sets it when it reads

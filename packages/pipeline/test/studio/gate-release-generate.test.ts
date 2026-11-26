@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
 import { studioProjectChain, type StudioProjects } from "../../../core/src/studio/projects.ts";
+import type { StudioCheckConfirmation } from "../../../core/src/studio/check-confirmation.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import { schemaIdOf, validatorFor } from "../../../core/test/contracts/harness.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
@@ -555,4 +556,99 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
    for (const tool of named) expect(worker.tools, `${id} runs ${tool} without declaring it`).toContain(tool);
   }
  });
+});
+
+describe("confirmation-bound release arming", () => {
+ const instrument = "still-decode-dimensions";
+ const medium = "image";
+ const mediaFile = `${MEDIA_CONTROLS_DIR}/${instrument}.${medium}.json`;
+ const confirmFile = `manifests/studio-controls/confirmations/${instrument}.${medium}.json`;
+ const media = BASE_INPUT.mediaControls.find((item) => item.file === mediaFile);
+ if (media === undefined) throw new Error(`missing fixture ${mediaFile}`);
+ const digest = (value: Uint8Array): string => `sha256:${createHash("sha256").update(value).digest("hex")}`;
+ const confirmation = (): StudioCheckConfirmation => {
+  const fields = {
+   schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest: digest(media.bytes),
+   runId: "synthetic-run", runDigest: studioDigest("run"), checks: ["blank", "decodes", "shape", "size"], judge: null,
+  };
+  return {
+   schemaVersion: 1, instrument, medium, callId: `check-call-${studioDigest("challenge")}`,
+   recordDigest: studioDigest(fields), manifestDigest: fields.manifestDigest, runId: fields.runId, runDigest: fields.runDigest,
+   confirmedAt: "2026-11-24T00:00:00Z", confirmedBy: "jason@waldrip.net", checks: fields.checks, judge: fields.judge,
+  };
+ };
+ const inputWith = (record: StudioCheckConfirmation, files = BASE_INPUT.mediaControls): GateReleaseInput => ({
+  ...BASE_INPUT, mediaControls: files, confirmations: [{ file: confirmFile, bytes: Buffer.from(JSON.stringify(record)) }],
+ });
+ const bind = (record: StudioCheckConfirmation): StudioCheckConfirmation => ({
+  ...record, recordDigest: studioDigest({
+   schema: "studio-check-confirmation-v1", instrument: record.instrument, medium: record.medium,
+   manifestDigest: record.manifestDigest, runId: record.runId, runDigest: record.runDigest, checks: record.checks, judge: record.judge,
+  }),
+ });
+
+ test("no confirmations leave the generated module byte-identical", () => {
+  expect(renderGateRelease({ ...BASE_INPUT, confirmations: [] })).toBe(COMMITTED_TEXT);
+ });
+
+ test("a matching confirmation arms its exact checks and manifest", () => {
+  const record = confirmation();
+  const entry = buildGateRelease(inputWith(record)).instruments[instrument];
+  expect(entry?.controls[medium]).toBe(record.manifestDigest);
+  expect(entry?.armed?.[medium]).toEqual({
+   confirmation: { callId: record.callId, recordDigest: record.recordDigest }, checks: record.checks, judge: null,
+  });
+ });
+
+ test("refuses a missing set or a changed manifest digest", () => {
+  const record = confirmation();
+  expect(() => buildGateRelease(inputWith(record, BASE_INPUT.mediaControls.filter((item) => item.file !== mediaFile)))).toThrow("no unique media set");
+  expect(() => buildGateRelease(inputWith({ ...record, manifestDigest: studioDigest("other") }))).toThrow("manifest digest mismatch");
+ });
+
+ test("refuses a changed confirmation preimage and unsorted checks", () => {
+  const record = confirmation();
+  expect(() => buildGateRelease(inputWith({ ...record, recordDigest: studioDigest("other") }))).toThrow("record digest mismatch");
+  expect(() => buildGateRelease(inputWith(bind({ ...record, checks: ["size", "blank"] })))).toThrow("invalid or unsorted confirmation");
+ });
+
+ test("refuses unknown checks and a check without a good and bad example", () => {
+  const record = confirmation();
+  expect(() => buildGateRelease(inputWith(bind({ ...record, checks: ["invented"] })))).toThrow("unknown checks");
+  const manifest = JSON.parse(Buffer.from(media.bytes).toString("utf8")) as { controls: { check: string; expect: string }[] };
+  manifest.controls = manifest.controls.filter((control) => !(control.check === "blank" && control.expect === "not_pass"));
+  const changed = Buffer.from(JSON.stringify(manifest));
+  const files = BASE_INPUT.mediaControls.map((item) => item.file === mediaFile ? { ...item, bytes: changed } : item);
+  expect(() => buildGateRelease(inputWith(bind({ ...record, manifestDigest: digest(changed) }), files))).toThrow("lacks good and bad examples");
+ }, 30_000);
+
+ test("arms a registered judged check, but refuses an agent read without an executor", () => {
+  const offer = BASE_INPUT.deps.catalog?.find((item) => item.provider === "gemini");
+  if (offer === undefined) throw new Error("missing Gemini catalog fixture");
+  const identity = offer.identity !== undefined && "value" in offer.identity ? offer.identity.value.id : null;
+  const judge = { model: { provider: offer.provider, model: offer.model }, identity, instructionsDigest: studioDigest("instructions") };
+  type Fixture = { instrument: string; medium: string; kind: string; controls: { check: string; expect: string; provenance: { class: string } }[] };
+  const manifest = JSON.parse(Buffer.from(media.bytes).toString("utf8")) as Fixture;
+  manifest.instrument = "still-forbidden-text";
+  manifest.kind = "read";
+  manifest.controls = manifest.controls.filter((control) => control.check === "decodes").map((control) => ({
+   ...control, check: "text", provenance: { ...control.provenance, class: "recorded" },
+  }));
+  const setup = (fixture: Fixture, checks: string[]): GateReleaseInput => {
+   const bytes = Buffer.from(JSON.stringify(fixture));
+   const manifestDigest = digest(bytes), runId = "judge-run", runDigest = studioDigest("judged run");
+   const fields = { schema: "studio-check-confirmation-v1", instrument: fixture.instrument, medium: fixture.medium, manifestDigest, runId, runDigest, checks, judge };
+   const record = { ...confirmation(), instrument: fixture.instrument, medium: fixture.medium, manifestDigest, runId, runDigest, checks, judge, recordDigest: studioDigest(fields) };
+   return {
+    ...BASE_INPUT,
+    mediaControls: [...BASE_INPUT.mediaControls, { file: `${MEDIA_CONTROLS_DIR}/${fixture.instrument}.${fixture.medium}.json`, bytes }],
+    confirmations: [{ file: `manifests/studio-controls/confirmations/${fixture.instrument}.${fixture.medium}.json`, bytes: Buffer.from(JSON.stringify(record)) }],
+   };
+  };
+  const armed = buildGateRelease(setup(manifest, ["text"])).instruments["still-forbidden-text"];
+  expect(armed?.armed?.image?.checks).toEqual(["text"]);
+  expect(armed?.armed?.image?.judge).toEqual(judge);
+  const agentRead = { ...manifest, instrument: "produce-assessment", medium: "photoreal" };
+  expect(() => buildGateRelease(setup(agentRead, []))).toThrow("no registered executor");
+ }, 30_000);
 });

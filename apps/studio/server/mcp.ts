@@ -8,12 +8,14 @@ import { MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./ht
 import type { StudioAgentPrincipal, StudioAgentWorkPort } from "./agent-work-port.ts";
 import { MCP_WORK_TOOLS } from "./mcp-work-tools.ts";
 import { MCP_SHARED_TOOLS } from "./mcp-shared.ts";
+import { MCP_CHECKS_TOOLS } from "./checks-mcp.ts";
+import type { StudioChecksRuntime } from "./checks-store.ts";
 import { AGENT_SCOPE, assertAgentAccessCurrent, verifyAccessToken, type AgentAccess, type AgentProofGate } from "./oauth.ts";
 
 const PROTOCOL_SERVER = { name: "backlot-studio", version: "1.0.0" } as const;
 
 /** Module lists compose here so later work modules share one registry. */
-export const MCP_TOOLS: readonly Tool[] = [...MCP_WORK_TOOLS.tools, ...MCP_SHARED_TOOLS.tools];
+export const MCP_TOOLS: readonly Tool[] = [...MCP_WORK_TOOLS.tools, ...MCP_SHARED_TOOLS.tools, ...MCP_CHECKS_TOOLS.tools];
 
 /** The bearer token of a request, or undefined. Only `Authorization: Bearer <token>` counts; a cookie never does. */
 function bearerOf(headers: IncomingHttpHeaders): string | undefined {
@@ -88,13 +90,20 @@ function authInfoOf(agent: AgentAccess): AuthInfo {
 }
 
 /** A stateless MCP server for one request, bound to the verified agent. Nothing outlives the request. */
-function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: AgentAccess, now: () => number, proof: AgentProofGate): Server {
+function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: AgentAccess, now: () => number, proof: AgentProofGate, checks: StudioChecksRuntime | undefined): Server {
   const principal: StudioAgentPrincipal = { kind: "agent", clientId: agent.clientId, onBehalfOf: agent.accountId };
   const sharedAgent = { principal, fence: (reader: Parameters<typeof assertAgentAccessCurrent>[0]) => assertAgentAccessCurrent(reader, agent, now(), proof) };
   const server = new Server(PROTOCOL_SERVER, { capabilities: { tools: {} } });
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [...MCP_TOOLS] }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    const allowed = checks !== undefined && await MCP_CHECKS_TOOLS.visible(runtime.db, checks.store.sources, sharedAgent);
+    return { tools: MCP_TOOLS.filter((tool) => tool.name !== "studio_checks_confirmations" || allowed) };
+  });
   server.setRequestHandler(CallToolRequestSchema, (request) => {
     const { name, arguments: args } = request.params;
+    if (name === "studio_checks_confirmations") {
+      if (checks === undefined) return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "unknown_tool" }) }] };
+      return MCP_CHECKS_TOOLS.call(runtime.db, checks.store.sources, sharedAgent, name, args ?? {});
+    }
     return MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)
       ? MCP_SHARED_TOOLS.call(runtime, sharedAgent, name, args ?? {})
       : MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
@@ -112,7 +121,7 @@ async function serve(ctx: StudioContext, port: StudioAgentWorkPort, runtime: Stu
     insufficientScope(ctx);
     return;
   }
-  const server = agentServer(port, runtime, agent, () => ctx.deps.clock.now(), ctx.deps.proof);
+  const server = agentServer(port, runtime, agent, () => ctx.deps.clock.now(), ctx.deps.proof, ctx.deps.checks);
   const transport = new WebStandardStreamableHTTPServerTransport({ enableJsonResponse: true });
   await server.connect(transport);
   try {

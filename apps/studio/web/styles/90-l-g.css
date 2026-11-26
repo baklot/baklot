@@ -1,0 +1,42 @@
+/* Checks (lane L-G, section 11.2): the list of every check and one check's examples. The rules are the approved mock's
+   full-studio.css for .checks-page and .check-set; the panes, stamps, the stage call and the boards on the grading
+   surround come from identity.css, 10-frame.css, 30-stage.css and the shared library sheet, which these pages load. */
+
+.checks-page { align-content: start; }
+.checks-add-words { flex: 1 0 100%; }
+.checks-add-words > * + * { margin-top: 6px; }
+.checks-status:empty, .check-call .status-line:empty { display: none; }
+.checks-refused { margin: 8px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.checks-refused[hidden] { display: none; }
+.checks-refused > li, .check-call .call-alert { margin-top: 0; font-weight: 650; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--held), inset 0 0 0 1px var(--hair); overflow-wrap: anywhere; }
+.check-call .call-alert { margin-top: 12px; }
+.checks-page .item-list .stage-status { margin-top: 6px; }
+.checks-group > h2 { margin-bottom: 12px; }
+.checks-name { display: flex; align-items: center; min-height: 44px; overflow-wrap: anywhere; }
+.checks-page .checks-name a { display: inline-flex; align-items: center; min-height: 44px; }
+
+/* ---- One check's examples ---------------------------------------------------------------------------------- */
+.check-call .toolbar + .meta, .check-call .meta + .meta { margin-top: 10px; }
+.check-spend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; max-width: 100%; }
+.check-spend label { margin: 0; font-weight: 650; }
+.check-spend select { width: auto; min-width: 0; max-width: 100%; min-height: 44px; margin: 0; }
+.check-call .status-line { margin-top: 12px; }
+.check-note-label { display: block; margin-top: 14px; font-weight: 650; }
+.check-call .hint { margin-top: 4px; }
+.check-call textarea { display: block; width: 100%; min-width: 0; margin-top: 10px; }
+.check-board figure { display: grid; gap: 8px; }
+.check-board .frame video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: contain; background: #171717; border-radius: 3px; }
+.check-board audio { display: block; width: 100%; min-height: 44px; }
+.check-board .frame.check-missing { display: grid; place-items: center; aspect-ratio: 16 / 9; padding: 12px; background: #171717; box-shadow: inset 0 0 0 1px var(--surround-edge); color: var(--surround-ink); font-size: var(--size-meta); font-weight: 600; text-align: center; }
+.check-file a { display: inline-flex; align-items: center; min-height: 44px; color: var(--surround-ink); }
+.check-expected { font-weight: 650; }
+.check-example[data-as-expected="false"] figcaption { padding-left: 10px; box-shadow: inset 3px 0 0 var(--failed); }
+.check-absent-label { font-weight: 650; }
+.check-details summary { display: flex; align-items: center; min-height: 44px; font-weight: 650; cursor: pointer; }
+.check-details .rules { margin-top: 12px; }
+.check-lines > p + p { margin-top: 6px; }
+.check-set code { overflow-wrap: anywhere; word-break: break-word; }
+
+@media (max-width: 700px) {
+  .checks-head .toolbar { width: 100%; }
+}

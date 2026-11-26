@@ -23,6 +23,7 @@ import { stageRoutes } from "./routes/stages.ts";
 import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
+import { checksRoutes } from "./routes/checks.ts";
 import { editorialRoutes } from "./routes/editorial.ts";
 import { studioInvitationRoutes } from "./routes/invitations.ts";
 import { studioSharedRoutes } from "./routes/shared.ts";
@@ -140,6 +141,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     archiveRoutes(runtime),
     studioReviewRoutes(runtime),
     studioMediaRoutes(runtime),
+    checksRoutes(),
     editorialRoutes(runtime),
     studioInvitationRoutes(runtime),
     studioSharedRoutes(runtime),

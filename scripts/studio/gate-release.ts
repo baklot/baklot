@@ -20,11 +20,12 @@
  * run over the same sources is byte-identical.
  */
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../packages/core/src/measurability.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../packages/core/src/studio/gate-release.ts";
+import { hasStudioReleaseOrderedChecks, type StudioCheckConfirmation } from "../../packages/core/src/studio/check-confirmation.ts";
 import { validateStudioMediaControls, type StudioMediaControls } from "../../packages/core/src/studio/media-controls.ts";
 import { validateStudioTechnique } from "../../packages/core/src/studio/technique.ts";
 import { loadProviderCatalog } from "../../packages/pipeline/src/hosted/provider-catalog.ts";
@@ -85,6 +86,7 @@ export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
 export const SHARED_IMPLEMENTATION_FILES: readonly string[] = [`${INSTRUMENTS_DIR}/index.ts`, `${INSTRUMENTS_DIR}/controls.ts`];
 
 export const MEDIA_CONTROLS_DIR = `${CONTROLS_DIR}/media`;
+export const CONFIRMATIONS_DIR = `${CONTROLS_DIR}/confirmations`;
 export const MEDIA_FILES_DIR = `${MEDIA_CONTROLS_DIR}/files`;
 export const TOOLS_DIR = "contracts/studio/tools";
 const WORKER_DIR = "packages/bridge/inspection-worker";
@@ -132,6 +134,8 @@ export type GateReleaseInput = {
  readonly graphInstruments: readonly string[];
  /** Every manifest under manifests/studio-controls/, as repository paths and bytes. */
  readonly controls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
+ /** Accepted confirmation records, as repository paths and bytes. */
+ readonly confirmations?: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** Every manifest under manifests/studio-controls/media/ (the .json files), as repository paths and bytes. */
  readonly mediaControls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** The control media each non-human instrument's graph nodes list, by instrument. */
@@ -274,6 +278,55 @@ function mediaControlDigests(id: string, entry: StudioMediaInstrumentEntry, inpu
  return Object.fromEntries(Object.entries(sets).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
+/** Resolve one accepted set without trusting its filename, contents, or digest independently. */
+function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Array): {
+ confirmation: StudioCheckConfirmation; manifest: StudioMediaControls; manifestDigest: string
+} {
+ const raw = parseJson(bytes);
+ if (!hasStudioReleaseOrderedChecks(raw)) throw new Error(`invalid or unsorted confirmation: ${file}`);
+ const confirmation = raw;
+ const { instrument, medium, checks, judge } = confirmation;
+ if (file !== `${CONFIRMATIONS_DIR}/${instrument}.${medium}.json`) throw new Error(`confirmation filename does not match its set: ${file}`);
+ if (!input.graphInstruments.includes(instrument) || !(input.graphMedia[instrument] ?? []).includes(medium)) {
+  throw new Error(`confirmation names an unknown instrument or medium: ${instrument}.${medium}`);
+ }
+ const path = `${MEDIA_CONTROLS_DIR}/${instrument}.${medium}.json`;
+ const matching = input.mediaControls.filter((item) => item.file === path);
+ if (matching.length !== 1) throw new Error(`confirmation has no unique media set: ${instrument}.${medium}`);
+ const item = matching[0];
+ if (item === undefined) throw new Error(`confirmation has no media set: ${instrument}.${medium}`);
+ const parsed = validateStudioMediaControls(parseJson(item.bytes));
+ if (!parsed.valid || parsed.value.instrument !== instrument || parsed.value.medium !== medium) {
+  throw new Error(`invalid media set for confirmation: ${instrument}.${medium}`);
+ }
+ const manifest = parsed.value;
+ const manifestDigest = `sha256:${sha256(item.bytes)}`;
+ if (manifestDigest !== confirmation.manifestDigest) throw new Error(`confirmation manifest digest mismatch: ${instrument}.${medium}`);
+ const expected = studioDigest({
+  schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId: confirmation.runId,
+  runDigest: confirmation.runDigest, checks, judge,
+ });
+ if (confirmation.recordDigest !== expected) throw new Error(`confirmation record digest mismatch: ${instrument}.${medium}`);
+ const entry = STUDIO_INSTRUMENTS[instrument];
+ if (entry === undefined) throw new Error(`confirmation has no registered executor: ${instrument}.${medium}`);
+ if (checks.length === 0 || checks.some((check) => !Object.hasOwn(entry.labels, check))) throw new Error(`confirmation names unknown checks: ${instrument}.${medium}`);
+ for (const check of checks) {
+  const examples = manifest.controls.filter((control) => control.check === check);
+  if (!examples.some((control) => control.expect === "pass") || !examples.some((control) => control.expect === "not_pass")) {
+   throw new Error(`confirmation lacks good and bad examples for ${instrument}.${medium}.${check}`);
+  }
+ }
+ const needsJudge = entry.kind === "media" && checks.some((check) => entry.judged.includes(check));
+ if ((judge !== null) !== needsJudge) throw new Error(`confirmation has the wrong judge for ${instrument}.${medium}`);
+ if (judge !== null) {
+  const offer = input.deps.catalog?.find((candidate) => candidate.provider === judge.model.provider && candidate.model === judge.model.model);
+  if (offer === undefined) throw new Error(`confirmation names an unknown judge: ${instrument}.${medium}`);
+  const identity = offer.identity !== undefined && "value" in offer.identity ? offer.identity.value.id : null;
+  if (judge.identity !== identity) throw new Error(`confirmation judge identity mismatch: ${instrument}.${medium}`);
+ }
+ return { confirmation, manifest, manifestDigest };
+}
+
 /** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or no worker declaration, or the result does not validate. */
 export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
  const files: ControlFileInput[] = input.controls.map((item) => ({ file: item.file, json: parseJson(item.bytes) }));
@@ -301,6 +354,17 @@ export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
   instruments[id] = {
    implementationDigest: implementationDigest(id, module, input.read),
    controls: manifest === undefined ? {} : { document: `sha256:${sha256(manifest.bytes)}` },
+  };
+ }
+ for (const item of input.confirmations ?? []) {
+  const { confirmation, manifestDigest } = confirmedArming(input, item.file, item.bytes);
+  const { instrument, medium, callId, recordDigest, checks, judge } = confirmation;
+  const existing = instruments[instrument];
+  if (existing === undefined || existing.armed?.[medium] !== undefined) throw new Error(`duplicate or unknown confirmation: ${instrument}.${medium}`);
+  instruments[instrument] = {
+   ...existing,
+   controls: { ...existing.controls, [medium]: manifestDigest },
+   armed: { ...existing.armed, [medium]: { confirmation: { callId, recordDigest }, checks, judge } },
   };
  }
  const release: StudioGateRelease = { schemaVersion: 1, graphSha256: input.graphSha256, instruments };
@@ -341,7 +405,9 @@ export function repoInput(): GateReleaseInput {
   graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256,
   graphInstruments,
   graphMedia,
-  controls: manifests(CONTROLS_DIR),
+  // The confirmer list is the Checks screens' authorization data, not a control set: it never reaches the release.
+  controls: manifests(CONTROLS_DIR).filter((item) => item.file !== `${CONTROLS_DIR}/confirmers.json`),
+  confirmations: existsSync(resolve(REPO_ROOT, CONFIRMATIONS_DIR)) ? manifests(CONFIRMATIONS_DIR) : [],
   mediaControls: manifests(MEDIA_CONTROLS_DIR),
   techniques: readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((name) => name.endsWith(".json")).sort().map((name) => `${TECHNIQUES_DIR}/${name}`),
   read: readRepo,
