@@ -13,7 +13,7 @@
 import { describe, expect, test } from "bun:test";
 import { studioDigest, studioReviewConsumedPath, type StudioGenerationAuthority } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGeneration } from "../../src/hosted/studio/generation.ts";
-import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import { outstandingStudioActions, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
 import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
@@ -156,8 +156,9 @@ describe("paid work is bound to the act that covers it: this shot and this kind 
     const uncovered = await queue("SH02", { kind: "work_finished" });
     expect((await runAction(world.db, world.runtime, uncovered.actionId)).outcome.outcome).toBe("held");
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
-    // A Try again on SH03 covers SH03 and no other shot.
-    const elsewhere = await queue("SH02", { kind: "retry", stageId: "sources", retryId: sh03.retryId });
+    // A Try again on SH03 names SH03's hold, so the queue refuses it for SH02. A call that covers no step is held at admission.
+    await expect(queue("SH02", { kind: "retry", stageId: "sources", retryId: sh03.retryId })).rejects.toBeInstanceOf(StudioControllerRefused);
+    const elsewhere = await queue("SH02", { kind: "stage_call", stageId: "takes", callId: "call_takes" });
     expect((await runAction(world.db, world.runtime, elsewhere.actionId)).outcome.outcome).toBe("held");
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
     const covered = await queue("SH03", { kind: "retry", stageId: "sources", retryId: sh03.retryId });

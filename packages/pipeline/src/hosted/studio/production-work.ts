@@ -29,10 +29,10 @@ import { outstandingStudioActions, StudioControllerRefused, type StudioAddress }
 import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio, gateAuthorized } from "./loop.ts";
-import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
+import type { StudioProductionAct, StudioProductionBlocker, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
 import { parseStudioGateActionPayload } from "./held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
-import { coverageKey, studioActCoverage, studioActUsedOnStep, studioAttemptHeld, studioRetryNamesHold } from "./production-authority.ts";
+import { coverageKey, studioActCoverage, studioActUsedOnStep, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold } from "./production-authority.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
 import { buildStudioSourceLedger, renderStudioReel, requestStudioReelReviewMedia, StudioReelUnavailable, type StudioReelStage } from "./reels.ts";
@@ -116,6 +116,7 @@ export function createStudioProductionPort(deps: StudioProductionDeps = {}): Stu
       }
       return step.waiting === true ? { ...total, waiting: true } : total;
     },
+    blocker: (rt, address) => studioProductionBlocker(rt, address),
   };
 }
 
@@ -566,26 +567,49 @@ function drivenGate(action: Action): boolean {
  * media only where `studioActionAdmitted` admits it. What neither will run stays held: it is neither waited for nor polled. An action
  * these rules cannot classify is not waited for.
  */
-async function runnable(ctx: Context, action: Action): Promise<boolean> {
+async function runnable(rt: StudioRuntime, address: StudioAddress, epoch: string | null, action: Action): Promise<boolean> {
   try {
     return action.kind === STUDIO_GATE_ACTION_KIND
-      ? await gateAuthorized(ctx.rt.db, ctx.address, action, ctx.epoch)
-      : await studioActionAdmitted(ctx.rt.db, ctx.address, action, ctx.epoch);
+      ? await gateAuthorized(rt.db, address, action, epoch)
+      : await studioActionAdmitted(rt.db, address, action, epoch);
   } catch (error) {
     if (error instanceof StateConflict && !(error instanceof StudioWorkStopped)) return false;
     throw error;
   }
 }
 
-/** What this call may wait for among the outstanding actions: a free check of its own that the loop will claim, and production work that the sweep will run. */
-async function waitable(ctx: Context, outstanding: readonly Action[]): Promise<{ readonly check: boolean; readonly work: boolean }> {
+/**
+ * Where the production's own outstanding actions stand: a free check of its own that the loop will claim (`check`), production work that
+ * the sweep will run (`work`), and either kind that neither will run (`retained`: held for a later Resume). An agent's read, an intent
+ * check and any other action belong to other owners and are none of these.
+ */
+async function standing(rt: StudioRuntime, address: StudioAddress, epoch: string | null, outstanding: readonly Action[]): Promise<{ readonly check: boolean; readonly work: boolean; readonly retained: boolean }> {
   let check = false;
   let work = false;
+  let retained = false;
   for (const action of outstanding) {
-    if (!check && drivenGate(action)) check = await runnable(ctx, action);
-    else if (!work && (action.kind === STUDIO_GENERATE_ACTION_KIND || action.kind === STUDIO_MEDIA_ACTION_KIND)) work = await runnable(ctx, action);
+    const gate = drivenGate(action);
+    if (!gate && action.kind !== STUDIO_GENERATE_ACTION_KIND && action.kind !== STUDIO_MEDIA_ACTION_KIND) continue;
+    if (!(await runnable(rt, address, epoch, action))) retained = true;
+    else if (gate) check = true;
+    else work = true;
   }
-  return { check, work };
+  return { check, work, retained };
+}
+
+/** What a person is told when work an earlier Resume left held keeps their act from being heard. */
+const RETAINED_LINE = "Work left from before your last Resume has not been released, so nothing can start yet. Resume the production to release it, then press Try again.";
+
+/**
+ * What keeps a person's act from being heard now (the port's `blocker`): work an earlier Resume left held, which nothing will run before a
+ * later Resume. A continuation kept across that Resume is retained work, which the driver never starts, so the act is refused with these
+ * words before anything is recorded, and is not kept to be dropped later without a word.
+ */
+export async function studioProductionBlocker(rt: StudioRuntime, address: StudioAddress): Promise<StudioProductionBlocker | null> {
+  const fence = await readStudioWorkFence(rt.db, address);
+  if (fence.state !== "active") return null;
+  const { retained } = await standing(rt, address, fence.epoch, await outstandingStudioActions(rt.db, address));
+  return retained ? { code: "held_for_resume", message: "work an earlier Resume left held is outstanding", line: RETAINED_LINE } : null;
 }
 
 /**
@@ -593,21 +617,22 @@ async function waitable(ctx: Context, outstanding: readonly Action[]): Promise<{
  * of this driver that the loop will claim, and that nothing else will run because its claim lapsed or another invocation started it and
  * stopped, is run here. If it is still outstanding it wakes nothing when it ends, so the call keeps its act and waits. Production work
  * in flight (a generation or a media job) wakes the production when it finishes, so only a call that carries a person's act waits for
- * it: that act is the only record that the person covered a held step. Anything the loop and the sweep will not run, and anything
- * else outstanding, is not this call's to wait for: it ends the call without keeping its act.
+ * it: that act is the only record that the person covered a held step. Work a Resume left held, and anything else outstanding, is not
+ * this call's to wait for: it ends the call without keeping its act, and a person's act that it skipped for held work says so.
  */
 async function blockedByOutstanding(ctx: Context): Promise<boolean> {
   let outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
-  let waits = await waitable(ctx, outstanding);
+  let waits = await standing(ctx.rt, ctx.address, ctx.epoch, outstanding);
   if (waits.check) {
     await runGates(ctx);
     outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
-    waits = await waitable(ctx, outstanding);
+    waits = await standing(ctx.rt, ctx.address, ctx.epoch, outstanding);
   }
   if (outstanding.length === 0) return false;
-  const carriesAnAct = authorityOf(ctx.act).kind !== "work_finished";
+  const authority = authorityOf(ctx.act);
   // What this call enqueued itself is its own work in flight, not something it waits for.
-  if (ctx.result.enqueued.length === 0 && (waits.check || (carriesAnAct && waits.work))) ctx.result.waiting = true;
+  if (ctx.result.enqueued.length === 0 && (waits.check || (authority.kind !== "work_finished" && waits.work))) ctx.result.waiting = true;
+  if (ctx.result.enqueued.length === 0 && waits.retained && studioPersonsAct(authority)) hold(ctx, "production", "not_started", RETAINED_LINE);
   return true;
 }
 

@@ -25,6 +25,21 @@ export interface StudioProductionStepResult {
   readonly waiting?: true;
 }
 
+/**
+ * Why a person's act cannot be heard now: work an earlier Resume left held is still outstanding, and nothing will run it before a later
+ * Resume. Such an act is refused with this reason before anything is recorded, because a continuation kept for the Resume is retained
+ * work, which the driver never starts, so keeping it would only drop it later without a word.
+ */
+export interface StudioProductionBlocker {
+  readonly code: "held_for_resume";
+  /** What the studio logs and the refusal carries. */
+  readonly message: string;
+  /** What the person reads: why nothing can start, and what to do. */
+  readonly line: string;
+}
+
 export interface StudioProductionPort {
   afterAct(rt: StudioRuntime, address: StudioAddress, act: StudioProductionAct): Promise<StudioProductionStepResult>;
+  /** What keeps a person's act from being heard right now, or null. A runtime whose port cannot say reads as not blocked. */
+  blocker?(rt: StudioRuntime, address: StudioAddress): Promise<StudioProductionBlocker | null>;
 }

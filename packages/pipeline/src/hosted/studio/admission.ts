@@ -22,7 +22,7 @@ import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provide
 import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
-import { coverageKey, studioActCoverage } from "./production-authority.ts";
+import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
@@ -683,12 +683,16 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  };
  await assertCurrent();
 
- // A step that ended held or unsent is spent on again only under an act whose call, decision or Try again covers this shot and this kind of spend.
+ // A step that ended held or unsent is spent on again only under an act whose call, decision or Try again covers this shot and this kind of spend,
+ // and only by the one action that tried the step under it: the use record the queue wrote names that action, so a second action under the
+ // same act, one the queue did not write, is held.
  const priorKind = payload.artifact === "shot-still" ? "still" : "take";
  const prior = (context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === priorKind).at(-1);
  if (payload.authority !== undefined && prior !== undefined && (prior.outcome === "held" || prior.outcome === "not_submitted")) {
   const covered = await studioActCoverage(db, { accountId, productionId }, context.review, payload.authority);
   if (!covered.has(coverageKey(payload.shotId, priorKind))) throw new StudioAdmissionHeld("spend_refused", "no call, decision or Try again of yours covers trying this step again");
+  const spent = studioActUseOf(await db.get<unknown>(studioActPaths.use({ accountId, productionId }, payload.authority, payload.shotId, priorKind)), { accountId, productionId }, payload.authority, payload.shotId, priorKind);
+  if (spent === null || spent.actionId !== actionId) throw new StudioAdmissionHeld("spend_refused", "that call, decision or Try again has already tried this step");
  }
  const facts = await loadStudioAdmissionFacts(db, { accountId, productionId }, operationClass, clock, input.catalog?.());
  const plan = studioSelectionInput({ state: context.state, shotId: payload.shotId, operationClass, accountId, facts });

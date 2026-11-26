@@ -309,7 +309,7 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const retryId = body["retryId"];
           if (typeof shotId !== "string" || !SHOT_ID.test(shotId) || typeof retryId !== "string" || !RETRY_ID.test(retryId)) throw new HttpError(400, "invalid_body");
           ctx.json(200, await studioRetryHeldStep(rt, address, { person: personOf(session.accountId), stageId, shotId, retryId, expectedEpoch }));
-        });
+        }, ctx);
       },
     },
     {

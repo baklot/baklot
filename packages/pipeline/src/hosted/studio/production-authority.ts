@@ -6,8 +6,10 @@
  * take, which no round can name while the shot has no still or no take to judge. Accepting Takes reads takes and starts no video.
  * Finished work, an agent request and a call on any other stage cover nothing.
  *
- * An act covers one try of each step it names. The attempt a generation records carries the digest of the act it ran under (`by`),
- * so a step that any attempt of its history ran under this act has used it, and only a new act covers the next try (`studioActUsedOnStep`).
+ * An act covers one try of each step it names. The attempt a generation records carries the digest of the act it ran under (`by`), so a
+ * step that any attempt of its history ran under this act has used it (`studioActUsedOnStep`), and only a new act covers the next try. The
+ * queue also spends the act in the transaction that writes the generation, in a use record, so two deliveries that read the step before
+ * either finished it cannot both try it, and admission holds an action that does not hold its act's use.
  *
  * Read from the durable call, its notes, the recorded decisions and the retry record, so the driver (which queues the retry) and
  * admission (which spends on it) ask the same question of the same records. Admission is on a technique's import closure, which the
@@ -33,6 +35,9 @@ export const studioActPaths = {
   call: (address: StudioAddress, stageId: string, callId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageCalls/${stageId}/records/${callId}`,
   note: (address: StudioAddress, stageId: string, noteId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageNotes/${stageId}/records/${noteId}`,
   retry: (address: StudioAddress, retryId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/retries/${retryId}`,
+  /** The use of one act on one step: the same act on the same shot and kind is the same key. */
+  use: (address: StudioAddress, act: StudioGenerationAuthority, shotId: string, kind: "still" | "take"): string =>
+    `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/uses/${studioDigest({ act: studioDigest(act), shotId, kind }).slice("sha256:".length)}`,
 } as const;
 
 /** The shot a note is pinned to (anchors.ts: studioAnchorShot). */
@@ -121,6 +126,33 @@ export function studioRetryRecordOf(value: unknown, address: StudioAddress, retr
   if (typeof stage !== "string" || !Object.hasOwn(STUDIO_RETRY_STAGES, stage) || record.kind !== STUDIO_RETRY_STAGES[stage as StudioRetryStage]) return null;
   if (typeof record.shotId !== "string" || record.shotId.length === 0 || typeof record.heldAt !== "string" || !Number.isSafeInteger(record.tries)) return null;
   return value as StudioRetryRecord;
+}
+
+/** A person's own act: a call, a decision or a Try again. Only these can cover a held step: finished work and an agent request cover nothing. */
+export const studioPersonsAct = (act: StudioGenerationAuthority): boolean => act.kind === "stage_call" || act.kind === "decision" || act.kind === "retry";
+
+export const STUDIO_ACT_USE_FORMAT = "studio-act-use-v1";
+
+/** The record that an act has tried one step. It is written in the transaction that queues the generation that tries it. */
+export interface StudioActUseRecord {
+  readonly format: typeof STUDIO_ACT_USE_FORMAT;
+  readonly productionId: string;
+  readonly shotId: string;
+  readonly kind: "still" | "take";
+  /** The digest of the act, as an attempt records it in `by`. */
+  readonly act: string;
+  /** The generation that tried the step under this act. */
+  readonly actionId: string;
+  readonly at: string;
+}
+
+/** The use record at a path, or null when it is missing or does not read as written for this act and step. */
+export function studioActUseOf(value: unknown, address: StudioAddress, act: StudioGenerationAuthority, shotId: string, kind: "still" | "take"): StudioActUseRecord | null {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Partial<Record<keyof StudioActUseRecord, unknown>>;
+  if (record.format !== STUDIO_ACT_USE_FORMAT || record.productionId !== address.productionId || record.shotId !== shotId || record.kind !== kind || record.act !== studioDigest(act)) return null;
+  if (typeof record.actionId !== "string" || record.actionId.length === 0 || typeof record.at !== "string") return null;
+  return value as StudioActUseRecord;
 }
 
 interface RecordedCall { readonly id?: unknown; readonly stageId?: unknown; readonly call?: unknown; readonly noteIds?: unknown }

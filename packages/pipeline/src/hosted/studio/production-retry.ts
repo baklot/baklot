@@ -53,6 +53,11 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   if (held === null || !studioAttemptHeld(held.attempt)) throw new StudioStageCallRefused("not_open", "That step is not held.");
   const retryId = studioRetryId({ stageId, shotId: input.shotId, kind, heldAt: held.attempt.at, tries: held.tries });
   if (retryId !== input.retryId) throw new StudioStageCallRefused("view_changed", "The step changed while you were looking at it.");
+  // Work an earlier Resume left held is outstanding, and nothing will run it before a later Resume. A press recorded now would be heard by
+  // no one and dropped by that Resume, so the person is told what to do instead, and nothing is recorded. The fence below refuses the press
+  // if a hold began since: only an earlier hold's leftovers can block, and none can appear within one.
+  const blocker = await rt.production?.blocker?.(rt, address);
+  if (blocker !== undefined && blocker !== null) throw new StudioStageCallRefused("not_ready", blocker.message, blocker.line);
   const now = (rt.clock ?? Date.now)();
   const token = await rt.db.transaction(async function retryHeldStepMutation(tx): Promise<StudioActToken> {
     if (await isStudioProductionArchived(tx, address)) throw new StudioStageCallRefused("not_found", NOT_FOUND);

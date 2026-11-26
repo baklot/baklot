@@ -5,7 +5,7 @@ import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/stud
 import { studioActPaths } from "../../../packages/pipeline/src/hosted/studio/production-authority.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
-import { payloadOf, runAction, served, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { leaveHeldCheck, payloadOf, releaseHold, runAction, served, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath } from "../server/identity.ts";
 import { stageRoutes } from "../server/routes/stages.ts";
@@ -128,5 +128,18 @@ describe("Try again through the stage route", () => {
     expect(after.get("SH02")).not.toBeNull();
     expect(after.get("SH04")).not.toBeNull();
     refused(await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH03", retryId } }), 409, "not_open");
+  });
+
+  test("a press while work a Resume left held blocks the production is answered 409 not_ready with the line that says what to do, and records nothing", async () => {
+    const retryId = (await offered()).get("SH04")!.retryId;
+    const left = await leaveHeldCheck(held.world);
+    await releaseHold(held.world);
+    const reply = await call("POST", retryPath("sources"), { who: owner, json: { shotId: "SH04", retryId } });
+    const body = JSON.parse(reply.body) as { readonly error?: unknown; readonly line?: unknown };
+    expect({ status: reply.status, error: body.error }).toEqual({ status: 409, error: "not_ready" });
+    expect(typeof body.line === "string" ? body.line : "").toContain("Resume");
+    expect(await held.world.db.get(studioActPaths.retry(ADDRESS, retryId))).toBeNull();
+    expect(await retriesKept()).toEqual([]);
+    expect((await outstandingStudioActions(held.world.db, ADDRESS)).map((action) => action.id)).toEqual([left.id]);
   });
 });

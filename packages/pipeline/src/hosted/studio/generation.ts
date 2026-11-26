@@ -32,6 +32,7 @@ import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { approvedStartFrame, createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
+import { STUDIO_ACT_USE_FORMAT, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import {
  assertActive,
  asJson,
@@ -308,6 +309,12 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (unknown !== null) refuse(`submission_unknown: ${unit.id} holds operation ${unknown}, whose submission is unknown`, ["submission_unknown", unknown]);
  const shot = planShotOf(state, target.shotId);
  const kind: "still" | "take" = target.artifact === "take" ? "take" : "still";
+ // A person's act that reaches a held step retries the hold the run is in now. This is the run the commit below is fenced on (the production
+ // revision was read before it), so what the driver read earlier, however stale, cannot spend the act on a hold that has moved, or twice.
+ const act = target.authority !== undefined && studioPersonsAct(target.authority) ? target.authority : null;
+ const lastTry = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind).at(-1);
+ const heldNow = lastTry !== undefined && studioAttemptHeld(lastTry);
+ if (act !== null && heldNow && !studioRetryNamesHold(act, run, target.shotId, kind)) refuse(`the hold this Try again named has moved: ${unit.id}`, [unit.id]);
  if (target.endFrame !== undefined) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
  const steering = target.steering ?? [];
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
@@ -367,6 +374,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const lapsed = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind && item.n === attempt && item.operationId === null && (item.outcome === "held" || item.outcome === "not_submitted")).length;
  const actionKey = lapsed === 0 ? `generate/${logicalStepId}/${expectedOrdinal}` : `generate/${logicalStepId}/${expectedOrdinal}/${lapsed}`;
  const actionId = hostedActionId(productionId, actionKey, inputDigest);
+ const usePath = act === null ? null : studioActPaths.use(address, act, target.shotId, kind);
  const enqueued = await new ProductionRepository(db, accountId, { maxClockSkewMs: 0, clock }).enqueue({
   productionId,
   expectedRevision: production.revision,
@@ -382,6 +390,9 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
    const before = payload.mode === "transform" ? await readStudioRendererWaitDocument(tx, address) : null;
    const waiting = before?.steps[logicalStepId];
    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict(payload.mode === "transform" ? "renderer input moved" : "generation input moved");
+   // The act's use of this step is read with the other fences, before any write, and spent after them: this transaction decides both.
+   const used = usePath === null ? null : await tx.get<unknown>(usePath);
+   if (used !== null && heldNow) refuse(`this call, decision or Try again already tried ${unit.id}`, [unit.id]);
    if (resume !== null) {
     if (payload.mode !== "transform" || payload.inputDigest !== resume.inputDigest || payload.attempt !== resume.attempt || payload.logicalStepId !== resume.logicalStepId || !sameStudioRendererWaitEntry(waiting, resume)) throw new StateConflict("renderer wait moved");
     if (reviewedRenderer !== undefined) {
@@ -395,6 +406,9 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
    }
    await markStudioOpenWork(tx, address, clock());
    if (before !== null && waiting !== undefined) writeStudioRendererWait(tx, address, before, withoutStudioRendererWait(before, logicalStepId));
+   if (usePath !== null && act !== null && used === null) {
+    tx.create(usePath, { format: STUDIO_ACT_USE_FORMAT, productionId, shotId: target.shotId, kind, act: studioDigest(act), actionId, at: iso(clock()) } satisfies StudioActUseRecord);
+   }
   },
  });
  return { actionId, payload, production: enqueued.production };
