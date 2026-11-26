@@ -416,22 +416,40 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
   }
 }
 
+/** A listed invitation with who withdrew it and when, or null while it stands. */
+export type StudioInvitationRecord = StudioListedInvitation & { readonly withdrawal: { readonly by: StudioPerson; readonly at: string } | null };
+
+function withdrawalOf(value: unknown): { readonly by: StudioPerson; readonly at: string } | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new StudioInvitationRefused("not_found");
+  const record = value as Record<string, unknown>;
+  const by = record["by"];
+  if (typeof record["at"] !== "string" || !Number.isFinite(Date.parse(record["at"])) || by === null || typeof by !== "object" || Array.isArray(by)
+    || (by as Record<string, unknown>)["kind"] !== "person" || !opaqueAccountIdSchema.safeParse((by as Record<string, unknown>)["accountId"]).success) {
+    throw new StudioInvitationRefused("not_found");
+  }
+  return { by: { kind: "person", accountId: (by as Record<string, unknown>)["accountId"] as string }, at: record["at"] };
+}
+
+/** Reads the bounded production index with every invitation and its withdrawal through one reader, so a snapshot sees all of them together. */
+export async function readStudioInvitationRecords(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<readonly StudioInvitationRecord[]> {
+  const ids = invitationIds(await reader.get<unknown>(studioInvitationIndexPath(address)));
+  const records: StudioInvitationRecord[] = [];
+  for (const id of ids) {
+    const [raw, withdrawal] = await Promise.all([
+      reader.get<unknown>(studioInvitationPath(address, id)), reader.get<unknown>(studioInvitationWithdrawalPath(address, id)),
+    ]);
+    const parsed = invitationSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.id !== id || parsed.data.productionId !== address.productionId
+      || parsed.data.invitedBy.accountId !== address.accountId) throw new StudioInvitationRefused("not_found");
+    records.push({ ...parsed.data, withdrawn: withdrawal !== null, withdrawal: withdrawalOf(withdrawal) });
+  }
+  return records;
+}
+
 /** Reads the bounded production index and every withdrawal in one snapshot. */
 export async function listStudioInvitations(db: StateDatabase, address: StudioAddress): Promise<readonly StudioListedInvitation[]> {
-  return db.transaction(async (tx) => {
-    const ids = invitationIds(await tx.get<unknown>(studioInvitationIndexPath(address)));
-    const records: StudioListedInvitation[] = [];
-    for (const id of ids) {
-      const [raw, withdrawal] = await Promise.all([
-        tx.get<unknown>(studioInvitationPath(address, id)), tx.get<unknown>(studioInvitationWithdrawalPath(address, id)),
-      ]);
-      const parsed = invitationSchema.safeParse(raw);
-      if (!parsed.success || parsed.data.id !== id || parsed.data.productionId !== address.productionId
-        || parsed.data.invitedBy.accountId !== address.accountId) throw new StudioInvitationRefused("not_found");
-      records.push({ ...parsed.data, withdrawn: withdrawal !== null });
-    }
-    return records;
-  });
+  return db.transaction(async (tx) => (await readStudioInvitationRecords(tx, address)).map(({ withdrawal: _withdrawal, ...listed }) => listed));
 }
 
 /** Resolve admission using the same transaction that issues or verifies a sign-in code. */

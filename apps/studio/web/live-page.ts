@@ -35,6 +35,34 @@ function typedField(): HTMLTextAreaElement | null {
 }
 
 /**
+ * The line a page says when the studio cannot be reached, and `Back online.` for a moment when it is again (L-K 4.2). It writes
+ * into the frame's work area, which every page of a production has; `stop` clears its timer with the page.
+ */
+export function connectionLines(): { readonly onState: (state: LiveState) => void; readonly stop: () => void } {
+  let backTimer = 0;
+  const work = (): HTMLElement | null => document.getElementById("work");
+  const setLine = (kind: "lost" | "back" | null): void => {
+    const area = work();
+    if (area === null) return;
+    area.querySelectorAll(":scope > .live-lost, :scope > .live-back").forEach((line) => line.remove());
+    if (kind !== null) area.prepend(h("p", { class: `live-${kind} glass-pane`, role: "status" }, kind === "lost" ? LOST : "Back online."));
+  };
+  return {
+    onState: (state) => {
+      window.clearTimeout(backTimer);
+      if (state === "lost") {
+        setLine("lost");
+        return;
+      }
+      if (document.querySelector(".live-lost") === null) return;
+      setLine("back");
+      backTimer = window.setTimeout(() => setLine(null), BACK_MS);
+    },
+    stop: () => window.clearTimeout(backTimer),
+  };
+}
+
+/**
  * Keeps the stage page current while it is open (L-K 4.2): the production is read again when something changed (at most
  * once in 500 ms), the page is drawn again only when what it shows changed, and a page with words being typed is not drawn
  * over: it says the stage has a new version and keeps the words. Who else is on the stage, and the connection when it is lost and
@@ -43,25 +71,8 @@ function typedField(): HTMLTextAreaElement | null {
 export function holdLive(page: LivePage): void {
   letGo?.();
   const frameJson = JSON.stringify(page.frame);
-  let backTimer = 0;
-
-  const work = (): HTMLElement | null => document.getElementById("work");
-  const setLine = (kind: "lost" | "back" | null): void => {
-    const area = work();
-    if (area === null) return;
-    area.querySelectorAll(":scope > .live-lost, :scope > .live-back").forEach((line) => line.remove());
-    if (kind !== null) area.prepend(h("p", { class: `live-${kind} glass-pane`, role: "status" }, kind === "lost" ? LOST : "Back online."));
-  };
-  const onState = (state: LiveState): void => {
-    window.clearTimeout(backTimer);
-    if (state === "lost") {
-      setLine("lost");
-      return;
-    }
-    if (document.querySelector(".live-lost") === null) return;
-    setLine("back");
-    backTimer = window.setTimeout(() => setLine(null), BACK_MS);
-  };
+  const lines = connectionLines();
+  const onState = lines.onState;
   const onPresence = (viewers: readonly LiveViewer[]): void => {
     document.querySelectorAll('[data-screen="stage"] .stage-head > .presence').forEach((line) => line.remove());
     const words = presenceWords(viewers, page.stageId);
@@ -103,7 +114,7 @@ export function holdLive(page: LivePage): void {
   const stop = (): void => {
     live.stop();
     refresh.stop();
-    window.clearTimeout(backTimer);
+    lines.stop();
     if (letGo === stop) letGo = null;
   };
   letGo = stop;

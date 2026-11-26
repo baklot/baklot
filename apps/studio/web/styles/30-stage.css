@@ -57,9 +57,9 @@
 .read-points > li { padding: 14px 0; border-top: 1px solid var(--hair); }
 .read-points > li:first-child { border-top: 0; padding-top: 0; }
 .read-points > li > * + * { margin-top: 6px; }
-.stage-page .gate-list, .stage-page .file-list, .stage-page .version-list { margin: 0; padding: 0; list-style: none; }
-.stage-page .gate-list > li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--hair); }
-.stage-page .gate-list > li:first-child { border-top: 0; }
+.stage-page .gate-list, .workspace-page .gate-list, .stage-page .file-list, .stage-page .version-list { margin: 0; padding: 0; list-style: none; }
+.stage-page .gate-list > li, .workspace-page .gate-list > li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 16px; padding: 4px 0; border-top: 1px solid var(--hair); }
+.stage-page .gate-list > li:first-child, .workspace-page .gate-list > li:first-child { border-top: 0; }
 .stage-page .file-list > li, .stage-page .version-list > li { padding: 12px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
 .stage-page .file-list > li:first-child, .stage-page .version-list > li:first-child { border-top: 0; padding-top: 0; }
 .stage-page .file-list > li > * + *, .stage-page .version-list > li > * + * { margin-top: 4px; }

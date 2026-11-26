@@ -406,6 +406,22 @@ function spendOf(state: ImportedProductionState): StudioSpendView {
   return { spentMicros: spent, reservedMicros: 0, budgetMicros: null, leftMicros: null, line };
 }
 
+/**
+ * What Production settings says of an import: its validated state, its title, and the spend line its frame carries. It
+ * reads the production document and the title alone, not the records, so the page is cheap and needs no person.
+ */
+export async function readImportedSettingsSource(db: StateDatabase, address: StudioAddress): Promise<{ readonly state: ImportedProductionState; readonly title: string; readonly spend: StudioSpendView }> {
+  const [production, storedTitle] = await Promise.all([
+    db.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
+    db.get<unknown>(studioTitlePath(address.accountId, address.productionId)),
+  ]);
+  if (production === null || !isImportedState(production.state)) throw new StudioViewRefused("not_found", "studio production not found");
+  const state = validateImportedProductionState(production.state);
+  if (!state.valid) throw new StateValueIntegrityError("the imported production state is invalid");
+  if (storedTitle === null) throw new StateValueIntegrityError("the imported production has no title record");
+  return { state: state.value, title: parseStudioTitle(storedTitle), spend: spendOf(state.value) };
+}
+
 function scopeOf(projection: Projection): string {
   const form = projection.state.form === null ? null : projection.registry.frame.formWords[projection.state.form];
   return form === null ? "Imported" : `${form} · Imported`;

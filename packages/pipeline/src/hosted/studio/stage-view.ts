@@ -460,6 +460,12 @@ function reasonCode(reason: string): StatusReasonCode | null {
   return explicit.success ? explicit.data : ENGINE_REASON_CODES[reason] ?? null;
 }
 
+/** The line a stage prints for an engine reason, or an empty line when the reason has no words. */
+export function studioStageReasonLine(reason: string): string {
+  const code = reasonCode(reason);
+  return code === null ? "" : STAGE_REASON_LINES[code];
+}
+
 function assertPerson(address: StudioAddress, person: StudioPerson): void {
   if (person.kind !== "person" || person.accountId !== address.accountId) {
     throw new StudioViewRefused("not_found", "studio production not found");

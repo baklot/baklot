@@ -42,6 +42,11 @@ import { loadSharedStyles } from "./shared-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import { signWithPasskey } from "./webauthn.ts";
+import { workspaceApi, type StudioCheckpointId } from "./api-workspace.ts";
+import { checkpointScreen } from "./screens/checkpoint.ts";
+import { settingsScreen } from "./screens/settings.ts";
+import { teamScreen } from "./screens/team.ts";
+import { holdWorkspaceLive } from "./workspace-live.ts";
 
 const topbar = requireElement("topbar");
 const main = requireElement("main");
@@ -105,6 +110,9 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/operations": (context) => guarded(context, renderActivity),
   "/studio/:productionId/shared": (context) => guarded(context, renderProductionShared),
   "/studio/:productionId/library": (context) => guarded(context, renderProductionLibrary),
+  "/studio/:productionId/team": (context) => guarded(context, (_context, signedIn) => renderTeam(context, signedIn)),
+  "/studio/:productionId/settings": (context) => guarded(context, (_context, signedIn) => renderSettings(context, signedIn)),
+  "/studio/:productionId/checkpoints/:checkpoint": (context) => guarded(context, (_context, signedIn) => renderCheckpoint(context, signedIn)),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
   "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
@@ -847,6 +855,64 @@ async function renderProductionLibrary(context: RouteContext): Promise<void> {
   show("library", `Library · ${frame.title}`, [frameShell(frame, null, screens.productionLibraryScreen(frame, view, {
     chooseKind: (kind) => router.navigate(screens.productionLibraryPath(productionId, kind)),
   }))]);
+}
+
+/**
+ * Team: the owner and a delegate read it, the owner alone removes someone. Anyone else gets the frame's not-found page. The page
+ * is read again when the studio says the team changed, and after a removal it says who was removed.
+ */
+async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  const view = await workspaceApi.team(productionId).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  const again = (said: string): void => void renderTeam(context, signedIn, said, true).catch((error: unknown) => failed(error, context.signal));
+  drawChrome({ place: null, frame });
+  show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
+    remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
+    reload: again,
+  }))], { keepScroll });
+  holdWorkspaceLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: ["team"], baseline,
+    read: () => workspaceApi.team(productionId), shown: view, redraw: () => again(notice),
+  });
+}
+
+/** Production settings: the owner and a delegate read it; a delegate sees no spend. Anyone else gets the frame's not-found page. */
+async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  const view = await workspaceApi.settings(productionId).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
+  holdWorkspaceLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: () => workspaceApi.settings(productionId), shown: view,
+    redraw: () => void renderSettings(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+  });
+}
+
+/** A checkpoint: intent, produce or deliver, for the owner and a delegate. An unknown checkpoint, and anyone else, get the frame's not-found page. */
+async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const checkpoint = context.params.checkpoint ?? "";
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(unlessNotFound);
+  if (context.signal.aborted) return;
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
+  holdWorkspaceLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: () => workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId), shown: view,
+    redraw: () => void renderCheckpoint(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
+  });
 }
 
 /** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */
