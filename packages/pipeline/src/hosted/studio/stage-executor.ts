@@ -1,5 +1,6 @@
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
+import type { StudioAgentRoleId } from "../../../../core/src/studio/agent-roles.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 
@@ -40,7 +41,7 @@ export interface StudioSharedAgentWork {
   readonly workId: string;
   readonly accountId: string;
   readonly asset: StudioAssetRef;
-  readonly role: string;
+  readonly role: StudioAgentRoleId;
   readonly kind: "make" | "revise" | "read";
   readonly startedBy: { readonly kind: "shared_request" | "asset_note" | "send_back" | "version"; readonly id: string };
   readonly base: { readonly artifactId: string; readonly revision: number; readonly digest: string } | null;

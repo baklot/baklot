@@ -4,6 +4,8 @@ import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/
 import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import { STUDIO_SHARED_ASSET_KINDS, validateSharedRequest, type SharedRequest, type StudioSharedAssetKind } from "../../../../core/src/studio/shared-request.ts";
 import { digestSchema, timestampSchema } from "../../../../core/src/studio/common.ts";
+import { studioAgentRoleIdSchema } from "../../../../core/src/studio/agent-charter.ts";
+import type { StudioAgentRoleId } from "../../../../core/src/studio/agent-roles.ts";
 import type { Json, StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
@@ -43,7 +45,7 @@ const requestPath = (root: string, requestId: string): string => `${root}/shared
 const timestamp = (rt: Pick<StudioRuntime, "clock">): string => new Date((rt.clock ?? Date.now)()).toISOString();
 
 /** The role that makes each kind of asset first (L-ASSETS 4.13). */
-export function studioSharedMakerRole(asset: StudioAssetRef): string {
+export function studioSharedMakerRole(asset: StudioAssetRef): StudioAgentRoleId {
   switch (asset.type) {
     case "cast": return "casting";
     case "canon": return asset.key === "music" ? "music" : "continuity";
@@ -59,7 +61,7 @@ export function studioSharedMakerRole(asset: StudioAssetRef): string {
 
 const indexSchema = z.object({ workIds: z.array(z.string().min(1)) }).strict().refine((index) => new Set(index.workIds).size === index.workIds.length);
 const workSchema = z.object({
-  workId: z.string().min(1), accountId: z.string().min(1), asset: studioAssetRefSchema, role: z.string().min(1), kind: z.enum(["make", "revise", "read"]),
+  workId: z.string().min(1), accountId: z.string().min(1), asset: studioAssetRefSchema, role: studioAgentRoleIdSchema, kind: z.enum(["make", "revise", "read"]),
   startedBy: z.object({ kind: z.enum(["shared_request", "asset_note", "send_back", "version"]), id: z.string().min(1) }).strict(),
   base: z.object({ artifactId: z.string().min(1), revision: z.number().int().positive(), digest: digestSchema }).strict().nullable(),
   noteIds: z.array(z.string().min(1)), contextDigest: z.string().min(1), state: z.enum(["queued", "done"]), createdAt: timestampSchema,
@@ -126,7 +128,7 @@ export async function advanceStudioSharedWork(rt: Pick<StudioRuntime, "db" | "cl
   });
 }
 
-export interface StudioSharedAssetInput { readonly asset: StudioAssetRef; readonly kind: StudioSharedAssetKind; readonly name: string; readonly words: string | null; readonly files: SharedRequest["files"] }
+export interface StudioSharedAssetInput { readonly asset: StudioAssetRef; readonly kind: StudioSharedAssetKind; readonly name: string; readonly words: string | null; readonly files: readonly SharedRequest["files"][number][] }
 
 /**
  * `Make it`: refuses a missing name or the client's files, and a kind the studio cannot make yet. Otherwise it records the
