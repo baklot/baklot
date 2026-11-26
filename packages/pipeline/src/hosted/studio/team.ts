@@ -77,7 +77,6 @@ export async function readStudioTeam(db: StateDatabase, access: StudioAccess, ti
     return { title: parseStudioTitle(stored), records: read, emails: known };
   });
   const agents = imported ? [] : await agentsOf(db, access);
-  await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
   const emailOf = (accountId: string): string => {
     const email = emails.get(accountId);
     if (email === undefined) throw new StateValueIntegrityError("an invitation names an account with no address");
