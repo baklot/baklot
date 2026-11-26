@@ -45,7 +45,7 @@ import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 import { armStudioActionAfterWork, readStudioAfterWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { ACCOUNT, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, claimAction, clock, person } from "./fixtures/produce-flow.ts";
 import {
-  DEPS, acceptStage, driveStudioProduction, leaveHeldCheck, ownedWorld, payloadOf, releaseHold, runAction, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
+  DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, payloadOf, releaseHold, runAction, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
 } from "./fixtures/l-prod-world.ts";
 
 /**
@@ -204,6 +204,8 @@ describe("an act covers one try of a step, however its deliveries overlap", () =
     const { world } = await takesHeldWorld({ restore: false });
     const act = { kind: "stage_call", stageId: "takes", callId: await sendBackStage(world.db, "takes", ["SH02"]) } as const;
     const first = await queueOf(world, "SH02", "take", act);
+    // The act was spent in the transaction that queued the generation: its record names that action.
+    expect(await world.db.get(studioActPaths.use(ADDRESS, act, "SH02", "take"))).toMatchObject({ format: "studio-act-use-v1", shotId: "SH02", kind: "take", actionId: first.actionId });
     expect((await runAction(world.db, world.runtime, first.actionId)).outcome.outcome).toBe("held");
     // The cap is back and the act is delivered again: it covers the step no more.
     await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
@@ -231,6 +233,8 @@ describe("an act covers one try of a step, however its deliveries overlap", () =
     // Another try of the same step ends held, and the hold the person saw is gone.
     const other = await queueOf(world, "SH03", "shot-still", { kind: "work_finished" });
     expect((await runAction(world.db, world.runtime, other.actionId)).outcome.outcome).toBe("held");
+    // Finished work is not a person's act: it spends nothing.
+    expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "work_finished" }, "SH03", "still"))).toBeNull();
     expect((await sourcesCards(world)).get("SH03")!.retry!.retryId).not.toBe(seen.retryId);
     await expect(queueOf(world, "SH03", "shot-still", { kind: "retry", stageId: "sources", retryId: seen.retryId })).rejects.toBeInstanceOf(StudioControllerRefused);
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
@@ -249,6 +253,25 @@ describe("an act covers one try of a step, however its deliveries overlap", () =
     const outcome = (await runAction(world.db, world.runtime, second.id)).outcome;
     expect(outcome.outcome).toBe("held");
     expect(outcome.outcome === "held" ? outcome.reason : null).toBe("spend_refused");
+  });
+
+  test("a person's act goes on to repair what it began: a take that failed its deciding check is made again under the same Try again", async () => {
+    // The cap is back, so the Try again's take is made. Its technical check fails once, which buys the one repair.
+    const { world } = await takesHeldWorld();
+    const rt = served(world, { runGates: failTechnical("SH02", 1) });
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    const made: string[] = [];
+    for (let turn = 0; turn < 6; turn += 1) {
+      const [open] = await outstandingStudioActions(world.db, ADDRESS);
+      if (open === undefined) break;
+      const payload = await payloadOf(world.db, open.id);
+      made.push(`${payload.shotId}:${payload.artifact}:${payload.attempt}:${payload.authority?.kind}`);
+      await runAction(world.db, world.runtime, open.id);
+      await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: open.id });
+    }
+    // The repair is the act's second action on the step, and the step is not held, so the act's record does not stop it.
+    expect(made).toEqual(["SH02:take:1:retry", "SH02:take:2:retry"]);
   });
 });
 
