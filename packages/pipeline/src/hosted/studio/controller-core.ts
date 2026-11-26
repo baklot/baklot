@@ -15,9 +15,10 @@ import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest, type StateScope } from "../state-values.ts";
 import { studioArtifactPointerPath, studioHeadPath, studioProductionScope, studioReviewHeadPath, type StudioControllerHead, type StudioRunValue } from "./contract.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { isStudioState } from "./kind.ts";
+import { isStudioState, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { readStudioProduction } from "./production.ts";
-import { assertStudioWorkActive } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { studioHeldInertGate } from "./held-gates.ts";
 
 export interface StudioAddress {
  readonly accountId: string;
@@ -107,6 +108,21 @@ export async function readStudioPlanPointer(reader: StudioReader, address: Studi
 /** Outstanding actions of a production: pending or running. The store lists only those. */
 export async function outstandingStudioActions(db: StateDatabase, address: StudioAddress): Promise<Action[]> {
  return db.listActions(hostedAccountKey(address.accountId), address.productionId);
+}
+
+/**
+ * The outstanding actions that must serialize other work: all of them except a held gate that has never run (studioHeldInertGate).
+ * The hold and its release are read only when a pending gate exists, and any doubt about either keeps every action serializing.
+ */
+export async function studioSerializingActions(db: StateDatabase, address: StudioAddress): Promise<Action[]> {
+ const actions = await outstandingStudioActions(db, address);
+ if (!actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND && action.status === "pending")) return actions;
+ const fence = await readStudioWorkFence(db, address);
+ if (fence.state !== "active" || fence.epoch === null) return actions;
+ let release: StudioReviewedResumeAct | null;
+ try { release = await readStudioReviewedRelease(db, address, fence.epoch); }
+ catch (error) { if (error instanceof StateConflict) return actions; throw error; }
+ return actions.filter((action) => !studioHeldInertGate(action, fence.epoch, release));
 }
 
 /** The lease rules of production-state.ts currentLease: the action is running under exactly this claim and not expiring. */
@@ -212,7 +228,7 @@ export async function commitStudioTransition(db: StateDatabase, address: StudioA
  fenceCommit(before, beforeHead, commit);
  const leaseAction = lease === undefined ? null : await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
  if (lease !== undefined) assertStudioLease(leaseAction, lease, address.productionId, nowOf(options), options.maxClockSkewMs);
- const others = (await outstandingStudioActions(db, address)).filter((item) => item.id !== lease?.actionId);
+ const others = (await studioSerializingActions(db, address)).filter((item) => item.id !== lease?.actionId);
  if (others.length > 0) throw new StateConflict("an action other than the lease's own is outstanding");
  const published = run === undefined ? null : await publishJsonValue(db, scope, "studio-run", asJson(run));
 

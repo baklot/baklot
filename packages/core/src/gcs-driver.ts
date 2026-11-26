@@ -410,12 +410,8 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
     ...(body ? { body: Readable.toWeb(body) as unknown as BodyInit, duplex: "half" } : {}),
    } as RequestInit);
    if (response.status === 412) {
-    const stopped = body !== undefined && !body.destroyed;
-    const bodyDone = body ? finished(body, { signal, cleanup: true }).then(() => null, (error: unknown) => error) : undefined;
-    body?.destroy();
-    const bodyError = await bodyDone;
-    if (bodyError !== null && bodyError !== undefined &&
-     !(stopped && isErrorWithCode(bodyError) && bodyError.code === "ERR_STREAM_PREMATURE_CLOSE")) throw bodyError;
+    // fetch fails the whole exchange, response body included, when the upload errors, so stopping the upload first races
+    // the end of this 412. Read the response to its end, then stop the upload; the transport cancels it once the response is done.
     if (response.body) {
      const reader = response.body.getReader();
      try {
@@ -425,6 +421,12 @@ export class CloudGcsStorageDriver implements GcsStorageDriver {
        signal.throwIfAborted();
       }
      } finally { reader.releaseLock(); }
+    }
+    if (body) {
+     // The 412 is complete. The upload was cancelled by us or by the transport; how it closed says nothing about the response.
+     const uploadClosed = finished(body, { signal, cleanup: true }).then(() => null, () => null);
+     body.destroy();
+     await uploadClosed;
     }
     signal.throwIfAborted();
     // Fetch does not expose transport closure. The permit must survive even a complete 412 response.

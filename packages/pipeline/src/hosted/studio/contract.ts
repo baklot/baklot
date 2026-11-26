@@ -794,6 +794,35 @@ export interface StudioChangeInterpreter {
   interpret(input: StudioInterpretationInput & { readonly ceilingMicros?: number }): Promise<StudioInterpretation>;
 }
 
+/**
+ * The store a process writes and the deployment it serves. A hold cutover is bound to this actual store and this actual deployment,
+ * so an attestation written for another database, copied from a local one, or drained for another rollout of the same commit never
+ * opens Pause, Archive or Restore here. The revision is what a production created by this process names in its readiness receipt.
+ */
+export interface StudioStoreIdentity {
+  /** The store's canonical name: projects/<project>/databases/<database> when deployed. */
+  readonly database: string;
+  /** The 40-character commit this process serves. */
+  readonly sourceRevision: string;
+  /**
+   * The sha256 digest of the image this process runs (STUDIO_IMAGE_DIGEST). Each deploy builds and pushes its own image, so with the
+   * commit it names one rollout: an attestation drained for another image, whatever its commit, does not hold here. Absent means no
+   * attestation is accepted.
+   */
+  readonly imageDigest?: string;
+  /**
+   * The id of the App Hosting build, and of the rollout of it, this process was started from (STUDIO_ROLLOUT_ID): one per run and attempt of
+   * the deploy workflow. The image does not name one, because two builds of a commit can run the same image. An attestation drained for
+   * another rollout does not hold here. Absent means no attestation is accepted.
+   */
+  readonly rolloutId?: string;
+  /**
+   * The operator's Ed25519 public key (SPKI PEM) a writer attestation must be signed with. The runtime and media identities can
+   * write this store, so a document there is evidence only when a key they do not hold signed it. Absent means no attestation is accepted.
+   */
+  readonly attestationPublicKey?: string;
+}
+
 /** The editorial render port. `worker` is null in a process that cannot reach the render worker. */
 export interface StudioEditorialRuntime {
   readonly worker: StudioProgramWorker | null;
@@ -805,6 +834,8 @@ export interface StudioRuntime {
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
+  /** Which store and revision this process is. Without it no attestation is accepted and no creation receipt is written. */
+  identity?: StudioStoreIdentity;
   clock?: () => number;
   leaseMs: number;
   maxClockSkewMs: number;

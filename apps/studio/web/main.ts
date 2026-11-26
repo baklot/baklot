@@ -713,7 +713,7 @@ async function renderNotesCalls(context: RouteContext): Promise<void> {
  * the frame is read again and the page says the production is resumed. A Pause that changed nothing is said here once,
  * and only when this read finds the production paused: archived, its frame answers with the archived page instead.
  */
-async function renderResume(context: RouteContext, signedIn: SessionView, resumed = false): Promise<void> {
+async function renderResume(context: RouteContext, signedIn: SessionView, resumed = false, deferred = false): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const answered = pauseAnswered?.productionId === productionId ? pauseAnswered : null;
   pauseAnswered = null;
@@ -722,7 +722,7 @@ async function renderResume(context: RouteContext, signedIn: SessionView, resume
     if (context.signal.aborted) return;
     if (signedIn.standing === "member") return showStageNotFound(frame);
     drawChrome({ place: null, frame });
-    show("resume", `Review waiting work · ${frame.title}`, [frameShell(frame, null, resumeDoneScreen(frame))]);
+    show("resume", `Review waiting work · ${frame.title}`, [frameShell(frame, null, resumeDoneScreen(frame, deferred))]);
     main.querySelector<HTMLElement>("h1")?.focus({ preventScroll: true });
     return;
   }
@@ -734,10 +734,10 @@ async function renderResume(context: RouteContext, signedIn: SessionView, resume
   const [frame, view] = await withFrame(productionId, read);
   if (context.signal.aborted) return;
   if (view === null) return showStageNotFound(frame);
-  const again = (next: boolean) => void renderResume(context, signedIn, next).catch((error: unknown) => failed(error, context.signal));
+  const again = (next: boolean, wasDeferred = false) => void renderResume(context, signedIn, next, wasDeferred).catch((error: unknown) => failed(error, context.signal));
   const page = view === "not_paused" ? resumeNotPausedScreen(frame) : resumeScreen(frame, view, signedIn, {
     refresh: () => again(false),
-    resumed: () => again(true),
+    resumed: (wasDeferred) => again(true, wasDeferred),
     leave: (error) => void failed(error, context.signal),
   }, answered !== null && !answered.changed);
   drawChrome({ place: null, frame });

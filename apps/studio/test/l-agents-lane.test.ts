@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { EgressRefused } from "../server/deps.ts";
 import { PROOF_AGENT_REDIRECT_URI } from "../proof/agent.ts";
 import { openBrowserSession } from "../proof/browser.ts";
-import { consentInBrowser, run, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
+import { consentInBrowser } from "../proof/consent.ts";
+import { run, type Lane, type LaneStep } from "../proof/lanes/l-agents.ts";
 import { createProviderLaneFakes } from "../proof/lanes/l-prov.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { withBrowser } from "./browser-fixture.ts";
@@ -124,6 +125,8 @@ async function eventLoopTurns(count: number): Promise<void> {
   }
 }
 
+// The assistant step takes the shared consent step (proof/consent.ts). With the callback's request held, the step must not return, and
+// the navigation after it must not be interrupted, until the browser has arrived. consent-browser.test.ts holds it for the helper's options.
 describe("the connect-an-assistant step's consent flow", () => {
   test("returns only once the browser has arrived on the agent's callback, so the step's next navigation is not interrupted by it", async () => {
     const server = Bun.serve({
