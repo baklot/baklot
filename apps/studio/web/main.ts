@@ -776,6 +776,25 @@ async function renderHistory(context: RouteContext): Promise<void> {
   show("history", `History · ${frame.title}`, [frameShell(frame, null, historyScreen(frame, view))]);
 }
 
+/**
+ * Bumped when a workspace page handles a confirmed refusal. A redraw that began before it (its reads, its retries) carries the
+ * earlier number and is dropped where it would draw, so it cannot put the roster back or start a subscription after the refusal.
+ */
+let workspaceEpoch = 0;
+
+/** A workspace page's confirmed refusal: later arrivals of earlier redraws are invalidated, then the refusal is shown as any other. */
+function refuseWorkspace(context: RouteContext, error: unknown): void {
+  workspaceEpoch += 1;
+  void failed(error, context.signal);
+}
+
+/** Draws a workspace page again, as of `epoch`: a refusal handled meanwhile drops it, and its failure is not shown over the refusal. */
+function redrawWorkspace(context: RouteContext, epoch: number, render: () => Promise<void>): void {
+  void renderStable(context, epoch, render).catch((error: unknown) => {
+    if (epoch === workspaceEpoch) return failed(error, context.signal);
+  });
+}
+
 /** A read that is refused stays an error: a redraw asks again before it believes the refusal. */
 function rethrown(error: unknown): never {
   throw error;
@@ -785,16 +804,16 @@ function rethrown(error: unknown): never {
  * Draws a workspace page again. A membership change elsewhere moves the policy under a valid person's read and refuses it once, so
  * a refused redraw (403 or 404) is asked again twice, a moment apart, before the refusal is the page's to show.
  */
-async function renderStable(context: RouteContext, render: () => Promise<void>): Promise<void> {
+async function renderStable(context: RouteContext, epoch: number, render: () => Promise<void>): Promise<void> {
   for (let attempt = 0; ; attempt++) {
     try {
       return await render();
     } catch (error) {
-      if (attempt >= 2 || context.signal.aborted || !(error instanceof ApiError && (error.status === 403 || error.status === 404))) throw error;
+      if (attempt >= 2 || context.signal.aborted || epoch !== workspaceEpoch || !(error instanceof ApiError && (error.status === 403 || error.status === 404))) throw error;
       const { promise, resolve } = Promise.withResolvers<void>();
       window.setTimeout(resolve, 300);
       await promise;
-      if (context.signal.aborted) return;
+      if (context.signal.aborted || epoch !== workspaceEpoch) return;
     }
   }
 }
@@ -884,61 +903,61 @@ async function renderProductionLibrary(context: RouteContext): Promise<void> {
  * Team: the owner and a delegate read it, the owner alone removes someone. Anyone else gets the frame's not-found page. The page
  * is read again when the studio says the team changed, and after a removal it says who was removed.
  */
-async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   // A redraw lets a refused read throw, so it is asked again (renderStable) before the person is told the page is not theirs.
   const view = await workspaceApi.team(productionId).catch(keepScroll ? rethrown : unlessNotFound);
-  if (context.signal.aborted) return;
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
-  const again = (said: string): void => void renderStable(context, () => renderTeam(context, signedIn, said, true)).catch((error: unknown) => failed(error, context.signal));
+  const again = (said: string): void => redrawWorkspace(context, epoch, () => renderTeam(context, signedIn, said, true, epoch));
   drawChrome({ place: null, frame });
   show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
     remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
     reload: again,
   }))], { keepScroll });
   holdWorkspaceLive({
-    refused: (error) => void failed(error, context.signal),
+    refused: (error) => refuseWorkspace(context, error),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.team(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame }, redraw: () => again(notice),
   });
 }
 
 /** Production settings: the owner and a delegate read it; a delegate sees no spend. Anyone else gets the frame's not-found page. */
-async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false): Promise<void> {
+async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const view = await workspaceApi.settings(productionId).catch(keepScroll ? rethrown : unlessNotFound);
-  if (context.signal.aborted) return;
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
-    refused: (error) => void failed(error, context.signal),
+    refused: (error) => refuseWorkspace(context, error),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.settings(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
-    redraw: () => void renderStable(context, () => renderSettings(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
+    redraw: () => redrawWorkspace(context, epoch, () => renderSettings(context, signedIn, true, epoch)),
   });
 }
 
 /** A checkpoint: intent, produce or deliver, for the owner and a delegate. An unknown checkpoint, and anyone else, get the frame's not-found page. */
-async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false): Promise<void> {
+async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const checkpoint = context.params.checkpoint ?? "";
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(keepScroll ? rethrown : unlessNotFound);
-  if (context.signal.aborted) return;
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
   if (view === null) return showStageNotFound(frame);
   drawChrome({ place: null, frame });
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
-    refused: (error) => void failed(error, context.signal),
+    refused: (error) => refuseWorkspace(context, error),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
-    redraw: () => void renderStable(context, () => renderCheckpoint(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
+    redraw: () => redrawWorkspace(context, epoch, () => renderCheckpoint(context, signedIn, true, epoch)),
   });
 }
 
