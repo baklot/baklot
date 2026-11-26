@@ -169,6 +169,12 @@ export interface CancelReservedOptions {
  readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void>;
  /** Also cancels a dispatching operation whose permit was issued but not consumed, so no request was sent. */
  readonly unconsumedDispatch?: boolean;
+ /**
+  * Also cancels a dispatching operation whose permit was consumed, for the holder of that permit who proves its request never
+  * reached the wire: the spend authority refused the scope's one HTTP request before it was made. The permit's nonce must match.
+  * A recovery has no such proof and never sets it: a consumed permit it finds is a request that may have been sent.
+  */
+ readonly refusedBeforeWire?: DispatchPermit;
  /** Records why the cancellation ends in a retry: a catalog change requires a fresh admission; a greenlight that no longer stands ends the action as a hold that is asked for again. */
  readonly reason?: "catalog_changed" | "greenlight_gone";
 }
@@ -703,7 +709,8 @@ export class OperationRepository {
   * same operation document. The guard and the unconsumed-permit option are described on CancelReservedOptions. */
  async cancelReservedOperation(id: string, options: CancelReservedOptions = {}): Promise<void> {
   const path = hostedOperationPath(this.accountId, id);
-  const evidence = "hosted:cancelled-before-dispatch";
+  const refused = options.refusedBeforeWire;
+  const evidence = refused === undefined ? "hosted:cancelled-before-dispatch" : "hosted:refused-before-wire";
   await this.db.transaction(async (tx) => {
    const operation = await tx.get<ProviderOperation>(path);
    if (!operation) throw new StateConflict("operation not found");
@@ -711,7 +718,8 @@ export class OperationRepository {
    if (options.guard) await options.guard(tx, operation);
    if (operation.state === "not_submitted" && operation.costEvidenceDigest === evidence) return;
    const unconsumed = options.unconsumedDispatch === true && operation.state === "dispatching" && operation.dispatchNonce !== null && operation.dispatchConsumed === false;
-   if (!unconsumed && (operation.state !== "reserved" || operation.dispatchNonce !== null)) throw new StateConflict("operation already dispatched");
+   const refusedHere = refused !== undefined && operation.id === refused.operationId && operation.state === "dispatching" && operation.dispatchNonce === refused.nonce && operation.dispatchConsumed === true;
+   if (refused !== undefined ? !refusedHere : (!unconsumed && (operation.state !== "reserved" || operation.dispatchNonce !== null))) throw new StateConflict("operation already dispatched");
    const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "not_submitted");
    const observation: VerifiedAccountingObservation = {
     basis: "proven_not_submitted",

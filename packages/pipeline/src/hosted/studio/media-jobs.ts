@@ -33,7 +33,7 @@ import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInT
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult, type StudioStudyAuthorization } from "./contract.ts";
 import type { StudioStudySource } from "./contract.ts";
-import { assertStudioLease, asJson, outstandingStudioActions, studioCommitFence, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { assertStudioLease, asJson, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -953,6 +953,29 @@ async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, rev
 
 type MediaDispatchable = Pick<PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>, "requestDigest" | "transport" | "transportDigest" | "handle">;
 
+/**
+ * The last read before a paid animatic source's request is made: the commit fence, the greenlight, and the fence again. A decision or
+ * an artifact committed while the greenlight was read moves the fence and refuses the request. One committed after the second fence
+ * read is a request already in flight: nothing of ours reads between this and the transport's first byte.
+ */
+async function assertGreenlightAtWire(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<void> {
+ const before = await studioCommitFence(db, address);
+ await assertAnimaticSpendStillAuthorized(db, address, release);
+ if (!sameStudioCommitFence(before, await studioCommitFence(db, address))) throw new StudioGreenlightGone();
+}
+
+/**
+ * Whether a failure to issue or consume a paid animatic source's permit is the greenlight's: the typed refusal, or the reservation's
+ * generic fence conflict (a rejection landing between the check that precedes the permit and the transaction that issues it) while
+ * the greenlight does not stand now. Anything else, including a conflict with the greenlight standing, keeps its own ending.
+ */
+async function greenlightGone(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, runtime: StudioMediaRuntime, error: unknown): Promise<boolean> {
+ if (error instanceof StudioGreenlightGone) return true;
+ if (payload.requiresGreenlight !== true || !(error instanceof StateConflict) || error instanceof StudioCatalogChanged) return false;
+ try { await assertAnimaticSpendStillAuthorized(db, address, runtime.release); return false; }
+ catch (again) { return again instanceof StudioGreenlightGone; }
+}
+
 async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation, prepared: MediaDispatchable, permit?: DispatchPermit): Promise<StudioMediaStep> {
  const operations = operationsOf(db, address, runtime);
  const key = await runtime.credentials.forOperation(operation);
@@ -971,10 +994,12 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
  } catch (error) {
   const current = await operations.getOperation(operation.id);
   if (current === null || !(current.state === "reserved" || (current.state === "dispatching" && current.dispatchConsumed === false))) throw error;
-  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : error instanceof StudioGreenlightGone ? { reason: "greenlight_gone" as const } : {}) });
+  // The greenlight can go between the check that precedes the permit and the transaction that issues or consumes it, which then reports the reservation's fence: a generic conflict.
+  const gone = await greenlightGone(db, address, payload, runtime, error);
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : gone ? { reason: "greenlight_gone" as const } : {}) });
   if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
   // The greenlight was gone before the permit was consumed: the reservation is released above, nothing was sent, and the source is held as it is at admission.
-  if (error instanceof StudioGreenlightGone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  if (gone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
   const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
   if (declined) await armDeclinedAssetCompletion(db, address, lease, revision, runtime);
   const finished = await finish(db, address, lease, revision, runtime, { outcome: "not_submitted", operationId: operation.id }, declined);
@@ -983,12 +1008,23 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
  }
  const fetchState = { refusal: null } as StudioMediaFetchState;
  let sent: StudioSendResult;
+ let refusedAtWire = false;
  try {
   sent = await withHostedExecution(() => withHostedSpendAuthority(async (transport) => {
    if (operationTransportDigest(transport) !== prepared.transportDigest) throw new StateConflict("media submit differs from its authorized transport");
    await assertClaim(db, address, lease, revision, runtime);
+   // A paid animatic source is sent only while the board's greenlight stands, asked last: in the continuation that makes the request.
+   if (payload.requiresGreenlight === true) {
+    try { await assertGreenlightAtWire(db, address, runtime.release); }
+    catch (error) { if (error instanceof StudioGreenlightGone) refusedAtWire = true; throw error; }
+   }
   }, () => runtime.transport.send({ operationClass: payload.operationClass, transport: prepared.transport, handle: prepared.handle }, sendContext(address, operation, payload, key, runtime, lease, fetchState))));
  } catch (error) { sent = { providerJobId: null, failed: error instanceof Error ? error.message : String(error) }; }
+ // The authority threw ahead of the scope's one request, so none was made: the consumed permit is released, and the source is held as it is at admission.
+ if (refusedAtWire) {
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), refusedBeforeWire: sendPermit, reason: "greenlight_gone" });
+  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+ }
  try {
   if (sent.providerJobId !== null) await operations.recordAcknowledgement(sendPermit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }), { guard: guardClaim(address, lease, revision, runtime) });
   if ("receipt" in sent && sent.receipt !== undefined) await captureStudioSynchronousReceipt(db, address.accountId, operation, sendPermit.nonce, sent.receipt, guardClaim(address, lease, revision, runtime));

@@ -357,6 +357,37 @@ async function leftWithAnUnconsumedPermit(w: Harness, actionId: string, logicalS
  expect(w.sent).toEqual([]);
 }
 
+/**
+ * A transport whose requests leave through the hosted spend authority, as a provider adapter's do: `prepare` names a request on the
+ * endpoint's own host, and `send` makes it with `paidFetch`, whose guard runs in the same continuation as the fetch. `beforeWire`
+ * runs after the permit is consumed and before the adapter reaches the guard; `atWire` runs where the request is made, after the
+ * guard. `wire` lists the requests that reached the wire.
+ */
+function wiredTransport(w: Harness, hooks: { readonly beforeWire?: () => Promise<void>; readonly atWire?: () => Promise<void> } = {}): { readonly transport: StudioMediaTransport; readonly wire: string[] } {
+ const wire: string[] = [];
+ const transport: StudioMediaTransport = {
+  async prepare(request) {
+   if (!("kind" in request)) throw new Error("media fake received a shot request");
+   w.prepared.push(request);
+   const route = studioRouteFor(request.provider, request.operationClass);
+   if (route === null) throw new Error("media fake has no route");
+   return { operationClass: request.operationClass, transport: { endpointId: route.endpointId, url: "https://api.kie.ai/api/v1/generate", method: "POST", bodyDigest: createHash("sha256").update(JSON.stringify(request)).digest("hex") }, handle: request };
+  },
+  async send(prepared) {
+   const request = prepared.handle as StudioMediaRequest;
+   await hooks.beforeWire?.();
+   await paidFetch(prepared.transport.endpointId, prepared.transport.url, { method: prepared.transport.method, body: JSON.stringify(request) }, async () => {
+    await hooks.atWire?.();
+    wire.push(request.kind);
+    return new Response("accepted");
+   });
+   w.sent.push(request);
+   return { providerJobId: null, result: { bytes: new TextEncoder().encode(`result:${request.operationClass}:${request.model}`), mediaType: "audio/wav" } };
+  },
+ };
+ return { transport, wire };
+}
+
 async function publisherWorld() {
  const w = await world("still-edit", ["fal"]);
  const job = await inputFor(w, "still-edit");
@@ -2545,6 +2576,132 @@ describe("studio media jobs", () => {
   await decideBoard(w.db, w.board, { value: "approve" });
   const again = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
   expect(again.payload.attempt).toBe(input.attempt + 1);
+  expect(w.sent).toEqual([]);
+ });
+
+ test("a board sent back after the permit is consumed and before the request is made is refused at the wire: no request is made, the permit and the reservation are released, and the source is queued again when the board is approved again", async () => {
+  const w = await greenlitSources();
+  const input = await scoreSource(w);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  const wired = wiredTransport(w, { beforeWire: () => decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }) });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: wired.transport })).kind).toBe("held");
+  expect(wired.wire).toEqual([]);
+  expect(w.sent).toEqual([]);
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!))).toMatchObject({ state: "not_submitted", notSubmittedReason: "greenlight_gone", costEvidenceDigest: "hosted:refused-before-wire", actualMicros: 0, accounting: { basis: "proven_not_submitted" } });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  // Approved again, the source is the next attempt of its step, and its request goes out once.
+  await decideBoard(w.db, w.board, { value: "approve" });
+  const again = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  expect(again.payload.attempt).toBe(input.attempt + 1);
+  const second = wiredTransport(w);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, again.actionId, { ...w.runtime, transport: second.transport })).kind).toBe("finished");
+  expect(second.wire).toHaveLength(1);
+});
+
+ test("a board sent back after the guard's last read is a request already in flight: it is made, and the source finishes as any other", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  // The rejection commits inside the request, after the guard has read: the irreducible window.
+  const wired = wiredTransport(w, { atWire: () => decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }) });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport: wired.transport })).kind).toBe("finished");
+  expect(wired.wire).toHaveLength(1);
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "result" });
+ });
+
+ test("no request reaches the wire after the board is sent back, whichever read of the review the rejection lands before, up to the guard's last", async () => {
+  const headPath = studioReviewHeadPath(ACCOUNT, ADDRESS.productionId);
+  let fired = 0;
+  for (let nth = 1; nth <= 60; nth++) {
+   const w = await greenlitSources();
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+   const events: string[] = [];
+   const wired = wiredTransport(w, { atWire: async () => { events.push("fetch"); } });
+   const hooked = hookedDatabase(w.db, (path) => path === headPath, nth, async () => { events.push("reject"); await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }); });
+   try { await advanceStudioMediaJob(hooked.db, ADDRESS, queued.actionId, { ...w.runtime, transport: wired.transport }); }
+   catch (error) { if (!(error instanceof StateConflict)) throw error; }
+   if (!hooked.fired()) break;
+   fired++;
+   // A request after the rejection would be the first paid call under a greenlight that was gone.
+   expect(events.join(" ")).not.toMatch(/reject.*fetch/);
+  }
+  expect(fired).toBeGreaterThanOrEqual(9);
+ }, 900_000);
+
+ test("a greenlight refusal at the wire survives a worker that dies after it releases the permit and before it ends the action: the recovery ends the action as the same hold", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  const step = queued.payload.logicalStepId;
+  let released = false;
+  const dying = {
+   get: (path: string) => w.db.get(path),
+   listActions: (...args: Parameters<StateDatabase["listActions"]>) => w.db.listActions(...args),
+   transaction: async (body: Parameters<StateDatabase["transaction"]>[0]) => {
+    if (released) throw new Error("the worker died after it released the permit");
+    const result = await w.db.transaction(body);
+    if ((await operationOfStep(w, step))?.state === "not_submitted") released = true;
+    return result;
+   },
+  } as unknown as StateDatabase;
+  const wired = wiredTransport(w, { beforeWire: () => decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }) });
+  await expect(advanceStudioMediaJob(dying, ADDRESS, queued.actionId, { ...w.runtime, transport: wired.transport })).rejects.toThrow("the worker died");
+  expect(await operationOfStep(w, step)).toMatchObject({ state: "not_submitted", notSubmittedReason: "greenlight_gone", costEvidenceDigest: "hosted:refused-before-wire" });
+  w.setNow(NOW + 240_000);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  expect(wired.wire).toEqual([]);
+ });
+
+ /** A rejection (or any other act) that commits after the permit's greenlight check read and before the transaction that issues the permit. */
+ async function racingPermitIssuance(w: Harness, act: () => Promise<void>, runtime: StudioMediaRuntime): Promise<{ readonly db: StateDatabase; readonly runtime: StudioMediaRuntime; readonly fired: () => boolean }> {
+  const headPath = studioReviewHeadPath(ACCOUNT, ADDRESS.productionId);
+  let inDispatch = false;
+  let heads = 0;
+  let armed = false;
+  let fired = false;
+  const db = {
+   // After the credential is read, the first read of the review head is the check's fence and the second is the greenlight's.
+   get: async (path: string) => { if (inDispatch && path === headPath && ++heads === 2) armed = true; return w.db.get(path); },
+   listActions: (...args: Parameters<StateDatabase["listActions"]>) => w.db.listActions(...args),
+   transaction: async (body: Parameters<StateDatabase["transaction"]>[0]) => {
+    if (armed && !fired) { fired = true; await act(); }
+    return w.db.transaction(body);
+   },
+  } as unknown as StateDatabase;
+  const racing: StudioMediaRuntime = { ...runtime, credentials: { ...runtime.credentials, forOperation: async (operation) => { inDispatch = true; return runtime.credentials.forOperation(operation); } } };
+  return { db, runtime: racing, fired: () => fired };
+ }
+
+ test("a board sent back after the permit's greenlight check and before the transaction that issues the permit is the greenlight's hold, not a conflict that ends the action: it is queued again when the board is approved again", async () => {
+  const w = await greenlitSources();
+  const input = await scoreSource(w);
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  const race = await racingPermitIssuance(w, () => decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }), w.runtime);
+  expect((await advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).kind).toBe("held");
+  expect(race.fired()).toBe(true);
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  expect(await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!))).toMatchObject({ state: "not_submitted", notSubmittedReason: "greenlight_gone" });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
+  expect(w.sent).toEqual([]);
+  await decideBoard(w.db, w.board, { value: "approve" });
+  const again = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock: () => NOW });
+  expect(again.payload.attempt).toBe(input.attempt + 1);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, again.actionId, w.runtime)).kind).toBe("finished");
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("a conflict at the permit with the greenlight still standing keeps its own ending: the source is not held as a greenlight hold", async () => {
+  const w = await greenlitSources();
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+  // An unrelated artifact is recorded in the same window: the reservation's fence moves, and the greenlight is untouched.
+  const race = await racingPermitIssuance(w, async () => { await inputMedia(w, "image"); }, w.runtime);
+  expect((await advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).kind).toBe("finished");
+  expect(race.fired()).toBe(true);
+  const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+  expect(view.outcome).toMatchObject({ outcome: "not_submitted" });
+  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.notSubmittedReason).toBeUndefined();
   expect(w.sent).toEqual([]);
  });
 });
