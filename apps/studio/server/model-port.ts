@@ -3,11 +3,8 @@ import type { StudioPreparedTransport } from "../../../packages/pipeline/src/hos
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
 import { deleteGeminiFile, uploadGeminiFile } from "../../../packages/providers/src/gemini-files.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, type PreparedTextRequest } from "../../../packages/providers/src/text-interpretation.ts";
-import { lookupTextModelFacts, type TextProvider } from "../../../packages/providers/src/text-model-facts.ts";
-
-function textProvider(provider: string): provider is TextProvider {
- return provider === "openai" || provider === "gemini";
-}
+import { lookupTextModelFacts } from "../../../packages/providers/src/text-model-facts.ts";
+import { textModelFactsOf, textProviderOf } from "./model-facts.ts";
 
 function preparedOf(call: StudioPreparedTransport): PreparedTextRequest {
  const handle = call.handle;
@@ -21,12 +18,10 @@ function preparedOf(call: StudioPreparedTransport): PreparedTextRequest {
 export function studioModelPortOf(vendorFetch: FetchImpl): StudioModelPort {
  return {
   factsOf(provider, model) {
-   if (!textProvider(provider)) return null;
-   const result = lookupTextModelFacts(provider, model);
-   return result.ok ? result.facts : null;
+   return textModelFactsOf(provider, model);
   },
   prepare(model, operationClass, request) {
-   if (!textProvider(model.provider)) throw new Error(`no model transport for ${model.provider}`);
+   if (!textProviderOf(model.provider)) throw new Error(`no model transport for ${model.provider}`);
    const facts = lookupTextModelFacts(model.provider, model.model);
    if (!facts.ok) throw new Error(facts.reason);
    if (typeof request.schema !== "object" || request.schema === null || Array.isArray(request.schema)) throw new Error("the answer schema must be an object");
