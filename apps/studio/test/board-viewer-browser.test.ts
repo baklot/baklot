@@ -39,8 +39,12 @@ test("the board, the starts line, the direction-book sketch and the source recor
     const { productionId } = await createStudioProduction(rt, { accountId: session.accountId, person, from: "brief", createToken: randomBytes(16).toString("hex"), title: "Board viewer", form: "film", medium: "picture", story: "factual essay", ask: "Show a room as the light changes.", choice: { client: { projectId: "own" }, part: null } });
     const address = { accountId: session.accountId, productionId };
     for (const doc of f3Documents().filter((item) => item.artifactId !== "shot-contract/SH04")) {
-      const content = doc.artifactId === "shot-contract/SH03" && doc.content !== null && typeof doc.content === "object" && !Array.isArray(doc.content)
-        ? { ...doc.content, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] } : doc.content;
+      let content = doc.content;
+      const record = content !== null && typeof content === "object" && !Array.isArray(content) ? content : null;
+      if (doc.artifactId === "shot-contract/SH03" && record !== null) content = { ...record, prohibitions: [{ kind: "generated_imagery", detail: "No generated imagery." }] };
+      // Two sources, so a stage that drew only the first would show.
+      if (doc.artifactId === "references" && record !== null && Array.isArray(record.entries)) content = { ...record, entries: [...record.entries, { ...(record.entries[0] as object), id: "src-2", claim: "The light moves across the room.", supportingPassage: "A second fixture passage." }] };
+      if (doc.artifactId === "claims" && record !== null && Array.isArray(record.claims)) content = { ...record, claims: [{ ...(record.claims[0] as object), sourceIds: ["src-1", "src-2"] }] };
       await writeStudioArtifact(rt.db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: person, origin: "human_edit", summary: "Local board fixture" });
     }
     if (!rt.media) throw new Error("local media store missing");
@@ -53,7 +57,16 @@ test("the board, the starts line, the direction-book sketch and the source recor
       if (!input.ok || !shot) throw new Error("fixture study inputs missing");
       await writeStudioArtifact(rt.db, { ...address, artifactId, type: "board-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake provider image", inputs: [{ artifactId: shot.revision.artifactId, revision: shot.revision.revision, digest: shot.revision.digest }], inputDigest: input.digest });
     }
-    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: [], inputDigest: studioDigest({ fixture: "concept" }) });
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
+    // A proof-of-concept study records what it was made from (the direction, the premise and the constraints), as the studio writes it.
+    const pocInputs: { artifactId: string; revision: number; digest: string }[] = [];
+    for (const artifactId of ["directions", "premise", "constraints"]) {
+      const source = await readStudioArtifact(rt.db, { ...address, artifactId });
+      if (!source) throw new Error(`fixture ${artifactId} missing`);
+      pocInputs.push({ artifactId: source.revision.artifactId, revision: source.revision.revision, digest: source.revision.digest });
+    }
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/1", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: pocInputs, inputDigest: studioDigest(pocInputs) });
     await deriveStudioBoard(rt, address, null);
     // A limit, a cap for storyboard studies and a key for a provider that makes them: the shot list's Accept can be priced.
     await rt.db.transaction(async (tx) => {
@@ -123,16 +136,29 @@ test("the board, the starts line, the direction-book sketch and the source recor
     expect(await look.getAttribute("data-anchor-artifact")).toBe("poc-study/1");
     expect(await look.evaluate((node) => node instanceof HTMLImageElement && node.complete && node.naturalWidth === 320)).toBe(true);
     expect(await page.locator(".made-sketch .study-tag").textContent()).toBe("Sketch");
-
-    await open("references");
-    const references = await page.evaluate(async (url) => (await fetch(url)).json(), `/api/studio/productions/${pid}/stages/references`) as { made: { blocks?: { type: string; entries?: unknown[] }[] } };
-    const entries = references.made.blocks?.find((block) => block.type === "source")?.entries?.length ?? 0;
-    expect(entries).toBeGreaterThan(0);
-    expect(await page.locator(".source-records > .rules").count()).toBe(entries);
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);
       const measured = await measureStudioPage(page, { keyboard: true });
       expect({ viewport: measured.viewport, failures: measured.failures }).toEqual({ viewport: measured.viewport, failures: [] });
+    }
+    // A look that has since changed is not shown as the look: revising the premise the study was made from retires the sketch.
+    const premise = await readStudioArtifact(rt.db, { ...address, artifactId: "premise" });
+    if (!premise) throw new Error("fixture premise missing");
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "premise", type: "premise", baseRevision: premise.revision.revision, content: { schemaVersion: 1, statement: "A room changes slowly." }, author: person, origin: "human_edit", summary: "Premise revised" });
+    await open("direction-book");
+    expect(await page.locator(".made-sketch").count()).toBe(0);
+
+    for (const stageId of ["references", "claims"]) {
+      await open(stageId);
+      const stage = await page.evaluate(async (url) => (await fetch(url)).json(), `/api/studio/productions/${pid}/stages/${stageId}`) as { made: { blocks?: { type: string; entries?: unknown[] }[] } };
+      const entries = stage.made.blocks?.find((block) => block.type === "source")?.entries?.length ?? 0;
+      expect(entries).toBe(2);
+      expect(await page.locator(".source-records > .rules").count()).toBe(entries);
+      for (const viewport of STUDIO_VIEWPORTS) {
+        await page.setViewportSize(viewport);
+        const measured = await measureStudioPage(page, { keyboard: true });
+        expect({ stage: stageId, viewport: measured.viewport, failures: measured.failures }).toEqual({ stage: stageId, viewport: measured.viewport, failures: [] });
+      }
     }
     expect(browser.nonLoopbackRequests()).toEqual([]);
   } finally {

@@ -12,6 +12,10 @@ describe("call start ceilings", () => {
    line: "Accepting starts Takes: at most $1.2346 on the production owner's keys.", links: [],
   });
  });
+ test("never shows more than the production's room, however many ceilings add up", () => {
+  const line = studioStartLine({ ...input, spentMicros: 19_000_000, ceilings: [{ kind: "priced", maximumMicros: 800_000, withinLimits: true }, { kind: "priced", maximumMicros: 800_000, withinLimits: true }] });
+  expect(line?.line).toBe("Accepting starts Takes: at most $1.00 on the production owner's keys.");
+ });
  test("does not show a held or absent cap as free", () => {
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "held", reason: "spend_refused" }] })).toEqual({
    line: "Accepting starts Takes. Nothing can be spent until you set a spending limit.", links: [{ text: "Spending limits", path: "/account/limits" }],

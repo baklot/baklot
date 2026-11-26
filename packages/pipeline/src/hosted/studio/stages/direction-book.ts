@@ -1,21 +1,28 @@
 import { validateDirectionBook } from "../../../../../core/src/studio/documents/direction-book.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import { studioArtifactCurrency } from "../graph.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
 import { studioMediaRef } from "../media-store.ts";
+import { studioPocStudyCurrent, studioPocStudyInputs } from "../poc-study-currency.ts";
 import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
 import type { StudioStageContext, StudioStageModule } from "./generic.ts";
 
 /**
- * The look as a picture (the mock's direction-book sketch): the latest current proof-of-concept study, the sketch made
- * from the chosen direction, with the words Proof of concept gives it. None when no current study is an image.
+ * The look as a picture (the mock's direction-book sketch): the latest proof-of-concept study that is current, the sketch
+ * made from the chosen direction, with the words Proof of concept gives it. A study carries no graph inputs, so it is
+ * current when the direction, premise and constraints it recorded are the ones in force now; a sketch of a look that has
+ * since changed is not shown as the look. None when no current study is an image.
  */
 async function lookSketch(ctx: StudioStageContext): Promise<StudioBlock | null> {
  const media = ctx.rt.media;
  if (media === undefined) return null;
+ const inForce = studioPocStudyInputs(ctx.binding.artifacts);
+ if (inForce === null) return null;
  const studies = [...ctx.binding.artifacts.values()]
-  .filter((item) => item.type === "poc-study" && /^poc-study\/[1-9][0-9]*$/.test(item.artifactId) && studioArtifactCurrency(ctx.binding, item.artifactId).current)
+  .filter((item) => item.type === "poc-study" && /^poc-study\/[1-9][0-9]*$/.test(item.artifactId))
   .sort((a, b) => Number(b.artifactId.split("/")[1]) - Number(a.artifactId.split("/")[1]));
  for (const study of studies) {
+  const record = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: study.artifactId });
+  if (record === null || !studioPocStudyCurrent(record.revision.inputs ?? [], inForce)) continue;
   const stored = await media.store.stat(ctx.address, study.digest);
   if (stored === null || !stored.mediaType.startsWith("image/")) continue;
   return {

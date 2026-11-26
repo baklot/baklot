@@ -99,6 +99,6 @@ export const stage: StudioClientStageModule = {
   made({ view }) {
     if (view.made.kind !== "board") return null;
     const cards = view.made.board.cards;
-    return [h("ol", { class: "board viewer library-board", "data-artifact": true, "aria-label": `Storyboard, ${cards.length} ${cards.length === 1 ? "shot" : "shots"}` }, boardItems(cards))];
+    return [h("ol", { class: "board viewer", "data-artifact": true, "aria-label": `Storyboard, ${cards.length} ${cards.length === 1 ? "shot" : "shots"}` }, boardItems(cards))];
   },
 };

@@ -14,7 +14,7 @@ const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.
 const read = (path: string): unknown => JSON.parse(readFileSync(join(root, path), "utf8")) as unknown;
 const tools = loadStudioToolRegistry();
 const guarantees = read("guarantees.json");
-const roles = new Set(["brand", "editor"]);
+const roles = new Set(["brand", "editor", "art-director"]);
 const availability: StudioTechniqueAvailability = { toolAvailable: () => true, modelPrice: async () => ({ kind: "priced", totalMicros: 0 }) };
 function technique(id: string, kind: "tools_only" | "with_model", extra = false): StudioTechnique {
   return {

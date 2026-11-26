@@ -15,6 +15,7 @@ import { outstandingStudioActions, type StudioAddress } from "./controller-core.
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
 import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, stageCallState } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
@@ -151,14 +152,15 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
   if (!checkedDirections?.valid || !checkedPremise?.valid || checkedDirections.value.chosen === undefined || !directions || !premise || !rawConstraints) return { kind: "waiting", reason: "A chosen direction and premise are needed." };
   const chosen = checkedDirections.value.alternatives[checkedDirections.value.chosen];
   if (!chosen) throw new StateValueIntegrityError("the chosen direction is unavailable");
-  const inputs: ArtifactRef[] = [directions, premise, rawConstraints].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+  const inputs = studioPocStudyInputs(state.artifacts);
+  if (inputs === null) return { kind: "waiting", reason: "A chosen direction and premise are needed." };
   const studies = [...state.artifacts.values()].filter((item) => /^poc-study\/[1-9][0-9]*$/.test(item.artifactId)).sort((a, b) => Number(b.artifactId.split("/")[1]) - Number(a.artifactId.split("/")[1]));
   const latest = studies[0];
   const feedback = await sentFeedback(rt, address, stageId, null);
   const unitId = `study-${studioDigest({ inputs, feedback: feedback?.id ?? null, callId: startedBy.callId }).slice(7, 47)}`;
   if (latest !== undefined) {
     const revision = await readStudioArtifact(rt.db, { ...address, artifactId: latest.artifactId });
-    if (studioDigest(revision?.revision.inputs ?? []) === studioDigest(inputs) && (feedback === null || await generatedFor(rt, address, latest.artifactId, unitId))) return { kind: "complete" };
+    if (studioPocStudyCurrent(revision?.revision.inputs ?? [], inputs) && (feedback === null || await generatedFor(rt, address, latest.artifactId, unitId))) return { kind: "complete" };
   }
   const text = prompt([chosen.text, checkedPremise.value.statement, ...prohibited.map((detail) => `Prohibition: ${detail}`)], feedback?.bodies ?? []);
   if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
