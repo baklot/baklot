@@ -131,7 +131,7 @@ export function studioRightsCover(records: readonly RightsRecord[], use: StudioR
  if (validMoment(use.at) === null) return { covered: false, reason: "rights_missing" };
  if (use.cites !== undefined && use.cites !== null) return matchingGrant(records, use, use.cites);
  // Without a specific use, do not let another active grant hide any use that still cites a withdrawal.
- const uses = records.filter((entry) => entry.cites !== null && entry.kind === use.kind && entry.subject === use.subject);
+ const uses = studioLiveRightsUses(records).filter((entry) => entry.kind === use.kind && entry.subject === use.subject);
  if (uses.length > 0) {
   const checks = uses.map((entry) => matchingGrant(records, { kind: entry.kind, subject: entry.subject, at: use.at, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites!));
   const withdrawn = checks.find((check) => !check.covered && check.reason === "rights_withdrawn");
@@ -183,6 +183,14 @@ export async function recordStudioRights(db: StateDatabase, accountId: string, l
    }
    const coverage = matchingGrant(grants, { kind: entry.kind, subject: entry.subject, at: entry.recordedAt, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites);
    if (!coverage.covered) throw new StateConflict(`rights use is not covered: ${coverage.reason}`);
+  }
+  if (entry.replaces !== undefined && entry.replaces !== null) {
+   // The only way a use ends is a later use that names it: one of the same kind, subject and scope, and never one another use already replaced.
+   const earlier = await readStudioRightsRecord(tx, accountId, layer, entry.replaces);
+   if (earlier === null || earlier.cites === null || earlier.kind !== entry.kind || earlier.subject !== entry.subject || earlier.scope !== entry.scope || (earlier.scopeId ?? null) !== (entry.scopeId ?? null)) throw new StateConflict("a use replaces an earlier use of the same kind, subject and scope");
+   for (const id of index.recordIds) {
+    if ((await readStudioRightsRecord(tx, accountId, layer, id))?.replaces === entry.replaces) throw new StateConflict("that use is already replaced");
+   }
   }
   const next = { recordIds: [...index.recordIds, entry.useId] };
   assertStateMutationBudget([entry, next]);
@@ -243,18 +251,14 @@ export interface StudioRightsHold {
 }
 
 /**
- * The uses a production relies on now. A use stays live until a later use of the same kind, subject and scope replaces it:
- * that is how a use is recorded under a new grant. Uses are create-only, so the earlier one stays in the ledger as history.
+ * The uses a production relies on now: every recorded use that no later use replaces by name. A use is replaced only by the
+ * explicit link of a use of the same kind, subject and scope, which is how a use is recorded under a new grant. Another use,
+ * under another grant or in another territory, never ends it. Uses are create-only, so a replaced use stays in the ledger as history.
  */
 export function studioLiveRightsUses(records: readonly RightsRecord[]): RightsRecord[] {
- const latest = new Map<string, RightsRecord>();
- for (const record of records) {
-  if (record.cites === null) continue;
-  const key = JSON.stringify([record.kind, record.subject, record.scope, record.scopeId ?? null]);
-  const held = latest.get(key);
-  if (held === undefined || Date.parse(record.recordedAt) >= Date.parse(held.recordedAt)) latest.set(key, record);
- }
- return [...latest.values()];
+ const replaced = new Set<string>();
+ for (const record of records) if (record.replaces !== undefined && record.replaces !== null) replaced.add(record.replaces);
+ return records.filter((record) => record.cites !== null && !replaced.has(record.useId));
 }
 
 /**

@@ -48,9 +48,9 @@ function grant(useId: string): RightsRecord {
   terms: { commercialUse: "allowed", territory: "worldwide", expires: "2028-01-01" }, recordedBy: person, recordedAt: at, status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
  };
 }
-/** A use of the narrator's voice for one line, recorded under a grant. A later use of the same line replaces it. */
-function use(useId: string, cites: string, recordedAt = at): RightsRecord {
- return { ...grant(useId), scope: "cue", scopeId: "l1", cites, recordedAt };
+/** A use of the narrator's voice for one line, recorded under a grant. It replaces an earlier use only when it names it. */
+function use(useId: string, cites: string, recordedAt = at, extra: Partial<RightsRecord> = {}): RightsRecord {
+ return { ...grant(useId), scope: "cue", scopeId: "l1", cites, recordedAt, ...extra };
 }
 
 async function withdraw(db: MemoryStateDatabase, recordId: string): Promise<void> {
@@ -126,14 +126,34 @@ test("a covered use admits; a withdrawn grant holds paid media admission with ad
  expect(await db.get(hostedOperationPath(accountId, hostedOperationId(productionId, "voice-step-1", 0)))).toBeNull();
 });
 
-test("a new grant covers nothing until the use is recorded under it, and the earlier use then holds nothing", async () => {
+test("a new grant covers nothing until the use is recorded under it by naming the use it replaces", async () => {
  const { db, admit } = await stack();
  await withdraw(db, "grant_a");
  await recordStudioRights(db, accountId, own, grant("grant_b"));
  expect((await heldBy(admit(1))).reason).toBe("rights_withdrawn");
- await recordStudioRights(db, accountId, production, use("use_b", "grant_b", "2026-11-16T09:00:00.000Z"));
+ await recordStudioRights(db, accountId, production, use("use_b", "grant_b", "2026-11-16T09:00:00.000Z", { replaces: "use_a" }));
  expect((await admit(2)).quote.maximumMicros).toBeGreaterThan(0);
- expect(studioLiveRightsUses([use("use_a", "grant_a"), use("use_b", "grant_b", "2026-11-16T09:00:00.000Z")]).map((entry) => entry.useId)).toEqual(["use_b"]);
+ expect(studioLiveRightsUses([use("use_a", "grant_a"), use("use_b", "grant_b", "2026-11-16T09:00:00.000Z", { replaces: "use_a" })]).map((entry) => entry.useId)).toEqual(["use_b"]);
+});
+
+test("a distinct use of the same line, under another grant, never erases the hold on a use of a withdrawn grant", async () => {
+ const { db, admit } = await stack();
+ await recordStudioRights(db, accountId, own, grant("grant_b"));
+ await recordStudioRights(db, accountId, production, use("use_b", "grant_b", "2026-11-16T09:00:00.000Z"));
+ await withdraw(db, "grant_a");
+ const held = await heldBy(admit(0));
+ expect(held.reason).toBe("rights_withdrawn");
+ expect(studioLiveRightsUses([use("use_a", "grant_a"), use("use_b", "grant_b", "2026-11-16T09:00:00.000Z")]).map((entry) => entry.useId)).toEqual(["use_a", "use_b"]);
+});
+
+test("a replacement names an earlier use of the same kind, subject and scope, and a use is replaced once", async () => {
+ const { db } = await stack();
+ const later = "2026-11-16T09:00:00.000Z";
+ await expect(recordStudioRights(db, accountId, production, use("use_c", "grant_a", later, { replaces: "use_missing" }))).rejects.toThrow("a use replaces an earlier use of the same kind, subject and scope");
+ await expect(recordStudioRights(db, accountId, production, use("use_c", "grant_a", later, { replaces: "use_a", scopeId: "l2" }))).rejects.toThrow("a use replaces an earlier use of the same kind, subject and scope");
+ await expect(recordStudioRights(db, accountId, production, use("use_c", "grant_a", later, { replaces: "grant_a" }))).rejects.toThrow("a use replaces an earlier use of the same kind, subject and scope");
+ await recordStudioRights(db, accountId, production, use("use_c", "grant_a", later, { replaces: "use_a" }));
+ await expect(recordStudioRights(db, accountId, production, use("use_d", "grant_a", later, { replaces: "use_a" }))).rejects.toThrow("that use is already replaced");
 });
 
 test("a withdrawal that lands after the preparation stops the reservation inside the transaction", async () => {
