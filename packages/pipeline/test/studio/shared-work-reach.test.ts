@@ -64,5 +64,5 @@ test("a change the assistant makes for a note reaches every production under the
 
   await acceptStudioSharedProposal(rt, accountId, owner, { asset, proposalId, viewDigest: call.viewDigest, acceptDigest: call.acceptDigest });
   expect(await Promise.all(ids.map(takes))).toEqual([true, true]);
-  expect(await readStudioSharedWork(rt, accountId, asset)).toEqual([]);
+  expect(await readStudioSharedWork(rt.db, accountId, asset)).toEqual([]);
 });
