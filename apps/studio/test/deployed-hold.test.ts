@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { ArchiveResumeObserver, type ObservedWrite } from "../proof/archive-resume-observer.ts";
 import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_ROLLOUT_ID, simulatedWriterAttestation } from "../proof/archive-readiness-fixture.ts";
-import { checkDeployedOrigin, DeployedHeld, DeployedRefused, fieldOf, parseDeployedArgs, PROOF_TOTAL_MICROS, readProofEnvironment, REQUEST_MS, runDeployedPath, ScreenMeasures, startSession, withRequestTimeout, type DeployedBase, type DeployedContext, type DeployedStep } from "../proof/deployed.ts";
+import { checkDeployedOrigin, connectRunAgent, DeployedHeld, DeployedRefused, fieldOf, parseDeployedArgs, PROOF_TOTAL_MICROS, readProofEnvironment, REQUEST_MS, runDeployedPath, ScreenMeasures, startSession, withRequestTimeout, type DeployedBase, type DeployedContext, type DeployedStep } from "../proof/deployed.ts";
+import { revokeProofAgent } from "../proof/agent.ts";
 import * as holdStep from "../proof/deployed/hold.ts";
 import { createCommission } from "../proof/deployed/l-auth.ts";
 import { studioRuntimeOf } from "../server/app.ts";
@@ -174,6 +175,7 @@ async function openHoldStack(options: { readonly attested: boolean; readonly wra
     ...base,
     session,
     production: null,
+    agentClient: null,
     reopen: async () => {
       ctx.session = await startSession(base);
       return ctx.session;
@@ -271,6 +273,12 @@ async function workOf(db: ArchiveResumeObserver, accountId: string, productionId
     account: (await readAgentWorkOpen(db, accountId)).items.filter((item) => item.productionId === productionId),
     entries: (await readStudioOpenWork(db)).filter((entry) => entry.accountId === accountId && entry.productionId === productionId),
   };
+}
+
+/** How many agent registrations the studio has counted against its quota: the issue times in its registration ledger (oauth.ts, SR1-SERVER-001). */
+async function registrationsOf(db: ArchiveResumeObserver): Promise<number> {
+  const ledger = await db.get<{ readonly issuedAt: readonly number[] }>("studioAgentRegistrationLedger/current");
+  return ledger?.issuedAt.length ?? 0;
 }
 
 /** One pass of the sweep over one production, as the studio's own work runtime runs it. */
@@ -506,6 +514,34 @@ describe("the hold step settles its fixture's Brief work, on the active path and
     expect(error instanceof Error ? error.message : "").toContain("hold: the fixture still has open work after its Brief work was settled: brief make");
     const grants = await listAgentGrants({ db }, accountId);
     expect(grants.length).toBeGreaterThan(0);
+    expect(grants.filter((grant) => grant.revokedAt === null)).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("the hold step registers one OAuth client for the run, leaves it on the context for the next step, and its own grant is revoked", async () => {
+    const { ctx, db, accountId } = await openHoldStack({ attested: true });
+    expect(ctx.agentClient).toBeNull();
+    expect(await registrationsOf(db)).toBe(0);
+    await holdStep.run(ctx);
+    expect(await registrationsOf(db)).toBe(1);
+    const grants = await listAgentGrants({ db }, accountId);
+    expect(grants.map((grant) => grant.clientId)).toEqual([ctx.agentClient ?? ""]);
+    expect(grants.filter((grant) => grant.revokedAt === null)).toEqual([]);
+  }, TIMEOUT_MS);
+
+  test("when the run's agent is already registered, the hold step registers no additional OAuth client: it reuses it with a grant of its own", async () => {
+    const { ctx, db, accountId } = await openHoldStack({ attested: true });
+    // What an earlier step does: connect the run's agent, then revoke its grant when its work is done.
+    const earlier = await connectRunAgent(ctx);
+    await revokeProofAgent(earlier);
+    expect(await registrationsOf(db)).toBe(1);
+    expect(ctx.agentClient).toBe(earlier.clientId);
+
+    const lines = await holdStep.run(ctx);
+    expect(lines[1]).toContain(`hold drain: ${earlier.clientId} settled the fixture's Brief work`);
+    expect(await registrationsOf(db)).toBe(1);
+    const grants = await listAgentGrants({ db }, accountId);
+    expect(grants.length).toBe(2);
+    expect([...new Set(grants.map((grant) => grant.clientId))]).toEqual([earlier.clientId]);
     expect(grants.filter((grant) => grant.revokedAt === null)).toEqual([]);
   }, TIMEOUT_MS);
 

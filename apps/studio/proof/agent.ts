@@ -38,6 +38,8 @@ export interface ProofAgentConfig {
   readonly consent: ConsentFlow;
   readonly fetch?: FetchLike;
   readonly redirectUri?: string;
+  /** A client the studio already registered for this agent, with the same redirect URI: nothing is registered, and the connection gets a grant of its own. */
+  readonly clientId?: string;
 }
 
 export interface ProofAgentRun extends ProofAgentConfig {
@@ -144,16 +146,9 @@ function requiredString(value: unknown, name: string): string {
   return value;
 }
 
-/**
- * Registers the agent, sends the person through consent, and exchanges the code for a token. Every step is the one a
- * connected agent takes: dynamic registration (RFC 7591), authorization code with PKCE S256 (RFC 7636), and the token
- * endpoint. Nothing here is a shortcut into the store.
- */
-export async function connectProofAgent(config: ProofAgentConfig): Promise<ConnectedProofAgent> {
-  const send: FetchLike = config.fetch ?? ((input, init) => fetch(input, init));
-  const redirectUri = config.redirectUri ?? PROOF_AGENT_REDIRECT_URI;
-
-  const registered = await send(`${config.origin}/oauth/register`, {
+/** Dynamic client registration (RFC 7591) for the agent: one registration the studio counts against its per-address and deployment limits. */
+async function registerProofAgent(send: FetchLike, origin: string, redirectUri: string): Promise<string> {
+  const registered = await send(`${origin}/oauth/register`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({
@@ -165,7 +160,20 @@ export async function connectProofAgent(config: ProofAgentConfig): Promise<Conne
     }),
   });
   if (registered.status !== 201) throw new Error(`registration answered ${registered.status}, not 201`);
-  const clientId = requiredString(fieldOf((await registered.json()) as unknown, "client_id"), "client_id");
+  return requiredString(fieldOf((await registered.json()) as unknown, "client_id"), "client_id");
+}
+
+/**
+ * Registers the agent (unless the config names a client the studio already registered for it), sends the person through
+ * consent, and exchanges the code for a token. Every step is the one a connected agent takes: dynamic registration (RFC 7591),
+ * authorization code with PKCE S256 (RFC 7636), and the token endpoint. Nothing here is a shortcut into the store. A client
+ * that is reused gets a grant of its own from each consent, and revoking one grant leaves the others as they were.
+ */
+export async function connectProofAgent(config: ProofAgentConfig): Promise<ConnectedProofAgent> {
+  const send: FetchLike = config.fetch ?? ((input, init) => fetch(input, init));
+  const redirectUri = config.redirectUri ?? PROOF_AGENT_REDIRECT_URI;
+
+  const clientId = config.clientId ?? await registerProofAgent(send, config.origin, redirectUri);
 
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
