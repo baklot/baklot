@@ -138,8 +138,7 @@ async function call(rt: StudioRuntime, agent: StudioSharedAgent, name: string, a
    respond = () => result({ error: "work_required" }, true);
   } else if (named !== undefined) {
    const content = asset.type === "series-state" || args.baseRevision !== null ? mergeDocument(asset, view.document, args.content) : args.content as Json;
-   if (args.baseRevision !== (named.base?.revision ?? null)) throw new StudioSharedRefused("view_changed", "The document changed. Reload and try again.");
-   const proposal = await recordStudioSharedAgentOutput(rt, accountId, named, { content, summary: args.summary as string, answers: args.answers as { readonly noteId: string; readonly body: string }[], clientId: principal.clientId }, async (tx) => {
+   const proposal = await recordStudioSharedAgentOutput(rt, accountId, named, { content, summary: args.summary as string, answers: args.answers as { readonly noteId: string; readonly body: string }[], clientId: principal.clientId, baseRevision: args.baseRevision as number | null }, async (tx) => {
     await agent.fence(tx);
     await checkMaterial(tx);
    });

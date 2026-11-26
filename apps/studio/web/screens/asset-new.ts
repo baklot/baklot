@@ -7,7 +7,7 @@
 import { ApiError } from "../api.ts";
 import { assetPath, type LibraryFileReply, type SharedAssetMakeBody, type SharedAssetMakeReply, type SharedLibraryView, type SharedPlace } from "../api-shared.ts";
 import { h, replaceChildren } from "../dom.ts";
-import { FILE_TOO_LARGE, FILES_FIRST, KIND_NOT_MADE, PICTURE_TYPES, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
+import { FILE_TOO_LARGE, FILES_FIRST, PICTURE_TYPES, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
 
 export interface NewSharedAssetActions {
   /** Add one client file to the library. Rejects with the server's refusal. */
@@ -18,7 +18,7 @@ export interface NewSharedAssetActions {
   readonly go: (path: string) => void;
 }
 
-/** The one kind the studio makes now. */
+/** The kind the studio makes itself, from a reference image. Every other kind is work for the person's connected assistant, which brings it back for a call. */
 const MADE_KIND = "characters-voices";
 /** The kinds that are the client's own: made from the client's files, never drawn from words. */
 const NEEDS_FILES: readonly string[] = ["brand", "products"];
@@ -92,7 +92,6 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     const file = files.files?.[0] ?? null;
     if (text === "") return refuse("Give it a name.", name);
     if ((NEEDS_FILES.includes(kind.value) || kind.value === MADE_KIND) && file === null) return refuse(FILES_FIRST, files);
-    if (kind.value !== MADE_KIND) return refuse(KIND_NOT_MADE, kind);
     if (file !== null && !PICTURES.includes(file.type)) return refuse(PICTURE_TYPES, files);
     if (file !== null && file.size > MAX_FILE_BYTES) return refuse(FILE_TOO_LARGE, files);
     sending = true;

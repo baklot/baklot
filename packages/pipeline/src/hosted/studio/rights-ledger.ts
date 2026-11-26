@@ -241,6 +241,9 @@ export function studioRightsCitedGrant(records: readonly StudioLayeredRightsReco
 /** What the asset page says under a withdrawn grant and what a held admission says: one sentence (addendum 79). */
 export const STUDIO_RIGHTS_HELD_SENTENCE = "Productions that relied on it are held until each use is recorded under a new grant.";
 
+/** What a held make says when no grant is on record for its file at all, and how to add one. */
+export const STUDIO_RIGHTS_NONE_SENTENCE = "No rights are on record for this file. Record a source licence for it, under Sources & rights, before it is used.";
+
 const KIND_WORDS: Readonly<Record<RightsKind, string>> = { likeness: "likeness", voice: "voice", consent: "consent", source_licence: "source licence", music_licence: "music licence" };
 
 /** A recorded use that no grant covers any more, with the grant it cites when exactly one grant of that id is on record. */

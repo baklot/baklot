@@ -25,6 +25,7 @@ import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 import { normalizeStudioRaster } from "../../src/hosted/studio/raster-upload.ts";
 import { ANIMATED_PNG, PNG_SIGNATURE, SVG_BODY, pngChunk, pngChunkTypes, realJpeg, realWebp, validPng } from "./fixtures/raster.ts";
+import { recordSourceGrant } from "./fixtures/source-grant.ts";
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -121,7 +122,9 @@ const verifier = {
 };
 
 async function uploadPng(w: World) {
-  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  const stored = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  await recordSourceGrant(w.db, ACCOUNT, stored.digest, NOW);
+  return stored;
 }
 async function makeHost(w: World, file: { readonly artifactId: string; readonly digest: string }) {
   return makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-1", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence);

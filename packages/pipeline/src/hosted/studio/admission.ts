@@ -467,8 +467,7 @@ async function rightsHoldOf(reader: Pick<StateTransaction, "get">, address: Stud
   const id = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>)["assetGenerationRequestId"] : undefined;
   const request = typeof id === "string" ? await readStudioAssetGenerationRequest(reader, address.accountId, id) : null;
   if (request === null) throw new StateConflict("a shared library make names no asset request");
-  const hold = await readStudioAssetRightsHold(reader, address.accountId, request, at);
-  return hold === null ? null : { reason: hold.reason, detail: studioRightsHoldDetail(hold, "this file") };
+  return readStudioAssetRightsHold(reader, address.accountId, request, at);
  }
  if (stationId === null || stationId === undefined) return null;
  const hold = await readStudioRightsHold(reader, address, at);

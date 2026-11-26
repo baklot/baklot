@@ -1,13 +1,13 @@
 import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
 import { recordIdSchema } from "../../../../core/src/studio/common.ts";
-import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import { STUDIO_OWN_PROJECT_ID, studioProjectChain } from "../../../../core/src/studio/projects.ts";
 import type { RightsRecord } from "../../../../core/src/studio/rights.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioRightsHold } from "./rights-ledger.ts";
+import { readStudioRightsRecord, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioRightsHold } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 
 /** Every record of the given layers, read inside the caller's transaction. */
@@ -41,12 +41,6 @@ export async function ledgerRights(tx: Pick<StateTransaction, "get">, address: S
  return recordsOfLayers(tx, address.accountId, layers);
 }
 
-/** The grants a project's own work relies on: those of the project and of every project above it. */
-async function projectRights(tx: Pick<StateTransaction, "get">, accountId: string, projectId: string): Promise<RightsRecord[]> {
- const chain = studioProjectChain(await readStudioProjects(tx, accountId), projectId);
- return recordsOfLayers(tx, accountId, chain.map((project): StudioWriteLayer => ({ kind: "project", projectId: project.projectId })));
-}
-
 /** The work that makes a picture, a voice or a sound: what a person's likeness, voice or a licence covers. Reading and checking work (text, review, vision) uses none of them. */
 const RIGHTS_EXERCISED_BY: Readonly<Partial<Record<ServiceCapability, true>>> = { image: true, video: true, image_edit: true, video_edit: true, mesh: true, speech: true, music: true, sound_effect: true, lip_sync: true };
 export function studioClassExercisesRights(operationClass: OperationClass): boolean {
@@ -61,25 +55,36 @@ export async function readStudioRightsHold(reader: Pick<StateTransaction, "get">
  return studioRightsHold(await ledgerRights(reader, address), at);
 }
 
-/**
- * Whether the source licence a Shared library make relies on still covers it. The make's source is the picture it edits, bound from
- * the verified asset request: the grants on record for that file among those of the request's project and the projects above it.
- * A make with no grant on record for its file relies on none, as a production with no recorded use relies on none. Like the
- * production's hold, a listing of this is a snapshot: whoever spends on it reads it again inside the transaction that spends.
- */
-export async function readStudioAssetRightsHold(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<StudioAssetGenerationRequest, "assetRef" | "content">, at: string): Promise<StudioRightsHold | null> {
- const subject = request.content.draft.base.digest;
- const records = await projectRights(reader, accountId, request.assetRef.projectId);
- const grants = records.filter((record) => record.cites === null && record.kind === "source_licence" && record.subject === subject);
- if (grants.length === 0) return null;
- const coverage = studioRightsCover(records, { kind: "source_licence", subject, at });
- if (coverage.covered) return null;
- const grant = (coverage.reason === "rights_withdrawn" ? grants.find((record) => record.status === "withdrawn") : undefined) ?? grants[0]!;
- return { reason: coverage.reason, use: grant, grant };
+/** A Shared library make's hold: why, and the sentence the owner reads. */
+export interface StudioAssetRightsRefusal { readonly reason: "rights_missing" | "rights_withdrawn"; readonly detail: string }
+
+/** Every grant of the account that names this file, in any of its projects: a file is the same file wherever it is used. */
+async function grantsForFile(reader: Pick<StateTransaction, "get">, accountId: string, digest: string): Promise<RightsRecord[]> {
+ const projects = await readStudioProjects(reader, accountId);
+ const layers = [STUDIO_OWN_PROJECT_ID, ...projects.projects.map((project) => project.projectId)].map((projectId): StudioWriteLayer => ({ kind: "project", projectId }));
+ return (await recordsOfLayers(reader, accountId, layers)).filter((record) => record.cites === null && record.kind === "source_licence" && record.subject === digest);
 }
 
-/** Refuses with the typed hold when the rights a Shared library make relies on no longer cover it. */
+/**
+ * Whether the client's own file a Shared library make edits is covered, by the file's identity (its digest) across every grant of
+ * the account, never by the project the make is for: a grant withdrawn on this file holds it in every project, and a file no grant
+ * names is held as well, since the studio fails closed. A still an earlier make produced carries that make's rights and is not
+ * asked. Like the production's hold, a listing of this is a snapshot: whoever spends on it reads it again inside the transaction.
+ */
+export async function readStudioAssetRightsHold(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<StudioAssetGenerationRequest, "assetRef" | "content">, at: string): Promise<StudioAssetRightsRefusal | null> {
+ const base = request.content.draft.base;
+ if (!base.artifactId.startsWith("source/")) return null;
+ const grants = await grantsForFile(reader, accountId, base.digest);
+ if (grants.length === 0) return { reason: "rights_missing", detail: STUDIO_RIGHTS_NONE_SENTENCE };
+ const coverage = studioRightsCover(grants, { kind: "source_licence", subject: base.digest, at });
+ if (coverage.covered) return null;
+ if (coverage.reason === "rights_missing") return { reason: "rights_missing", detail: "The source licence on record for this file does not cover this use. Record one that does, under Sources & rights." };
+ const grant = grants.find((record) => record.status === "withdrawn") ?? grants[0]!;
+ return { reason: "rights_withdrawn", detail: studioRightsHoldDetail({ reason: "rights_withdrawn", use: grant, grant }, "this file") };
+}
+
+/** Refuses with the typed hold when the file a Shared library make edits is no longer covered. */
 export async function assertStudioAssetRights(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<StudioAssetGenerationRequest, "assetRef" | "content">, atMs: number): Promise<void> {
- const hold = await readStudioAssetRightsHold(reader, accountId, request, new Date(atMs).toISOString());
- if (hold !== null) throw new StudioRightsHeld(hold.reason, studioRightsHoldDetail(hold, "this file"));
+ const refusal = await readStudioAssetRightsHold(reader, accountId, request, new Date(atMs).toISOString());
+ if (refusal !== null) throw new StudioRightsHeld(refusal.reason, refusal.detail);
 }

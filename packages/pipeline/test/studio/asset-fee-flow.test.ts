@@ -8,15 +8,16 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
-import type { RightsRecord } from "../../../core/src/studio/rights.ts";
-import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
+import { createStudioProject } from "../../src/hosted/studio/projects.ts";
+import { recordStudioRights, STUDIO_RIGHTS_NONE_SENTENCE } from "../../src/hosted/studio/rights-ledger.ts";
+import { recordSourceGrant, sourceGrantFor } from "./fixtures/source-grant.ts";
 import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { assertStudioAssetGenerationRequestCurrent, studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput } from "../../src/hosted/studio/asset-generation-request.ts";
 import { readStudioAssetFee, studioAssetFeePath } from "../../src/hosted/studio/asset-fee-record.ts";
-import { studioDigest, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { asJson } from "../../src/hosted/studio/controller-core.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioAssetGeneration, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
@@ -38,7 +39,7 @@ const ownerFence: StudioAssetGenerationOwnerFence = async (tx, accountId, actor)
  return owner?.active === true && owner.accountId === accountId && actor.accountId === accountId;
 };
 
-async function world() {
+async function world(options: { readonly grant?: boolean } = {}) {
  const db = new MemoryStateDatabase();
  const store = new MemoryArtifacts();
  await ensureStudioLibrary(db, ACCOUNT);
@@ -50,6 +51,7 @@ async function world() {
  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "source", operation: "fixture" }, state: db, store });
  const stored = await owned.put("a reference image", "image/png");
  await writeStudioArtifact(db, { ...ADDRESS, artifactId: "source/reference/1", type: "source", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Reference image", inputs: [], inputDigest: studioDigest({ reference: true }) }, { clock: () => NOW });
+ if (options.grant !== false) await recordSourceGrant(db, ACCOUNT, stored.digest, NOW);
  const input: Omit<StudioAssetGenerationRequestInput, "nowMs"> = {
   actor: OWNER, createToken: "one", asset: { projectId: "own", type: "cast", key: "host" }, mode: "create", expectedBase: null, baseContent: null,
   content: { character: { role: "character", id: "host", name: "Host", visualIdentity: "A host in a blue coat." }, view: "front", draft: { kind: "image_edit", base: { artifactId: "source/reference/1", revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null }, instruction: "Change the lighting.", area: null }, pin: null, requiredCapabilities: [], result: { summary: "Host reference", inputs: [] } }, attempt: 1,
@@ -602,19 +604,13 @@ describe("freeform asset fee worker", () => {
 
 describe("rights a Shared library make relies on", () => {
  const SENTENCE = "The source licence grant for this file was withdrawn on 18 November. Productions that relied on it are held until each use is recorded under a new grant.";
- const sourceGrant = (w: World): RightsRecord => ({
-  schemaVersion: 1, useId: "source_grant", kind: "source_licence", subject: w.input.content.draft.base.digest, scope: "project", scopeId: "own",
-  evidenceDigest: `sha256:${"a".repeat(64)}`, terms: { commercialUse: "allowed" }, recordedBy: OWNER, recordedAt: new Date(NOW - 86_400_000).toISOString(),
-  status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
- });
- async function withdrawGrant(w: World): Promise<void> {
-  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind: "withdraw_rights_grant", layer: LAYER, recordId: "source_grant" } }, ownerOptions);
+ async function withdrawGrant(w: World, layer: { readonly kind: "project"; readonly projectId: string } = LAYER): Promise<void> {
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind: "withdraw_rights_grant", layer, recordId: "source_grant" } }, ownerOptions);
   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
  }
  /** A library world with the source's grant on record and a make quoted, waiting for the owner. */
  async function quoted() {
   const w = await world();
-  await recordStudioRights(w.db, ACCOUNT, LAYER, sourceGrant(w));
   const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
   expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "waiting_approval" });
@@ -631,8 +627,17 @@ describe("rights a Shared library make relies on", () => {
   const { w, job } = await quoted();
   const approval = await prepareDecision(w, job.actionId, "approve_asset_fee", 1, 100);
   await withdrawGrant(w);
-  await expect(signDecision(w, approval.challengeId)).rejects.toThrow(SENTENCE);
+  await expect(signDecision(w, approval.challengeId)).rejects.toMatchObject({ code: "rights_withdrawn", message: SENTENCE });
   expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toMatchObject({ approval: null });
+ });
+
+ test("a grant withdrawn after the quote was made shows as a hold on that quote instead of a quote that waits", async () => {
+  const { w, job } = await quoted();
+  await withdrawGrant(w);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(heldWith);
+  expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toMatchObject({ approval: null });
+  expect(w.sent).toHaveLength(0);
  });
 
  test("an approved make is held with the sentence when the licence was withdrawn before admission, and nothing is reserved or sent", async () => {
@@ -646,7 +651,6 @@ describe("rights a Shared library make relies on", () => {
 
  test("a withdrawal that lands while the fee is being quoted holds the make with the sentence, and no fee is recorded for the owner to sign", async () => {
   const w = await world();
-  await recordStudioRights(w.db, ACCOUNT, LAYER, sourceGrant(w));
   const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
   let withdrawn = false;
   const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!withdrawn) { withdrawn = true; await withdrawGrant(w); } return w.runtime.quotes.quote(input); } } };
@@ -680,13 +684,51 @@ describe("rights a Shared library make relies on", () => {
   expect(w.sent).toHaveLength(0);
  });
 
- test("a licence that is still active changes nothing, and a make with no grant on record for its file is not held", async () => {
+ test("a licence that is still active changes nothing: the approved make is sent", async () => {
   const { w, job } = await approved();
   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
   expect(w.sent).toHaveLength(1);
-  const bare = await world();
-  const bareJob = await enqueueStudioAssetGeneration(bare.db, ACCOUNT, bare.input, bare.options);
-  await advanceStudioMediaJob(bare.db, ADDRESS, bareJob.actionId, bare.runtime);
-  expect(await readStudioMediaJob(bare.db, ADDRESS, bareJob.actionId)).toMatchObject({ state: "waiting_approval" });
+ });
+
+ test("a file no grant names holds the make with the no-rights sentence before any quote, and nothing is sent", async () => {
+  const w = await world({ grant: false });
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "held", outcome: { outcome: "held", reason: "rights_missing", detail: STUDIO_RIGHTS_NONE_SENTENCE } });
+  expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toBeNull();
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a grant withdrawn on the same file in another project holds the make in this one: the file's identity decides, not the project chain", async () => {
+  const w = await world({ grant: false });
+  const rt = { db: w.db, clock: () => NOW, maxClockSkewMs: 0 } as unknown as StudioRuntime;
+  const sibling = (await createStudioProject(rt, ACCOUNT, OWNER, { createToken: "sibling-client", parent: null, kind: "client", title: "Sibling client" })).projectId;
+  const layer = { kind: "project", projectId: sibling } as const;
+  await recordStudioRights(w.db, ACCOUNT, layer, { ...sourceGrantFor(ACCOUNT, w.input.content.draft.base.digest, NOW), scopeId: sibling });
+  await withdrawGrant(w, layer);
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(heldWith);
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a grant that names another file does not cover this one: the make is held with the no-rights sentence", async () => {
+  const w = await world({ grant: false });
+  await recordSourceGrant(w.db, ACCOUNT, `sha256:${"d".repeat(64)}`, NOW);
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "held", outcome: { outcome: "held", reason: "rights_missing", detail: STUDIO_RIGHTS_NONE_SENTENCE } });
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("a licence recorded again after a hold on the quote lets the quote wait for its signature again", async () => {
+  const { w, job } = await quoted();
+  await withdrawGrant(w);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(heldWith);
+  await recordSourceGrant(w.db, ACCOUNT, w.input.content.draft.base.digest, NOW, "source_grant_again");
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "waiting_approval", outcome: null, fee: { status: "waiting_approval" } });
+  expect(w.sent).toHaveLength(0);
  });
 });

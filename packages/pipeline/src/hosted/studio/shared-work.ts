@@ -193,10 +193,17 @@ async function queueInTransaction(tx: StateTransaction, rt: Pick<StudioRuntime, 
   const rawIndex = await tx.get<unknown>(indexPath(root));
   const ids = checkedIndex(rawIndex);
   if (existing !== null) return { kind: "exists", work: checkedWork(existing) };
+  if (act.kind === "shared_request") {
+    // A second request for the same new asset on the same version is the first asked again: it finds that work, so no work is left waiting on a version that has moved.
+    for (const id of ids) {
+      const open = checkedWork(await tx.get<unknown>(workPath(root, id)));
+      if (open.state === "queued" && open.kind === "make" && sameJson(open.asset, act.asset) && sameJson(open.base, base)) return { kind: "exists", work: open };
+    }
+  }
   if (ids.length >= OPEN_WORK_LIMIT) throw new StudioSharedRefused("blocked", "This asset has more work open than the studio holds.");
   const work: StudioSharedWorkRecord = {
     workId, accountId, asset: act.asset, role: studioSharedMakerRole(act.asset), kind: act.kind === "shared_request" ? "make" : "revise",
-    startedBy: { kind: act.kind, id: act.id }, base, noteIds: [...noteIds], contextDigest: studioDigest({ asset: act.asset, base, noteIds, startedBy: act.kind }),
+    startedBy: { kind: act.kind, id: act.id }, base, noteIds: [...noteIds], contextDigest: studioDigest({ asset: act.asset, noteIds, startedBy: act.kind }),
     state: "queued", createdAt: timestamp(rt), doneAt: null, resultId: null,
   };
   const next = { workIds: [...ids, workId] };
@@ -244,17 +251,17 @@ export async function createStudioSharedAsset(rt: Pick<StudioRuntime, "db" | "cl
   const requestId = `req_${randomBytes(16).toString("hex")}`;
   const request = validateSharedRequest({ schemaVersion: 1, requestId, asset: input.asset, kind: input.kind, name, words: input.words, files: input.files, createdAt: timestamp(rt), createdBy: person });
   if (!request.valid) throw new StudioSharedWorkRefused("invalid_body", "The request does not validate.");
-  const work = await rt.db.transaction(async (tx) => {
+  return rt.db.transaction(async (tx) => {
     const started = await queueInTransaction(tx, rt, accountId, root, { kind: "shared_request", asset: input.asset, id: requestId }, []);
     if (started.kind === "not_built") throw new StudioSharedWorkRefused("not_built", "The studio cannot make this kind yet.");
-    tx.create(requestPath(root, requestId), request.value);
-    return started.work;
+    // The request is written only with the work it starts; a request that finds work already open is that work's own.
+    if (started.kind === "queued") tx.create(requestPath(root, requestId), request.value);
+    return { requestId: started.kind === "queued" ? requestId : started.work.startedBy.id, work: started.work };
   });
-  return { requestId, work };
 }
 
 /** What the assistant hands back for one piece of work: the whole new document, the note answers and who made it. */
-export interface StudioSharedAgentOutput { readonly content: Json; readonly summary: string; readonly answers: readonly { readonly noteId: string; readonly body: string }[]; readonly clientId: string | null }
+export interface StudioSharedAgentOutput { readonly content: Json; readonly summary: string; readonly answers: readonly { readonly noteId: string; readonly body: string }[]; readonly clientId: string | null; /** The version the assistant made it from, checked against the document as it stands: work queued on an older version stays answerable. Absent, the version the work was queued on. */ readonly baseRevision?: number | null }
 
 /**
  * A document the assistant made becomes a shared proposal (`maker.kind: "agent"`), the notes it answers are answered, and the
@@ -267,7 +274,7 @@ export async function recordStudioSharedAgentOutput(rt: Pick<StudioRuntime, "db"
   const root = await rootOf(rt.db, accountId, work.asset);
   return proposeStudioSharedChange(rt, accountId, {
     asset: work.asset, maker: { kind: "agent", role: work.role, executor: "connected", model: null, clientId: output.clientId }, summary: output.summary,
-    writes: [{ layer: layerOf(work.asset), artifactId: artifactOf(work.asset), type: work.asset.type, baseRevision: work.base?.revision ?? null, content: output.content }],
+    writes: [{ layer: layerOf(work.asset), artifactId: artifactOf(work.asset), type: work.asset.type, baseRevision: output.baseRevision === undefined ? work.base?.revision ?? null : output.baseRevision, content: output.content }],
     request: null, answers: output.answers,
     within: async (tx, proposalId) => {
       const current = checkedWork(await tx.get<unknown>(workPath(root, work.workId)));

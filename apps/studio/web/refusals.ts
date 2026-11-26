@@ -458,6 +458,8 @@ export function feeRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     switch (error.code) {
       case "moved": return "The quote changed. Reload to see the new one.";
+      case "rights_withdrawn": return "The source licence for this file was withdrawn. Productions that relied on it are held until each use is recorded under a new grant.";
+      case "rights_missing": return "No rights are on record for this file. Record a source licence for it, under Sources & rights, before it is used.";
       case "not_found": return "This quote is not open any more. Reload to see where it stands.";
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;

@@ -189,3 +189,28 @@ test("a piece of work that ends leaves the open index and the list, and its reco
   expect(await readStudioSharedWorkById(db, accountId, "swk_unknown")).toBeNull();
   expect(await advanceStudioSharedWork(rt, accountId, { kind: "asset_note", asset, id: asked.noteId })).toMatchObject({ kind: "exists", work: { workId: work.workId, state: "done" } });
 });
+
+test("a second Make it for the same new asset on the same version is the first asked again: one request, one piece of work, nothing left waiting", async () => {
+  const { rt } = await accepted();
+  const request = { asset: { projectId: "own", type: "brand", key: "brand" }, kind: "brand", name: "Tellgarrow brand", words: null, files: [{ name: "mark.svg", digest: `sha256:${"a".repeat(64)}`, mediaType: "image/svg+xml", bytes: 2048 }] } as const;
+  const first = await createStudioSharedAsset(rt, accountId, person, request);
+  const second = await createStudioSharedAsset(rt, accountId, person, { ...request, name: "Tellgarrow brand, again" });
+  expect(second).toEqual(first);
+  expect(await listStudioSharedWork(rt.db, accountId)).toEqual([first.work]);
+  expect(await readStudioSharedWorkBrief(rt.db, accountId, first.work)).toMatchObject({ request: { requestId: first.requestId, name: "Tellgarrow brand" } });
+});
+
+test("work queued on version 1 stays answerable after a person's edit moves the asset to version 2: the answer names the version it was made from, and an older one is refused", async () => {
+  const { db, rt } = await accepted();
+  const asked = await askStudioSharedChange(rt, accountId, person, { asset, viewDigest: (await readStudioAssetState(db, accountId, asset)).viewDigest, body: "Make the voice warmer." });
+  if (asked.work?.kind !== "queued") throw new Error("expected queued work");
+  const work = asked.work.work;
+  expect(work.base?.revision).toBe(1);
+  await writeStudioLayerArtifacts(db, accountId, [{ layer: own, artifactId: "cast", type: "cast", baseRevision: 1, content: cast("edited"), author: person, origin: "human_edit", summary: "Version 2" }], { clock });
+  const output = (baseRevision: number) => ({ content: cast("v3"), summary: "A warmer voice.", answers: [{ noteId: asked.noteId, body: "Done." }], clientId: "assistant", baseRevision });
+  await expect(recordStudioSharedAgentOutput(rt, accountId, work, output(1), allow)).rejects.toMatchObject({ code: "view_changed" });
+  expect((await readStudioSharedWork(db, accountId, asset)).map((item) => item.workId)).toEqual([work.workId]);
+  const { proposalId } = await recordStudioSharedAgentOutput(rt, accountId, work, output(2), allow);
+  expect((await readStudioAssetState(db, accountId, asset)).pending).toMatchObject({ proposalId, writes: [{ baseRevision: 2 }] });
+  expect(await readStudioSharedWork(db, accountId, asset)).toEqual([]);
+});

@@ -8,7 +8,7 @@ import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioPr
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
 import { acceptStudioSharedProposal, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
-import { askStudioSharedChange, createStudioSharedAsset, sendBackStudioSharedWork, studioSharedAssetOfKind, StudioSharedWorkRefused } from "../../../../packages/pipeline/src/hosted/studio/shared-work.ts";
+import { askStudioSharedChange, createStudioSharedAsset, readStudioSharedWork, readStudioSharedWorkBrief, sendBackStudioSharedWork, studioSharedAssetOfKind, StudioSharedWorkRefused } from "../../../../packages/pipeline/src/hosted/studio/shared-work.ts";
 import { STUDIO_SHARED_ASSET_KINDS, type StudioSharedAssetKind } from "../../../../packages/core/src/studio/shared-request.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
@@ -29,7 +29,7 @@ import { parseMediaRange } from "../media-range.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
 import { serveSharedAssetImage, sharedAssetImage } from "../shared-image.ts";
-import { assetScreenView, libraryMediaKey, makingScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
+import { assetScreenView, libraryMediaKey, makingScreenView, queuedScreenView, productionLibraryScreenView, productionSharedScreenView, projectScreenView, sharedLibraryScreenView } from "../shared-screen-views.ts";
 import { loadSession, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -44,6 +44,7 @@ const STATUS: Readonly<Record<string, number>> = {
  not_author: 403, verifier_refused: 403, not_found: 404, not_studio: 404, not_owner: 404,
  view_changed: 409, moved: 409, consumed: 409, below_committed: 409, too_many_runs: 409, notes_open: 409, not_waiting: 409, blocked: 409, too_many_productions: 409, nothing_to_share: 409, not_open: 409, expired: 410,
  unsupported_type: 415, too_large: 413, invalid_file: 400, invalid_name: 400, library_unavailable: 409, kind_not_made: 409, file_required: 409, name_taken: 409, busy: 409, holder_unavailable: 409,
+ rights_missing: 409, rights_withdrawn: 409,
 };
 
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
@@ -221,13 +222,19 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
       const image = await sharedAssetImage(rt, session.accountId, view);
       reply = assetScreenView(view, hasPasskey, image, session.accountId, recompile.waiting);
      } catch (error) {
-      if (making === null || !(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
-      // The asset has no version yet, so its page is its make; the holder is read from the project list.
+      if (!(error instanceof StudioSharedRefused) || error.code !== "not_found") throw error;
+      // The asset has no version yet, so its page is its make or the request queued for the assistant; the holder is read from the project list.
       const node = await holderNodeOf(rt.db, session.accountId, asset.projectId);
       if (node === null) throw error;
       const holderRow: SharedProject = { projectId: node.projectId, kind: node.kind, title: node.title, kindWord: `${node.kind.charAt(0).toUpperCase()}${node.kind.slice(1)}`, placeName: node.title };
-      const fileRecord = await rt.db.get<StudioLibraryFileRecord>(studioLibraryFilePath(session.accountId, making.record.file.artifactId));
-      reply = makingScreenView(session.accountId, asset, holderRow, making, fileRecord?.name ?? null, hasPasskey);
+      if (making !== null) {
+       const fileRecord = await rt.db.get<StudioLibraryFileRecord>(studioLibraryFilePath(session.accountId, making.record.file.artifactId));
+       reply = makingScreenView(session.accountId, asset, holderRow, making, fileRecord?.name ?? null, hasPasskey);
+      } else {
+       const queued = (await readStudioSharedWork(rt.db, session.accountId, asset)).find((work) => work.kind === "make");
+       if (queued === undefined) throw error;
+       reply = queuedScreenView(session.accountId, asset, holderRow, await readStudioSharedWorkBrief(rt.db, session.accountId, queued), hasPasskey);
+      }
      }
      await rt.db.transaction((tx) => assertResponseSession(ctx, session, tx));
      ctx.json(200, reply);

@@ -48,7 +48,7 @@ export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
 /** The states a write-off settles from: submitted, with no settlement evidence (L54, 02 section 9.2). */
 const WRITE_OFF_STATES: readonly ProviderOperation["state"][] = ["dispatching", "acknowledged", "result_ready", "unknown"];
 
-export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs";
+export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs" | "rights_missing" | "rights_withdrawn";
 
 export class StudioOwnerActRefused extends Error {
  constructor(readonly code: StudioOwnerActRefusalCode, message: string) {
@@ -66,7 +66,7 @@ async function refusingAssetFee<T>(code: "invalid_payload" | "moved", prepare: (
  try { return await prepare(); }
  catch (error) {
   // A source licence withdrawn since the fee was quoted refuses the approval in the owner's own words.
-  if (error instanceof StudioRightsHeld) refuse(code, error.detail);
+  if (error instanceof StudioRightsHeld) refuse(error.reason, error.detail);
   if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision");
   throw error;
  }

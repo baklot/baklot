@@ -39,6 +39,7 @@ import { studioArtifactInputDigest } from "./graph.ts";
 import { isStudioState, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { StudioRightsHeld } from "./rights-ledger.ts";
+import { assertStudioAssetRights } from "./production-rights.ts";
 import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBinding, type StudioMediaFetchState } from "./media-fetch.ts";
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
@@ -1009,7 +1010,26 @@ async function admitAssetAndDispatch(db: StateDatabase, address: StudioAddress, 
  if (requestId === undefined) throw new StateConflict("asset request unavailable");
  const fee = await readStudioAssetFee(db, address.accountId, lease.actionId);
  if (fee?.declined != null) throw new StateConflict("asset fee was declined");
- if (fee !== null && fee.approval === null) return release(db, address, lease, revision, runtime, "nothing");
+ if (fee !== null && fee.approval === null) {
+  // A grant withdrawn since the quote was made shows as a hold on that quote, not as a quote that waits for a signature it cannot get.
+  try {
+   await db.transaction(async (tx) => {
+    await assertStudioAssetRights(tx, address.accountId, await assertStudioAssetGenerationRequestCurrent(tx, address.accountId, requestId), (runtime.clock ?? Date.now)());
+    // The licence covers the make: a hold an earlier look recorded is over, and the quote waits for its signature again.
+    const production = await tx.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    const path = hostedActionPath(address.accountId, lease.actionId);
+    const action = await tx.get<Action>(path);
+    if (production === null || production.revision !== revision) throw new StateConflict("media claim moved");
+    assertStudioLease(action, lease, address.productionId, (runtime.clock ?? Date.now)(), runtime.maxClockSkewMs);
+    if (action.result !== null) tx.set(path, { ...action, result: null });
+   });
+  }
+  catch (error) {
+   if (error instanceof StudioRightsHeld) return holdAsset(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+   throw error;
+  }
+  return release(db, address, lease, revision, runtime, "nothing");
+ }
  const membership = await assetFeeMembership(db, address, lease.actionId);
  const history = await db.transaction((tx) => verifyStudioAssetFeeHistoryInTransaction(tx, address.accountId, { actionId: lease.actionId, ...(membership === undefined ? {} : { membership }) }));
  if (studioDigest(history.fee) !== studioDigest(fee)) throw new StateConflict("asset fee moved before pricing");
@@ -1237,8 +1257,9 @@ export async function readStudioMediaJob(db: StateDatabase, address: StudioAddre
  const fee = payload.assetGenerationRequestId === undefined ? null : await readStudioAssetFee(db, address.accountId, actionId);
  if (fee !== null && fee.identity.requestId !== payload.assetGenerationRequestId) throw new StateConflict("asset fee request changed");
  const feeStatus = fee === null ? null : fee.declined !== null ? "declined" : fee.approval === null ? "waiting_approval" : "approved";
- const state = (action!.status === "pending" || action!.status === "running") && feeStatus === "waiting_approval" ? "waiting_approval"
-  : outcome?.outcome === "held" ? "held" : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
+ const state = outcome?.outcome === "held" ? "held"
+  : (action!.status === "pending" || action!.status === "running") && feeStatus === "waiting_approval" ? "waiting_approval"
+  : action!.status === "pending" ? "queued" : action!.status === "running" ? "running" : action!.status === "failed" ? "failed" : "done";
  return {
   actionId, state, outcome, operationId: operation?.id ?? null, quotedMicros: fee?.quote.maximumMicros ?? operation?.maximumMicros ?? null,
   ...(payload.assetGenerationRequestId === undefined ? {} : { fee: fee === null || feeStatus === null ? null : { revision: fee.revision, maximumMicros: fee.quote.maximumMicros, provider: fee.quote.provider, model: fee.quote.model, status: feeStatus } }),
