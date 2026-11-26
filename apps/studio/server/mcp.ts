@@ -98,15 +98,21 @@ function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: A
     const allowed = checks !== undefined && await MCP_CHECKS_TOOLS.visible(runtime.db, checks.store.sources, sharedAgent);
     return { tools: MCP_TOOLS.filter((tool) => tool.name !== "studio_checks_confirmations" || allowed) };
   });
-  server.setRequestHandler(CallToolRequestSchema, (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
     if (name === "studio_checks_confirmations") {
       if (checks === undefined) return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "unknown_tool" }) }] };
       return MCP_CHECKS_TOOLS.call(runtime.db, checks.store.sources, sharedAgent, name, args ?? {});
     }
-    return MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)
-      ? MCP_SHARED_TOOLS.call(runtime, sharedAgent, name, args ?? {})
-      : MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
+    if (MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)) return MCP_SHARED_TOOLS.call(runtime, sharedAgent, name, args ?? {});
+    const called = await MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
+    // The work list also names the open work on shared assets: the person's own requests to the assistant for a version, a note or a send back.
+    if (name !== "studio_work_list" || called.isError === true) return called;
+    const text = called.content[0];
+    if (text === undefined || text.type !== "text") return called;
+    const shared = args !== undefined && typeof args["productionId"] === "string" ? { sharedItems: [] } : await MCP_SHARED_TOOLS.listWork(runtime, sharedAgent);
+    if ("error" in shared) return { isError: true, content: [{ type: "text", text: JSON.stringify(shared) }] };
+    return { content: [{ type: "text", text: JSON.stringify({ ...(JSON.parse(text.text) as Record<string, unknown>), ...shared }) }] };
   });
   return server;
 }

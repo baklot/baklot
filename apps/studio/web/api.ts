@@ -3,7 +3,7 @@ import type { StudioHistoryView, StudioNotesCallsView } from "../../../packages/
 import type { StudioMemberFrameView, StudioMemberStageView, StudioScopedHomeView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StudioHomeGroups } from "../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import type {
-  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply,
+  AssetScreenView, FeeDecisionPrepareBody, FeeDecisionPrepareReply, FeeDecisionRecordBody, FeeDecisionRecordReply, LibraryFileReply, LibraryFileRights,
   NewProjectRequest, ProductionLibraryView, ProductionSharedView, ProjectScreenView, SharedAssetCallRequest, SharedAssetMakeBody,
   SharedAssetMakeReply, SharedLibraryView,
 } from "./api-shared.ts";
@@ -280,9 +280,13 @@ export const api = {
     postJson<{ readonly noteId: string }>(`${sharedAssetPath(asset)}/notes`, { viewDigest, body }, csrfToken),
   withdrawAssetNote: (csrfToken: string, asset: SharedAssetAddress, noteId: string) =>
     postJson<unknown>(`${sharedAssetPath(asset)}/notes/${encodeURIComponent(noteId)}/withdraw`, {}, csrfToken),
-  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers. */
-  uploadLibraryFile: async (csrfToken: string, file: File): Promise<LibraryFileReply> => {
-    const headers = { accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name) };
+  /** One client file for the library: its bytes as the body, its media type and its percent-encoded name in the headers, and what its owner says about the rights to it. */
+  uploadLibraryFile: async (csrfToken: string, file: File, rights: LibraryFileRights): Promise<LibraryFileReply> => {
+    const headers: Record<string, string> = {
+      accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name),
+      "x-holder-id": rights.holderId, "x-rights-basis": rights.basis, "x-rights-commercial": String(rights.commercialEditing),
+    };
+    if (rights.where !== "") headers["x-rights-where"] = encodeURIComponent(rights.where);
     const response = await fetch("/api/studio/library/files", { method: "POST", credentials: "same-origin", headers, body: file });
     return answer<LibraryFileReply>(response);
   },

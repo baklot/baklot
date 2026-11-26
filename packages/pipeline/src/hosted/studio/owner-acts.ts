@@ -36,7 +36,7 @@ import { isStudioState, STUDIO_ADMISSION } from "./kind.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath } from "./owner-act-paths.ts";
 import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
-import { readStudioRightsRecord, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
+import { readStudioRightsRecord, StudioRightsHeld, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
@@ -48,7 +48,7 @@ export const OWNER_ACT_FORMAT = "owner-act-v1" as const;
 /** The states a write-off settles from: submitted, with no settlement evidence (L54, 02 section 9.2). */
 const WRITE_OFF_STATES: readonly ProviderOperation["state"][] = ["dispatching", "acknowledged", "result_ready", "unknown"];
 
-export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs";
+export type StudioOwnerActRefusalCode = "not_found" | "not_owner" | "expired" | "consumed" | "moved" | "invalid_payload" | "verifier_refused" | "below_committed" | "too_many_runs" | "rights_missing" | "rights_withdrawn";
 
 export class StudioOwnerActRefused extends Error {
  constructor(readonly code: StudioOwnerActRefusalCode, message: string) {
@@ -64,7 +64,12 @@ function refuse(code: StudioOwnerActRefusalCode, message: string): never {
 /** An asset-fee decision that is unavailable is a refusal, not an internal state conflict. */
 async function refusingAssetFee<T>(code: "invalid_payload" | "moved", prepare: () => Promise<T>): Promise<T> {
  try { return await prepare(); }
- catch (error) { if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision"); throw error; }
+ catch (error) {
+  // A source licence withdrawn since the fee was quoted refuses the approval in the owner's own words.
+  if (error instanceof StudioRightsHeld) refuse(error.reason, error.detail);
+  if (error instanceof StateConflict) refuse(code, "the asset fee cannot take this decision");
+  throw error;
+ }
 }
 
 /** The breach a clear_breach names: settled operations whose amount exceeded their maximum, or the budget's own figures. */
