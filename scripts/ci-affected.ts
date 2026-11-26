@@ -106,6 +106,24 @@ export function repoFromGit(root: string): Repo {
   return { files, read: (path) => readFileSync(posix.join(root, path), "utf8") };
 }
 
+/** The tree of a commit, read without checking it out. Only code and JSON are read: those are what the graph looks at. */
+export function repoFromRev(root: string, rev: string): Repo {
+  const names = execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", rev], { cwd: root, maxBuffer: 1 << 28 }).toString("utf8").split("\0").filter((f) => f !== "").sort();
+  const wanted = names.filter((file) => CODE_EXTENSION.test(file) || file.endsWith(".json"));
+  const out = execFileSync("git", ["cat-file", "--batch"], { cwd: root, input: wanted.map((file) => `${rev}:${file}\n`).join(""), maxBuffer: 1 << 30 });
+  const contents = new Map<string, string>();
+  let pos = 0;
+  for (const file of wanted) {
+    const newline = out.indexOf(10, pos);
+    const [, kind, size] = out.subarray(pos, newline).toString("utf8").split(" ");
+    if (kind !== "blob") { pos = newline + 1; continue; }
+    const length = Number(size);
+    contents.set(file, out.subarray(newline + 1, newline + 1 + length).toString("utf8"));
+    pos = newline + 1 + length + 1;
+  }
+  return { files: names, read: (path) => contents.get(path) ?? "" };
+}
+
 export type Graph = {
   /** reverse edges: file -> files that read it. A file may be a path that no longer exists (a deleted import target). */
   readers: Map<string, Set<string>>;
@@ -189,14 +207,23 @@ export function buildGraph(repo: Repo): Graph {
   const linkPath = (reader: string, candidate: string, dangling: boolean): boolean => {
     const path = normalise(candidate);
     if (path === undefined) return false;
+    // A literal that ends in a slash names a folder, never a module of the same name (../proof/lanes/ is not lanes.ts). A literal
+    // without the slash that a file and a folder both answer to (./lanes) is a read of both when a file reads it by path; an import
+    // specifier resolves to the module alone.
+    const folderOnly = candidate.endsWith("/");
+    let found = false;
     // TypeScript imports a .ts source as ./x.js.
     const tsSource = path.replace(/\.js$/, ".ts").replace(/\.jsx$/, ".tsx").replace(/\.mjs$/, ".mts").replace(/\.cjs$/, ".cts");
-    for (const hit of [...RESOLVE_SUFFIXES.map((suffix) => path + suffix), tsSource]) {
-      if (tracked.has(hit)) {
-        if (!namesOnly(hit)) link(reader, hit);
-        return true;
+    if (!folderOnly) {
+      for (const hit of [...RESOLVE_SUFFIXES.map((suffix) => path + suffix), tsSource]) {
+        if (tracked.has(hit)) {
+          if (!namesOnly(hit)) link(reader, hit);
+          found = true;
+          break;
+        }
       }
     }
+    if (found && !(inLiteral && dirs.has(path))) return true;
     const below = dirs.get(path);
     // A literal naming a directory the reader sits in is a path to the package or repository root (resolve(here, "../..")),
     // not a read of everything below it. The reads that follow join further segments, and those are found on their own.
@@ -204,6 +231,7 @@ export function buildGraph(repo: Repo): Graph {
     // decides it: a join of "docs", "plans" and a variable names the folder docs/plans, which is no read of every plan.
     const shallowDocs = path === "docs" || /^docs\/[^/]+$/.test(path);
     if (below !== undefined && !shallowDocs && !reader.startsWith(`${path}/`)) { for (const file of below) if (!namesOnly(file)) link(reader, file); return true; }
+    if (found) return true;
     if (dangling && !namesOnly(path)) { link(reader, path); return true; }
     return false;
   };
@@ -331,11 +359,19 @@ export function everything(reason: string, changed: readonly string[], repo?: Re
   return { mode: "all", reason, changed, tests, steps: ALL_STEPS, mac: true, skipped: [] };
 }
 
+export interface DecideOptions {
+  /** A graph already built from the head tree. */
+  readonly graph?: Graph;
+  /** The tree of the last passing commit. What a deleted file was read by is found there: the head tree no longer names it. */
+  readonly base?: Repo;
+  readonly baseGraph?: Graph;
+}
+
 /**
  * What the verify job has to run for these changed files, given the tree they produce (repo). The full run answers every
  * case the graph cannot prove: a shared file, a file nothing maps, no passing record.
  */
-export function decide(repo: Repo, changed: readonly string[], prebuilt?: Graph): Decision {
+export function decide(repo: Repo, changed: readonly string[], options: DecideOptions = {}): Decision {
   if (changed.length === 0) {
     const noSteps: Record<StepName, boolean> = { tests: false, product: false, validate: false, path: false, otio: false, studioPath: false, lanes: false, broker: false, studioImage: false };
     return { mode: "selected", reason: "the tree is identical to the last passing tree", changed, tests: [], steps: noSteps, mac: false, skipped: [{ step: "all", why: "identical tree, already proven" }] };
@@ -345,19 +381,22 @@ export function decide(repo: Repo, changed: readonly string[], prebuilt?: Graph)
       if (pattern.test(file)) return everything(`${why}: ${file}`, changed, repo);
     }
   }
-  const graph = prebuilt ?? buildGraph(repo);
+  const graph = options.graph ?? buildGraph(repo);
+  // A file the change deleted, or a path a reader named that the head tree no longer holds, is still read in the base tree.
+  const baseGraph = options.baseGraph ?? (options.base === undefined ? undefined : buildGraph(options.base));
   const stepNames = (Object.keys(STEP_ENTRIES) as Array<Exclude<StepName, "tests">>).filter((step) => step !== "studioImage");
   const declaredInput = (file: string): boolean => stepNames.some((step) => (STEP_INPUTS[step] ?? []).some((pattern) => pattern.test(file)));
   // A changed file that no code reads cannot be mapped, so there is no proof it is inert. Code that nothing imports cannot
   // change a test result (tsc still checks it); a deleted file leaves no trace, so only its readers can show a read.
   for (const file of changed) {
     const deleted = !graph.tracked.has(file);
-    const readBy = graph.readers.get(file)?.size ?? 0;
+    const readBy = (graph.readers.get(file)?.size ?? 0) + (baseGraph?.readers.get(file)?.size ?? 0);
     if (readBy > 0 || isTestFile(file) || declaredInput(file) || OWNED_ELSEWHERE.some((pattern) => pattern.test(file))) continue;
     if (CODE_EXTENSION.test(file)) continue;
     return everything(`nothing maps this file to a check: ${file}`, changed, repo);
   }
   const affected = affectedSet(graph, changed);
+  if (baseGraph !== undefined) for (const file of affectedSet(baseGraph, changed)) affected.add(file);
   const allTests = repo.files.filter(isTestFile);
   const selected = new Set(allTests.filter((file) => affected.has(file)));
   // A test beside documentation, or in a folder above it, runs whatever the documentation is (change-scope.sh, rule 1).
@@ -424,10 +463,25 @@ export function render(decision: Decision): { outputs: string[]; summary: string
   return { outputs, summary };
 }
 
+/**
+ * Whether studio-image has to run. It does when the verify decision is a full run (that run builds nothing from a narrower set
+ * than the one it was made for), when nothing proves a passing image tree, when a file an image build copies changed, and when
+ * a full-run file changed (bunfig.toml, a tsconfig: the job installs and builds the bundle in the checkout).
+ */
+export function studioImageDecision(decision: Decision, imageChanged: readonly string[] | undefined): { run: boolean; reason: string } {
+  if (decision.mode === "all") return { run: true, reason: "the decision is a full run" };
+  if (imageChanged === undefined) return { run: true, reason: "no passing record for the studio image" };
+  const copied = imageChanged.find((file) => STUDIO_IMAGE_INPUTS.some((pattern) => pattern.test(file)));
+  if (copied !== undefined) return { run: true, reason: `a file the image builds copy changed: ${copied}` };
+  const shared = imageChanged.find((file) => FULL_RUN_PATTERNS.some(([pattern]) => pattern.test(file)));
+  if (shared !== undefined) return { run: true, reason: `a file that gives a full run changed: ${shared}` };
+  return { run: false, reason: "no changed file is copied into an image build" };
+}
+
 function fallback(root: string, base: string | undefined, head: string, repo: Repo, label: string): Decision {
   if (base === undefined || base === "") return everything(`no passing record to diff against (${label})`, [], repo);
   try {
-    return decide(repo, changedFiles(root, base, head));
+    return decide(repo, changedFiles(root, base, head), { base: repoFromRev(root, base) });
   } catch (error) {
     return everything(`cannot diff against the last passing tree (${label}): ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`, [], repo);
   }
@@ -440,21 +494,21 @@ if (import.meta.main) {
   const decision = fallback(root, arg("base"), head, repo, "verify");
   // The studio image has its own passing record: it can pass while verify is skipped or fails.
   const imageBase = arg("image-base");
-  let studioImage = true;
-  let imageReason = "no passing record for the studio image";
+  let imageChanged: string[] | undefined;
+  let imageError = "";
   if (imageBase !== undefined && imageBase !== "") {
     try {
-      const changed = changedFiles(root, imageBase, head);
-      studioImage = changed.some((file) => STUDIO_IMAGE_INPUTS.some((pattern) => pattern.test(file)));
-      imageReason = studioImage ? "a file the image builds copy changed" : "no changed file is copied into an image build";
+      imageChanged = changedFiles(root, imageBase, head);
     } catch (error) {
-      imageReason = `cannot diff against the last passing studio image: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`;
+      imageError = ` (cannot diff against the last passing studio image: ${error instanceof Error ? error.message.split("\n")[0] : String(error)})`;
     }
   }
-  const final: Decision = { ...decision, steps: { ...decision.steps, studioImage }, skipped: [...decision.skipped.filter((s) => s.step !== "studioImage"), ...(studioImage ? [] : [{ step: "studioImage", why: imageReason }])] };
+  const image = studioImageDecision(decision, imageChanged);
+  const final: Decision = { ...decision, steps: { ...decision.steps, studioImage: image.run }, skipped: [...decision.skipped.filter((s) => s.step !== "studioImage"), ...(image.run ? [] : [{ step: "studioImage", why: image.reason }])] };
   const { outputs, summary } = render(final);
   for (const line of outputs) console.log(line);
   for (const line of summary) console.error(line);
+  if (image.run) console.error(`- studio-image runs: ${image.reason}${imageError}`);
   const jsonPath = arg("json");
   if (jsonPath !== undefined) await Bun.write(jsonPath, `${JSON.stringify(final, null, 2)}\n`);
 }
