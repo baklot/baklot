@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -13,18 +13,37 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioChargeWords, studioLibraryFilePath } from "../../src/hosted/studio/asset-new.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, sniffStudioLibraryUpload, storeStudioLibraryUpload, StudioAssetNewRefused, studioAssetMakePath, studioChargeWords, studioLibraryFilePath, studioLibraryRightsPath, type StudioLibraryRightsDeclaration } from "../../src/hosted/studio/asset-new.ts";
 import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
-import { studioArtifactPointerPath, studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
+import { listStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
+import * as rasterModule from "../../src/hosted/studio/raster-upload.ts";
 import { normalizeStudioRaster } from "../../src/hosted/studio/raster-upload.ts";
+import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import { ANIMATED_PNG, PNG_SIGNATURE, SVG_BODY, pngChunk, pngChunkTypes, realJpeg, realWebp, validPng } from "./fixtures/raster.ts";
+
+/**
+ * The seam for a withdrawal that lands while the next upload's picture is being decoded: the decode runs this once, first, and then decodes
+ * as it always does. Nothing else about the decode changes, so every other test sees the real one.
+ */
+const duringDecode: { hook: (() => Promise<void>) | null } = { hook: null };
+const decodeForReal = rasterModule.normalizeStudioRaster;
+mock.module("../../src/hosted/studio/raster-upload.ts", () => ({
+  ...rasterModule,
+  normalizeStudioRaster: async (...args: Parameters<typeof decodeForReal>) => {
+    const hook = duringDecode.hook;
+    duringDecode.hook = null;
+    if (hook !== null) await hook();
+    return decodeForReal(...args);
+  },
+}));
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -41,6 +60,9 @@ const ACCOUNT = "asset-new-owner";
 const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const ADDRESS = studioLibraryAddress(ACCOUNT);
 const NOW = Date.UTC(2026, 10, 23);
+/** What the owner says when they add a picture: it is licensed to their client, and where the licence is. The studio records it as their source licence. */
+const DECLARATION: StudioLibraryRightsDeclaration = { holderId: "own", basis: "licensed", where: "Invoice 1042", commercialEditing: true };
+const OWN_LAYER = { kind: "project", projectId: "own" } as const;
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("fake-png-body")]);
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from("fake-jpeg-body")]);
 const WEBP = new Uint8Array([...Buffer.from("RIFF"), 0, 0, 0, 0, ...Buffer.from("WEBPVP8 fake")]);
@@ -121,13 +143,18 @@ const verifier = {
 };
 
 async function uploadPng(w: World) {
-  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence, DECLARATION);
 }
 async function makeHost(w: World, file: { readonly artifactId: string; readonly digest: string }) {
   return makeStudioFreeformAsset(w.rt, ACCOUNT, { token: "make-host-1", holderId: "own", kind: "characters-voices", name: "Host", words: "A host in a blue coat.", file }, OWNER, ownerFence);
 }
 async function decide(w: World, actionId: string, kind: "approve_asset_fee" | "decline_asset_fee", maximumMicros: number) {
   const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind, actionId, revision: 1, maximumMicros } }, ownerOptions);
+  await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
+}
+
+async function withdrawGrant(w: World, recordId: string) {
+  const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER, act: { kind: "withdraw_rights_grant", layer: OWN_LAYER, recordId } }, ownerOptions);
   await recordOwnerAct(w.db, ACCOUNT, { actor: OWNER, challengeId: prepared.challengeId, response: "passkey-ok" }, { ...ownerOptions, verifier });
 }
 
@@ -187,17 +214,17 @@ describe("shared asset uploads", () => {
   test("refuses SVG, PDF and 3D before anything is stored", async () => {
     const rt = { db: new MemoryStateDatabase(), clock: () => NOW, leaseMs: 1000 } as unknown as StudioRuntime;
     for (const declaredType of ["image/svg+xml", "application/pdf", "model/gltf-binary"]) {
-      await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "file", declaredType, bytes: PNG }, OWNER, ownerFence)).rejects.toMatchObject({ code: "unsupported_type" });
+      await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "file", declaredType, bytes: PNG }, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "unsupported_type" });
     }
   });
 
   test("refuses bytes that do not match the declared type, empty files and oversized files", async () => {
     const rt = { db: new MemoryStateDatabase(), clock: () => NOW, leaseMs: 1000 } as unknown as StudioRuntime;
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "renamed.png", declaredType: "image/png", bytes: Buffer.from("<svg></svg>") }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "empty.png", declaredType: "image/png", bytes: new Uint8Array() }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "renamed.png", declaredType: "image/png", bytes: Buffer.from("<svg></svg>") }, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "invalid_file" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "empty.png", declaredType: "image/png", bytes: new Uint8Array() }, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "invalid_file" });
     const oversized = new Uint8Array(20 * 1024 * 1024 + 1);
     oversized.set(PNG);
-    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "big.png", declaredType: "image/png", bytes: oversized }, OWNER, ownerFence)).rejects.toMatchObject({ code: "too_large" });
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, { name: "big.png", declaredType: "image/png", bytes: oversized }, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "too_large" });
   });
 
   test("refuses a valid signature followed by an SVG or a script, as every declared type, and stores none of it", async () => {
@@ -210,7 +237,7 @@ describe("shared asset uploads", () => {
       { type: "image/webp", bytes: Buffer.concat([realWebp(), SVG_BODY]) },
     ];
     for (const { type, bytes } of bodies) {
-      await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "disguised", declaredType: type, bytes }, OWNER, ownerFence)).rejects.toMatchObject({ code: "invalid_file" });
+      await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "disguised", declaredType: type, bytes }, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "invalid_file" });
       expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(bytes)))).toBeNull();
     }
   });
@@ -219,7 +246,7 @@ describe("shared asset uploads", () => {
     const w = await world();
     for (const [type, bytes] of [["image/png", VALID_PNG], ["image/jpeg", realJpeg()], ["image/webp", realWebp()]] as const) {
       const clean = await cleaned(bytes, type);
-      const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "clean", declaredType: type, bytes }, OWNER, ownerFence);
+      const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "clean", declaredType: type, bytes }, OWNER, ownerFence, DECLARATION);
       expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png", bytes: clean.length, digest: digestOf(clean) });
       expect(Buffer.from(w.memory.bytesOf(file.digest).bytes).equals(Buffer.from(clean))).toBe(true);
       if (type !== "image/png") expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(bytes)))).toBeNull();
@@ -229,11 +256,11 @@ describe("shared asset uploads", () => {
   test("what the library stores holds none of the picture's comment or metadata, and an animation is stored as its still", async () => {
     const w = await world();
     const noisy = validPng(4, 3, { extra: [pngChunk("tEXt", Buffer.from("Comment\0secret-comment")), pngChunk("pHYs", Buffer.from([0, 0, 0x0b, 0x13, 0, 0, 0x0b, 0x13, 1]))] });
-    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "noisy.png", declaredType: "image/png", bytes: noisy }, OWNER, ownerFence);
+    const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "noisy.png", declaredType: "image/png", bytes: noisy }, OWNER, ownerFence, DECLARATION);
     const bytes = w.memory.bytesOf(file.digest).bytes;
     expect(Buffer.from(bytes).includes("secret-comment")).toBe(false);
     expect(pngChunkTypes(bytes).every((type) => type === "IHDR" || type === "IDAT" || type === "IEND")).toBe(true);
-    const animated = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "animated.png", declaredType: "image/png", bytes: ANIMATED_PNG }, OWNER, ownerFence);
+    const animated = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "animated.png", declaredType: "image/png", bytes: ANIMATED_PNG }, OWNER, ownerFence, DECLARATION);
     const still = pngChunkTypes(w.memory.bytesOf(animated.digest).bytes);
     expect(still).not.toContain("acTL");
     expect(still).not.toContain("fdAT");
@@ -251,7 +278,7 @@ describe("shared asset uploads", () => {
     const db = new MemoryStateDatabase();
     await db.transaction(async (tx) => tx.create("fixture/owner", { accountId: ACCOUNT, active: true }));
     const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, media: studioMediaOver(db, new MemoryArtifacts()) } as unknown as StudioRuntime;
-    const file = await storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+    const file = await storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence, DECLARATION);
     expect(file).toMatchObject({ format: "studio-library-file-v1", mediaType: "image/png" });
     expect(isStudioLibrary(await db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId)))).toBe(true);
   });
@@ -271,7 +298,7 @@ describe("an upload is fenced by the owner's live standing", () => {
   const pointerPath = studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, artifactId);
   const grantPath = hostedArtifactProductionGrantPath(ACCOUNT, digestOf(CLEAN_PNG), ADDRESS.productionId);
   const revoke = (db: MemoryStateDatabase) => db.transaction(async (tx) => tx.set("fixture/owner", { accountId: ACCOUNT, active: false }));
-  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence, DECLARATION);
   /** A database that revokes the owner right after the first transaction that wrote a path the matcher names commits. */
   function revokingAfterWrite(db: MemoryStateDatabase, writes: (path: string) => boolean): StateDatabase {
     let armed = true;
@@ -341,7 +368,7 @@ describe("an upload publishes no bytes before the owner's fence passes", () => {
   const artifactId = `source/library/${hex.slice(0, 24)}`;
   const kept = [hostedArtifactPath(ACCOUNT, digestOf(CLEAN_PNG)), hostedArtifactProductionGrantPath(ACCOUNT, digestOf(CLEAN_PNG), ADDRESS.productionId), studioArtifactPointerPath(ACCOUNT, ADDRESS.productionId, artifactId), studioLibraryFilePath(ACCOUNT, artifactId)];
   const revoke = (db: MemoryStateDatabase) => db.transaction(async (tx) => tx.set("fixture/owner", { accountId: ACCOUNT, active: false }));
-  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence);
+  const upload = (rt: StudioRuntime) => storeStudioLibraryUpload(rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG }, OWNER, ownerFence, DECLARATION);
   /** The real media store over an in-memory bucket, so what an upload published is read back from the storage driver itself. */
   async function realStore() {
     const w = await world();
@@ -502,5 +529,156 @@ describe("making a shared asset", () => {
     const replayed = await makeHost(w, file);
     expect(replayed).toEqual(first);
     expect(await readStudioAssetMaking(w.db, ACCOUNT, first.asset)).toMatchObject({ status: "pricing", record: { requestId: first.requestId, actionId: first.actionId } });
+  });
+});
+
+describe("an upload records the owner's declaration as their source licence for the file", () => {
+  const input = { name: "Reference.png", declaredType: "image/png", bytes: VALID_PNG };
+  const artifactId = `source/library/${digestOf(CLEAN_PNG).slice("sha256:".length, "sha256:".length + 24)}`;
+  const grantsOf = (db: StateDatabase) => listStudioRights(db, ACCOUNT, [OWN_LAYER]);
+  /** A database that refuses every write to a rights record, so a grant cannot be written inside the transaction that needs it. */
+  function refusingRights(db: MemoryStateDatabase): StateDatabase {
+    const guard = (path: string): void => { if (path.includes("/rightsRecords/")) throw new Error("the grant did not write"); };
+    return {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> => db.transaction((tx) => body({
+        get: tx.get.bind(tx),
+        create: (path, value) => { guard(path); tx.create(path, value); },
+        set: (path, value) => { guard(path); tx.set(path, value); },
+        delete: tx.delete.bind(tx),
+      })),
+    };
+  }
+
+  test("records one active source licence for the file, at the place it is added for, and keeps the owner's words beside it", async () => {
+    const w = await world();
+    const file = await uploadPng(w);
+    const grants = await grantsOf(w.db);
+    expect(grants).toEqual([expect.objectContaining({ kind: "source_licence", subject: file.digest, scope: "project", scopeId: "own", status: "active", cites: null, terms: { commercialUse: "allowed" }, recordedBy: { kind: "person", accountId: ACCOUNT } })]);
+    const evidence = await w.db.get<Json>(studioLibraryRightsPath(ACCOUNT, "own", grants[0]!.useId));
+    expect(evidence).toEqual({ format: "studio-library-rights-v1", subject: file.digest, holderId: "own", basis: "licensed", where: "Invoice 1042", commercialEditing: true });
+    expect(studioDigest(evidence as Json)).toBe(grants[0]!.evidenceDigest);
+  });
+
+  test("refuses a picture with no declaration, one that does not say the rights allow commercial editing, an unknown basis, words that are too long or a place that is not there, and keeps nothing", async () => {
+    const w = await world();
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, null)).rejects.toMatchObject({ code: "rights_required" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, commercialEditing: false })).rejects.toMatchObject({ code: "rights_required" });
+    const { commercialEditing: _unsaid, ...unsaid } = DECLARATION;
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, unsaid as never)).rejects.toMatchObject({ code: "rights_required" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, basis: "owned" } as never)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, where: "x".repeat(301) })).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, holderId: "p_missing" })).rejects.toMatchObject({ code: "holder_unavailable" });
+    expect(await w.db.get(studioLibraryFilePath(ACCOUNT, artifactId))).toBeNull();
+    expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(CLEAN_PNG)))).toBeNull();
+    expect(await grantsOf(w.db)).toEqual([]);
+  });
+
+  test("the file's record and its grant commit together: a grant that cannot be written leaves no file record", async () => {
+    const w = await world();
+    const refusing = refusingRights(w.db);
+    const rt = { ...w.rt, db: refusing, media: studioMediaOver(refusing, w.memory) } as unknown as StudioRuntime;
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, input, OWNER, ownerFence, DECLARATION)).rejects.toThrow("the grant did not write");
+    expect(await w.db.get(studioLibraryFilePath(ACCOUNT, artifactId))).toBeNull();
+    expect(await grantsOf(w.db)).toEqual([]);
+  });
+
+  test("the same declaration of the same file is one grant; once withdrawn it is recorded again as a new one, and another declaration is another", async () => {
+    const w = await world();
+    await Promise.all([uploadPng(w), uploadPng(w)]);
+    const [first] = await grantsOf(w.db);
+    expect(await grantsOf(w.db)).toHaveLength(1);
+    await withdrawGrant(w, first!.useId);
+    await uploadPng(w);
+    const again = await grantsOf(w.db);
+    expect(again.map((grant) => grant.status).sort()).toEqual(["active", "withdrawn"]);
+    expect(new Set(again.map((grant) => grant.useId)).size).toBe(2);
+    await storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, basis: "made", where: null });
+    expect(await grantsOf(w.db)).toHaveLength(3);
+  });
+
+  test("a withdrawal that lands while a repeat upload is in flight is not undone by it: the upload is refused, no new grant is recorded, and the person declares again deliberately", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    const store = w.rt.media!.store;
+    const put = store.put.bind(store);
+    // The owner withdraws the grant after the repeat upload began, between its media write and the transaction that records its grant.
+    store.put = async (...args: Parameters<typeof put>) => {
+      const stored = await put(...args);
+      await withdrawGrant(w, grant!.useId);
+      return stored;
+    };
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+    store.put = put;
+    await uploadPng(w);
+    expect((await grantsOf(w.db)).map((entry) => entry.status).sort()).toEqual(["active", "withdrawn"]);
+  });
+
+  test("a withdrawal that lands while the picture is being decoded is not undone either: what stood withdrawn was read before the decode", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    duringDecode.hook = () => withdrawGrant(w, grant!.useId);
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    expect(duringDecode.hook).toBeNull();
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+    await uploadPng(w);
+    expect((await grantsOf(w.db)).map((entry) => entry.status).sort()).toEqual(["active", "withdrawn"]);
+  });
+
+  test("a withdrawal that lands while the place is being looked up is not undone either: what stood withdrawn was read before the lookup", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    let armed = true;
+    const looking: StateDatabase = {
+      get: async <T>(path: string): Promise<T | null> => {
+        if (armed && path === studioProjectsPath(ACCOUNT)) {
+          armed = false;
+          await withdrawGrant(w, grant!.useId);
+        }
+        return w.db.get<T>(path);
+      },
+      listActions: w.db.listActions.bind(w.db),
+      transaction: w.db.transaction.bind(w.db),
+    };
+    const rt = { ...w.rt, db: looking, media: studioMediaOver(looking, w.memory) } as unknown as StudioRuntime;
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, input, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "rights_moved" });
+    expect(armed).toBe(false);
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+  });
+
+  test("a first upload that races an identical upload whose grant is then withdrawn is refused too: it never records a grant the owner withdrew after it began", async () => {
+    const w = await world();
+    const store = w.rt.media!.store;
+    const put = store.put.bind(store);
+    let landed = false;
+    store.put = async (...args: Parameters<typeof put>) => {
+      const stored = await put(...args);
+      if (!landed) {
+        landed = true;
+        // An identical upload completes first and its grant is withdrawn before this one records anything.
+        await storeStudioLibraryUpload({ ...w.rt, media: studioMediaOver(w.db, w.memory) } as unknown as StudioRuntime, ACCOUNT, input, OWNER, ownerFence, DECLARATION);
+        await withdrawGrant(w, (await grantsOf(w.db))[0]!.useId);
+      }
+      return stored;
+    };
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    store.put = put;
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+  });
+
+  test("a paid make from a declared picture is quoted, and once the owner withdraws the licence it is held with the sentence and nothing is sent", async () => {
+    const w = await world();
+    const made = await makeHost(w, await uploadPng(w));
+    await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "quote" });
+    const [grant] = await grantsOf(w.db);
+    await withdrawGrant(w, grant!.useId);
+    await advanceStudioMediaJob(w.db, ADDRESS, made.actionId, w.runtime);
+    expect(await readStudioAssetMaking(w.db, ACCOUNT, made.asset)).toMatchObject({ status: "held", held: expect.stringContaining("was withdrawn") });
+    expect(w.sent).toHaveLength(0);
   });
 });

@@ -514,7 +514,7 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
   show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
     filter: (kind, where) => router.navigate(screens.sharedLibraryPath(projectId, { kind, where })),
     newAsset: {
-      upload: (file) => sent(api.uploadLibraryFile(signedIn.csrfToken, file)),
+      upload: (file, rights) => sent(api.uploadLibraryFile(signedIn.csrfToken, file, rights)),
       make: (body) => sent(api.makeSharedAsset(signedIn.csrfToken, body)),
       go: (path) => router.navigate(path),
     },
@@ -589,7 +589,7 @@ async function renderAsset(context: RouteContext, signedIn: SessionView, reloade
   // make, not to a draw: a read that fails draws the page again, and that draw carries them on, so failures cannot keep an
   // unchanged make polling for good. A reload a person asks for, or another make, starts them over.
   const making = view.making;
-  if (making !== null && (making.status === "pricing" || making.status === "approved")) {
+  if (making !== null && (making.status === "pricing" || making.status === "approved" || making.status === "queued")) {
     pollUntilChanged(MAKING_POLL, context.signal, pollProgress(MAKING_POLL, making.actionId, carried), async (signal) => {
       const next = await api.asset(address, signedIn.csrfToken, signal);
       if (session !== signedIn) throw new ApiError(401, "unauthenticated", {});

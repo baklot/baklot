@@ -37,6 +37,7 @@ export const studioTechniqueMediaRefSchema = artifactRefSchema;
 export const studioTechniqueAskSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("mechanical-change"), base: studioTechniqueMediaRefSchema, operation: studioMechanicalOperationSchema }).strict(),
   z.object({ kind: z.literal("turntable"), product: artifactRefSchema, assembly: z.union([z.literal("none"), digestSchema]) }).strict(),
+  z.object({ kind: z.literal("intro-compose"), ident: artifactRefSchema, brand: artifactRefSchema }).strict(),
 ]);
 export type StudioTechniqueAsk = z.infer<typeof studioTechniqueAskSchema>;
 export type MechanicalFixOperation = z.infer<typeof studioMechanicalOperationSchema>;
