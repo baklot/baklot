@@ -14,7 +14,7 @@ import {
 } from "../proof/paid-plan.ts";
 import { paidAdmissionBlockers } from "../proof/paid-plan.ts";
 import { PAID_KEY_ENV_NAMES, paidOverruns, paidRoutesMain, paidRunAdmission, paidRunComplete, type PaidRouteEvidence, type PaidRouteOutcome, type PaidRunLedgerEvidence } from "../proof/paid-routes.ts";
-import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidDrainRuntime, paidEgress, paidEndpointHost, paidFreeWire, paidProviderIo, paidResultHosts, PaidSendRefused, steppedPaidClock, type PaidResultRecord, type PaidSendControls } from "../proof/paid-world.ts";
+import { createPaidWorld, installGlobalVendorFetch, paidApiHosts, paidDrainRuntime, paidEgress, paidEndpointHost, PaidFetchGuardExpired, paidFreeWire, paidProviderIo, paidResultHosts, PaidSendRefused, steppedPaidClock, type PaidResultRecord, type PaidSendControls } from "../proof/paid-world.ts";
 import { createPaidFakes, FAKE_KEYS, injectPaidFetchPolicies } from "./paid-fakes.ts";
 import fetchPolicies from "../server/media-fetch-policies.json";
 
@@ -477,6 +477,16 @@ describe("the egress guard", () => {
   return () => { globalThis.fetch = before; };
  }
 
+ /** What a request through a kept reference came to: "sent" when it resolved, else the name of what refused it. A throw before any promise counts the same. */
+ const sentThrough = (reference: typeof fetch, url: string): Promise<string> =>
+  Promise.resolve().then(() => reference(url)).then(() => "sent", (error: unknown) => error instanceof Error ? error.name : "thrown");
+ /** A stand-in for the platform's fetch that sends nowhere and records what it was asked: what a guard sits on, and what a stale reference must not reach. */
+ function recordingFetch(): { readonly platform: typeof fetch; readonly asked: string[] } {
+  const asked: string[] = [];
+  const platform = Object.assign((async (input: string | URL | Request) => { asked.push(String(input)); return new Response("platform"); }) as unknown as typeof fetch, { preconnect: (): void => { } });
+  return { platform, asked };
+ }
+
  test("puts back exactly the fetch it found, a bare function with no preconnect included, as the deterministic suite's preload leaves it", () => {
   const bare = (async () => new Response("the suite's own")) as unknown as typeof fetch;
   expect("preconnect" in bare).toBe(false);
@@ -510,21 +520,120 @@ describe("the egress guard", () => {
   }
  });
 
- test("a reference still held to the guard once it is put back sends on to the fetch it replaced, not to the run's guard", async () => {
-  const sentOn: string[] = [];
-  const previous = (async (input: string | URL | Request) => { sentOn.push(String(input)); return new Response("previous"); }) as unknown as typeof fetch;
-  const put = replaceProcessFetch(previous);
+ test("a reference kept past a guard's put-back rejects as expired, while another run's guard is in force and after both are put back, and sends nothing", async () => {
+  const { platform, asked } = recordingFetch();
+  const put = replaceProcessFetch(platform);
   try {
-   const { egress, calls } = guarded();
-   const restore = installGlobalVendorFetch(egress.fetch);
-   const held = globalThis.fetch;
-   restore();
-   expect(await (await held("https://evil.example/")).text()).toBe("previous");
-   expect(sentOn).toEqual(["https://evil.example/"]);
-   expect(calls).toEqual([]);
-   expect(egress.requests).toEqual([]);
-   expect(egress.refused()).toBe(0);
+   const first = guarded();
+   const restoreFirst = installGlobalVendorFetch(first.egress.fetch);
+   const kept = globalThis.fetch;
+   restoreFirst();
+   expect(globalThis.fetch).toBe(platform);
+   const second = guarded();
+   const restoreSecond = installGlobalVendorFetch(second.egress.fetch);
+   try {
+    // The kept reference is neither the process's fetch nor the second run's guard, and it must not reach the platform's fetch beneath that one: the request would pass no authorization.
+    expect(kept).not.toBe(globalThis.fetch);
+    expect(await sentThrough(kept, "https://evil.invalid/")).toBe("PaidFetchGuardExpired");
+    expect(await sentThrough(kept, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+    expect(asked).toEqual([]);
+    expect(first.calls).toEqual([]);
+    expect(second.calls).toEqual([]);
+    expect(second.egress.requests).toEqual([]);
+    expect(second.egress.refused()).toBe(0);
+    // The second run's own guard is the one in force, and it sends.
+    expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+    expect(second.calls).toHaveLength(1);
+   } finally {
+    restoreSecond();
+   }
+   expect(globalThis.fetch).toBe(platform);
+   expect(await sentThrough(kept, "https://evil.invalid/")).toBe("PaidFetchGuardExpired");
+   expect(await sentThrough(kept, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect(asked).toEqual([]);
+   expect(first.calls).toEqual([]);
+   expect(second.calls).toHaveLength(1);
   } finally {
+   put();
+  }
+ });
+
+ test("the error an expired guard answers with is named, so a caller can tell it from a refusal by the host rules or the send rule", async () => {
+  const { platform } = recordingFetch();
+  const put = replaceProcessFetch(platform);
+  try {
+   const restore = installGlobalVendorFetch(guarded().egress.fetch);
+   const kept = globalThis.fetch;
+   restore();
+   const error = await kept("https://api.kie.ai/x").then(() => null, (thrown: unknown) => thrown);
+   expect(error).toBeInstanceOf(PaidFetchGuardExpired);
+   expect(error).not.toBeInstanceOf(EgressRefused);
+   expect(error).not.toBeInstanceOf(PaidSendRefused);
+   expect((error as Error).name).toBe("PaidFetchGuardExpired");
+   expect((error as Error).message).toMatch(/^paid fetch guard expired: /);
+  } finally {
+   put();
+  }
+ });
+
+ test("nested guards put back in the order they went in each put back the fetch they found, and each kept reference rejects once its guard is put back", async () => {
+  const { platform, asked } = recordingFetch();
+  const put = replaceProcessFetch(platform);
+  const outer = guarded();
+  const inner = guarded();
+  const restoreOuter = installGlobalVendorFetch(outer.egress.fetch);
+  const outerGuard = globalThis.fetch;
+  const restoreInner = installGlobalVendorFetch(inner.egress.fetch);
+  const innerGuard = globalThis.fetch;
+  try {
+   expect(innerGuard).not.toBe(outerGuard);
+   restoreInner();
+   // The outer run's own guard, exactly, is the process's fetch again: still in force, and sending.
+   expect(globalThis.fetch).toBe(outerGuard);
+   expect(await sentThrough(innerGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+   expect(outer.calls).toHaveLength(1);
+   restoreOuter();
+   expect(globalThis.fetch).toBe(platform);
+   expect(await sentThrough(outerGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect(await sentThrough(innerGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect(asked).toEqual([]);
+   expect(inner.calls).toEqual([]);
+   expect(outer.calls).toHaveLength(1);
+  } finally {
+   restoreInner();
+   restoreOuter();
+   put();
+  }
+ });
+
+ test("guards put back out of order leave the newer one in force until it is put back, then put back the fetch found beneath both, never an expired guard", async () => {
+  const { platform, asked } = recordingFetch();
+  const put = replaceProcessFetch(platform);
+  const older = guarded();
+  const newer = guarded();
+  const restoreOlder = installGlobalVendorFetch(older.egress.fetch);
+  const olderGuard = globalThis.fetch;
+  const restoreNewer = installGlobalVendorFetch(newer.egress.fetch);
+  const newerGuard = globalThis.fetch;
+  try {
+   restoreOlder();
+   // The older run ended first. The newer run's guard is still the process's fetch and still sends; the older one's reference does not.
+   expect(globalThis.fetch).toBe(newerGuard);
+   expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+   expect(newer.calls).toHaveLength(1);
+   expect(await sentThrough(olderGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   restoreNewer();
+   // What the older guard found, not the older guard.
+   expect(globalThis.fetch).toBe(platform);
+   expect(await sentThrough(olderGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect(await sentThrough(newerGuard, "https://api.kie.ai/x")).toBe("PaidFetchGuardExpired");
+   expect(asked).toEqual([]);
+   expect(older.calls).toEqual([]);
+   expect(newer.calls).toHaveLength(1);
+  } finally {
+   restoreNewer();
+   restoreOlder();
    put();
   }
  });
@@ -577,6 +686,31 @@ describe("the egress guard", () => {
    await world.dispose();
   }
   expect(globalThis.fetch).toBe(original);
+ }, 120_000);
+
+ test("a fetch kept from one run's world rejects as expired in the next run's world and after it: it reaches neither the network nor that world", async () => {
+  const original = globalThis.fetch;
+  const reached = { first: 0, second: 0 };
+  const first = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => { reached.first++; return new Response("ok"); }, keys: {} });
+  const kept = globalThis.fetch;
+  await first.dispose();
+  expect(globalThis.fetch).toBe(original);
+  const second = await createPaidWorld({ clock: steppedPaidClock(Date.now() + 3_600_000), network: async () => { reached.second++; return new Response("ok"); }, keys: {} });
+  try {
+   expect(kept).not.toBe(globalThis.fetch);
+   // An unresolvable name, so that a stale reference that sent would reach no real host. It is refused as expired, before any guard or network.
+   expect(await sentThrough(kept, "https://evil.invalid/")).toBe("PaidFetchGuardExpired");
+   expect(reached).toEqual({ first: 0, second: 0 });
+   expect(first.egress.requests).toEqual([]);
+   expect(second.egress.requests).toEqual([]);
+   expect((await fetch("https://api.kie.ai/x")).status).toBe(200);
+   expect(reached).toEqual({ first: 0, second: 1 });
+  } finally {
+   await second.dispose();
+  }
+  expect(globalThis.fetch).toBe(original);
+  expect(await sentThrough(kept, "https://evil.invalid/")).toBe("PaidFetchGuardExpired");
+  expect(reached).toEqual({ first: 0, second: 1 });
  }, 120_000);
 
  test("the allowed hosts are the sendable routes' endpoint hosts and the sourced result hosts, and nothing for Oxen.ai", () => {
