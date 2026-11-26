@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,8 +24,26 @@ import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
+import * as rasterModule from "../../src/hosted/studio/raster-upload.ts";
 import { normalizeStudioRaster } from "../../src/hosted/studio/raster-upload.ts";
+import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import { ANIMATED_PNG, PNG_SIGNATURE, SVG_BODY, pngChunk, pngChunkTypes, realJpeg, realWebp, validPng } from "./fixtures/raster.ts";
+
+/**
+ * The seam for a withdrawal that lands while the next upload's picture is being decoded: the decode runs this once, first, and then decodes
+ * as it always does. Nothing else about the decode changes, so every other test sees the real one.
+ */
+const duringDecode: { hook: (() => Promise<void>) | null } = { hook: null };
+const decodeForReal = rasterModule.normalizeStudioRaster;
+mock.module("../../src/hosted/studio/raster-upload.ts", () => ({
+  ...rasterModule,
+  normalizeStudioRaster: async (...args: Parameters<typeof decodeForReal>) => {
+    const hook = duringDecode.hook;
+    duringDecode.hook = null;
+    if (hook !== null) await hook();
+    return decodeForReal(...args);
+  },
+}));
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -596,6 +614,40 @@ describe("an upload records the owner's declaration as their source licence for 
     store.put = put;
     await uploadPng(w);
     expect((await grantsOf(w.db)).map((entry) => entry.status).sort()).toEqual(["active", "withdrawn"]);
+  });
+
+  test("a withdrawal that lands while the picture is being decoded is not undone either: what stood withdrawn was read before the decode", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    duringDecode.hook = () => withdrawGrant(w, grant!.useId);
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    expect(duringDecode.hook).toBeNull();
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+    await uploadPng(w);
+    expect((await grantsOf(w.db)).map((entry) => entry.status).sort()).toEqual(["active", "withdrawn"]);
+  });
+
+  test("a withdrawal that lands while the place is being looked up is not undone either: what stood withdrawn was read before the lookup", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    let armed = true;
+    const looking: StateDatabase = {
+      get: async <T>(path: string): Promise<T | null> => {
+        if (armed && path === studioProjectsPath(ACCOUNT)) {
+          armed = false;
+          await withdrawGrant(w, grant!.useId);
+        }
+        return w.db.get<T>(path);
+      },
+      listActions: w.db.listActions.bind(w.db),
+      transaction: w.db.transaction.bind(w.db),
+    };
+    const rt = { ...w.rt, db: looking, media: studioMediaOver(looking, w.memory) } as unknown as StudioRuntime;
+    await expect(storeStudioLibraryUpload(rt, ACCOUNT, input, OWNER, ownerFence, DECLARATION)).rejects.toMatchObject({ code: "rights_moved" });
+    expect(armed).toBe(false);
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
   });
 
   test("a first upload that races an identical upload whose grant is then withdrawn is refused too: it never records a grant the owner withdrew after it began", async () => {

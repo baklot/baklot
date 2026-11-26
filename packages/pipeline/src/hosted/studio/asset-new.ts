@@ -159,23 +159,24 @@ async function requireHolder(db: StateDatabase, accountId: string, holderId: str
   catch { throw new StudioAssetNewRefused("holder_unavailable", "This place is not available."); }
 }
 
-/** The source licences of this picture at this place that stand withdrawn in the reader's snapshot. */
-async function withdrawnRightsOf(reader: Pick<StateTransaction, "get">, accountId: string, holderId: string, digest: string): Promise<ReadonlySet<string>> {
+/** The source licences at this place that stand withdrawn in the reader's snapshot, of one picture when `digest` is given and of every picture when it is not. */
+async function withdrawnRightsAt(reader: Pick<StateTransaction, "get">, accountId: string, holderId: string, digest?: string): Promise<ReadonlySet<string>> {
   const records = await readStudioRightsByLayer(reader, accountId, [{ kind: "project", projectId: holderId }]);
-  return new Set(records.filter(({ record }) => record.cites === null && record.kind === "source_licence" && record.subject === digest && record.status === "withdrawn").map(({ record }) => record.useId));
+  return new Set(records.filter(({ record }) => record.cites === null && record.kind === "source_licence" && (digest === undefined || record.subject === digest) && record.status === "withdrawn").map(({ record }) => record.useId));
 }
 
 /**
  * The owner's declaration, recorded as the source licence the studio needs before it edits this picture for pay: a grant of kind
  * source licence, its subject the file's digest, its scope the place the picture is added for. The words the owner gave are kept
  * beside it and the grant names them by digest. The same declaration of the same file is one grant; one that was withdrawn is
- * recorded again as a new grant, which is how a withdrawn picture is used again, but only by an upload that began after the withdrawal:
- * `begun` is what stood withdrawn when this upload began, and a withdrawal that landed since is the owner's word, which an upload
- * already in flight must not undo, so it is refused and the person adds the picture again to declare their rights again. The
- * reads come first and the writes are returned, so the caller can read what it needs before it writes the file's record.
+ * recorded again as a new grant, which is how a withdrawn picture is used again, but only by an upload whose declaration was accepted
+ * after the withdrawal: `begun` is what stood withdrawn at this place when the declaration was accepted, read before the upload awaited
+ * anything else, and a withdrawal that landed since is the owner's word, which an upload already in flight must not undo, so it is
+ * refused and the person adds the picture again to declare their rights again. The reads come first and the writes are returned, so
+ * the caller can read what it needs before it writes the file's record.
  */
 async function prepareLibraryFileRights(tx: StateTransaction, accountId: string, digest: string, rights: StudioLibraryRightsDeclaration, atMs: number, begun: ReadonlySet<string>): Promise<() => void> {
-  for (const id of await withdrawnRightsOf(tx, accountId, rights.holderId, digest)) {
+  for (const id of await withdrawnRightsAt(tx, accountId, rights.holderId, digest)) {
     if (!begun.has(id)) throw new StudioAssetNewRefused("rights_moved", "The rights for this picture changed while it was being added. Add it again and say what rights you have for it.");
   }
   const layer = { kind: "project", projectId: rights.holderId } as const;
@@ -217,15 +218,16 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   if (input.bytes.length < 1) throw new StudioAssetNewRefused("invalid_file", "The file is empty.");
   if (input.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "A file can be at most 20 MB.");
   if (sniffStudioLibraryUpload(input.bytes) !== declaredType) throw new StudioAssetNewRefused("invalid_file", "The file's contents do not match its type.");
+  // The declaration is accepted here. What the owner has withdrawn at this place is read now, before this upload awaits anything else, because a
+  // withdrawal that lands after it is theirs and is never undone, and every wait below (decoding the picture, looking up the place, writing the media) is a chance for one to land.
+  const declaration = checkedRights(rights);
+  const begun = await rt.db.transaction((tx) => withdrawnRightsAt(tx, accountId, declaration.holderId));
   // The leading bytes only name a format. The picture is decoded and written again, so what is kept is a PNG that decodes, with one frame and no metadata.
   const clean = await normalizeStudioRaster(input.bytes, declaredType);
   if (!clean.ok) throw new StudioAssetNewRefused("invalid_file", "The file is not one whole picture the studio can open.");
   if (clean.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "The picture is larger than 20 MB once it is cleaned. Add a smaller one.");
-  const declaration = checkedRights(rights);
   await requireHolder(rt.db, accountId, declaration.holderId);
-  // What the owner had withdrawn when this upload began, read before anything is written: a withdrawal that lands after it is theirs and is never undone.
   const digest = `sha256:${createHash("sha256").update(clean.bytes).digest("hex")}`;
-  const begun = await withdrawnRightsOf(rt.db, accountId, declaration.holderId, digest);
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
   const fence = uploadFence(accountId, person, ownerFence);
