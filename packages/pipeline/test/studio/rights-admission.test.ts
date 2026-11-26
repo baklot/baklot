@@ -146,6 +146,18 @@ test("a withdrawal that lands after the preparation stops the reservation inside
  expect(await db.get(reservationPath(accountId, hostedOperationId(productionId, "voice-step-0", 0)))).toBeNull();
 });
 
+test("a withdrawal that lands after the reservation stops the dispatch inside the transaction", async () => {
+ const { db, admit, leases, transport, quotes, catalog } = await stack();
+ const prepared = await admit(0);
+ const authority = createStudioOperationAuthority({ db, accountId, transport, quotes, clock, catalog: () => catalog, context: async () => { throw new Error("unexpected shot preparation"); } });
+ const operations = new OperationRepository(db, accountId, { clock, maxClockSkewMs: 0, authority: { ...authority, prepare: async () => prepared } });
+ const begun = await operations.beginOperation({ productionId, expectedRevision: 0, lease: leases[0]!, logicalStepId: "voice-step-0", inputBindingDigest: prepared.requestDigest });
+ expect(begun.operation.state).toBe("reserved");
+ await withdraw(db, "grant_a");
+ await expect(operations.authorizeDispatch({ operationId: begun.operation.id, productionId, expectedRevision: 0, lease: leases[0]! })).rejects.toThrow("rights_withdrawn");
+ expect((await db.get<{ state: string }>(hostedOperationPath(accountId, begun.operation.id)))?.state).toBe("reserved");
+});
+
 test("only work that makes a picture, a voice or a sound is held; reading and writing text is not", () => {
  const held = OPERATION_CLASS_IDS.filter((id) => studioClassExercisesRights(id));
  expect(held).toEqual(["poc-study", "board-study", "shot-still", "still-edit", "shot-video", "shot-edit", "model-3d", "scratch-narration", "final-voice", "temp-score", "score", "sound-effect", "lip-sync"]);
