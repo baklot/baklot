@@ -2,17 +2,18 @@ import { randomBytes } from "node:crypto";
 import type { Page, Request as BrowserRequest, Response as BrowserResponse } from "playwright";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { StudioPolicySnapshot } from "../../../../packages/core/src/studio/policy.ts";
-import { isLoopbackHost } from "../../server/config.ts";
-import { startStudioLocalStack, type StudioLocalStack } from "../../server/local-stack.ts";
+import { isLoopbackHost, LOCAL_SOURCE_REVISION } from "../../server/config.ts";
+import { startStudioLocalStack, STUDIO_LOCAL_DATABASE_IDENTITY, type StudioLocalStack } from "../../server/local-stack.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
 import { studioWorkRuntime } from "../../server/runtime.ts";
 import { runProductionWork } from "../../server/work-main.ts";
 import { writeIdentity } from "../../server/identity.ts";
 import { providerCredentialPath, studioVault } from "../../server/vault.ts";
-import { connectProofAgent, openProofMcp, PROOF_AGENT_REDIRECT_URI, type FetchLike } from "../agent.ts";
+import { connectProofAgent, openProofMcp, type FetchLike } from "../agent.ts";
+import { consentInBrowser } from "../consent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
-import { TEST_READINESS } from "../archive-readiness-fixture.ts";
+import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_OTHER_IMAGE_DIGEST, PROOF_ROLLOUT_ID, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
 import { installLegacyUnknownFixture } from "../archive-legacy-fixture.ts";
 import { installSettledMeteredFixture } from "../archive-settled-fixture.ts";
 import { seedLocalStarterProduction } from "../local-starter.ts";
@@ -24,6 +25,7 @@ import { hostedCredentialDocumentId } from "../../../../packages/pipeline/src/ho
 import { claimAction, clock, lockIntent, runtimeOf } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { studioChangeSendReadinessPath } from "../../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
+import { STUDIO_WRITER_ATTESTATION_PATH } from "../../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { agentExecutorPath, agentWorkPath, readAgentWork, readAgentWorkIndex } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { capIn } from "../../../../packages/pipeline/src/hosted/studio/admission.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
@@ -511,7 +513,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const waits = await readStudioRendererWait(db, address);
     requireThat(waits.length === 1, "the local production has no single backed renderer wait");
 
-    local = await startStudioLocalStack({ db, vaultMaster: fixtureMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, testOnlySimulatedHoldWriterCutover: async () => true });
+    local = await startStudioLocalStack({ db, vaultMaster: fixtureMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     stack.providers.setAddress(address);
     owner = await openBrowserSession();
@@ -528,6 +530,27 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       requireThat(result.status === 409 && result.body.error === "not_ready", `unready archive answered ${result.status} ${String(result.body.error)}`);
     }, "unready archive");
     await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(address), TEST_READINESS); });
+    // The production's own receipt is not the store's attestation. With none written, with one written for another store, and
+    // with one another deployment drained, Archive and Pause are refused and write nothing; the attestation for this store and
+    // this revision opens them.
+    const refusedHold = (label: string) => unchanged(db, async () => {
+      const archive = await archiveFromHome(page, local!.origin);
+      requireThat(archive.status === 409 && archive.body.error === "not_ready", `${label}: archive answered ${archive.status} ${String(archive.body.error)}`);
+      const pause = await browserRequest(page, "POST", `${root}/pause`, {});
+      requireThat(pause.status === 409 && pause.body.error === "not_ready", `${label}: pause answered ${pause.status} ${String(pause.body.error)}`);
+    }, label);
+    await refusedHold("no writer attestation");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation("projects/another-project/databases/another", LOCAL_SOURCE_REVISION)); });
+    await refusedHold("an attestation for another store");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, "a".repeat(40))); });
+    await refusedHold("an attestation another deployment drained");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION, "another key")); });
+    await refusedHold("an attestation another key signed");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION, "the proof's operator key", PROOF_OTHER_IMAGE_DIGEST)); });
+    await refusedHold("an attestation another rollout of this commit drained");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION, "the proof's operator key", PROOF_IMAGE_DIGEST, 2)); });
+    await refusedHold("an attestation another build of this commit drained, running the same image");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION)); });
 
     // Accepting Brief through the browser creates real connected work to race and later claim.
     await page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/brief`, { waitUntil: "load" });
@@ -542,7 +565,9 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const legacyProductionId = await createControl(page, local.origin, "Legacy liability control");
     const legacyAddress = { accountId: F3_ACCOUNT_ID, productionId: legacyProductionId };
     const legacyRoot = `/api/studio/productions/${encodeURIComponent(legacyProductionId)}`;
-    await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(legacyAddress), TEST_READINESS); });
+    // This production came from the browser form, so its readiness receipt is the one the create path wrote with it.
+    const created = await db.get<{ readonly evidence?: { readonly kind?: string } }>(studioChangeSendReadinessPath(legacyAddress));
+    requireThat(created?.evidence?.kind === "post_cutover_create", "the production the browser created has no creation receipt");
     const legacyArchive = await browserRequest(page, "POST", `${legacyRoot}/archive`, {});
     requireThat(legacyArchive.status === 200, "the legacy control could not be archived");
     await installLegacyUnknownFixture(db, legacyAddress);
@@ -565,28 +590,10 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const settledProductionId = await proveConnectedSettled(db, local, settledOwner.page, settledAccountId);
     requireThat(settledProductionId !== controlProductionId && settledProductionId !== legacyProductionId, "the settled control reused another production");
 
-    const connected = await connectProofAgent({
-      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
-        await page.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
-        await page.goto(authorizeUrl, { waitUntil: "load" });
-        await page.waitForSelector('main[data-screen="consent"][data-ready="true"]');
-        const callback = page.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
-        await page.click('[data-consent] button[data-action="allow"]');
-        return (await callback).url();
-      }
-    });
+    const connected = await connectProofAgent({ origin: local.origin, fetch: localFetch, consent: consentInBrowser(page) });
     client = await openProofMcp(connected);
     const activePage = activeOwner.page;
-    const activeConnected = await connectProofAgent({
-      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
-        await activePage.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
-        await activePage.goto(authorizeUrl, { waitUntil: "load" });
-        await activePage.waitForSelector('main[data-screen="consent"][data-ready="true"]');
-        const callback = activePage.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
-        await activePage.click('[data-consent] button[data-action="allow"]');
-        return (await callback).url();
-      },
-    });
+    const activeConnected = await connectProofAgent({ origin: local.origin, fetch: localFetch, consent: consentInBrowser(activePage) });
     activeClient = await openProofMcp(activeConnected);
     const initialList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: F3_PRODUCTION_ID } }));
     const items = initialList.items;
@@ -649,6 +656,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await archivePage.waitForSelector('main[data-screen="archived-production"][data-ready="true"]');
     await archivePage.goto(`${local.origin}/studio/archived`, { waitUntil: "load" });
     await archivePage.waitForSelector('main[data-screen="archived"][data-ready="true"]');
+    // Restore reads the attestation in its own committing transaction: with it removed Restore is refused and writes nothing.
+    await db.transaction(async (tx) => { tx.delete(STUDIO_WRITER_ATTESTATION_PATH); });
+    await unchanged(db, async () => {
+      const refused = await browserRequest(archivePage, "POST", `${root}/restore`, {});
+      requireThat(refused.status === 409 && refused.body.error === "not_ready", `restore without a writer attestation answered ${refused.status} ${String(refused.body.error)}`);
+    }, "restore without a writer attestation");
+    await db.transaction(async (tx) => { tx.set(STUDIO_WRITER_ATTESTATION_PATH, simulatedWriterAttestation(STUDIO_LOCAL_DATABASE_IDENTITY, LOCAL_SOURCE_REVISION)); });
     const restoreMark = db.mark();
     const restoredResponse = archivePage.waitForResponse((response) => response.request().method() === "POST" && new URL(response.url()).pathname.endsWith("/restore"));
     await archivePage.getByRole("button", { name: `Restore ${TITLE}` }).click();
@@ -688,7 +702,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     await activeClient.close(); activeClient = undefined;
     const firstVendorRefused = local.vendor.refused();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, testOnlySimulatedHoldWriterCutover: async () => true });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     client = await openProofMcp(connected);
     activeClient = await openProofMcp(activeConnected);
@@ -938,7 +952,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const secondVendorRefused = local.vendor.refused();
     const secondVendorServed = local.vendor.served();
     await local.close();
-    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, testOnlySimulatedHoldWriterCutover: async () => true });
+    local = await startStudioLocalStack({ port, db, vaultMaster, accounts: PROOF_ACCOUNTS, wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID });
     Object.assign(local.deps.clock, { now: localClock });
     const restarted = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: fakeJob };
     const retryWorker = studioWorkRuntime(local.deps, restarted, { log: () => undefined });
@@ -995,6 +1009,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     ...activeOwner.nonLoopbackRequests(), ...settledOwner.nonLoopbackRequests(), ...gateOwner.nonLoopbackRequests(), ...journalOwner.nonLoopbackRequests()];
     requireThat(browserExternal.length === 0 && nodeExternal.length === 0 && firstVendorRefused === 0 && local.vendor.refused() === 0, "a proof request reached outside loopback or was refused by the vendor guard");
     return [
+      "hold: Archive and Pause answered not_ready and wrote nothing with the production's own receipt and no writer attestation, and with one written for another store; Restore answered not_ready once the attestation was removed; with a simulated attestation for this store each was active",
       "archive: unready refused; browser archive wrote membership, hold and act; Restore wrote membership and act, replay wrote nothing",
       "pause: restarted server, renderer retry, work nudge, job dispatch and connected MCP left all documents and port counts unchanged",
       "active control: a different production's connected work was claimable without a paused-production write",

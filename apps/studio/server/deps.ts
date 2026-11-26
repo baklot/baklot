@@ -34,8 +34,12 @@ export interface StudioServerDeps {
   readonly config: StudioConfig;
   /** The one store every studio record lives in (L68). */
   readonly db: StateDatabase;
+  /** The canonical name of that store (studioDatabaseIdentity). The hold attestation is bound to it. Absent in a bare test deps. */
+  readonly databaseIdentity?: string;
   /** In-memory test simulation only; never evidence of a deployed writer cutover. */
   readonly testOnlySimulatedHoldWriterCutover?: NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]>;
+  /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with. Without it no attestation is accepted. */
+  readonly holdAttestationPublicKey?: string;
   readonly clock: StudioClock;
   /** The only fetch a vendor client may use. */
   readonly vendorFetch: VendorFetch;
@@ -55,6 +59,12 @@ export interface StudioServerDeps {
   readonly workDispatcher?: StudioRuntime["workDispatcher"];
   readonly renderUrl?: string;
   readonly providerIo?: StudioProviderIo;
+  /**
+   * The hosts a provider input URL may name, in place of the signed-storage host the deployed studio fixes. Only the in-process
+   * paid proof sets it, from the sourced result hosts of its fetch policies, so a vendor's own result URL can feed the next
+   * route. The deployed entries never set it.
+   */
+  readonly providerInputHosts?: readonly string[];
   /** Optional in-process registry for local proof; production uses the catalog's affiliate registry. */
   readonly providerAffiliates?: Readonly<Record<string, AffiliateLink | null>>;
   /** Reads one bounded page of persisted studio account document IDs. */

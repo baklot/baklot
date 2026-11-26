@@ -49,6 +49,7 @@ import { parseStudioIndex, studioIndexPath } from "../../../packages/pipeline/sr
 import { studioActionAdmitted, sweepStudioWork, type StudioOxenReconcileState, type StudioReconcileResult, type StudioRefreshChecksPort, type StudioWorkRuntime } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioModelPortOf } from "./model-port.ts";
+import { studioFetchPolicy } from "./fetch-policy.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
 import { googleSweeperKeys, type SweeperKeys } from "./work-auth.ts";
 import { readStudioPollResponse, readStudioUnknownFailureResponse, recordStudioProviderFailure, settleStudioOpenOperations } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
@@ -281,7 +282,7 @@ export function studioProviderInputPolicy(
  return {
   minValidityMs,
   maxValidityMs: ttlMs + skew + 60_000,
-  allowedHosts: PROVIDER_INPUT_HOSTS,
+  allowedHosts: deps.providerInputHosts ?? PROVIDER_INPUT_HOSTS,
   async sign(artifact: Pick<StoredArtifact, "digest" | "bytes" | "mediaType">) {
    const claim = await db.transaction((tx) => actionClaim(tx, address, actionId, owner, clock, skew));
    const assertLeaseActive = () => {
@@ -295,18 +296,7 @@ export function studioProviderInputPolicy(
  };
 }
 
-/** The broker policy is selected from the persisted provider, endpoint and operation class. The route row bounds the result types; the family policy bounds what the broker accepts. */
-export function studioFetchPolicy(binding: Pick<StudioMediaFetchBinding, "provider" | "operationClass" | "model">, endpointId: string): { readonly name: string; readonly types: readonly string[] } | null {
- const registered = studioRouteFor(binding.provider, binding.operationClass);
- if (registered === null || registered.endpointId !== endpointId) return null;
- const matches = fetchPolicies.routes.filter((entry) => entry.endpointId === endpointId && entry.operationClass === binding.operationClass);
- if (matches.length !== 1) return null;
- const route = matches[0]!;
- const policies: Readonly<Record<string, { readonly types: readonly string[] }>> = fetchPolicies.policies;
- const policy = policies[route.policy];
- if (policy === undefined || route.types.some((type) => !policy.types.includes(type))) return null;
- return { name: route.policy, types: route.types };
-}
+export { studioFetchPolicy };
 
 /** Only the live operation and its own claim may use the broker; failed validation never reaches it. */
 export async function studioDownloadMedia(

@@ -16,6 +16,7 @@ import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioResumeHold, readStudioWorkFence, studioReleaseScope, studioResumeHoldPath, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeGate, type StudioResumeHold, type StudioWorkFence } from "./resume-hold.ts";
 import { studioAfterWorkHeld, studioJournalEntryHeld } from "./follow-on.ts";
+import { StudioFollowOnWaiting } from "./held-gates.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { STUDIO_OPEN_WORK_IDLE_PASSES, STUDIO_OPEN_WORK_INDEX_PATH as INDEX_PATH, checkedStudioOpenWorkIndex as checkedIndex, studioOpenWorkKey as workKey, studioOpenWorkMemberPath as memberPath, markStudioOpenWork, prepareStudioOpenWorkPass, type StudioOpenWorkEntry, type StudioOpenWorkIndex } from "./open-work-index.ts";
 import { readStudioStudyRequests, type StudioStudyRequest } from "./study-request.ts";
@@ -418,7 +419,7 @@ async function deliverAfterWork(rt: StudioWorkRuntime, address: StudioAddress, a
    return;
   }
  } catch (error) {
-  if (error instanceof StudioWorkStopped) return;
+  if (error instanceof StudioWorkStopped || error instanceof StudioFollowOnWaiting) return;
   await deferAfterWork(rt, address, actionId, tokenId, true, expectedEpoch);
   throw error;
  }

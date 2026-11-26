@@ -7,13 +7,14 @@ import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueInte
 import { agentDispatchBlocksArchive } from "./agent-dispatch.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
-import { readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
+import { isStudioSendingMarker, readStudioChangeSendIndex, readStudioChangeSendReadiness, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { readStudioChangeSendHistory, recoverStudioChangeSend, studioChangeSendClaimLive } from "./change-quote.ts";
 import { readStudioCommission } from "./commission-store.ts";
 import { studioChangeSendPath, type StudioChangeSendMarker, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioCapturedHeldRoots, readStudioContinuationState, readStudioHeldRoots, type StudioHeldRoots } from "./follow-on.ts";
 import { hasStudioHoldWriterCutover } from "./hold-writer-cutover.ts";
+import { studioOutstandingWire } from "./outstanding-wire.ts";
 import { STUDIO_CHANGE_REQUEST_SENT_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "./kind.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { parseStudioIndex, studioIndexPath } from "./production-index.ts";
@@ -28,16 +29,27 @@ import { readStudioProductionSpend, type StudioLineLink, type StudioSpendView } 
 import { readStudioTitle } from "./views.ts";
 
 export const STUDIO_ARCHIVE_BUSY = "This production has unfinished work. Archive it after that work is resolved.";
+/** A launch the platform has not shown to have ended. It names the reviews, so the ticket can be found and reconciled by an operator. */
+export function studioLaunchUnconfirmedMessage(act: "Archive" | "Pause" | "Restore", reviews: readonly string[]): string {
+  const named = reviews.length === 0 ? "" : ` (review ${reviews.slice(0, 3).join(", ")}${reviews.length > 3 ? `, and ${reviews.length - 3} more` : ""})`;
+  return `Studio has not yet confirmed that this production's review media job ended${named}. ${act} it after that is confirmed.`;
+}
+/** A compatibility hold is made only from a state with no change send or review launch outstanding, as every hold the protocol makes is. */
+export const STUDIO_RESTORE_WORK_OUTSTANDING = "This production has unfinished change requests or review media from before it was archived. Restore it after that work is resolved.";
 export const STUDIO_ARCHIVE_NOT_READY = "Archive is unavailable until this production's existing work has been checked.";
+/** Restore says its own thing: an archived production's work is not checked again, and Archive's sentence would say the wrong action. */
+export const STUDIO_RESTORE_NOT_READY = "Restore is unavailable until this production's existing work has been checked.";
 
 export class StudioArchiveRefused extends Error {
   readonly links?: readonly StudioLineLink[];
-  constructor(readonly code: "not_found" | "busy" | "not_ready", details?: { readonly message: string; readonly links: readonly StudioLineLink[] }) {
+  constructor(readonly code: "not_found" | "busy" | "not_ready", details?: { readonly message: string; readonly links?: readonly StudioLineLink[] }) {
     super(details?.message ?? (code === "busy" ? STUDIO_ARCHIVE_BUSY : code === "not_ready" ? STUDIO_ARCHIVE_NOT_READY : "studio production not found"));
-    if (details !== undefined) this.links = details.links;
+    if (details?.links !== undefined) this.links = details.links;
     this.name = "StudioArchiveRefused";
   }
 }
+
+const restoreNotReady = (): StudioArchiveRefused => new StudioArchiveRefused("not_ready", { message: STUDIO_RESTORE_NOT_READY });
 
 export interface StudioArchivedItem {
   readonly productionId: string;
@@ -124,13 +136,6 @@ async function agentWorkEntryObligation(tx: StateTransaction, address: StudioAdd
 /** Active work or an unverifiable reference: busy only for a validated outstanding obligation. */
 type Obligation = "clear" | "busy" | "not_ready";
 
-function sendingMarker(value: unknown): value is Extract<StudioChangeSendMarker, { readonly state: "sending" }> {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    && "format" in value && value.format === STUDIO_CHANGE_REQUEST_SENT_FORMAT
-    && "state" in value && value.state === "sending"
-    && "claimId" in value && typeof value.claimId === "string" && value.claimId.length > 0
-    && "expiresAtMs" in value && Number.isSafeInteger(value.expiresAtMs);
-}
 
 /** Expired claims can be cleared only after every submitted answer is recovered or resolved as unanswerable. */
 async function changeSendObligation(tx: StateTransaction, address: StudioAddress, now: number, skew: number): Promise<{ state: Obligation; clear: readonly string[]; recover: readonly string[]; lost: readonly { requestId: string; stageId: string }[] }> {
@@ -138,7 +143,7 @@ async function changeSendObligation(tx: StateTransaction, address: StudioAddress
     const requestIds = await readStudioChangeSendIndex(tx, address);
     const markers = await Promise.all(requestIds.map((requestId) =>
       tx.get<unknown>(studioChangeSendPath(address.accountId, address.productionId, requestId))));
-    if (!markers.every(sendingMarker)) return { state: "not_ready", clear: [], recover: [], lost: [] };
+    if (!markers.every(isStudioSendingMarker)) return { state: "not_ready", clear: [], recover: [], lost: [] };
     const clear: string[] = [], recover: string[] = [], lost: { requestId: string; stageId: string }[] = [];
     let busy = false;
     for (let i = 0; i < requestIds.length; i += 1) {
@@ -170,7 +175,7 @@ async function abandonedPendingChange(tx: StateTransaction, address: StudioAddre
   if (marker === null || marker.format !== STUDIO_CHANGE_REQUEST_SENT_FORMAT || "result" in marker) return null;
   const indexed = (await readStudioChangeSendIndex(tx, address)).includes(requestId);
   if (marker.state === "sending") {
-    if (!sendingMarker(marker) || !indexed || studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return null;
+    if (!isStudioSendingMarker(marker) || !indexed || studioChangeSendClaimLive(marker.expiresAtMs, now, skew)) return null;
   } else if (marker.state !== "idle" || indexed) return null;
   const claimId = typeof payload.sendClaimId === "string" ? payload.sendClaimId : marker.state === "sending" ? marker.claimId : null;
   if (!claimId || (marker.state === "sending" && marker.claimId !== claimId)
@@ -220,7 +225,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
     const before = await rt.db.get<Production>(productionPath);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null } | { recover: readonly string[]; epoch: string | null }> => {
+    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean; launches: readonly string[] } | { recover: readonly string[]; epoch: string | null }> => {
       if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
       const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
@@ -294,6 +299,9 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         || retired.length > 0 || changeSends.clear.length > 0 || changeSends.recover.length > 0)) throw new StudioArchiveRefused("busy");
       if (act === "pause") {
         // Unlike Archive's recovery loop, a refused Pause must not commit housekeeping or start recovery.
+        if (reviewMedia.state === "busy" && reviewMedia.launchUnresolved === true) {
+          throw new StudioArchiveRefused("busy", { message: studioLaunchUnconfirmedMessage("Pause", reviewMedia.unresolvedLaunches ?? []) });
+        }
         if (reviewMedia.state === "busy" || changeSends.recover.length > 0) throw new StudioArchiveRefused("busy");
         const documentCount = 2 + retired.length
           + (reviewMedia.stale.length === 0 ? 0 : reviewMedia.stale.length + 1)
@@ -340,7 +348,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         tx.create(eventPath, event);
         return "changed";
       }
-      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch };
+      if (reviewMedia.state === "busy") return { reviewBusy: true, epoch: fence.epoch, launchUnresolved: reviewMedia.launchUnresolved === true, launches: reviewMedia.unresolvedLaunches ?? [] };
       if (retired.length > 0) {
         const batch = retired.slice(0, STATE_MUTATION_MAX_DOCUMENTS);
         assertStateMutationBudget(batch);
@@ -399,7 +407,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
           throw refusal;
         }
       }
-      throw new StudioArchiveRefused("busy");
+      throw result.launchUnresolved ? new StudioArchiveRefused("busy", { message: studioLaunchUnconfirmedMessage("Archive", result.launches) }) : new StudioArchiveRefused("busy");
     }
     if (typeof result === "object") {
       for (const requestId of result.recover) {
@@ -437,15 +445,23 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
     if (!listed(index, address.productionId) || production === null || production.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const entry = archived.get(address.productionId);
     if (entry === undefined) return false;
-    if (!await hasStudioHoldWriterCutover(rt, tx)) throw new StudioArchiveRefused("not_ready");
-    if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw new StudioArchiveRefused("not_ready");
+    if (!await hasStudioHoldWriterCutover(rt, tx)) throw restoreNotReady();
+    if (entry.holdId === undefined && !await hasVerifiedArchiveCoverage(tx, address)) throw restoreNotReady();
     try {
       await readStudioWorkFence(tx, address);
     } catch (error) {
-      if (error instanceof StateConflict) throw new StudioArchiveRefused("not_ready");
+      if (error instanceof StateConflict) throw restoreNotReady();
       throw error;
     }
     const now = nowOf(rt);
+    if (entry.holdId === undefined) {
+      // The compatibility hold is made from a readiness receipt and the fence and looks at nothing else. Held work does not recover, and
+      // a plan that does not compile cannot be edited while held, so work still outstanding here could never be settled afterwards.
+      const wire = await studioOutstandingWire(tx, address, now, rt.maxClockSkewMs);
+      if (wire.state === "outstanding") {
+        throw new StudioArchiveRefused("busy", { message: wire.unconfirmedLaunches.length > 0 ? studioLaunchUnconfirmedMessage("Restore", wire.unconfirmedLaunches) : STUDIO_RESTORE_WORK_OUTSTANDING });
+      }
+    }
     const eventPath = await actPath(tx, address, now, "restore");
     const holdId = entry.holdId ?? randomUUID();
     const compatibilityHold: StudioResumeHold | null = entry.holdId === undefined ? {

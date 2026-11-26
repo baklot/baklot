@@ -14,6 +14,7 @@ import { STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studi
 import type { GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { createStudioServer } from "./app.ts";
 import { readDeployedConfig } from "./config.ts";
@@ -75,6 +76,8 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
   const baseDeps: StudioServerDeps = {
     config: environment.config,
     db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    databaseIdentity: studioDatabaseIdentity(environment.gcpProject, environment.firestoreDatabase),
+    ...(environment.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: environment.holdAttestationPublicKey }),
     clock: injected.clock ?? { now: () => Date.now() },
     vendorFetch: injected.vendorFetch ?? ((input, init) => fetch(input, init)),
     vaultMaster,

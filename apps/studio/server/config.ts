@@ -21,6 +21,19 @@ export interface StudioConfig {
   readonly trustedProxies: readonly string[];
   /** The commit this process serves (STUDIO_SOURCE_REVISION). Every response carries it (L101). */
   readonly sourceRevision: string;
+  /**
+   * The sha256 digest of the image this process runs (STUDIO_IMAGE_DIGEST), which the deploy pushed. With the commit it names the one
+   * deployment a hold attestation was drained for, so two rollouts of a commit do not share one. Every response carries it as
+   * x-studio-image. Absent: no attestation is accepted, and the hold stays inert.
+   */
+  readonly imageDigest?: string;
+  /**
+   * The id of the App Hosting build, and of the rollout of it, this process was started from (STUDIO_ROLLOUT_ID). The release step writes it
+   * into the build's environment from the build id it creates, which is unique to a run and an attempt of the deploy workflow: the image does
+   * not name a rollout, because two builds of a commit can run the same image. Every response carries it as x-studio-rollout. Absent: no
+   * attestation is accepted, and the hold stays inert.
+   */
+  readonly rolloutId?: string;
 }
 
 /** The revision a local stack reports when no commit is given. It is not a deployed revision. */
@@ -66,6 +79,8 @@ export interface DeployedJobEnvironment {
   readonly sweeperEmail?: string;
   readonly pricing: StudioPricing;
   readonly mediaFetchUrl?: string;
+  /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with (STUDIO_HOLD_ATTESTATION_PUBLIC_KEY). Absent: the hold stays inert. */
+  readonly holdAttestationPublicKey?: string;
 }
 
 /** The deployed service's validated settings, including the address it listens on. */
@@ -83,6 +98,9 @@ const FIRESTORE_DATABASE = /^(?:\(default\)|[a-z][a-z0-9-]{2,61}[a-z0-9])$/;
 const SECRET_VERSION = /^projects\/[a-z][a-z0-9-]{4,28}[a-z0-9]\/secrets\/[A-Za-z0-9_-]+\/versions\/[A-Za-z0-9_-]+$/;
 const CLOUD_RUN_JOB = /^projects\/(?:[a-z][a-z0-9-]{4,28}[a-z0-9]|[0-9]+)\/locations\/[a-z0-9]+(?:-[a-z0-9]+)*\/jobs\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const REVISION = /^[0-9a-f]{40}$/;
+const IMAGE_DIGEST = /^sha256:[0-9a-f]{64}$/;
+/** The id of an App Hosting build, as apphosting-release.sh accepts one: the release step names the build and its rollout with it. */
+const ROLLOUT_ID = /^[a-z][a-z0-9-]{0,61}[a-z0-9]$/;
 const MAIL_FROM = /^(?:[^<>\r\n]+ <[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+>|[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+)$/;
 const REGION_JOB = /^([a-z0-9]+(?:-[a-z0-9]+)*)\/([a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)$/;
 
@@ -101,6 +119,8 @@ export function readStudioConfig(env: Env): StudioConfig {
     accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
     trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
+    ...imageDigestOf(env),
+    ...rolloutIdOf(env),
   };
 }
 
@@ -180,6 +200,16 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       throw new Error("STUDIO_TARIFF_PUBLIC_KEY must be an Ed25519 PEM public key (SPKI)");
     }
   }
+  const holdKeyValue = optional(env, "STUDIO_HOLD_ATTESTATION_PUBLIC_KEY");
+  let holdAttestationPublicKey: string | undefined;
+  if (holdKeyValue !== undefined) {
+    try {
+      holdAttestationPublicKey = parsePublicKey(holdKeyValue);
+      if (createPublicKey(holdAttestationPublicKey).asymmetricKeyType !== "ed25519") throw new Error("not Ed25519");
+    } catch {
+      throw new Error("STUDIO_HOLD_ATTESTATION_PUBLIC_KEY must be an Ed25519 PEM public key (SPKI)");
+    }
+  }
   const pricing: StudioPricing = {
     trustedTariffKeys: tariffKey === undefined ? {} : { "baklot-operator-1": tariffKey },
     quoteMaxAgeMs,
@@ -204,6 +234,8 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
+      ...imageDigestOf(env),
+      ...rolloutIdOf(env),
     },
     gcpProject,
     firestoreDatabase,
@@ -216,6 +248,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     ...(sweeperEmail === undefined ? {} : { sweeperEmail }),
     pricing,
     ...(mediaFetchUrl === undefined ? {} : { mediaFetchUrl }),
+    ...(holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey }),
   };
 }
 
@@ -331,6 +364,22 @@ function parsePort(value: string): number {
 function parseRevision(value: string, name: string): string {
   if (!REVISION.test(value)) throw new Error(`${name} must be a 40-character lowercase commit hash`);
   return value;
+}
+
+/** The image digest the environment names, as a member of the config, or nothing when it names none. */
+function imageDigestOf(env: Env): { readonly imageDigest?: string } {
+  const value = optional(env, "STUDIO_IMAGE_DIGEST");
+  if (value === undefined) return {};
+  if (!IMAGE_DIGEST.test(value)) throw new Error("STUDIO_IMAGE_DIGEST must be a sha256 image digest (sha256: and 64 lowercase hex digits)");
+  return { imageDigest: value };
+}
+
+/** The rollout id the environment names, as a member of the config, or nothing when it names none. */
+function rolloutIdOf(env: Env): { readonly rolloutId?: string } {
+  const value = optional(env, "STUDIO_ROLLOUT_ID");
+  if (value === undefined) return {};
+  if (!ROLLOUT_ID.test(value)) throw new Error("STUDIO_ROLLOUT_ID must be an App Hosting build id (lowercase letters, digits and hyphens, from 2 to 63 characters, starting with a letter)");
+  return { rolloutId: value };
 }
 
 function parseSecretVersion(value: string, name: string): string {

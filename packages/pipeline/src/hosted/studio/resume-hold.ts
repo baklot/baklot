@@ -80,6 +80,11 @@ export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly approvalReads?: readonly StudioResumeApprovalRead[];
   /** Study requests this owner's Resume released; absent on earlier v2 acts. */
   readonly studies?: readonly StudioResumeStudy[];
+  /**
+   * Present only when the owner resumed without updating a plan that does not compile (#285). It records the findings the owner
+   * read. A deferral names nothing: every list is empty, no headroom is approved and no intent effect is reviewed.
+   */
+  readonly deferral?: StudioResumeDeferral;
 }
 export type StudioResumeAct = StudioLegacyResumeAct | StudioReviewedResumeAct;
 /** One shared authority balance for all metered descendants of a reviewed release. */
@@ -101,6 +106,23 @@ export interface StudioResumeItem {
 }
 
 export type StudioResumeRefusalCode = "archived" | "not_paused" | "hold_changed" | "preview_changed" | "budget_unavailable" | "unresolved_work";
+/** One finding of the plan compiler: the document it names (null when it is about no one document), the field and the reason. */
+export interface StudioResumePlanFailure { readonly artifactId: string | null; readonly field: string; readonly reason: string }
+/** The most findings a deferral names; the rest are counted. */
+export const STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT = 8;
+/**
+ * What an owner can do when the production's plan does not compile and nothing else about it is in doubt: resume without the plan
+ * update. The hold is released with nothing named, so the owner can correct the documents, and a later Pause and Resume applies the
+ * corrected plan. Offered only when the saved plan's staleness is not in question and no earlier work is unresolved.
+ */
+export interface StudioResumeDeferral {
+  /** The first findings of the compiler, in its order. */
+  readonly failures: readonly StudioResumePlanFailure[];
+  /** How many more findings the compiler returned. */
+  readonly omitted: number;
+  /** Whether the documents the production shares with its projects can still be changed while it is paused. */
+  readonly sharedEditable: boolean;
+}
 export interface StudioResumeView {
   readonly productionId: string;
   readonly title: string;
@@ -109,6 +131,8 @@ export interface StudioResumeView {
   readonly items: readonly StudioResumeItem[];
   readonly budget: { readonly spentMicros: number; readonly reservedMicros: number; readonly remainingMicros: number };
   readonly refusal: { readonly code: StudioResumeRefusalCode; readonly message: string } | null;
+  /** Set when the refusal is a plan that does not compile and the owner may resume without updating it. */
+  readonly deferral: StudioResumeDeferral | null;
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -185,6 +209,14 @@ function validStudies(value: unknown): value is readonly StudioResumeStudy[] {
   return true;
 }
 
+function validDeferral(value: unknown): value is StudioResumeDeferral {
+  if (!object(value) || Object.keys(value).sort().join(",") !== "failures,omitted,sharedEditable"
+    || typeof value.sharedEditable !== "boolean" || typeof value.omitted !== "number" || !Number.isSafeInteger(value.omitted) || value.omitted < 0
+    || !Array.isArray(value.failures) || value.failures.length === 0 || value.failures.length > STUDIO_RESUME_DEFERRAL_FAILURE_LIMIT) return false;
+  return value.failures.every((failure) => object(failure) && Object.keys(failure).sort().join(",") === "artifactId,field,reason"
+    && (failure.artifactId === null || boundedText(failure.artifactId)) && boundedText(failure.field) && boundedText(failure.reason));
+}
+
 
 export function studioResumeHoldPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/resumeHold`;
@@ -229,6 +261,7 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
   if (Object.hasOwn(value, "intent")) expectedKeys.push("intent");
   if (Object.hasOwn(value, "approvalReads")) expectedKeys.push("approvalReads");
   if (Object.hasOwn(value, "studies")) expectedKeys.push("studies");
+  if (Object.hasOwn(value, "deferral")) expectedKeys.push("deferral");
   if (Object.keys(value).sort().join(",") !== expectedKeys.sort().join(",")
     || (Object.hasOwn(value, "intent") && !validIntent(value.intent))
     || !Number.isSafeInteger(value.approvedHeadroomMicros) || (value.approvedHeadroomMicros as number) < 0
@@ -250,6 +283,7 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
       && (entry.executor === "assistant" || entry.executor === "studio")
       && creativeStationSchema.safeParse(entry.stageId).success && studioAgentRoleIdSchema.safeParse(entry.role).success))
     || (Object.hasOwn(value, "studies") && !validStudies(value.studies))
+    || (Object.hasOwn(value, "deferral") && !validDeferral(value.deferral))
     || Buffer.byteLength(JSON.stringify(value), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) throw new StateConflict("invalid resume wake manifest");
   if (Array.isArray(value.approvalReads)) {
     const actionIds = new Set<string>();
@@ -262,6 +296,14 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
           && work.inputBindingDigest === entry.inputBindingDigest && work.executor === entry.executor)) throw new StateConflict("invalid resume wake manifest");
       actionIds.add(entry.actionId);
     }
+  }
+  if (Object.hasOwn(value, "deferral")) {
+    // A deferral names nothing, so a release carrying one can never authorize any work, whatever else it was written to say.
+    const none = (list: unknown): boolean => Array.isArray(list) && list.length === 0;
+    const intent = value.intent;
+    if (value.approvedHeadroomMicros !== 0 || !none(value.instrumentGates) || !none(value.journal) || !none(value.afterWork) || !none(value.rendererWaits)
+      || !none(value.agentWork) || !none(value.approvalReads) || Object.hasOwn(value, "studies")
+      || !object(intent) || intent.compile !== null || intent.start !== null || intent.replan !== null) throw new StateConflict("invalid resume wake manifest");
   }
   return value as unknown as StudioReviewedResumeAct;
 }

@@ -1,6 +1,6 @@
 import { api, ApiError, type SessionView, type StudioArchivedFrame, type StudioArchivedItem, type StudioArchivedView } from "../api.ts";
 import { h, timeElement } from "../dom.ts";
-import { archiveRefusal } from "../refusals.ts";
+import { restoreRefusal } from "../refusals.ts";
 import { pageNotice, spendBlock, type StudioArchiveHooks, type StudioNotice } from "./studio.ts";
 
 /**
@@ -101,12 +101,12 @@ function sendRestore(productionId: string, button: HTMLButtonElement, session: S
     (reply) => {
       if (!reply.archived && reply.productionId === productionId) return restored();
       button.removeAttribute("aria-disabled");
-      say(archiveRefusal(null));
+      say(restoreRefusal(null));
     },
     (error: unknown) => {
       button.removeAttribute("aria-disabled");
       if (error instanceof ApiError && error.status === 401) return leave(error);
-      say(archiveRefusal(error));
+      say(restoreRefusal(error));
     },
   );
 }
