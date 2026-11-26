@@ -25,7 +25,7 @@ import { applyStudioEscalationOutcome, StudioEscalationInFlight, StudioEscalatio
 import { readStudioCommission } from "./commission-store.ts";
 import { shotUnit, studioDigest, studioSubjectKey, INTENT_UNIT, type StudioGenerationAuthority, type StudioRunValue, type StudioRuntime, type StudioUnitRef } from "./contract.ts";
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
-import { outstandingStudioActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
+import { outstandingStudioActions, studioSerializingActions, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio, gateAuthorized } from "./loop.ts";
@@ -144,10 +144,11 @@ async function retryBlocked(ctx: Context, read: StudioProductionRead, shotId: st
   const last = lastAttempt(read.view.run!, shotUnit(shotId).id, kind);
   if (last === null || !studioAttemptHeld(last)) return false;
   const authority = authorityOf(ctx.act);
-  // A Try again covers the hold the person saw. An act covers one try of a step, however often it is delivered (the journal delivers at
-  // least once) and however many attempts a newer act made since: any attempt of this step that ran under it has used it, and only a new
-  // act covers the next try. A new call has a new id, a new Try again a new hold.
-  if (!studioRetryNamesHold(authority, read.view.run!, shotId, kind)) return true;
+  // A Try again covers the hold the person saw, under the inputs the person saw. An act covers one try of a step, however often it is
+  // delivered (the journal delivers at least once) and however many attempts a newer act made since: any attempt of this step that ran
+  // under it has used it, and only a new act covers the next try. A new call has a new id, a new Try again a new hold or new inputs.
+  const inputDigest = read.shots.find((item) => item.shot.id === shotId)?.attempts?.[kind].inputDigest ?? null;
+  if (!studioRetryNamesHold(authority, read.view.run!, shotId, kind, inputDigest)) return true;
   if (studioActUsedOnStep(read.view.run!, shotId, kind, authority)) return true;
   if (ctx.coverage?.read !== read) {
     ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, authority) };
@@ -579,37 +580,51 @@ async function runnable(rt: StudioRuntime, address: StudioAddress, epoch: string
 }
 
 /**
- * Where the production's own outstanding actions stand: a free check of its own that the loop will claim (`check`), production work that
- * the sweep will run (`work`), and either kind that neither will run (`retained`: held for a later Resume). An agent's read, an intent
- * check and any other action belong to other owners and are none of these.
+ * Where the outstanding actions stand for this driver: a free check of its own that the loop will claim (`check`), production work that
+ * the sweep will run (`work`), work that neither will run (`retained`: held for a later Resume, a never-run gate a hold left included),
+ * and an action of another owner that serializes work (`foreign`: an agent's read, a check of the intent), which the driver stops at and
+ * does not wait for.
  */
-async function standing(rt: StudioRuntime, address: StudioAddress, epoch: string | null, outstanding: readonly Action[]): Promise<{ readonly check: boolean; readonly work: boolean; readonly retained: boolean }> {
+async function standing(rt: StudioRuntime, address: StudioAddress, epoch: string | null, outstanding: readonly Action[]): Promise<{ readonly check: boolean; readonly work: boolean; readonly retained: boolean; readonly foreign: boolean }> {
   let check = false;
   let work = false;
   let retained = false;
+  let foreign = false;
+  let serializing: ReadonlySet<string> | null = null;
   for (const action of outstanding) {
     const gate = drivenGate(action);
-    if (!gate && action.kind !== STUDIO_GENERATE_ACTION_KIND && action.kind !== STUDIO_MEDIA_ACTION_KIND) continue;
-    if (!(await runnable(rt, address, epoch, action))) retained = true;
-    else if (gate) check = true;
-    else work = true;
+    if (gate || action.kind === STUDIO_GENERATE_ACTION_KIND || action.kind === STUDIO_MEDIA_ACTION_KIND) {
+      if (!(await runnable(rt, address, epoch, action))) retained = true;
+      else if (gate) check = true;
+      else work = true;
+      continue;
+    }
+    // Another owner's action. A never-run gate a hold left does not serialize work and is held for a later Resume; any other one stops the driver.
+    serializing ??= new Set((await studioSerializingActions(rt.db, address)).map((item) => item.id));
+    if (serializing.has(action.id)) foreign = true;
+    else retained = true;
   }
-  return { check, work, retained };
+  return { check, work, retained, foreign };
 }
 
 /** What a person is told when work an earlier Resume left held keeps their act from being heard. */
 const RETAINED_LINE = "Work left from before your last Resume has not been released, so nothing can start yet. Resume the production to release it, then press Try again.";
 
+/** What a person is told when an action of another owner keeps their act from being heard. */
+const BUSY_LINE = "Another step on this production is still being made or checked, so nothing can start yet. Try again once it has finished.";
+
 /**
- * What keeps a person's act from being heard now (the port's `blocker`): work an earlier Resume left held, which nothing will run before a
- * later Resume. A continuation kept across that Resume is retained work, which the driver never starts, so the act is refused with these
- * words before anything is recorded, and is not kept to be dropped later without a word.
+ * What keeps a person's act from being heard now (the port's `blocker`): the outstanding actions the driver stops at and keeps nothing
+ * for. Work an earlier Resume left held, which nothing will run before a later Resume (a continuation kept across that Resume is retained
+ * work, which the driver never starts), and an action of another owner, which the driver does not wait for. It is the rule the driver
+ * itself applies, so the press is refused with the reason before anything is recorded, and is not acknowledged and dropped.
  */
 export async function studioProductionBlocker(rt: StudioRuntime, address: StudioAddress): Promise<StudioProductionBlocker | null> {
   const fence = await readStudioWorkFence(rt.db, address);
   if (fence.state !== "active") return null;
-  const { retained } = await standing(rt, address, fence.epoch, await outstandingStudioActions(rt.db, address));
-  return retained ? { code: "held_for_resume", message: "work an earlier Resume left held is outstanding", line: RETAINED_LINE } : null;
+  const { retained, foreign } = await standing(rt, address, fence.epoch, await outstandingStudioActions(rt.db, address));
+  if (retained) return { code: "held_for_resume", message: "work an earlier Resume left held is outstanding", line: RETAINED_LINE };
+  return foreign ? { code: "busy", message: "an action of another owner is outstanding", line: BUSY_LINE } : null;
 }
 
 /**
@@ -617,8 +632,8 @@ export async function studioProductionBlocker(rt: StudioRuntime, address: Studio
  * of this driver that the loop will claim, and that nothing else will run because its claim lapsed or another invocation started it and
  * stopped, is run here. If it is still outstanding it wakes nothing when it ends, so the call keeps its act and waits. Production work
  * in flight (a generation or a media job) wakes the production when it finishes, so only a call that carries a person's act waits for
- * it: that act is the only record that the person covered a held step. Work a Resume left held, and anything else outstanding, is not
- * this call's to wait for: it ends the call without keeping its act, and a person's act that it skipped for held work says so.
+ * it: that act is the only record that the person covered a held step. Work a Resume left held, and an action of another owner, is not
+ * this call's to wait for: it ends the call without keeping its act, and a person's act that it skipped for either says so.
  */
 async function blockedByOutstanding(ctx: Context): Promise<boolean> {
   let outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
@@ -632,7 +647,10 @@ async function blockedByOutstanding(ctx: Context): Promise<boolean> {
   const authority = authorityOf(ctx.act);
   // What this call enqueued itself is its own work in flight, not something it waits for.
   if (ctx.result.enqueued.length === 0 && (waits.check || (authority.kind !== "work_finished" && waits.work))) ctx.result.waiting = true;
-  if (ctx.result.enqueued.length === 0 && waits.retained && studioPersonsAct(authority)) hold(ctx, "production", "not_started", RETAINED_LINE);
+  if (ctx.result.enqueued.length === 0 && studioPersonsAct(authority)) {
+    if (waits.retained) hold(ctx, "production", "not_started", RETAINED_LINE);
+    else if (waits.foreign) hold(ctx, "production", "not_started", BUSY_LINE);
+  }
   return true;
 }
 

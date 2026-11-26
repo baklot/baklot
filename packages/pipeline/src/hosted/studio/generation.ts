@@ -314,7 +314,6 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const act = target.authority !== undefined && studioPersonsAct(target.authority) ? target.authority : null;
  const lastTry = (run.attempts ?? []).filter((item) => item.unitId === unit.id && item.kind === kind).at(-1);
  const heldNow = lastTry !== undefined && studioAttemptHeld(lastTry);
- if (act !== null && heldNow && !studioRetryNamesHold(act, run, target.shotId, kind)) refuse(`the hold this Try again named has moved: ${unit.id}`, [unit.id]);
  if (target.endFrame !== undefined) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
  const steering = target.steering ?? [];
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
@@ -328,6 +327,8 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  const counted = kind === "still" ? attempts.still : attempts.take;
  if (counted.inputDigest === null) refuse(`the ${target.artifact} input digest is unavailable`, counted.reasons);
  const contextDigest = counted.inputDigest;
+ // The Try again names this hold under these inputs: a replan that moved the shot's inputs after the press makes the press one for a step the person did not see.
+ if (act !== null && heldNow && !studioRetryNamesHold(act, run, target.shotId, kind, contextDigest)) refuse(`the hold or the inputs this Try again named have moved: ${unit.id}`, [unit.id]);
  const inputDigest = studioGenerationInputDigest(contextDigest, steering, technique);
  let startFrame: ArtifactRef | null = null;
  if (kind === "take") {

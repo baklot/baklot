@@ -57,7 +57,11 @@ export type StudioRetryStage = keyof typeof STUDIO_RETRY_STAGES;
 
 export const STUDIO_RETRY_FORMAT = "studio-retry-v1";
 
-/** A person's Try again on one held step, as it is kept. The id is derived from the hold the person saw, so a new hold is a new retry. */
+/**
+ * A person's Try again on one held step, as it is kept. The id is derived from the hold the person saw and from the inputs the step would
+ * run under, so a new hold, or a replan that moved the shot's inputs, is a new retry: a press the person made before the inputs changed
+ * retries nothing the person has not seen.
+ */
 export interface StudioRetryRecord {
   readonly format: typeof STUDIO_RETRY_FORMAT;
   readonly id: string;
@@ -68,6 +72,8 @@ export interface StudioRetryRecord {
   /** When the held attempt the person saw ended, and how many attempts of this kind the run held then. */
   readonly heldAt: string;
   readonly tries: number;
+  /** The input digest of the step's context when the person pressed: what a retry would run under, as the page showed it. */
+  readonly inputDigest: string;
   readonly actor: { readonly kind: "person"; readonly accountId: string };
   readonly createdAt: string;
 }
@@ -83,12 +89,16 @@ export function studioLastAttempt(run: StudioRunValue, shotId: string, kind: "st
 /** A step is held when its newest attempt ended held or unsent: nothing was charged, and only an act that covers it tries it again. */
 export const studioAttemptHeld = (attempt: StudioAttempt): boolean => attempt.outcome === "held" || attempt.outcome === "not_submitted";
 
-/** The Try again a page offers for a shot's held step: the stage it is pressed on and the id of the hold shown, or null while that step is not held. */
-export function studioRetryOffer(run: StudioRunValue, shotId: string, kind: "still" | "take"): { readonly stageId: StudioRetryStage; readonly retryId: string } | null {
+/**
+ * The Try again a page offers for a shot's held step: the stage it is pressed on and the id of the hold shown, or null while that step is
+ * not held or its inputs do not resolve. `inputDigest` is the digest of the step's current input context, so the id names what a retry
+ * would run under as well as the hold.
+ */
+export function studioRetryOffer(run: StudioRunValue, shotId: string, kind: "still" | "take", inputDigest: string | null): { readonly stageId: StudioRetryStage; readonly retryId: string } | null {
   const held = studioLastAttempt(run, shotId, kind);
-  if (held === null || !studioAttemptHeld(held.attempt)) return null;
+  if (held === null || !studioAttemptHeld(held.attempt) || inputDigest === null) return null;
   const stageId: StudioRetryStage = kind === "still" ? "sources" : "takes";
-  return { stageId, retryId: studioRetryId({ stageId, shotId, kind, heldAt: held.attempt.at, tries: held.tries }) };
+  return { stageId, retryId: studioRetryId({ stageId, shotId, kind, heldAt: held.attempt.at, tries: held.tries, inputDigest }) };
 }
 
 /**
@@ -107,13 +117,16 @@ export function studioActUsedOnStep(run: StudioRunValue, shotId: string, kind: "
   return (run.attempts ?? []).some((item) => item.unitId === unitId && item.kind === kind && studioActUsed(item, act));
 }
 
-/** Whether a Try again names the hold the run is in now: a retry covers the hold the person saw, never a later one. Any other act names no hold. */
-export function studioRetryNamesHold(act: StudioGenerationAuthority, run: StudioRunValue, shotId: string, kind: "still" | "take"): boolean {
-  return act.kind !== "retry" || studioRetryOffer(run, shotId, kind)?.retryId === act.retryId;
+/**
+ * Whether a Try again names the hold the run is in now, under the inputs the step would run under now: a retry covers the hold the person
+ * saw with the inputs the person saw, never a later hold and never inputs a replan has moved. Any other act names no hold.
+ */
+export function studioRetryNamesHold(act: StudioGenerationAuthority, run: StudioRunValue, shotId: string, kind: "still" | "take", inputDigest: string | null): boolean {
+  return act.kind !== "retry" || studioRetryOffer(run, shotId, kind, inputDigest)?.retryId === act.retryId;
 }
 
-/** The id of a Try again on this held step: the same hold is the same retry, so a repeated press records and delivers it once. */
-export function studioRetryId(input: { readonly stageId: StudioRetryStage; readonly shotId: string; readonly kind: "still" | "take"; readonly heldAt: string; readonly tries: number }): string {
+/** The id of a Try again on this held step under these inputs: the same hold and inputs are the same retry, so a repeated press records and delivers it once. */
+export function studioRetryId(input: { readonly stageId: StudioRetryStage; readonly shotId: string; readonly kind: "still" | "take"; readonly heldAt: string; readonly tries: number; readonly inputDigest: string }): string {
   return `retry_${studioDigest(input).slice("sha256:".length, "sha256:".length + 32)}`;
 }
 
@@ -124,7 +137,7 @@ export function studioRetryRecordOf(value: unknown, address: StudioAddress, retr
   const stage = record.stageId;
   if (record.format !== STUDIO_RETRY_FORMAT || record.id !== retryId || record.productionId !== address.productionId) return null;
   if (typeof stage !== "string" || !Object.hasOwn(STUDIO_RETRY_STAGES, stage) || record.kind !== STUDIO_RETRY_STAGES[stage as StudioRetryStage]) return null;
-  if (typeof record.shotId !== "string" || record.shotId.length === 0 || typeof record.heldAt !== "string" || !Number.isSafeInteger(record.tries)) return null;
+  if (typeof record.shotId !== "string" || record.shotId.length === 0 || typeof record.heldAt !== "string" || !Number.isSafeInteger(record.tries) || typeof record.inputDigest !== "string") return null;
   return value as StudioRetryRecord;
 }
 

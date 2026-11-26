@@ -26,12 +26,14 @@ export interface StudioProductionStepResult {
 }
 
 /**
- * Why a person's act cannot be heard now: work an earlier Resume left held is still outstanding, and nothing will run it before a later
- * Resume. Such an act is refused with this reason before anything is recorded, because a continuation kept for the Resume is retained
- * work, which the driver never starts, so keeping it would only drop it later without a word.
+ * Why a person's act cannot be heard now: an outstanding action that the driver stops at and keeps nothing for. Either work an earlier
+ * Resume left held (`held_for_resume`), which nothing will run before a later Resume, or an action of another owner (`busy`: an agent's
+ * read, a check of the intent), which the driver does not wait for. Such an act is refused with this reason before anything is recorded:
+ * a continuation kept for the Resume is retained work, which the driver never starts, and one kept for another owner's action would be
+ * kept for work nothing here will finish.
  */
 export interface StudioProductionBlocker {
-  readonly code: "held_for_resume";
+  readonly code: "held_for_resume" | "busy";
   /** What the studio logs and the refusal carries. */
   readonly message: string;
   /** What the person reads: why nothing can start, and what to do. */

@@ -44,10 +44,11 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
       const still = await imageRefOf(ctx, "sources", judged);
       if (still !== null) earlier.push({ still, reason: reject.reason, date: dayMonthOf(decision.createdAt) });
     }
-    // A step that ended held started nothing and charged no try: only a person's Try again starts it again. An approved shot's first take is held, never its still.
+    // A step that ended held started nothing and charged no try: only a person's Try again starts it again, named by the hold and by the inputs it would run under. An approved shot's first take is held, never its still.
     const approved = item.gates.still === "passed";
+    const retryKind = approved ? "take" : "still";
     const retry = read.view.run === null ? null
-      : studioRetryOffer(read.view.run, shotId, approved ? "take" : "still");
+      : studioRetryOffer(read.view.run, shotId, retryKind, item.attempts?.[retryKind].inputDigest ?? null);
     const words = studioStillCardWords({
       gate: item.gates.still, stillMade: stillId !== null,
       approvedBy: approval === null ? null : await personNameOf(ctx, approval.actor.accountId),
