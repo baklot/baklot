@@ -262,10 +262,17 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     expect((await runAction(world.db, priced(2_500_000), applied.enqueued[0]!)).outcome.outcome).toBe("held");
     expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH03/3" })).toBeNull();
 
-    // The same call brings the retry, and a request inside what was signed is made.
-    const retried = await advanceStudioProduction(rt, ADDRESS, decision, DEPS);
-    expect(retried.enqueued).toHaveLength(1);
-    const made = await runAction(world.db, priced(1_500_000), retried.enqueued[0]!);
+    // The decision's one try is used: delivered again it starts nothing. The person's Try again on the held still brings the retry, and a request inside what was signed is made.
+    expect((await advanceStudioProduction(rt, ADDRESS, decision, DEPS)).enqueued).toEqual([]);
+    const owned = { ...world, rt, owner: stuck.owner };
+    const again = async () => {
+      const retry = (await sourcesCards(owned)).get("SH03")!.retry!;
+      await studioRetryHeldStep({ ...rt, production: createStudioProductionPort(DEPS) }, ADDRESS, { person: stuck.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId });
+      return (await outstandingStudioActions(world.db, ADDRESS)).map((action) => action.id);
+    };
+    const retried = await again();
+    expect(retried).toHaveLength(1);
+    const made = await runAction(world.db, priced(1_500_000), retried[0]!);
     if (made.outcome.outcome !== "result" || made.outcome.operationId === null) throw new Error(`the try inside the ceiling ended ${made.outcome.outcome}`);
     const left = await studioSignedCeilingRemaining(world.db, ADDRESS, { ceilingMicros: 2_000_000, operationIds: [made.outcome.operationId] });
     expect(left).toBeLessThan(2_000_000);
@@ -274,9 +281,9 @@ describe("the ceiling a person signed binds every try of the pinned model", () =
     const queued = await driveStudioProduction({ ...world, rt }, { runGates: failStill("SH03", 1) });
     expect(queued.enqueued).toHaveLength(1);
     expect((await runAction(world.db, priced(left + 1), queued.enqueued[0]!)).outcome.outcome).toBe("held");
-    const again = await advanceStudioProduction(rt, ADDRESS, decision, DEPS);
-    expect(again.enqueued).toHaveLength(1);
-    expect((await runAction(world.db, priced(left), again.enqueued[0]!)).outcome.outcome).toBe("result");
+    const last = await again();
+    expect(last).toHaveLength(1);
+    expect((await runAction(world.db, priced(left), last[0]!)).outcome.outcome).toBe("result");
   });
 
   test("a cap that moved between the call and the passkey refuses the passkey unspent, and the shot is owed a fresh call at the ceiling now shown", async () => {

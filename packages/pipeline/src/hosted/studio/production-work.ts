@@ -17,7 +17,7 @@
  */
 import type { StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import { validateStudioSourceLedger } from "../../../../core/src/studio/source-ledger.ts";
-import { hostedProductionPath, StateConflict } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
 import { studioAgentInputAccepted, studioAgentRequiredInputs, studioAgentStageScope } from "./agent-context.ts";
 import { readStudioEscalationApplied } from "./applied-escalations.ts";
 import { studioRepairSteering } from "./check-words.ts";
@@ -30,7 +30,8 @@ import { enqueueStudioGeneration } from "./generation.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio } from "./loop.ts";
 import type { StudioProductionAct, StudioProductionPort, StudioProductionStepResult } from "./production-ports.ts";
-import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
+import { parseStudioGateActionPayload } from "./held-gates.ts";
+import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { coverageKey, studioActCoverage, studioActUsed, studioAttemptHeld, studioRetryNamesHold } from "./production-authority.ts";
 import { candidateAwaitsReview, readStudioProductionRead, stillRejectedByRound, type StudioProductionRead, type StudioProductionShotRead } from "./production-read.ts";
 import { studioStillRoundStage, studioTakeRoundStage } from "./production-rounds.ts";
@@ -141,10 +142,10 @@ async function retryBlocked(ctx: Context, read: StudioProductionRead, shotId: st
   const last = lastAttempt(read.view.run!, shotUnit(shotId).id, kind);
   if (last === null || !studioAttemptHeld(last)) return false;
   const authority = authorityOf(ctx.act);
-  // A Try again covers the hold the person saw. An act carried through its generations' completions covers one try of a step: a step it
-  // already tried, and that ended held again, waits for a new act (a call delivered again by a person is the person's to repeat).
+  // A Try again covers the hold the person saw. An act covers one try of a step, however often it is delivered (the journal delivers at
+  // least once): a step it already tried, and that ended held again, waits for a new act. A new call has a new id, a new Try again a new hold.
   if (!studioRetryNamesHold(authority, read.view.run!, shotId, kind)) return true;
-  if (ctx.act.kind === "work_finished" && studioActUsed(last, authority)) return true;
+  if (studioActUsed(last, authority)) return true;
   if (ctx.coverage?.read !== read) {
     ctx.coverage = { read, covered: studioActCoverage(ctx.rt.db, ctx.address, read.view.review, authority) };
   }
@@ -547,20 +548,34 @@ async function advanceOnce(ctx: Context, read: StudioProductionRead): Promise<"p
 }
 
 /**
+ * The free check this driver wrote for a shot's still or take. It is the one outstanding action whose end wakes nothing: the work it
+ * waits on is a check of this production, which this process can run or recover. An agent's read, an intent check and any other
+ * action belong to other owners, and the production does not wait for them.
+ */
+function drivenGate(action: Action): boolean {
+  if (action.kind !== STUDIO_GATE_ACTION_KIND) return false;
+  const payload = parseStudioGateActionPayload(action.payload);
+  return payload !== null && payload.authority === "instrument" && (payload.cost ?? "free") === "free" && payload.unitId.startsWith("shot/");
+}
+
+/**
  * Whether an outstanding action ends this call, and whether the call must be delivered again because of it (`waiting`). A free check
- * nothing else will run, because its claim lapsed or another invocation started it and stopped, is run here. A check still
- * outstanding wakes nothing when it ends, so the call keeps its act and waits. Work in flight wakes the production when it finishes,
- * so only a call that carries a person's act waits for it: that act is the only record that the person covered a held step.
+ * of this driver that nothing else will run, because its claim lapsed or another invocation started it and stopped, is run here. If it
+ * is still outstanding it wakes nothing when it ends, so the call keeps its act and waits. Production work in flight (a generation or a
+ * media job) wakes the production when it finishes, so only a call that carries a person's act waits for it: that act is the only record
+ * that the person covered a held step. Anything else outstanding is not this call's to wait for.
  */
 async function blockedByOutstanding(ctx: Context): Promise<boolean> {
   let outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
-  if (outstanding.some((action) => action.kind === STUDIO_GATE_ACTION_KIND)) {
+  if (outstanding.some(drivenGate)) {
     await runGates(ctx);
     outstanding = await outstandingStudioActions(ctx.rt.db, ctx.address);
   }
   if (outstanding.length === 0) return false;
+  const carriesAnAct = authorityOf(ctx.act).kind !== "work_finished";
+  const inFlight = outstanding.some((action) => action.kind === STUDIO_GENERATE_ACTION_KIND || action.kind === STUDIO_MEDIA_ACTION_KIND);
   // What this call enqueued itself is its own work in flight, not something it waits for.
-  if (ctx.result.enqueued.length === 0 && (outstanding.some((action) => action.kind === STUDIO_GATE_ACTION_KIND) || authorityOf(ctx.act).kind !== "work_finished")) ctx.result.waiting = true;
+  if (ctx.result.enqueued.length === 0 && (outstanding.some(drivenGate) || (carriesAnAct && inFlight))) ctx.result.waiting = true;
   return true;
 }
 

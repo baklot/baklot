@@ -9,13 +9,14 @@
  *    name a shot that has no still to judge. The person's own Try again is that act.
  */
 import { describe, expect, test } from "bun:test";
+import { hostedActionPath, type Action, type Json } from "../../src/hosted/production-state.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions, studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { finishStudioGateAction } from "../../src/hosted/studio/controller.ts";
-import { StudioFollowOnWaiting } from "../../src/hosted/studio/held-gates.ts";
+import { StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { studioActPaths } from "../../src/hosted/studio/production-authority.ts";
 import type { StudioProductionAct } from "../../src/hosted/studio/production-ports.ts";
@@ -98,6 +99,22 @@ describe("a person's act goes on through every held shot it covers", () => {
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH03", artifact: "take", authority: { kind: "retry", stageId: "takes", retryId: retry.retryId } });
     expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("result");
   });
+
+  test("a call delivered again after its retry ended held covers that step no more: only a new act does", async () => {
+    const { world } = await takesHeldWorld({ restore: false });
+    const act = { kind: "stage_call", stageId: "takes", callId: await sendBackStage(world.db, "takes", ["SH02"]) } as const;
+    const rt = served(world);
+    expect((await drive(world, act, rt)).made).toEqual(["take:SH02:held"]);
+    // The journal delivers at least once, and the cap is back: the same call delivered again starts nothing.
+    await setOperationCaps(world.db, { "shot-still": 1_000_000, "shot-video": 8_000_000 }, 3);
+    await rt.production!.afterAct(rt, ADDRESS, act);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    // A new act does: the person's Try again names the new hold.
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    const [open] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: { kind: "retry", retryId: retry.retryId } });
+  });
 });
 
 describe("a production check that is still outstanding keeps the delivery that found it", () => {
@@ -126,7 +143,7 @@ describe("a production check that is still outstanding keeps the delivery that f
 
   test("the finished work's delivery fails instead of reporting delivered, then goes on once the check is done", async () => {
     const { world, actionId, stuck, finish } = await held();
-    await expect(afterStudioAct(stuck, ADDRESS, { kind: "action_finished", actionId })).rejects.toBeInstanceOf(StudioFollowOnWaiting);
+    await expect(afterStudioAct(stuck, ADDRESS, { kind: "action_finished", actionId })).rejects.toBeInstanceOf(StudioProductionWaiting);
     await finish();
     expect(await afterStudioAct(served(world), ADDRESS, { kind: "action_finished", actionId })).toBe("delivered");
     const [next] = await outstandingStudioActions(world.db, ADDRESS);
@@ -142,27 +159,61 @@ describe("a production check that is still outstanding keeps the delivery that f
       journal.write();
       return appended;
     });
-    expect(await deliverStudioJournalAct(stuck, ADDRESS, token, null)).toBe("stopped");
+    expect(await deliverStudioJournalAct(stuck, ADDRESS, token, null)).toBe("waiting");
     expect(await retriesKept(world)).toHaveLength(1);
     await finish();
-    expect(await deliverStudioJournalAct(served(world), ADDRESS, token, null)).toBe("delivered");
+    // The kept act is due again after its pause.
+    expect(await deliverStudioJournalAct({ ...served(world), clock: () => clock() + 120_000 }, ADDRESS, token, null)).toBe("delivered");
     expect(await retriesKept(world)).toEqual([]);
   });
 
   test("the sweep keeps the finished work's obligation until the check is done, and delivers it then", async () => {
     const { world, actionId, stuck, finish } = await held();
     await armStudioActionAfterWork({ db: world.db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS }, ADDRESS, actionId, clock() + 60_000, async () => { });
-    // The sweep's own clock moves between passes, so an obligation the first pass deferred is due again.
-    let now = clock();
+    // The obligation is armed due after the action's lease, so the sweep's clock starts past it. A kept obligation is due again after a pause, not at once.
+    let now = clock() + 2 * LEASE_MS;
     const sweep = (rt: StudioRuntime) => sweepStudioWork({ ...sweepRuntime(world, rt), clock: () => now }, { budgetMs: 45_000 });
     await sweep(stuck);
     expect(Object.keys((await readStudioAfterWork(world.db, ADDRESS))?.obligations ?? {})).toEqual([actionId]);
+    expect((await readStudioAfterWork(world.db, ADDRESS))?.obligations[actionId]?.dueAtMs).toBe(now + STUDIO_WAITING_RETRY_MS);
     await finish();
-    now += 120_000;
+    now += STUDIO_WAITING_RETRY_MS;
     await sweep(served(world));
     expect(Object.keys((await readStudioAfterWork(world.db, ADDRESS))?.obligations ?? {})).not.toContain(actionId);
     const [next] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, next!.id)).toMatchObject({ shotId: "SH02", artifact: "shot-still" });
+  });
+
+  test("an agent's read is not the driver's check: the delivery completes, and the act is not kept for it", async () => {
+    const { world, actionId, stuck } = await held();
+    // The outstanding action is an agent's read waiting for an assistant to connect, not a check this driver wrote.
+    const [gate] = await outstandingStudioActions(world.db, ADDRESS);
+    await world.db.transaction(async (tx) => {
+      const path = hostedActionPath(ADDRESS.accountId, gate!.id);
+      const current = await tx.get<Action>(path);
+      tx.set(path, { ...current!, payload: { ...(current!.payload as Record<string, Json>), authority: "agent" } });
+    });
+    expect(await afterStudioAct(stuck, ADDRESS, { kind: "action_finished", actionId })).toBe("delivered");
+    const token = await world.db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, clock(), null);
+      const appended = journal.append({ kind: "retry", stageId: "sources", retryId: `retry_${"0".repeat(32)}` });
+      journal.write();
+      return appended;
+    });
+    expect(await deliverStudioJournalAct(stuck, ADDRESS, token, null)).toBe("delivered");
+    expect(await retriesKept(world)).toEqual([]);
+  });
+
+  test("a kept act is due again after a pause with its failures as they were, and the sweep goes on past it to the next entry", async () => {
+    const { world, stuck } = await held();
+    await world.db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, clock(), null);
+      for (const n of [0, 1]) journal.append({ kind: "retry", stageId: "sources", retryId: `retry_${String(n).repeat(32)}` });
+      journal.write();
+    });
+    await sweepStudioWork({ ...sweepRuntime(world, stuck), deliverJournalAct: (address, token, epoch) => deliverStudioJournalAct(stuck, address, token, epoch) }, { budgetMs: 45_000 });
+    // Both were tried in the one pass: the first being kept did not stop the sweep.
+    expect((await retriesKept(world)).map((entry) => [entry.dueAtMs > clock(), entry.failures])).toEqual([[true, 0], [true, 0]]);
   });
 });
 
@@ -217,7 +268,7 @@ describe("the person's Try again on a held step", () => {
     expect(entries.map((entry) => entry.act)).toEqual([{ kind: "retry", stageId: "sources", retryId: r2 }]);
     // The work finishes; the kept press is delivered and finds the step made.
     expect((await runAction(world.db, world.runtime, open!.id)).outcome.outcome).toBe("result");
-    expect(await deliverStudioJournalAct(rt, ADDRESS, { key: entries[0]!.key, tokenId: entries[0]!.tokenId }, null)).toBe("delivered");
+    expect(await deliverStudioJournalAct({ ...rt, clock: () => clock() + 120_000 }, ADDRESS, { key: entries[0]!.key, tokenId: entries[0]!.tokenId }, null)).toBe("delivered");
     expect(await retriesKept(world)).toEqual([]);
     expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
     // The step is not held now.

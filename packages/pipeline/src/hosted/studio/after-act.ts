@@ -23,7 +23,7 @@ import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
-import { StudioFollowOnWaiting } from "./held-gates.ts";
+import { StudioProductionWaiting } from "./held-gates.ts";
 import type { StudioProductionAct } from "./production-ports.ts";
 import type { StudioAct } from "./act.ts";
 
@@ -284,7 +284,7 @@ async function productionActOf(rt: StudioRuntime, address: StudioAddress, act: S
 async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act: StudioAct, _expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   if (scope !== undefined || rt.production === undefined) return;
   const step = await rt.production.afterAct(rt, address, await productionActOf(rt, address, act));
-  if (step.waiting === true && act.kind !== "commission") throw new StudioFollowOnWaiting();
+  if (step.waiting === true && act.kind !== "commission") throw new StudioProductionWaiting();
 }
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
