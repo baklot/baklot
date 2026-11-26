@@ -48,7 +48,9 @@ export interface StudioStageModule {
   readonly callReadiness?: (ctx: StudioStageContext) => Promise<{ readonly ready: true } | { readonly ready: false; readonly line: string }>;
   readonly requiresRenderedGateInputs?: boolean;
   readonly waitingLine?: (ctx: StudioStageContext) => string | null;
-  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"]) => Promise<StudioReviewSource | null>;
+  /** The state-only agent read passes `stat`, which reads granted-media state. A hook that otherwise reads only state sets `reviewSourceStateOnly`, and uses `stat` wherever it would read the media store. */
+  readonly reviewSource?: (rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"], stat?: StudioReviewStat) => Promise<StudioReviewSource | null>;
+  readonly reviewSourceStateOnly?: true;
   readonly starts?: (ctx: StudioStageContext, call: "accept" | "send_back" | "choose", choice: string | null) => Promise<readonly StudioStartsItem[]>;
   readonly agentContext?: (rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord) => Promise<{ readonly kind: string; readonly value: Json } | null>;
   readonly checkCandidate?: (rt: StudioRuntime, address: StudioAddress, input: {
@@ -61,10 +63,13 @@ export interface StudioStageModule {
   readonly canMake?: (rt: StudioRuntime, address: StudioAddress) => Promise<{ readonly ok: true } | { readonly ok: false; readonly line: string; readonly links: readonly StudioLineLink[] }>;
 }
 
+/** How a review source finds the stored file behind a digest: the media store, or the granted-media state when the read may not contact media. */
+export type StudioReviewStat = (address: StudioAddress, digest: string) => Promise<StudioStoredMedia | null>;
+
 /** Construct the same stage source from either execution or persisted metadata. */
 export async function genericStudioReviewSource(
   rt: StudioRuntime, address: StudioAddress, version: number, stageId: StudioStageDefinition["id"],
-  stat: (address: StudioAddress, digest: string) => Promise<StudioStoredMedia | null>,
+  stat: StudioReviewStat,
 ): Promise<StudioReviewSource | null> {
   if (!creativeStationSchema.safeParse(stageId).success) return null;
   const definition = loadStudioStageRegistry().byId[stageId];
