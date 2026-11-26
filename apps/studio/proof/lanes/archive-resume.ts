@@ -9,7 +9,8 @@ import { studioWorkRuntime } from "../../server/runtime.ts";
 import { runProductionWork } from "../../server/work-main.ts";
 import { writeIdentity } from "../../server/identity.ts";
 import { providerCredentialPath, studioVault } from "../../server/vault.ts";
-import { connectProofAgent, openProofMcp, PROOF_AGENT_REDIRECT_URI, type FetchLike } from "../agent.ts";
+import { connectProofAgent, openProofMcp, type FetchLike } from "../agent.ts";
+import { consentInBrowser } from "../consent.ts";
 import { openBrowserSession, type BrowserSession } from "../browser.ts";
 import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
 import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_OTHER_IMAGE_DIGEST, PROOF_ROLLOUT_ID, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
@@ -589,28 +590,10 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const settledProductionId = await proveConnectedSettled(db, local, settledOwner.page, settledAccountId);
     requireThat(settledProductionId !== controlProductionId && settledProductionId !== legacyProductionId, "the settled control reused another production");
 
-    const connected = await connectProofAgent({
-      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
-        await page.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
-        await page.goto(authorizeUrl, { waitUntil: "load" });
-        await page.waitForSelector('main[data-screen="consent"][data-ready="true"]');
-        const callback = page.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
-        await page.click('[data-consent] button[data-action="allow"]');
-        return (await callback).url();
-      }
-    });
+    const connected = await connectProofAgent({ origin: local.origin, fetch: localFetch, consent: consentInBrowser(page) });
     client = await openProofMcp(connected);
     const activePage = activeOwner.page;
-    const activeConnected = await connectProofAgent({
-      origin: local.origin, fetch: localFetch, consent: async (authorizeUrl) => {
-        await activePage.route((url) => url.href.startsWith(PROOF_AGENT_REDIRECT_URI), (route) => route.fulfill({ status: 200, contentType: "text/plain", body: "callback received" }));
-        await activePage.goto(authorizeUrl, { waitUntil: "load" });
-        await activePage.waitForSelector('main[data-screen="consent"][data-ready="true"]');
-        const callback = activePage.waitForRequest((request) => request.url().startsWith(PROOF_AGENT_REDIRECT_URI));
-        await activePage.click('[data-consent] button[data-action="allow"]');
-        return (await callback).url();
-      },
-    });
+    const activeConnected = await connectProofAgent({ origin: local.origin, fetch: localFetch, consent: consentInBrowser(activePage) });
     activeClient = await openProofMcp(activeConnected);
     const initialList = toolBody(await client.callTool({ name: "studio_work_list", arguments: { productionId: F3_PRODUCTION_ID } }));
     const items = initialList.items;
