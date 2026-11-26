@@ -128,7 +128,9 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
    if (bytes === null) throw new HttpError(404, "not_found");
    ctx.send(range === null ? 200 : 206, { "content-type": item.mediaType, "content-length": String(bytes.length), "accept-ranges": "bytes", "cache-control": "private, no-store", ...(range === null ? {} : { "content-range": `bytes ${selected.start}-${selected.end}/${item.bytes}` }) }, bytes);
   }) },
-  { method: "PUT", path: "/api/studio/checks/files/sha256/:hex", bodyLimit: STUDIO_CHECKS_MAX_BYTES, bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => { const { checks } = await access(ctx, true); await checks.store.put(digest(ctx), ctx.body); ctx.json(200, { stored: true }); }) },
+  { method: "PUT", path: "/api/studio/checks/files/sha256/:hex", bodyLimit: STUDIO_CHECKS_MAX_BYTES, bearerRefusalStatus: 401,
+   authorizeBody: async ctx => { await access(ctx, true); digest(ctx); },
+   handle: ctx => answer(ctx, async () => { const { checks } = await access(ctx, true); await checks.store.put(digest(ctx), ctx.body); ctx.json(200, { stored: true }); }) },
   { method: "GET", path: "/api/studio/checks/:instrument/:medium", bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => { ctx.json(200, (await detail(ctx, params(ctx))).page); }) },
   { method: "POST", path: "/api/studio/checks/:instrument/:medium/runs", bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => {
    const { checks, actor } = await access(ctx, true); const target = params(ctx); const body = bodyOf(ctx);

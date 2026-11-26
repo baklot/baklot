@@ -18,6 +18,12 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { SERIES_BIBLE_ID } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import {
+ assertCoverageFloorBase,
+ COVERAGE_FLOOR_PATH,
+ floorAtRef,
+ mediaCoverage,
+ parseCoverageFloor,
+ updatedCoverageFloor,
  buildGateRelease,
  DATA_PATH,
  implementationClosure,
@@ -466,11 +472,10 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
   }
  });
 
- test("a check with no example that must fail, or none that must pass, leaves its instrument with no set", () => {
+ test("a check with no good or no bad example violates the retained coverage floor", () => {
   for (const expect2 of ["not_pass", "pass"]) {
    const broken = withManifest2("loudness-measured", "audio", (manifest) => { manifest.controls = manifest.controls.filter((control) => !(control.check === "integrated" && control.expect === expect2)); });
-   expect(controlsOf(broken, "loudness-measured")).toEqual([]);
-   expect(controlsOf(broken, "narration-overlap")).toEqual(["audio"]);
+   expect(() => buildGateRelease(broken)).toThrow("loudness-measured.audio: integrated");
   }
  });
 
@@ -478,12 +483,12 @@ describe("the media control sets and the worker in the release (W2-MEASURE)", ()
   const extra = withManifest2("still-decode-dimensions", "image", (manifest) => { manifest.controls = [...manifest.controls, { ...manifest.controls[0]!, check: "not-a-check" }]; });
   expect(controlsOf(extra, "still-decode-dimensions")).toEqual([]);
   const invalid = withManifest2("still-decode-dimensions", "image", (manifest) => { manifest.schemaVersion = 2; });
-  expect(controlsOf(invalid, "still-decode-dimensions")).toEqual([]);
+  expect(() => buildGateRelease(invalid)).toThrow("still-decode-dimensions.image: missing set");
  });
 
  test("a manifest under another name, or one more byte of the file it names, or a missing file, leaves no set", () => {
   const renamed = { ...BASE_INPUT, mediaControls: BASE_INPUT.mediaControls.map((item) => (item.file === mediaFile("still-decode-dimensions", "image") ? { file: mediaFile("still-decode-dimensions", "photoreal"), bytes: item.bytes } : item)) };
-  expect(controlsOf(renamed, "still-decode-dimensions")).toEqual([]);
+  expect(() => buildGateRelease(renamed)).toThrow("invalid or duplicate media set");
   const first = JSON.parse(readFileSync(resolve(REPO_ROOT, mediaFile("still-decode-dimensions", "image")), "utf8")) as { controls: { subject: { media: { sha256: string }[] } }[] };
   const named = `${MEDIA_FILES_DIR}/${first.controls[0]!.subject.media[0]!.sha256.slice("sha256:".length)}`;
   expect(controlsOf(appended(named), "still-decode-dimensions")).toEqual([]);
@@ -602,7 +607,7 @@ describe("confirmation-bound release arming", () => {
 
  test("refuses a missing set or a changed manifest digest", () => {
   const record = confirmation();
-  expect(() => buildGateRelease(inputWith(record, BASE_INPUT.mediaControls.filter((item) => item.file !== mediaFile)))).toThrow("no unique media set");
+  expect(() => buildGateRelease({ ...inputWith(record, BASE_INPUT.mediaControls.filter((item) => item.file !== mediaFile)), coverageFloor: {} })).toThrow("no unique media set");
   expect(() => buildGateRelease(inputWith({ ...record, manifestDigest: studioDigest("other") }))).toThrow("manifest digest mismatch");
  });
 
@@ -619,7 +624,7 @@ describe("confirmation-bound release arming", () => {
   manifest.controls = manifest.controls.filter((control) => !(control.check === "blank" && control.expect === "not_pass"));
   const changed = Buffer.from(JSON.stringify(manifest));
   const files = BASE_INPUT.mediaControls.map((item) => item.file === mediaFile ? { ...item, bytes: changed } : item);
-  expect(() => buildGateRelease(inputWith(bind({ ...record, manifestDigest: digest(changed) }), files))).toThrow("lacks good and bad examples");
+  expect(() => buildGateRelease({ ...inputWith(bind({ ...record, manifestDigest: digest(changed) }), files), coverageFloor: {} })).toThrow("lacks good and bad examples");
  }, 30_000);
 
  test("arms a registered judged check, but refuses an agent read without an executor", () => {
@@ -651,4 +656,47 @@ describe("confirmation-bound release arming", () => {
   const agentRead = { ...manifest, instrument: "produce-assessment", medium: "photoreal" };
   expect(() => buildGateRelease(setup(agentRead, []))).toThrow("no registered executor");
  }, 30_000);
+
+ test("refuses promotion of the real still candidate when it drops size", () => {
+  const file = resolve(REPO_ROOT, "manifests/studio-controls/candidates/still-decode-dimensions.image.json");
+  const candidate = readFileSync(file);
+  const files = BASE_INPUT.mediaControls.map((item) => item.file === mediaFile ? { ...item, bytes: candidate } : item);
+  expect(() => buildGateRelease({ ...BASE_INPUT, mediaControls: files })).toThrow("still-decode-dimensions.image: size");
+ });
+
+ test("floor updates only grow, and bootstrap requires exact base coverage", () => {
+  const coverage = mediaCoverage(BASE_INPUT.mediaControls);
+  const floor = parseCoverageFloor(BASE_INPUT.coverageFloor);
+  expect(updatedCoverageFloor(floor, BASE_INPUT.mediaControls)).toEqual(coverage);
+  const smaller = { ...floor, [instrument + "." + medium]: ["blank", "decodes", "shape"] };
+  expect(updatedCoverageFloor(smaller, BASE_INPUT.mediaControls)[instrument + "." + medium]).toContain("size");
+  expect(() => updatedCoverageFloor({ ...floor, [instrument + "." + medium]: ["blank", "decodes", "missing", "shape", "size"] }, BASE_INPUT.mediaControls)).toThrow("missing");
+  expect(() => assertCoverageFloorBase(floor, null, coverage)).not.toThrow();
+  expect(() => assertCoverageFloorBase(smaller, null, coverage)).toThrow("size");
+  expect(() => assertCoverageFloorBase(floor, null)).toThrow("unavailable");
+  expect(() => assertCoverageFloorBase(smaller, floor)).toThrow("size");
+  expect(() => assertCoverageFloorBase(floor, smaller)).not.toThrow();
+ });
+
+ test("bootstrap reads validated base media only when the base floor is genuinely absent", () => {
+  const commit = "f".repeat(40);
+  const git = (args: readonly string[]): string => {
+   if (args[0] === "rev-parse") return commit;
+   if (args[0] === "ls-tree" && args.includes(COVERAGE_FLOOR_PATH)) return "";
+   if (args[0] === "ls-tree") return `${BASE_INPUT.mediaControls.map((item) => item.file).join("\0")}\0`;
+   if (args[0] === "show") {
+    const path = args[1]?.slice(commit.length + 1);
+    const item = BASE_INPUT.mediaControls.find((candidate) => candidate.file === path);
+    if (item === undefined) throw new Error("unreadable base object");
+    return Buffer.from(item.bytes).toString("utf8");
+   }
+   throw new Error("unexpected git command");
+  };
+  const base = floorAtRef("base", git);
+  expect(base.floor).toBeNull();
+  expect(base.media).toEqual(mediaCoverage(BASE_INPUT.mediaControls));
+  expect(() => assertCoverageFloorBase(parseCoverageFloor(BASE_INPUT.coverageFloor), base.floor, base.media)).not.toThrow();
+  expect(() => floorAtRef("missing", () => { throw new Error("invalid ref"); })).toThrow("invalid ref");
+  expect(() => floorAtRef("base", (args) => args[0] === "show" ? "not-json" : git(args))).toThrow("invalid base media set");
+ });
 });

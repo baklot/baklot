@@ -4,7 +4,7 @@ import { checkJudgeSchema } from "../../../packages/core/src/studio/gate-release
 import { checkConfirmationSchema, hasStudioReleaseOrderedChecks } from "../../../packages/core/src/studio/check-confirmation.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { readStudioCheckView, StudioCheckRefused, studioCheckCallPath, studioCheckRunPath, type StudioCheckCall, type StudioCheckRun, type StudioCheckSources } from "../../../packages/pipeline/src/hosted/studio/control-sets.ts";
+import { readStudioCheckView, studioCheckRunMet, StudioCheckRefused, studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckCandidate, type StudioCheckCall, type StudioCheckRun, type StudioCheckSources } from "../../../packages/pipeline/src/hosted/studio/control-sets.ts";
 import { studioCheckLatestReadPath } from "../../../packages/pipeline/src/hosted/studio/control-runs.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 import type { StudioSharedAgent } from "./mcp-shared.ts";
@@ -30,7 +30,7 @@ async function call(db: StateDatabase, sources: StudioCheckSources, agent: Studi
   if (!await visible(db, sources, agent)) return failure("unknown_tool");
   if (typeof args !== "object" || args === null || Array.isArray(args) || Object.keys(args).length !== 0) return failure("invalid_arguments");
   const seen = new Set<string>();
-  const sets: { instrument: string; medium: ControlMedium; manifestDigest: string; runId: string | null; runDigest: string | null; callId: string | null; recordDigest: string | null; call: StudioCheckCall | null }[] = [];
+  const sets: { instrument: string; medium: ControlMedium; manifestDigest: string; runId: string | null; runDigest: string | null; callId: string | null; recordDigest: string | null; call: StudioCheckCall | null; candidate: StudioCheckCandidate }[] = [];
   for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
    if (node.authority === "human") continue;
    for (const medium of node.media) {
@@ -45,7 +45,7 @@ async function call(db: StateDatabase, sources: StudioCheckSources, agent: Studi
       const judge = checkJudgeSchema.safeParse(pointer?.judge);
       if (pointer?.manifestDigest === view.candidate.manifestDigest && judge.success) view = await readStudioCheckView(db, sources, node.instrument, medium, person, judge.data);
      }
-     sets.push({ instrument: node.instrument, medium, manifestDigest: view.candidate.manifestDigest, runId: view.run?.runId ?? null, runDigest: view.run ? studioDigest(view.run) : null, callId: view.latestCall?.callId ?? null, recordDigest: view.latestCall?.recordDigest ?? null, call: view.latestCall });
+     sets.push({ instrument: node.instrument, medium, manifestDigest: view.candidate.manifestDigest, runId: view.run?.runId ?? null, runDigest: view.run ? studioDigest(view.run) : null, callId: view.latestCall?.callId ?? null, recordDigest: view.latestCall?.recordDigest ?? null, call: view.latestCall, candidate: view.candidate });
     } catch (error) {
      if (!(error instanceof StudioCheckRefused) || error.code !== "not_found") throw error;
     }
@@ -63,8 +63,12 @@ async function call(db: StateDatabase, sources: StudioCheckSources, agent: Studi
      const digest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: call.instrument, medium: call.medium, manifestDigest: call.manifestDigest, runId: call.runId, runDigest: call.runDigest, checks: call.checks, judge: call.judge });
      const storedCall = await tx.get<StudioCheckCall>(studioCheckCallPath(call.instrument, call.medium, call.callId));
      const run = await tx.get<StudioCheckRun>(studioCheckRunPath(call.instrument, call.medium, call.runId));
+     const head = await tx.get<{ runId: string; runDigest: string }>(studioCheckRunHeadPath(call.instrument, call.medium, call.manifestDigest, call.judge));
+     const callHead = await tx.get<{ callId: string }>(studioCheckCallHeadPath(call.instrument, call.medium, call.manifestDigest, call.judge));
      if (account?.format === "studio-account-v1" && digest === call.recordDigest && Number.isFinite(new Date(call.at).getTime())
-      && storedCall !== null && studioDigest(storedCall) === studioDigest(call) && run !== null && studioDigest(run) === call.runDigest) {
+      && storedCall !== null && studioDigest(storedCall) === studioDigest(call) && run !== null && studioDigest(run) === call.runDigest
+      && head?.runId === call.runId && head.runDigest === call.runDigest && callHead?.callId === call.callId
+      && studioCheckRunMet(set.candidate, run) && studioDigest(run.checks) === studioDigest(call.checks) && studioDigest(run.judge) === studioDigest(call.judge)) {
       const value = {
        schemaVersion: 1, instrument: call.instrument, medium: call.medium, callId: call.callId, recordDigest: call.recordDigest,
        manifestDigest: call.manifestDigest, runId: call.runId, runDigest: call.runDigest, confirmedAt: new Date(call.at).toISOString(),
@@ -74,7 +78,9 @@ async function call(db: StateDatabase, sources: StudioCheckSources, agent: Studi
       if (checkConfirmationSchema.safeParse(value).success && hasStudioReleaseOrderedChecks(value)) confirmation = value;
      }
     }
-    output.push({ ...set, confirmation });
+    const { candidate: _candidate, ...publicSet } = set;
+    const staleAccept = call?.call === "accept" && confirmation === null;
+    output.push(staleAccept ? { ...publicSet, call: null, callId: null, recordDigest: null, runId: null, runDigest: null, confirmation } : { ...publicSet, confirmation });
    }
    return { content: [{ type: "text", text: JSON.stringify({ sets: output }) }] };
   });

@@ -189,7 +189,18 @@ describe("Checks screens in the browser", () => {
     const state = fake();
     await withBrowser(state, async (session) => {
       const page = session.page;
-      await open(page, "/account/checks", "checks");
+      // Arrive as a person does, from another page by the bar's Checks link: the Checks sheet loads with the screen.
+      await open(page, "/studio", "studio");
+      expect(await page.locator('link[rel="stylesheet"][href^="/l-g-"]').count()).toBe(0);
+      await page.click('#topbar a[href="/account/checks"]');
+      await page.waitForSelector('main[data-screen="checks"][data-ready="true"]', { timeout: 20_000 });
+      expect(await page.locator('link[rel="stylesheet"][href^="/l-g-"]').count()).toBe(1);
+      // Rules only the Checks sheet carries are in force: the gap under a group's heading and a row name's 44 px target.
+      expect(await page.evaluate(() => {
+        const heading = document.querySelector("main .checks-group > h2");
+        const name = document.querySelector("main .checks-name");
+        return [heading === null ? null : getComputedStyle(heading).marginBottom, name === null ? null : getComputedStyle(name).minHeight];
+      })).toEqual(["12px", "44px"]);
       expect(await page.locator('#topbar nav[aria-label="Account"] a').allTextContents()).toEqual(["Passkey", "Providers", "Tools", "Connected agents", "Checks", "Spending limits"]);
       expect(await page.getAttribute('#topbar a[href="/account/checks"]', "aria-current")).toBe("page");
       expect(await page.textContent("main h1")).toBe(state.list.title);

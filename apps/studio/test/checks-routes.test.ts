@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { request as nodeRequest, type IncomingMessage } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ async function fixture(beforeMeasure?: () => Promise<void>) {
  async function request(method: string, url: string, body?: Uint8Array, headers: Record<string, string> = {}) {
   return loopbackRequest(port, { method, path: url, body, headers: { origin: deps.config.publicOrigin, "x-csrf-token": session().csrfToken, ...headers } });
  }
- return { db, deps, store, request, setAccount: (id: string) => { account = id; }, close: async () => { await closeServer(server); await store.dispose(); } };
+ return { db, deps, store, request, server, port, setAccount: (id: string) => { account = id; }, close: async () => { await closeServer(server); await store.dispose(); } };
 }
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
 
@@ -57,6 +58,25 @@ test("every checks route is hidden from a non-confirmer", async () => {
    expect(response.status, `${method} ${url}`).toBe(404);
    expect(JSON.parse(response.body)).toEqual({ error: "not_found" });
   }
+ } finally { await f.close(); }
+});
+
+test("a non-confirmer is refused before an oversized upload body is consumed", async () => {
+ const f = await fixture(); f.setAccount(OTHER_ACCOUNT);
+ let incoming: IncomingMessage | undefined;
+ f.server.prependListener("request", req => { incoming = req; });
+ try {
+  const { promise, resolve, reject } = Promise.withResolvers<number>();
+  const req = nodeRequest({ host: "127.0.0.1", port: f.port, path: `/api/studio/checks/files/sha256/${digest.slice(7)}`, method: "PUT", headers: { "content-length": String(256 * 1024 * 1024 + 1), origin: f.deps.config.publicOrigin, "x-csrf-token": browserSession(OTHER_ACCOUNT, f.deps.clock.now()).csrfToken }, agent: false }, res => {
+   res.resume(); res.once("end", () => resolve(res.statusCode ?? 0));
+  });
+  // This socket liveness test must fail rather than wait forever when the server reads the unsent body.
+  req.setTimeout(1500, () => { req.destroy(); reject(new Error("the server waited for the upload body")); });
+  req.once("error", reject);
+  req.flushHeaders();
+  const result = await promise;
+  expect(result).toBe(404);
+  expect(incoming?.listenerCount("data")).toBe(0);
  } finally { await f.close(); }
 });
 

@@ -41,6 +41,7 @@ import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
+import { loadChecksStyles } from "./checks-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
@@ -350,7 +351,7 @@ async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
 async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
   const view = await accountView(signedIn, () => checksApi.list(context.signal));
   if (view === null || context.signal.aborted) return;
-  const [{ checksScreen }] = await Promise.all([checksScreens(), loadSharedStyles().catch(() => undefined)]);
+  const [{ checksScreen }] = await Promise.all([checksScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
   if (context.signal.aborted) return;
   drawChrome({ place: "checks" });
   show("checks", "Checks", [checksScreen(view, {
@@ -373,7 +374,7 @@ async function renderCheckSet(context: RouteContext, signedIn: SessionView, noti
   const medium = context.params.medium ?? "";
   const view = await accountView(signedIn, () => checksApi.set(instrument, medium, context.signal));
   if (view === null || context.signal.aborted) return;
-  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), loadSharedStyles().catch(() => undefined)]);
+  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
   if (context.signal.aborted) return;
   drawChrome({ place: "checks" });
   const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>

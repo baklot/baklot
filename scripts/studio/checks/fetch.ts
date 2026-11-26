@@ -3,6 +3,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { mkdir, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { studioChecksObjectKey } from "../../../apps/studio/server/checks-store.ts";
 import { CloudGcsStorageDriver, type GcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { EXAMPLES_DIR, loadCheckSets, type CheckSet } from "./sources.ts";
 
@@ -42,7 +43,7 @@ export async function fetchCheckExamples(options: CheckFetchOptions): Promise<st
   } else {
    const temporary = `${target}.${randomUUID()}.tmp`;
    try {
-    const metadata = await driver.downloadToFile(options.bucket, `studio-checks/sha256/${hex.slice(0, 2)}/${hex}`, temporary);
+    const metadata = await driver.downloadToFile(options.bucket, studioChecksObjectKey(digest), temporary);
     if (metadata === null) throw new Error(`example not found: ${digest}`);
     await verifyExample(temporary, digest, bytes);
     await rename(temporary, target);

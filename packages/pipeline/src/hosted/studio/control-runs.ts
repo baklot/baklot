@@ -4,10 +4,10 @@ import { creativeStationSchema, type CreativeStation } from "../../../../core/sr
 import { selectProvider, type SelectionQuote } from "../../../../core/src/provider-selection.ts";
 import type { StudioCheckJudge } from "../../../../core/src/studio/gate-release.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath } from "../operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction, type ProviderOperation } from "../operation-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { studioDigest, type StudioInstrumentMeasured, type StudioPerson } from "./contract.ts";
-import { loadStudioCheckCandidate, readStudioCheckView, StudioCheckRefused, studioCheckCallHeadPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckRun, type StudioCheckSources } from "./control-sets.ts";
+import { loadStudioCheckCandidate, readStudioCheckView, studioCheckFilesMissing, StudioCheckRefused, studioCheckCallHeadPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckRun, type StudioCheckSources } from "./control-sets.ts";
 import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld } from "./admission.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { interpretationQuote } from "./interpretation-pricing.ts";
@@ -151,7 +151,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
  const quote = await quoteStudioCheckRead({ db, sources, actor, instrument, medium, productionId, port, keys, pin: judge, ...(options.catalog === undefined ? {} : { catalog: options.catalog }), ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.registry === undefined ? {} : { registry: options.registry }) });
  const view = await readStudioCheckView(db, sources, instrument, medium, actor, judge);
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
- if (view.candidate.files.some(file => !file.present)) throw new StudioCheckRefused("files_missing");
+ if (studioCheckFilesMissing(view.candidate)) throw new StudioCheckRefused("files_missing");
  const candidate = view.candidate;
  const { read, station } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS);
  const address = { accountId: actor.accountId, productionId };
@@ -167,7 +167,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   if (!await sources.allowed(actor, tx)) throw new StudioCheckRefused("not_found");
   const head = await tx.get<{ runId: string; runDigest: string }>(headPath);
   const call = await tx.get<{ callId: string }>(callPath);
-  if ((head?.runId ?? null) !== (view.run?.runId ?? null) || (call?.callId ?? null) !== (view.latestCall?.callId ?? null)) throw new StudioCheckRefused("view_changed");
+  if (studioDigest({ head, call }) !== studioDigest({ head: view.runHead, call: view.callHead })) throw new StudioCheckRefused("view_changed");
   return { head, call };
  });
  const guard = async (tx: StateTransaction): Promise<void> => {
@@ -187,6 +187,29 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   if (previous?.runId !== runId || previous.state !== "running") tx.set(attemptPath, { format: "studio-check-read-attempt-v1", runId, state: "running" } satisfies ReadAttempt);
  });
  const results: StudioCheckRun["results"][number][] = [];
+ const releaseUnsent = async (actionId: string, completed: number): Promise<void> => {
+  try {
+   const membership = await prepareActionOperationMembership(db, actor.accountId, productionId, actionId);
+   await db.transaction(async tx => {
+    await assertStudioWorkActive(tx, address, work.epoch);
+    const head = await verifyPreparedActionOperationMembershipInTransaction(tx, actor.accountId, membership);
+    const action = await tx.get<Action>(hostedActionPath(actor.accountId, actionId));
+    const attempt = await tx.get<ReadAttempt>(attemptPath);
+    const operations = await Promise.all(membership.operationIds.map(id => tx.get<ProviderOperation>(hostedOperationPath(actor.accountId, id))));
+    const unsent = operations.every(operation => operation !== null && operation.state === "not_submitted" && operation.dispatchConsumed !== true && operation.actualMicros === 0 && operation.costEvidenceDigest === "hosted:cancelled-before-dispatch");
+    if (!action || action.status !== "running" || action.claimId !== `claim-${studioDigest({ actionId })}` || attempt?.runId !== runId || head.stateCounts.not_submitted !== head.count || !unsent) return;
+    if (head.count === 0) {
+     tx.delete(hostedActionPath(actor.accountId, actionId));
+     tx.delete(hostedActionOperationIndexPath(actor.accountId, actionId));
+    } else {
+     tx.set(hostedActionPath(actor.accountId, actionId), { ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null, result: { format: "checks-unsent-v1" }, updatedAtMs: clock() });
+    }
+    if (completed === 0) tx.delete(attemptPath);
+   });
+  } catch {
+   // Failure to prove non-submission leaves the attempt fenced.
+  }
+ };
  for (const [index, control] of candidate.manifest.controls.entries()) {
   const partPath = `studioChecks/${instrument}~${medium}/readResults/${Buffer.from(`${runId}/${control.id}`).toString("base64url")}`;
   const prior = await db.get<{ manifestDigest: string; judgeDigest: string; result: StudioCheckRun["results"][number] }>(partPath);
@@ -201,9 +224,15 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   const action: Action = { id: actionId, productionId, kind: "studio.agent-work", paid: false, payload: { operationClass: "gate-instrument" }, fingerprint: actionId, status: "running", epoch: lease.epoch, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, workEpoch: work.epoch, createdAtMs: now, updatedAtMs: now, result: null };
   await db.transaction(async tx => {
    await guard(tx);
-   if (await tx.get(hostedActionPath(actor.accountId, actionId))) throw new StateConflict("the previous read attempt is unresolved");
-   tx.create(hostedActionPath(actor.accountId, actionId), action);
-   tx.create(hostedActionOperationIndexPath(actor.accountId, actionId), emptyActionOperationIndex(productionId, actionId));
+   const existing = await tx.get<Action>(hostedActionPath(actor.accountId, actionId));
+   if (existing !== null) {
+    const head = await readActionOperationIndexInTransaction(tx, actor.accountId, productionId, actionId);
+    if (existing.status !== "failed" || typeof existing.result !== "object" || existing.result === null || Array.isArray(existing.result) || existing.result.format !== "checks-unsent-v1" || head.stateCounts.not_submitted !== head.count) throw new StudioCheckReadUnresolved();
+    tx.set(hostedActionPath(actor.accountId, actionId), action);
+   } else {
+    tx.create(hostedActionPath(actor.accountId, actionId), action);
+    tx.create(hostedActionOperationIndexPath(actor.accountId, actionId), emptyActionOperationIndex(productionId, actionId));
+   }
   });
   const neutral = `example-${index + 1}`;
   const question = read.classified?.question(control.input) ?? null;
@@ -230,10 +259,12 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
    result = item?.result === "pass" ? { controlId: control.id, outcome: "pass", reason: null } : { controlId: control.id, outcome: "not_pass", reason: item?.result === "fail" ? item.reasons[0] ?? "could_not_run" : "could_not_run" };
   } catch (error) {
    if (!(error instanceof StudioModelCallRefused) || error.code !== "invalid_answer") {
-    if (error instanceof StudioModelCallRefused) await db.transaction(async tx => {
-     const attempt = await tx.get<ReadAttempt>(attemptPath);
-     if (attempt?.runId === runId) tx.set(attemptPath, { ...attempt, state: "unresolved" });
-    });
+    if (error instanceof StudioModelCallRefused) {
+     await db.transaction(async tx => {
+      const attempt = await tx.get<ReadAttempt>(attemptPath);
+      if (attempt?.runId === runId) tx.set(attemptPath, { ...attempt, state: "unresolved" });
+     });
+    } else await releaseUnsent(actionId, results.length);
     throw error;
    }
    result = { controlId: control.id, outcome: "not_pass", reason: "could_not_run" };
@@ -256,6 +287,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   if (attempt?.runId !== runId || attempt.state !== "running") throw new StateConflict("the check read attempt moved");
   tx.create(studioCheckRunPath(instrument, medium, runId), run);
   tx.set(headPath, { runId, runDigest: studioDigest(run) });
+  tx.delete(callPath);
   tx.set(studioCheckLatestReadPath(instrument, medium), { manifestDigest: candidate.manifestDigest, judge });
   tx.set(attemptPath, { ...attempt, state: "finished" });
  });
@@ -269,23 +301,28 @@ export async function runStudioCheckSet(options: StudioCheckRunOptions): Promise
  const view = await readStudioCheckView(db, sources, instrument, medium, actor);
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
  const { candidate } = view;
- if (candidate.files.some(file => !file.present)) throw new StudioCheckRefused("files_missing");
+ if (studioCheckFilesMissing(candidate)) throw new StudioCheckRefused("files_missing");
  const entry = (options.registry ?? STUDIO_INSTRUMENTS)[instrument];
  if (candidate.manifest.kind !== "measurement" || entry?.kind !== "media") throw new StudioCheckRefused("not_found");
  const controls = candidate.manifest.controls;
- if (controls.length === 0 || controls.some(control => !(control.check in entry.labels) || entry.judged.includes(control.check) || control.reason === "could_not_run")) throw new StudioCheckRefused("run_not_met");
+ const mechanical = controls.filter(control => !entry.judged.includes(control.check));
+ if (mechanical.length === 0 || new Set(controls.map(control => control.id)).size !== controls.length || controls.some(control => !(control.check in entry.labels) || control.reason === "could_not_run" || control.reason === "not_built_here")) throw new StudioCheckRefused("run_not_met");
  const runHead = studioCheckRunHeadPath(instrument, medium, candidate.manifestDigest, null);
  const callHead = studioCheckCallHeadPath(instrument, medium, candidate.manifestDigest, null);
  const baseline = await db.transaction(async tx => {
   if (!await sources.allowed(actor, tx)) throw new StudioCheckRefused("not_found");
   const run = await tx.get<{ runId: string; runDigest: string }>(runHead);
   const call = await tx.get<{ callId: string }>(callHead);
-  if ((run?.runId ?? null) !== (view.run?.runId ?? null) || (call?.callId ?? null) !== (view.latestCall?.callId ?? null)) throw new StudioCheckRefused("view_changed");
+  if (studioDigest({ run, call }) !== studioDigest({ run: view.runHead, call: view.callHead })) throw new StudioCheckRefused("view_changed");
   return { run, call };
  });
  const runId = `check-run-${randomUUID()}`;
  const results: (StudioCheckRun["results"][number] & { readonly measured?: StudioInstrumentMeasured })[] = [];
  for (const control of controls) {
+  if (entry.judged.includes(control.check)) {
+   results.push({ controlId: control.id, outcome: "not_pass", reason: "not_built_here" });
+   continue;
+  }
   const subject: StudioMediaSubject = {
    medium,
    files: control.subject.media.map(file => ({ role: file.role, digest: file.sha256, label: `${control.label}: ${file.role}` })),
@@ -304,7 +341,7 @@ export async function runStudioCheckSet(options: StudioCheckRunOptions): Promise
  }
  const run: StudioCheckRun & { readonly at: number } = {
   format: "studio-check-run-v1", instrument, medium, manifestDigest: candidate.manifestDigest,
-  runId, checks: [...new Set(controls.map(control => control.check))].sort(), judge: null, results, at: (options.clock ?? Date.now)(),
+  runId, checks: [...new Set(mechanical.map(control => control.check))].sort(), judge: null, results, at: (options.clock ?? Date.now)(),
  };
  const current = await loadStudioCheckCandidate(sources, instrument, medium);
  if (current.manifestDigest !== candidate.manifestDigest || studioDigest(current.files) !== studioDigest(candidate.files)) throw new StudioCheckRefused("view_changed");
@@ -314,6 +351,7 @@ export async function runStudioCheckSet(options: StudioCheckRunOptions): Promise
   if (studioDigest({ run: head, call }) !== studioDigest(baseline)) throw new StudioCheckRefused("view_changed");
   tx.create(studioCheckRunPath(instrument, medium, run.runId), run);
   tx.set(runHead, { runId: run.runId, runDigest: studioDigest(run) });
+  tx.delete(callHead);
  });
  return run;
 }

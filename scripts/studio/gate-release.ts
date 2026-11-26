@@ -19,6 +19,7 @@
  * Pure apart from the reader the caller passes in: renderGateRelease maps the same inputs to the same text, so a second
  * run over the same sources is byte-identical.
  */
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
@@ -38,6 +39,7 @@ import { assemblyEditJudge } from "../../packages/pipeline/src/hosted/studio/ins
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const CONTROLS_DIR = "manifests/studio-controls";
 export const DATA_PATH = "packages/pipeline/src/hosted/studio/release-data.ts";
+export const COVERAGE_FLOOR_PATH = "scripts/studio/coverage-floor.json";
 
 const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
 
@@ -138,6 +140,8 @@ export type GateReleaseInput = {
  readonly confirmations?: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** Every manifest under manifests/studio-controls/media/ (the .json files), as repository paths and bytes. */
  readonly mediaControls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
+ /** The least coverage preserved from the committed media sets. */
+ readonly coverageFloor?: CoverageFloor;
  /** The control media each non-human instrument's graph nodes list, by instrument. */
  readonly graphMedia: Readonly<Record<string, readonly string[]>>;
  readonly techniques: readonly string[];
@@ -230,6 +234,82 @@ function parseJson(bytes: Uint8Array): unknown {
  } catch {
   return undefined;
  }
+}
+
+export type CoverageFloor = Readonly<Record<string, readonly string[]>>;
+
+/** Parse a floor strictly so malformed or duplicate checks never become an empty baseline. */
+export function parseCoverageFloor(value: unknown): CoverageFloor {
+ if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid coverage floor");
+ const result: Record<string, string[]> = {};
+ for (const [key, checks] of Object.entries(value)) {
+  if (!/^[a-z][a-z0-9-]*\.(document|image|photoreal|cel_animation|audio)$/.test(key) || !Array.isArray(checks)) throw new Error(`invalid coverage floor entry: ${key}`);
+  const parsed: string[] = [];
+  for (const check of checks as unknown[]) {
+   if (typeof check !== "string" || !/^[a-z][a-z0-9_-]*$/.test(check)) throw new Error(`invalid coverage floor entry: ${key}`);
+   const previous = parsed[parsed.length - 1];
+   if (previous !== undefined && previous >= check) throw new Error(`unsorted or duplicate coverage floor entry: ${key}`);
+   parsed.push(check);
+  }
+  result[key] = parsed;
+ }
+ return result;
+}
+
+/** A check is covered only when the same manifest has both expected outcomes for it. */
+export function mediaCoverage(items: readonly { readonly file: string; readonly bytes: Uint8Array }[]): CoverageFloor {
+ const result: Record<string, string[]> = {};
+ for (const item of items) {
+  const parsed = validateStudioMediaControls(parseJson(item.bytes));
+  if (!parsed.valid) continue;
+  const manifest = parsed.value, key = `${manifest.instrument}.${manifest.medium}`;
+  if (item.file !== `${MEDIA_CONTROLS_DIR}/${key}.json` || Object.hasOwn(result, key)) throw new Error(`invalid or duplicate media set: ${item.file}`);
+  result[key] = [...new Set(manifest.controls.map((control) => control.check))].filter((check) =>
+   manifest.controls.some((control) => control.check === check && control.expect === "pass")
+   && manifest.controls.some((control) => control.check === check && control.expect === "not_pass")).sort();
+ }
+ return Object.fromEntries(Object.entries(result).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/** Refuse removal of any named set or previously covered check. */
+export function assertCoverageFloor(floor: CoverageFloor, coverage: CoverageFloor): void {
+ const missing: string[] = [];
+ for (const [set, checks] of Object.entries(floor)) {
+  if (!Object.hasOwn(coverage, set)) { missing.push(`${set}: missing set`); continue; }
+  for (const check of checks) if (!coverage[set]?.includes(check)) missing.push(`${set}: ${check}`);
+ }
+ if (missing.length > 0) throw new Error(`coverage floor dropped checks: ${missing.join(", ")}`);
+}
+
+/** Regeneration is allowed only when it keeps the entire prior floor. */
+export function updatedCoverageFloor(floor: CoverageFloor, items: readonly { readonly file: string; readonly bytes: Uint8Array }[]): CoverageFloor {
+ const coverage = mediaCoverage(items);
+ assertCoverageFloor(floor, coverage);
+ return coverage;
+}
+
+/** The first floor must exactly reproduce the base tree; all later floors may only grow. */
+export function assertCoverageFloorBase(current: CoverageFloor, base: CoverageFloor | null, baseMedia?: CoverageFloor): void {
+ if (base !== null) { assertCoverageFloor(base, current); return; }
+ if (baseMedia === undefined) throw new Error("base floor and base media are unavailable");
+ assertCoverageFloor(baseMedia, current);
+ assertCoverageFloor(current, baseMedia);
+}
+
+/** Read only the trusted commit's floor, or its media sets during the one-time bootstrap. */
+export function floorAtRef(ref: string, git: (args: readonly string[]) => string = (args) =>
+ execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })): { floor: CoverageFloor | null; media?: CoverageFloor } {
+ if (!ref || ref.startsWith("-") || /[\s:]/.test(ref)) throw new Error("invalid coverage base ref");
+ const commit = git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
+ if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("invalid coverage base commit");
+ const hasFloor = git(["ls-tree", "--name-only", commit, "--", COVERAGE_FLOOR_PATH]).trim() === COVERAGE_FLOOR_PATH;
+ if (hasFloor) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${COVERAGE_FLOOR_PATH}`]))) };
+ const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", MEDIA_CONTROLS_DIR]).split("\0")
+  .filter((path) => /^manifests\/studio-controls\/media\/[^/]+\.json$/.test(path)).sort();
+ const media = names.map((file) => ({ file, bytes: Buffer.from(git(["show", `${commit}:${file}`])) }));
+ if (media.length === 0) throw new Error("base has no media sets for coverage bootstrap");
+ for (const item of media) if (!validateStudioMediaControls(parseJson(item.bytes)).valid) throw new Error(`invalid base media set: ${item.file}`);
+ return { floor: null, media: mediaCoverage(media) };
 }
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
@@ -329,6 +409,7 @@ function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Arra
 
 /** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or no worker declaration, or the result does not validate. */
 export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
+ if (input.coverageFloor !== undefined) assertCoverageFloor(input.coverageFloor, mediaCoverage(input.mediaControls));
  const files: ControlFileInput[] = input.controls.map((item) => ({ file: item.file, json: parseJson(item.bytes) }));
  const outcome = runDocumentControls(files, input.deps);
  const ids = [...new Set([...input.graphInstruments, ...Object.keys(STUDIO_INSTRUMENTS)])].sort();
@@ -409,6 +490,7 @@ export function repoInput(): GateReleaseInput {
   controls: manifests(CONTROLS_DIR).filter((item) => item.file !== `${CONTROLS_DIR}/confirmers.json`),
   confirmations: existsSync(resolve(REPO_ROOT, CONFIRMATIONS_DIR)) ? manifests(CONFIRMATIONS_DIR) : [],
   mediaControls: manifests(MEDIA_CONTROLS_DIR),
+  coverageFloor: parseCoverageFloor(parseJson(readRepo(COVERAGE_FLOOR_PATH))),
   techniques: readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((name) => name.endsWith(".json")).sort().map((name) => `${TECHNIQUES_DIR}/${name}`),
   read: readRepo,
   deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries, editJudge: assemblyEditJudge },
@@ -416,8 +498,24 @@ export function repoInput(): GateReleaseInput {
 }
 
 function main(argv: readonly string[]): number {
+ const input = repoInput();
+ const floor = input.coverageFloor;
+ if (floor === undefined) throw new Error("coverage floor is missing");
+ const coverage = mediaCoverage(input.mediaControls);
+ assertCoverageFloor(floor, coverage);
+ const baseIndex = argv.indexOf("--floor-base");
+ if (baseIndex >= 0) {
+  const ref = argv[baseIndex + 1];
+  if (ref === undefined || ref.startsWith("--")) throw new Error("--floor-base needs a ref");
+  const base = floorAtRef(ref);
+  assertCoverageFloorBase(floor, base.floor, base.media);
+ }
+ if (argv.includes("--update-floor")) {
+  writeFileSync(resolve(REPO_ROOT, COVERAGE_FLOOR_PATH), `${JSON.stringify(updatedCoverageFloor(floor, input.mediaControls), null, 2)}\n`);
+  return 0;
+ }
  const target = resolve(REPO_ROOT, DATA_PATH);
- const text = renderGateRelease(repoInput());
+ const text = renderGateRelease(input);
  if (argv.includes("--check")) {
   if (readFileSync(target, "utf8") !== text) {
    process.stderr.write(`${DATA_PATH} differs from the generated release; run bun scripts/studio/gate-release.ts\n`);
