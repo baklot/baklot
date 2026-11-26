@@ -41,6 +41,9 @@
 .no-sketch-id, .board-exclusions summary { font-family: var(--face-code); font-weight: 600; overflow-wrap: anywhere; }
 .board-title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 10px; }
 .board-title > span, .board-caption .small, .board-exclusions > p { font-family: var(--face-ui); font-size: var(--size-small); font-weight: 500; color: var(--surround-ink-2); }
+.board-text, .board-must { font-size: var(--size-meta); line-height: 1.45; color: var(--surround-ink); }
+.board-must { font-size: var(--size-small); color: var(--surround-ink-2); }
+.board-must strong { font-weight: 650; color: var(--surround-ink); }
 .board-exclusions { grid-column: 1 / -1; padding-bottom: 14px; color: var(--surround-ink); border-bottom: 1px solid var(--surround-edge); }
 .board-exclusions summary { display: flex; align-items: center; min-width: 44px; min-height: 44px; padding: 0 12px; cursor: pointer; }
 .board-exclusions dd { margin: 0 0 8px; }

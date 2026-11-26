@@ -4,8 +4,6 @@ import type { StudioClientStageModule } from "./generic.ts";
 
 type BoardCard = StudioBoard["cards"][number];
 
-/** The words under a run of shots that carry no sketch (the mock's `NO_SKETCH`). */
-export const NO_SKETCH = "No sketch: this shot is drawn from set type and shapes.";
 
 /**
  * One shot that has a sketch, or will have one: the sketch on the grading surround labelled as a sketch, then the shot's
@@ -24,7 +22,7 @@ function boardTile(card: BoardCard): HTMLElement {
       }),
       h("span", { class: "study-tag" }, "Sketch"),
     );
-  const shows = card.line !== "" ? card.line : card.clauses.join(", ");
+  const shows = card.line;
   return h(
     "li",
     null,
@@ -37,6 +35,7 @@ function boardTile(card: BoardCard): HTMLElement {
         { class: "board-caption" },
         h("span", { class: "board-title" }, card.shotId, h("span", null, `${card.frames} frames`)),
         shows === "" ? null : h("span", { class: "board-text" }, shows),
+        card.clauses.length === 0 ? null : h("span", { class: "board-must" }, h("strong", null, "Must show: "), card.clauses.join("; ")),
         card.label === "" ? null : h("span", { class: "small" }, card.label),
       ),
     ),
@@ -44,9 +43,19 @@ function boardTile(card: BoardCard): HTMLElement {
 }
 
 /**
+ * Why a run of shots has no picture, in the words of the prohibition that keeps each out. One reason shared by the run is
+ * said once; shots with different reasons each say their own.
+ */
+function exclusionReasons(cards: readonly BoardCard[]): HTMLElement[] {
+  const reasons = cards.map((card) => card.exclusion ?? "No sketch.");
+  if (new Set(reasons).size === 1) return [h("p", null, reasons[0]!)];
+  return cards.map((card, index) => h("p", { "data-shot": card.shotId }, `${card.shotId}: ${reasons[index]}`));
+}
+
+/**
  * A run of shots that may not be sketched, in their board order, as one row across the board (the mock's
- * `board-exclusions`): each shot opens to what it must show and its line, which is the frame a person judges, then the
- * one sentence that says why there is no picture.
+ * `board-exclusions`): each shot opens to what it must show and its line, which is the frame a person judges, then why
+ * there is no picture.
  */
 function exclusionRow(cards: readonly BoardCard[]): HTMLElement {
   return h(
@@ -68,7 +77,7 @@ function exclusionRow(cards: readonly BoardCard[]): HTMLElement {
           ),
         )),
     ),
-    h("p", null, NO_SKETCH),
+    exclusionReasons(cards),
   );
 }
 

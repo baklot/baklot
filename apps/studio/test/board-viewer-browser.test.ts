@@ -12,7 +12,11 @@ import { loadStudioBindingState } from "../../../packages/pipeline/src/hosted/st
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioArtifactInputDigest } from "../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { studioClassCeiling } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
-import { studioMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
+import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { studioExactMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { f3Documents } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { openBrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
@@ -20,7 +24,8 @@ import { studioRuntimeOf } from "../server/app.ts";
 import { LISTED, signIn, startChangeStack } from "./integration-change-support.ts";
 
 const STUDY_CAP = 40_000;
-const NO_SKETCH = "No sketch: this shot is drawn from set type and shapes.";
+// SH03 is a generated shot kept out by its own prohibition: the prohibition is the reason, and nothing says it is a diagram.
+const NO_SKETCH = "No sketch. Prohibited: No generated imagery.";
 
 /**
  * The storyboard as the mock draws it (`ol.board.viewer`): two sketched shots and one text-only shot folded into the
@@ -98,6 +103,10 @@ test("the board, the starts line, the direction-book sketch and the source recor
       expect(await excluded.locator("summary").allTextContents()).toEqual(["SH03"]);
       expect(await excluded.locator("img").count()).toBe(0);
       expect(await excluded.locator(":scope > p").textContent()).toBe(NO_SKETCH);
+      // SH01 has narration and a must-show clause: the caption keeps both.
+      const narrated = board.locator("li", { has: page.locator('.frame[data-shot="SH01"]') });
+      expect(await narrated.locator(".board-text").textContent()).toBe("The room is bright.");
+      expect(await narrated.locator(".board-must").textContent()).toBe("Must show: the room");
       const measured = await measureStudioPage(page, { keyboard: true });
       expect({ viewport: measured.viewport, failures: measured.failures }).toEqual({ viewport: measured.viewport, failures: [] });
       // After the page settles: the exclusions row spans the board, and the board is no wider than the window.
@@ -117,13 +126,17 @@ test("the board, the starts line, the direction-book sketch and the source recor
     expect(await page.locator(".board-exclusions details").first().evaluate((element) => (element as HTMLDetailsElement).open)).toBe(true);
     expect(await page.locator(".board-exclusions dt").first().textContent()).toBe("Must show");
 
+    // SH01's study stays current, so accepting the shot list makes none for it; SH02's shot changes, so its study is stale and is the one study the planner would make.
+    const sh02 = await readStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH02" });
+    if (!sh02 || sh02.content === null || typeof sh02.content !== "object" || Array.isArray(sh02.content)) throw new Error("fixture SH02 missing");
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: sh02.revision.revision, content: { ...sh02.content, prompt: "The room, the light crossing the floor slowly." }, author: person, origin: "human_edit", summary: "Reword SH02" });
     await open("shot-plan");
     const shotPlan = await page.evaluate(async (url) => (await fetch(url)).json(), `/api/studio/productions/${pid}/stages/shot-plan`) as { call: { kind: string } };
     expect(shotPlan.call.kind).toBe("decide");
-    const ceiling = await studioClassCeiling(rt, address, [{ stageId: "storyboard", operationClass: "board-study", quantity: 2, attempts: 1 }]);
+    const ceiling = await studioClassCeiling(rt, address, [{ stageId: "storyboard", operationClass: "board-study", quantity: 1, attempts: 1 }]);
     if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
-    expect(ceiling.maximumMicros).toBe(2 * STUDY_CAP);
-    expect(await page.locator('.stage-call [data-starts="accept"]').textContent()).toBe(`Accepting starts Storyboard: at most ${studioMoney(ceiling.maximumMicros)} on the production owner's keys.`);
+    expect(ceiling.maximumMicros).toBe(STUDY_CAP);
+    expect(await page.locator('.stage-call [data-starts="accept"]').textContent()).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys.`);
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);
       const measured = await measureStudioPage(page, { keyboard: true });
@@ -145,6 +158,28 @@ test("the board, the starts line, the direction-book sketch and the source recor
     const premise = await readStudioArtifact(rt.db, { ...address, artifactId: "premise" });
     if (!premise) throw new Error("fixture premise missing");
     await writeStudioArtifact(rt.db, { ...address, artifactId: "premise", type: "premise", baseRevision: premise.revision.revision, content: { schemaVersion: 1, statement: "A room changes slowly." }, author: person, origin: "human_edit", summary: "Premise revised" });
+    await open("direction-book");
+    expect(await page.locator(".made-sketch").count()).toBe(0);
+    // A new study from the premise now in force is the look again.
+    const nowInputs: { artifactId: string; revision: number; digest: string }[] = [];
+    for (const artifactId of ["directions", "premise", "constraints"]) {
+      const source = await readStudioArtifact(rt.db, { ...address, artifactId });
+      if (!source) throw new Error(`fixture ${artifactId} missing`);
+      nowInputs.push({ artifactId: source.revision.artifactId, revision: source.revision.revision, digest: source.revision.digest });
+    }
+    await writeStudioArtifact(rt.db, { ...address, artifactId: "poc-study/2", type: "poc-study", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "fixture" }, origin: "transform", summary: "Fake concept image", inputs: nowInputs, inputDigest: studioDigest(nowInputs) });
+    await open("direction-book");
+    expect(await page.locator(".made-sketch .frame img").getAttribute("data-anchor-artifact")).toBe("poc-study/2");
+    // Sent back with a note after it was made, the study is rejected: its replacement is the look, not this sketch.
+    const study = loadStudioStageRegistry().byId["proof-of-concept"];
+    const { binding } = await readStageBinding(rt.db, address, study, rt.release ?? STUDIO_GATE_RELEASE);
+    const sentAt = new Date().toISOString();
+    await rt.db.transaction(async (tx) => {
+      tx.create(studioStageNotePath(address, "proof-of-concept", "note_look"), { schemaVersion: 1, id: "note_look", productionId, stageId: "proof-of-concept", madeOn: { version: null, bindingDigest: binding.digest }, anchor: null, author: person, body: "Warmer light.", createdAt: sentAt });
+      tx.set(studioStageNotesHeadPath(address, "proof-of-concept"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId, stageId: "proof-of-concept", notes: [{ id: "note_look", answer: false, withdrawal: false }] });
+      tx.create(studioStageCallPath(address, "proof-of-concept", "call_look"), { schemaVersion: 1, id: "call_look", productionId, stageId: "proof-of-concept", call: "send_back", binding, version: null, noteIds: ["note_look"], actor: person, createdAt: sentAt });
+      tx.set(studioStageCallsHeadPath(address, "proof-of-concept"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId, stageId: "proof-of-concept", callIds: ["call_look"] });
+    });
     await open("direction-book");
     expect(await page.locator(".made-sketch").count()).toBe(0);
 

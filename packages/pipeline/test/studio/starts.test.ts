@@ -7,10 +7,12 @@ import { seedF3 } from "./fixtures/produce-production.ts";
 const input = { call: "accept" as const, labels: ["Takes"], budgetMicros: 20_000_000, spentMicros: 0 };
 
 describe("call start ceilings", () => {
- test("shows the maximum and rounds upward rather than understating it", () => {
+ test("shows the maximum to the microdollar, never rounded up past the cap that is set", () => {
   expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 1_234_551, withinLimits: true }] })).toEqual({
-   line: "Accepting starts Takes: at most $1.2346 on the production owner's keys.", links: [],
+   line: "Accepting starts Takes: at most $1.234551 on the production owner's keys.", links: [],
   });
+  // A $0.040001 cap printed as $0.0401 before: the printed price was above the cap admission enforces.
+  expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 40_001, withinLimits: true }] })?.line).toBe("Accepting starts Takes: at most $0.040001 on the production owner's keys.");
  });
  test("never shows more than the production's room, however many ceilings add up", () => {
   const line = studioStartLine({ ...input, spentMicros: 19_000_000, ceilings: [{ kind: "priced", maximumMicros: 800_000, withinLimits: true }, { kind: "priced", maximumMicros: 800_000, withinLimits: true }] });

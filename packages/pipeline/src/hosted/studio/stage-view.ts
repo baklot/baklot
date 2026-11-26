@@ -53,6 +53,7 @@ import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { studioCallStarts } from "./starts.ts";
+import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
@@ -282,7 +283,7 @@ export interface StudioShotDetail {
   readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
 }
 export interface StudioBoard {
-  readonly cards: readonly { readonly shotId: string; readonly label: string; readonly frames: number; readonly textOnly: boolean; readonly clauses: readonly string[]; readonly line: string; readonly sketch: StudioMediaRef | null }[];
+  readonly cards: readonly { readonly shotId: string; readonly label: string; readonly frames: number; readonly textOnly: boolean; readonly exclusion: string | null; readonly clauses: readonly string[]; readonly line: string; readonly sketch: StudioMediaRef | null }[];
 }
 export interface StudioMediaRef { readonly artifactId: string; readonly revision: number; readonly digest: string; readonly url: string; readonly kind: "image" | "video" | "audio" | "timeline" }
 export type { StudioPlayerFocus, StudioPlayerSource } from "./review-media.ts";
@@ -967,15 +968,13 @@ async function boundArtifacts(db: StateDatabase, address: StudioAddress, binding
   }));
 }
 
-async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioStageDefinition,
+async function madeByOf(db: StateDatabase, address: StudioAddress, person: StudioPerson, stage: StudioStageDefinition,
   artifacts: readonly StudioArtifactRead[], reads: StudioReads): Promise<StudioMadeBy | null> {
   const latest = [...artifacts].sort((a, b) => b.revision.createdAt.localeCompare(a.revision.createdAt))[0]?.revision;
   if (latest === undefined) return null;
   if (latest.generator !== undefined) {
-    // The registered model technique this stage's work runs as, when the record's type is the class its model step makes.
-    const technique = loadStudioTechniqueRegistry().techniques.find((item) => item.kind === "with_model" && item.stages.includes(stage.id)
-      && item.steps.some((step) => step.operationClass === latest.type)) ?? null;
-    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: technique === null ? null : { id: technique.id, name: technique.name }, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
+    const technique = await studioPersistedTechnique(db, address, latest);
+    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
   }
   if (latest.author.kind === "person") {
     return { maker: { kind: "person", name: await principalName(db, person, latest.author, reads.agentGrants) }, at: latest.createdAt };
@@ -999,7 +998,7 @@ function stageMadeOf(rt: StudioRuntime, address: StudioAddress, person: StudioPe
   const artifacts = selected.artifacts;
   const primary = artifacts.find((item) => item.revision.artifactId === selected.definition.artifacts.primary) ?? null;
   const module = STUDIO_STAGE_MODULES[selected.definition.id];
-  const context = madeByOf(rt.db, person, selected.definition, artifacts, options.reads).then((maker) => ({
+  const context = madeByOf(rt.db, address, person, selected.definition, artifacts, options.reads).then((maker) => ({
     rt, address, person, reads: options.reads,
     definition: selected.definition, artifacts, primary, madeBy: maker,
     binding: projection.production.state, placement: projection.placement,

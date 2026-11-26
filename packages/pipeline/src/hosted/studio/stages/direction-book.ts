@@ -5,6 +5,7 @@ import { studioMediaRef } from "../media-store.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "../poc-study-currency.ts";
 import { studioNothingMade, type StudioBlock } from "../stage-view.ts";
 import type { StudioStageContext, StudioStageModule } from "./generic.ts";
+import { studioStudySentBackSince } from "../study-feedback.ts";
 
 /**
  * The look as a picture (the mock's direction-book sketch): the latest proof-of-concept study that is current, the sketch
@@ -23,6 +24,8 @@ async function lookSketch(ctx: StudioStageContext): Promise<StudioBlock | null> 
  for (const study of studies) {
   const record = await readStudioArtifact(ctx.rt.db, { ...ctx.address, artifactId: study.artifactId });
   if (record === null || !studioPocStudyCurrent(record.revision.inputs ?? [], inForce)) continue;
+  // Sent back after it was made: the study is rejected and its replacement is the look, not this sketch.
+  if (await studioStudySentBackSince(ctx.rt, ctx.address, "proof-of-concept", record.revision.createdAt)) continue;
   const stored = await media.store.stat(ctx.address, study.digest);
   if (stored === null || !stored.mediaType.startsWith("image/")) continue;
   return {

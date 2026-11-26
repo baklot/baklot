@@ -79,7 +79,7 @@ describe("the stage player, anchors and answers", () => {
         made: {
           kind: "board", madeBy, board: {
             cards: [{
-              shotId: "SH001", label: "", frames: 1, textOnly: false,
+              shotId: "SH001", label: "", frames: 1, textOnly: false, exclusion: null,
               clauses: [], line: "", sketch: { artifactId: "board-study/SH001", revision: 4, digest: DIGEST, url: "/image", kind: "image" }
             }]
           }

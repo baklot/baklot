@@ -204,6 +204,41 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
   const notApplicable = new Set(rows.filter((row) => row.notApplicable !== null).map((row) => row.stage.id));
   return { source, scope, stages: new Map(rows.map((row) => [row.stage.id, row.stage])), bindings: new Map(rows.map((row) => [row.stage.id, row.binding])), heads: new Map(rows.map((row) => [row.stage.id, row.head])), calls: new Map(rows.map((row) => [row.stage.id, row.calls])), inputs, notApplicable };
 }
+
+/** The id a pricing preview gives the call the owner has not yet made. */
+export const STUDIO_HYPOTHETICAL_CALL_ID = "call_preview";
+
+/** A stage call the owner is about to make, for a pricing preview: nothing records it. */
+export interface StudioHypotheticalCall {
+  readonly stageId: CreativeStation;
+  readonly call: "accept" | "send_back";
+  readonly person: StudioPerson;
+  readonly at: string;
+}
+
+/**
+ * The environment as the engine would find it once the call was recorded: the call stands on the stage's binding, an accept
+ * counts as its accepted input, and a send back names the notes still open (none open means no call can be made, and the
+ * environment is returned as it is).
+ */
+async function withHypotheticalCall(rt: StudioRuntime, address: StudioAddress, env: PreparedEnvironment, hypothetical: StudioHypotheticalCall): Promise<PreparedEnvironment> {
+  const { stageId, call, person, at } = hypothetical;
+  const stage = env.stages.get(stageId);
+  const binding = env.bindings.get(stageId);
+  if (stage === undefined || binding === undefined || env.notApplicable.has(stageId)) return env;
+  const existing = env.calls.get(stageId) ?? [];
+  let noteIds: string[] = [];
+  if (call === "send_back") {
+    const states = noteStates(await readStageNotes(rt.db, address, stageId), await readStageNoteSends(rt.db, address, stageId, existing, env.scope));
+    noteIds = states.filter((item) => item.state === "open" && (stage.decision !== null || item.note.madeOn.bindingDigest === binding.digest)).map((item) => item.note.id);
+    if (noteIds.length === 0) return env;
+  }
+  const recorded: StageCall = { schemaVersion: 1, id: STUDIO_HYPOTHETICAL_CALL_ID, productionId: address.productionId, stageId, call, binding: { artifacts: [...binding.artifacts], evidence: [...binding.evidence], digest: binding.digest }, version: null, noteIds, actor: person, createdAt: at };
+  const inputs = new Map(env.inputs);
+  if (call === "accept") inputs.set(stageId, { stageId, bindingDigest: binding.digest, kind: stage.decision === null ? "stage_call" : "decision", id: recorded.id, at, person });
+  else inputs.delete(stageId);
+  return { ...env, calls: new Map(env.calls).set(stageId, [...existing, recorded]), inputs };
+}
 /** The environment that launch and claim checks read input acceptance from. Prepared outside any transaction, checked inside one. */
 export async function prepareAgentInputEnvironment(rt: StudioRuntime, address: StudioAddress): Promise<PreparedEnvironment | null> {
   const index = await readAgentWorkIndex(rt.db, address);
@@ -883,7 +918,7 @@ export async function prepareStudioApprovalReads(tx: StateTransaction, address: 
 }
 
 /** Records only work caused by a recorded act. Dispatch is the caller's responsibility. */
-async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope, hypothetical?: StudioHypotheticalCall): Promise<StudioAgentAdvanceResult> {
   const reviewSource: StudioAgentReviewSourcePort | undefined = ports.reviewSource === undefined ? undefined : async (runtime, target, input) => {
     if (preview === undefined) await assertStudioWorkActive(runtime.db, target, expectedEpoch);
     return ports.reviewSource!(runtime, target, input);
@@ -895,7 +930,8 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   // the intent step first. Those reads need the board's free instrument evidence before they are judged.
   const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
   if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
-  const env = await prepareEnvironment(rt, address);
+  const prepared = await prepareEnvironment(rt, address);
+  const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
   const proposals: NewWork[] = [];
   const watchedNotes = new Map<CreativeStation, string>();
@@ -1889,6 +1925,22 @@ export async function prepareStudioAgentContinuation(
       return true;
     },
   };
+}
+
+/**
+ * The hosted agent work a stage call would start, found by the rules that start it: the engine's own proposals for the call
+ * as if recorded, with nothing written. Work that already exists is not repeated, as it is not in the real pass. An
+ * assistant-executed effect has no operation class: only the studio's own work spends.
+ */
+export async function previewStudioCallAgentWork(rt: StudioRuntime, address: StudioAddress, hypothetical: StudioHypotheticalCall, taskFor: StudioAgentTaskLookup): Promise<readonly StudioAgentContinuationEffect[]> {
+  const { runtime } = observeAgentPreview(rt, address);
+  const collector: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
+  const previewPorts: StudioAgentWorkPorts = {
+    reviewSource: (current, target, input) => readStudioAgentReviewSource(current, target, input, "state"),
+    readMediaMetadata: (target, digest) => studioGrantedMediaFrom(runtime.db, target, digest, true),
+  };
+  await advanceAgentWorkOnce(runtime, address, { kind: "stage_call", stageId: hypothetical.stageId, callId: STUDIO_HYPOTHETICAL_CALL_ID }, taskFor, previewPorts, null, collector, undefined, hypothetical);
+  return collector.effects;
 }
 
 /** Resolve prospective gate makers without constructing an action or writing a plan. */
