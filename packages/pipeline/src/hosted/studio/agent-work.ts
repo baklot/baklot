@@ -1615,12 +1615,13 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   return true;
 }
 
-async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct | null, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
+async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct | null, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts, expectedEpoch: string | null, preview?: AgentPreviewCollector, scope?: StudioReplayScope, hypothetical?: StudioHypotheticalCall): Promise<StudioAgentAdvanceResult> {
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") return { workIds: [], dispatch: false };
-  const [env, commission, observedIndex, actions] = await Promise.all([
+  const [prepared, commission, observedIndex, actions] = await Promise.all([
     prepareEnvironment(rt, address), commissionOf(rt, address), readAgentWorkIndex(rt.db, address), outstandingStudioActions(rt.db, address),
   ]);
+  const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
   const watchedWorks = new Map<string, string>();
   let startedBy: StudioAgentWorkRecord["startedBy"] | null = null;
@@ -1928,13 +1929,15 @@ export async function prepareStudioAgentContinuation(
 }
 
 /**
- * The hosted agent work a stage call would start, found by the rules that start it: the engine's own proposals for the call
- * as if recorded, with nothing written. Work that already exists is not repeated, as it is not in the real pass. An
- * assistant-executed effect has no operation class: only the studio's own work spends.
+ * The hosted agent work a stage call would start, found by the rules that start it: the engine's own makers, revisions and
+ * reads for the call as if recorded, and the gate reads the same call links (the live after-act runs both), with nothing
+ * written. Work that already exists is not repeated, as it is not in the real pass. An assistant-executed effect has no
+ * operation class: only the studio's own work spends.
  */
-export async function previewStudioCallAgentWork(rt: StudioRuntime, address: StudioAddress, hypothetical: StudioHypotheticalCall, taskFor: StudioAgentTaskLookup): Promise<readonly StudioAgentContinuationEffect[]> {
+export async function previewStudioCallAgentWork(rt: StudioRuntime, address: StudioAddress, hypothetical: StudioHypotheticalCall, taskFor: StudioAgentTaskLookup): Promise<StudioCallAgentPreview> {
   const { runtime } = observeAgentPreview(rt, address);
-  const collector: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
+  const makers: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
+  const gates: AgentPreviewCollector = { effects: [], deadlines: [], gateOrigin: "none" };
   const previewPorts: StudioAgentWorkPorts = {
     reviewSource: (current, target, input) => readStudioAgentReviewSource(current, target, input, "state"),
     readMediaMetadata: (target, digest) => studioGrantedMediaFrom(runtime.db, target, digest, true),
