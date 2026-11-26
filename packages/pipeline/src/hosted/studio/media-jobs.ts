@@ -33,7 +33,7 @@ import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInT
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult, type StudioStudyAuthorization } from "./contract.ts";
 import type { StudioStudySource } from "./contract.ts";
-import { assertStudioLease, asJson, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
+import { assertStudioLease, asJson, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, studioCommitFenceReviewLast, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
@@ -954,14 +954,16 @@ async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, rev
 type MediaDispatchable = Pick<PreparedStudioAdmission<StudioMediaRequest, StudioMediaActionPayload>, "requestDigest" | "transport" | "transportDigest" | "handle">;
 
 /**
- * The last read before a paid animatic source's request is made: the commit fence, the greenlight, and the fence again. A decision or
- * an artifact committed while the greenlight was read moves the fence and refuses the request. One committed after the second fence
- * read is a request already in flight: nothing of ours reads between this and the transport's first byte.
+ * The last reads before a paid animatic source's request is made. The commit fence is read first and the greenlight asked; the fence
+ * is then read again with every artifact read first and the review head's sequence LAST, and the request follows with nothing awaited
+ * between that read and the call but promise continuations. A decision or an artifact committed while the greenlight was read, or while
+ * the second fence read the artifacts, moves the head or the digest and refuses the request. Only a commit after the head's read, or
+ * an artifact committed after its own index was read in the second fence, lands in the window: a request already in flight.
  */
 async function assertGreenlightAtWire(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<void> {
  const before = await studioCommitFence(db, address);
  await assertAnimaticSpendStillAuthorized(db, address, release);
- if (!sameStudioCommitFence(before, await studioCommitFence(db, address))) throw new StudioGreenlightGone();
+ if (!sameStudioCommitFence(before, await studioCommitFenceReviewLast(db, address))) throw new StudioGreenlightGone();
 }
 
 /**

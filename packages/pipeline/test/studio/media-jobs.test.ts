@@ -12,7 +12,7 @@ import { MODEL_CAPABILITIES, type CatalogEntry, type Fact } from "../../../core/
 import { OPERATION_CLASSES, type OperationClass } from "../../../core/src/operation-classes.ts";
 import { STUDIO_QUOTE_READS, STUDIO_ROUTES, studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { paidFetch } from "../../../core/src/spend-authority.ts";
-import type { CreativeStation, EngineGate, Principal } from "../../../core/src/studio/common.ts";
+import { artifactTypeSchema, type CreativeStation, type EngineGate, type Principal } from "../../../core/src/studio/common.ts";
 import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts";
 import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
 import { mountStudioWireFakes } from "../../../providers/test/wire-fakes/mounts.ts";
@@ -2627,6 +2627,42 @@ describe("studio media jobs", () => {
    expect(events.join(" ")).not.toMatch(/reject.*fetch/);
   }
   expect(fired).toBeGreaterThanOrEqual(9);
+ }, 900_000);
+
+ test("no request reaches the wire when the board is sent back during any read the guard makes after its greenlight check, the final artifact reads included", async () => {
+  const headPath = studioReviewHeadPath(ACCOUNT, ADDRESS.productionId);
+  let fired = 0;
+  for (let nth = 1; nth <= 400; nth++) {
+   const w = await greenlitSources();
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
+   const events: string[] = [];
+   let guarding = false;
+   let heads = 0;
+   let afterCheck = false;
+   let seen = 0;
+   let injected = false;
+   const db = {
+    get: async (path: string) => {
+     // Once the adapter is about to reach the guard, the first read of the review head is the guard's first fence and the second is the greenlight's own review read.
+     if (guarding && path === headPath) { if (++heads === 2) afterCheck = true; }
+     // Every other read from there on, the greenlight's remaining reads and the second fence's artifact reads, is a place for the board to be sent back.
+     else if (afterCheck && !injected && ++seen === nth) { injected = true; events.push("reject"); await decideBoard(w.db, w.board, { value: "reject", reason: "Not yet." }); }
+     return w.db.get(path);
+    },
+    listActions: (...args: Parameters<StateDatabase["listActions"]>) => w.db.listActions(...args),
+    transaction: (body: Parameters<StateDatabase["transaction"]>[0]) => w.db.transaction(body),
+   } as unknown as StateDatabase;
+   const wired = wiredTransport(w, { beforeWire: async () => { guarding = true; }, atWire: async () => { events.push("fetch"); } });
+   try { await advanceStudioMediaJob(db, ADDRESS, queued.actionId, { ...w.runtime, transport: wired.transport }); }
+   catch (error) { if (!(error instanceof StateConflict)) throw error; }
+   // A place after the request was made is past the guard's reads: the sweep is done.
+   if (!injected || events[0] === "fetch") break;
+   fired++;
+   expect(events).toEqual(["reject"]);
+   expect(wired.wire).toEqual([]);
+  }
+  // Every artifact index the second fence reads was a place, so the review head's read after them is what refused the request.
+  expect(fired).toBeGreaterThan(artifactTypeSchema.options.length);
  }, 900_000);
 
  test("a greenlight refusal at the wire survives a worker that dies after it releases the permit and before it ends the action: the recovery ends the action as the same hold", async () => {
