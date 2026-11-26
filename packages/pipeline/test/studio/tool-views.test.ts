@@ -124,11 +124,13 @@ describe("tools and techniques views", () => {
         const words = registry.guarantees.guarantees[guarantee.id];
         expect(row.says).toBe(words.says);
         expect(row.check.line).toBe(`Checked by: ${words.check}${/[.!?]$/.test(words.check) ? "" : "."}`);
-        expect(row.state).toBe("pending");
-        expect(row.notice).toBe(pending);
+        // Admission enforces its own guarantee (studioGuaranteeStatus), so it reads guaranteed with no control; every other guarantee waits for its armed check.
+        const byAdmission = guarantee.checkedBy.kind === "admission";
+        expect(row.state).toBe(byAdmission ? "guaranteed" : "pending");
+        expect(row.notice).toBe(byAdmission ? null : pending);
         const withoutControls = studioTechniqueView(technique.id, { registry, stages, controls: unarmed })!.guarantees[i]!;
-        expect(withoutControls.state).toBe("pending");
-        expect(withoutControls.notice).toBe(pending);
+        expect(withoutControls.state).toBe(byAdmission ? "guaranteed" : "pending");
+        expect(withoutControls.notice).toBe(byAdmission ? null : pending);
         const confirmed = studioTechniqueView(technique.id, { registry, stages, controls: armed })!.guarantees[i]!;
         expect(confirmed.state).toBe("guaranteed");
         expect(confirmed.notice).toBeNull();

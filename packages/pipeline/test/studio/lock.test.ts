@@ -17,6 +17,8 @@ import { rederiveStudioEditDecision } from "../../src/hosted/studio/edit-decisio
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { prepareStudioDecision, recordStudioDecision, type StudioDecisionInput } from "../../src/hosted/studio/review.ts";
 import { amendStudioPolicy } from "../../src/hosted/studio/production.ts";
+// The controller judges the cut gate from a stage registry that stages/index.ts binds when it loads (rendered-gate-inputs.ts), so a test that locks the cut loads it.
+import "../../src/hosted/studio/stages/index.ts";
 import { F3_ACCOUNT_ID, F3_GENERATED_SHOT_IDS, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Policy, f3SoundEdit, f3Timeline, seedF3 } from "./fixtures/produce-production.ts";
 
 /**
