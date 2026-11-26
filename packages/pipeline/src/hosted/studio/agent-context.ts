@@ -572,7 +572,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const binding = await stageBindingFrom(rt.db, address, source, stage, scope);
       for (const ref of work.bases) {
         const artifact = source.snapshots.find((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest);
-        if (artifact?.content === null && binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) needs.push({ stageId: work.stageId, subject: { kind: "revision", ...ref }, kind: mediaKind });
+        if (artifact?.content === null && binding.artifacts.some((item) => item.artifactId === ref.artifactId && item.revision === ref.revision && item.digest === ref.digest)) needs.push({ stageId: studioAgentMediaOwner(registry, scope, work.stageId, ref.artifactId) ?? work.stageId, subject: { kind: "revision", ...ref }, kind: mediaKind });
       }
     }
   }

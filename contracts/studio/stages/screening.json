@@ -22,8 +22,7 @@
     "primary": null
   },
   "maker": {
-    "kind": "agent",
-    "role": "editor"
+    "kind": "none"
   },
   "readers": [
     "audience"

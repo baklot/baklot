@@ -235,6 +235,8 @@ async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: St
   const { advanceStudioStudyPass } = await import("./study-work.ts");
   const pass = await advanceStudioStudyPass(rt, address, expectedEpoch, scope);
   if (pass.boardChanged) await advanceIntent(rt, address, act, expectedEpoch, scope);
+  // The animatic follows the greenlight and each source or copy that finishes. A reviewed pass starts nothing new. Dynamic like the engine above: the maker reaches generation.
+  if (scope === undefined) await (await import("./animatic-continuation.ts")).advanceStudioAnimaticAfterAct(rt, address, expectedEpoch);
   // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
   if (pass.held) throw new StudioFollowOnHeld();
 }
