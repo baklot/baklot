@@ -19,6 +19,8 @@ import { operationClassSettingsPath } from "../../src/hosted/operation-class-set
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
+import { ensureStudioChecks, STUDIO_CHECKS_PRODUCTION_ID } from "../../src/hosted/studio/library.ts";
+import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { quoteStudioCheckRead } from "../../src/hosted/studio/control-runs.ts";
 
 const folder = join(import.meta.dir, "../../../../manifests/studio-controls/media");
@@ -95,7 +97,8 @@ describe("running example sets", () => {
   const entries = original.forClass("gate-instrument").filter(entry => entry.provider === model.provider && entry.model === model.model);
   const catalog: ProviderCatalog = { revision: original.revision, entries, entry: (provider, name) => entries.find(entry => entry.provider === provider && entry.model === name), forClass: kind => entries.filter(entry => entry.operationClasses.includes(kind)) };
   const clock = () => Date.parse("2026-11-12T12:00:00Z");
-  await commissionStudioProduction(db, { accountId: actor.accountId, productionId: "film", budgetLimitMicros: 100_000_000, policy: { ...f3Policy(), productionId: "film" }, classRouting: [{ schemaVersion: 1, scope: { kind: "class", operationClass: "gate-instrument" }, rules: { permitted: [model], mode: "cheapest_eligible", fallback: false, estimates: false } }] }, { clock });
+  await ensureStudioChecks(db, actor.accountId);
+  await db.transaction(async tx => { tx.create(productionBudgetPath(actor.accountId, STUDIO_CHECKS_PRODUCTION_ID), { limitMicros: 100_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 }); });
   let n = 0;
   const goodFake = createGeminiWireFake({ answerText: JSON.stringify({ classification: "none", confidence: 1, explanation: "visible" }) });
   const badFake = createGeminiWireFake({ answerText: JSON.stringify({ classification: "pseudo_text", confidence: 1, explanation: "visible" }) });
@@ -112,7 +115,7 @@ describe("running example sets", () => {
   const sources: StudioCheckSources = { candidate: async () => new TextEncoder().encode(JSON.stringify(manifest)), file: async () => content, allowed: async () => true };
   const keys = async () => GEMINI_FAKE_API_KEY;
   await db.transaction(async tx => { tx.create(`providerCredentials/${hostedCredentialDocumentId(actor.accountId, "gemini")}`, { schema: 1, revision: 1, state: "active" }); tx.create(operationClassSettingsPath(actor.accountId), { schemaVersion: 1, revision: 1, classes: { "gate-instrument": { maxOperationMicroUsd: 100_000_000 } } }); });
-  const options = { db, sources, actor, instrument: "still-forbidden-text", medium, productionId: "film", port, keys, catalog: () => catalog, clock };
+  const options = { db, sources, actor, instrument: "still-forbidden-text", medium, port, keys, catalog: () => catalog, clock };
   const quote = await quoteStudioCheckRead(options);
   const videoManifest = { ...manifest, controls: manifest.controls.map(control => ({ ...control, subject: { ...control.subject, media: control.subject.media.map(file => ({ ...file, mediaType: "video/mp4" })) } })) };
   await expect(quoteStudioCheckRead({ ...options, sources: { ...sources, candidate: async () => new TextEncoder().encode(JSON.stringify(videoManifest)) } })).rejects.toMatchObject({ reason: "route_unavailable" });
@@ -124,7 +127,6 @@ describe("running example sets", () => {
   expect(guard.served()).toBe(0);
   expect(refused).toMatchObject({ reason: "spend_refused" });
   await expect(quoteStudioCheckRead({ ...options, keys: async () => null })).rejects.toMatchObject({ reason: "credential_unavailable" });
-  await expect(quoteStudioCheckRead({ ...options, productionId: "not-owned" })).rejects.toMatchObject({ code: "not_found" });
   await db.transaction(async tx => { tx.set(operationClassSettingsPath(actor.accountId), { schemaVersion: 1, revision: 3, classes: { "gate-instrument": { maxOperationMicroUsd: 100_000_000 } } }); });
   goodFake.inject("gemini.count-tokens", { kind: "status", status: 503 });
   await expect(runStudioCheckSet({ ...options, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: view.viewDigest, judge: quote.judge })).rejects.toThrow();
@@ -135,7 +137,7 @@ describe("running example sets", () => {
    transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(tx => {
     let fenceRead = false;
     const check = (path: string) => { if (path.includes("/actions/")) { actionWrites++; if (!fenceRead) throw new Error("action write lacks a work-epoch fence"); } };
-    return body({ get: path => { if (path === studioResumeHoldPath({ accountId: actor.accountId, productionId: "film" })) fenceRead = true; return tx.get(path); }, create: (path, value) => { check(path); tx.create(path, value); }, set: (path, value) => { check(path); tx.set(path, value); }, delete: path => { check(path); tx.delete(path); } });
+    return body({ get: path => { if (path === studioResumeHoldPath({ accountId: actor.accountId, productionId: STUDIO_CHECKS_PRODUCTION_ID })) fenceRead = true; return tx.get(path); }, create: (path, value) => { check(path); tx.create(path, value); }, set: (path, value) => { check(path); tx.set(path, value); }, delete: path => { check(path); tx.delete(path); } });
    }),
   };
   const run = await runStudioCheckSet({ ...options, db: observedDb, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: view.viewDigest, judge: quote.judge });
@@ -146,18 +148,17 @@ describe("running example sets", () => {
    const sent = JSON.stringify(generation.body);
    expect(sent).not.toContain("secret-good"); expect(sent).not.toContain("secret-bad"); expect(sent).not.toContain("secret-label"); expect(sent).not.toContain("secret reason"); expect(sent).not.toContain("private-record");
   }
-  await commissionStudioProduction(db, { accountId: actor.accountId, productionId: "other-film", budgetLimitMicros: 100_000_000, policy: { ...f3Policy(), productionId: "other-film" }, classRouting: [{ schemaVersion: 1, scope: { kind: "class", operationClass: "gate-instrument" }, rules: { permitted: [model], mode: "cheapest_eligible", fallback: false, estimates: false } }] }, { clock });
   const beforeRetry = await readStudioCheckView(db, sources, options.instrument, medium, actor, quote.judge);
   goodFake.inject("gemini.count-tokens", { kind: "status", status: 503 });
   await expect(runStudioCheckSet({ ...options, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: beforeRetry.viewDigest, judge: quote.judge })).rejects.toThrow();
   const generations = goodFake.generations.length + badFake.generations.length;
-  await runStudioCheckSet({ ...options, productionId: "other-film", measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: beforeRetry.viewDigest, judge: quote.judge });
+  await runStudioCheckSet({ ...options, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: beforeRetry.viewDigest, judge: quote.judge });
   expect(goodFake.generations.length + badFake.generations.length).toBe(generations + 2);
   const next = await readStudioCheckView(db, sources, options.instrument, medium, actor, quote.judge);
   badFake.inject("gemini.generate-content", { kind: "network_after_accept" });
   await expect(runStudioCheckSet({ ...options, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: next.viewDigest, judge: quote.judge })).rejects.toMatchObject({ code: "submission_unknown" });
   const calls = guard.served();
-  await expect(runStudioCheckSet({ ...options, productionId: "other-film", measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: next.viewDigest, judge: quote.judge })).rejects.toThrow();
+  await expect(runStudioCheckSet({ ...options, measure: { measure: async () => ({ unavailable: "not used" }) }, viewDigest: next.viewDigest, judge: quote.judge })).rejects.toThrow();
   expect(guard.served()).toBe(calls);
  });
 });

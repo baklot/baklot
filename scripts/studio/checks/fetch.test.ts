@@ -8,7 +8,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts";
 import { mediaControlsSchema } from "../../../packages/core/src/studio/media-controls.ts";
 import { REPO_ROOT } from "../gate-release.ts";
-import { fetchCheckExamples } from "./fetch.ts";
+import { fetchCheckExamples, fetchCommand } from "./fetch.ts";
 import type { CheckSet } from "./sources.ts";
 
 const root = mkdtempSync(join(tmpdir(), "studio-checks-fetch-"));
@@ -32,6 +32,22 @@ describe("checks example fetch", () => {
   expect(await fetchCheckExamples(options)).toEqual([join(dir, hex)]);
   expect(readFileSync(join(dir, hex))).toEqual(bytes);
   expect(await fetchCheckExamples(options)).toEqual([join(dir, hex)]);
+ });
+ test("an unarmed candidate with missing bytes is reported and never fails the fetch; an armed set's missing byte does", async () => {
+  const other = Buffer.from("an unarmed candidate whose bytes were never uploaded");
+  const otherFile = { role: "still", sha256: `sha256:${createHash("sha256").update(other).digest("hex")}`, bytes: other.length, mediaType: "image/png" };
+  const candidate: CheckSet = { armed: false, checks: [first.check], manifest: { ...manifest, instrument: "container-facts-ffprobe", controls: [{ ...first, subject: { ...first.subject, media: [otherFile] } }] } };
+  const driver = new MemoryGcsStorageDriver();
+  await driver.upload("checks", object, bytes);
+  const ok = await fetchCommand({ sets: [set, candidate], dir: join(root, "scoped"), bucket: "checks", driver });
+  expect(ok.code).toBe(0);
+  expect(ok.lines.join("\n")).toContain("1 files named only by unarmed candidates are missing");
+  expect(ok.lines.join("\n")).toContain(otherFile.sha256);
+  expect((await fetchCommand({ sets: [set, candidate], dir: join(root, "scoped-strict"), bucket: "checks", driver, requireUnarmed: true })).code).toBe(1);
+  const empty = new MemoryGcsStorageDriver();
+  const missing = await fetchCommand({ sets: [set, candidate], dir: join(root, "scoped-armed-missing"), bucket: "checks", driver: empty });
+  expect(missing.code).toBe(1);
+  expect(missing.lines.join("\n")).toContain(`example not found: ${sha256}`);
  });
  test("fetches the bytes written by the real checks store", async () => {
   const driver = new MemoryGcsStorageDriver();

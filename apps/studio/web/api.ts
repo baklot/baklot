@@ -15,11 +15,14 @@ import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwne
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import type { StudioResumeDeferral, StudioResumeItem, StudioResumeRefusalCode, StudioResumeView } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import type { StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView, StudioChecksView } from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
+import type {
+  StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView, StudioChecksBudgetOptions, StudioChecksBudgetRecord, StudioChecksBudgetRequest, StudioChecksView,
+} from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
 
 /** The Checks screens' views (checks-view.ts), as the server's types. */
 export type {
   StudioCheckAbsentView, StudioCheckExampleMedia, StudioCheckExampleView, StudioCheckPrepareRequest, StudioCheckRunRequest, StudioCheckSetView,
+  StudioChecksBudget, StudioChecksBudgetOptions, StudioChecksBudgetRecord, StudioChecksBudgetRequest,
   StudioChecksFileRef, StudioChecksGroupName, StudioChecksRow, StudioChecksView, StudioChecksWord,
 } from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
 
@@ -322,6 +325,10 @@ export const checksApi = {
     postJson<{ readonly challengeId: string; readonly webAuthnChallenge: string }>(`${checkSetPath(instrument, medium)}/calls/prepare`, body, csrfToken),
   record: (csrfToken: string, instrument: string, medium: string, challengeId: string, response: unknown) =>
     postJson<{ readonly callId: string }>(`${checkSetPath(instrument, medium)}/calls/record`, { challengeId, response }, csrfToken),
+  /** The Checks budget judge reads are spent from: prepared on the amount, then recorded with the passkey's response. */
+  budgetOptions: (csrfToken: string, body: StudioChecksBudgetRequest) => postJson<StudioChecksBudgetOptions>(`${CHECKS_PATH}/budget/options`, body, csrfToken),
+  budgetRecord: (csrfToken: string, challengeId: string, response: unknown) =>
+    postJson<StudioChecksBudgetRecord>(`${CHECKS_PATH}/budget`, { challengeId, response }, csrfToken),
 };
 
 const CHECKS_PATH = "/api/studio/checks";

@@ -469,6 +469,12 @@ export function feeRefusal(error: unknown): string {
 /** What a Checks page says when the examples moved on after it was read (409 `view_changed`); the page is read again under it. */
 export const CHECKS_CHANGED = "These examples changed after this page was read. Here they are as they are now.";
 
+/** What the Checks budget form says of an amount it cannot read; nothing is sent. */
+export const CHECKS_BUDGET_AMOUNT = "Enter the budget in dollars, with up to six decimal places.";
+
+/** What the Checks page says once the budget was set and the page read again under it. */
+export const CHECKS_BUDGET_SET = "Checks budget set.";
+
 /** A line the server put in a refusal's body (`line`, else `message`), or null. */
 function serverLine(error: ApiError): string | null {
   for (const field of ["line", "message"]) {
@@ -497,7 +503,7 @@ export function checksRefusal(error: unknown): string {
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;
     }
-    // A refused spend (the read's admission: a key, a limit, a cap, a route) carries its own words in `line`.
+    // A refused spend (the Checks budget unset or spent, or the read's admission: a key, a cap, a route) carries its own words in `line`.
     const line = serverLine(error);
     if (line !== null) return line;
     switch (error.code) {

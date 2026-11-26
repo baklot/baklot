@@ -29,6 +29,7 @@ import { validateStudioGateRelease, type StudioGateRelease } from "../../package
 import { hasStudioReleaseOrderedChecks, type StudioCheckConfirmation } from "../../packages/core/src/studio/check-confirmation.ts";
 import { validateStudioMediaControls, type StudioMediaControls } from "../../packages/core/src/studio/media-controls.ts";
 import { validateStudioTechnique } from "../../packages/core/src/studio/technique.ts";
+import { manifestCoverage, parseCoverageFloor, type CoverageFloor } from "../../packages/core/src/studio/coverage-floor.ts";
 import { loadProviderCatalog } from "../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
@@ -39,7 +40,7 @@ import { assemblyEditJudge } from "../../packages/pipeline/src/hosted/studio/ins
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 export const CONTROLS_DIR = "manifests/studio-controls";
 export const DATA_PATH = "packages/pipeline/src/hosted/studio/release-data.ts";
-export const COVERAGE_FLOOR_PATH = "scripts/studio/coverage-floor.json";
+export const COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
 
 const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
 
@@ -236,25 +237,7 @@ function parseJson(bytes: Uint8Array): unknown {
  }
 }
 
-export type CoverageFloor = Readonly<Record<string, readonly string[]>>;
-
-/** Parse a floor strictly so malformed or duplicate checks never become an empty baseline. */
-export function parseCoverageFloor(value: unknown): CoverageFloor {
- if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid coverage floor");
- const result: Record<string, string[]> = {};
- for (const [key, checks] of Object.entries(value)) {
-  if (!/^[a-z][a-z0-9-]*\.(document|image|photoreal|cel_animation|audio)$/.test(key) || !Array.isArray(checks)) throw new Error(`invalid coverage floor entry: ${key}`);
-  const parsed: string[] = [];
-  for (const check of checks as unknown[]) {
-   if (typeof check !== "string" || !/^[a-z][a-z0-9_-]*$/.test(check)) throw new Error(`invalid coverage floor entry: ${key}`);
-   const previous = parsed[parsed.length - 1];
-   if (previous !== undefined && previous >= check) throw new Error(`unsorted or duplicate coverage floor entry: ${key}`);
-   parsed.push(check);
-  }
-  result[key] = parsed;
- }
- return result;
-}
+export { parseCoverageFloor, coverageGaps, type CoverageFloor } from "../../packages/core/src/studio/coverage-floor.ts";
 
 /** A check is covered only when the same manifest has both expected outcomes for it. */
 export function mediaCoverage(items: readonly { readonly file: string; readonly bytes: Uint8Array }[]): CoverageFloor {
@@ -264,9 +247,7 @@ export function mediaCoverage(items: readonly { readonly file: string; readonly 
   if (!parsed.valid) continue;
   const manifest = parsed.value, key = `${manifest.instrument}.${manifest.medium}`;
   if (item.file !== `${MEDIA_CONTROLS_DIR}/${key}.json` || Object.hasOwn(result, key)) throw new Error(`invalid or duplicate media set: ${item.file}`);
-  result[key] = [...new Set(manifest.controls.map((control) => control.check))].filter((check) =>
-   manifest.controls.some((control) => control.check === check && control.expect === "pass")
-   && manifest.controls.some((control) => control.check === check && control.expect === "not_pass")).sort();
+  result[key] = [...manifestCoverage(manifest)];
  }
  return Object.fromEntries(Object.entries(result).sort(([a], [b]) => a.localeCompare(b)));
 }

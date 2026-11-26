@@ -18,6 +18,7 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { SERIES_BIBLE_ID } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import {
+ coverageGaps,
  assertCoverageFloorBase,
  COVERAGE_FLOOR_PATH,
  floorAtRef,
@@ -698,5 +699,22 @@ describe("confirmation-bound release arming", () => {
   expect(() => assertCoverageFloorBase(parseCoverageFloor(BASE_INPUT.coverageFloor), base.floor, base.media)).not.toThrow();
   expect(() => floorAtRef("missing", () => { throw new Error("invalid ref"); })).toThrow("invalid ref");
   expect(() => floorAtRef("base", (args) => args[0] === "show" ? "not-json" : git(args))).toThrow("invalid base media set");
+ });
+
+ test("coverageGaps names the floor checks a manifest lacks with a good and a bad example", () => {
+  const floor = parseCoverageFloor(BASE_INPUT.coverageFloor);
+  const committed = JSON.parse(Buffer.from(media.bytes).toString("utf8")) as { instrument: string; medium: string; controls: { check: string; expect: string }[] };
+  expect(coverageGaps(floor, committed)).toEqual([]);
+  const candidate = JSON.parse(readFileSync(resolve(REPO_ROOT, "manifests/studio-controls/candidates/still-decode-dimensions.image.json"), "utf8")) as typeof committed;
+  expect(coverageGaps(floor, candidate)).toEqual(["size"]);
+  const onlyGood = { ...committed, controls: committed.controls.filter((control) => control.check !== "blank" || control.expect === "pass") };
+  expect(coverageGaps(floor, onlyGood)).toEqual(["blank"]);
+  expect(coverageGaps(floor, { ...committed, controls: [] })).toEqual(["blank", "decodes", "shape", "size"]);
+  expect(coverageGaps(floor, { ...committed, instrument: "no-such-instrument", controls: [] })).toEqual([]);
+ });
+
+ test("the committed floor sits where the studio image copies it and is read from there", () => {
+  expect(COVERAGE_FLOOR_PATH).toBe("contracts/studio/coverage-floor.json");
+  expect(parseCoverageFloor(JSON.parse(readFileSync(resolve(REPO_ROOT, COVERAGE_FLOOR_PATH), "utf8")))).toEqual(BASE_INPUT.coverageFloor);
  });
 });

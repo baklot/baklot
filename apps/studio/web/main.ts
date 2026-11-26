@@ -346,7 +346,8 @@ async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
 
 /**
  * Checks, for a confirmer only. Anyone else is answered 404, and reads the not-found page as for a page that does not exist.
- * After a send the page is read again with what was sent, and focus goes back to Add example files.
+ * After a send the page is read again with what was sent, and focus goes back to Add example files; after the budget is set
+ * it goes back to the budget's button.
  */
 async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
   const view = await accountView(signedIn, () => checksApi.list(context.signal));
@@ -356,9 +357,14 @@ async function renderChecks(context: RouteContext, signedIn: SessionView, notice
   drawChrome({ place: "checks" });
   show("checks", "Checks", [checksScreen(view, {
     putFile: (sha256, mediaType, bytes) => checksApi.putFile(signedIn.csrfToken, sha256, mediaType, bytes),
+    setBudget: async (checksBudgetMicros) => {
+      const started = await checksApi.budgetOptions(signedIn.csrfToken, { checksBudgetMicros });
+      const response = await signWithPasskey(started.webAuthnChallenge);
+      return checksApi.budgetRecord(signedIn.csrfToken, started.challengeId, response);
+    },
     reload: (next) => renderChecks(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
   }, notice)], { keepScroll: notice !== null });
-  if (notice !== null) document.querySelector<HTMLElement>('main [data-action="add-example-files"]')?.focus();
+  if (notice !== null) document.querySelector<HTMLElement>(notice.place === "budget" ? 'main [data-action="set-checks-budget"]' : 'main [data-action="add-example-files"]')?.focus();
 }
 
 /** The poll of the check set the page shows while its run is in progress. A new draw of the set ends the one before. */

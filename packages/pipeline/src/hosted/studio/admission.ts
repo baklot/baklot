@@ -120,6 +120,8 @@ export interface StudioAdmissionFacts {
  /** Credential metadata for each provider of the class that holds a valid record. A provider without one is absent. */
  readonly credentials: ReadonlyMap<string, { readonly revision: number; readonly state: string }>;
  readonly budgets: { readonly production: BudgetView; readonly station?: BudgetView };
+ /** Whether the production has a budget row. The Checks address reads its row; an unset Checks budget is refused as unset, not as spent. */
+ readonly productionBudgetSet?: boolean;
 }
 
 function budgetView(budget: Budget | null): BudgetView {
@@ -170,7 +172,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
  }
  const budgets = new BudgetRepository(db, address.accountId);
  const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
- const productionBudget = library || checks ? null : await budgets.getProductionBudget(address.productionId);
+const productionBudget = library ? null : await budgets.getProductionBudget(address.productionId);
  const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {
   accountId: address.accountId,
@@ -181,6 +183,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   nowDate: new Date(clock()).toISOString().slice(0, 10),
   cap: await capIn(db, address.accountId, operationClass),
   credentials,
+  productionBudgetSet: productionBudget !== null,
   budgets: {
    production: budgetView(productionBudget),
    ...(stationBudget === null ? {} : { station: budgetView(stationBudget) }),
@@ -349,6 +352,19 @@ export function selectionDraftOver(input: {
  // Only permitted models are priced; a model the rule does not permit is excluded at its step without a quote.
  const quoteCandidates = candidates.filter((model) => rule.permitted.some((item) => item.provider === model.provider && item.model === model.model));
  return { status: "ready", draft: { input: draft, quoteCandidates } };
+}
+
+/**
+ * The selection of a shared address, the library or the checks address: every catalog model of the class is permitted and
+ * no routing record is read. A pin narrows it to that model. A model call and a quote select this way, so a quote prices
+ * exactly the models a call may send.
+ */
+export function sharedAddressDraftOver(input: { readonly accountId: string; readonly operationClass: OperationClass; readonly facts: StudioAdmissionFacts; readonly requirements: UnitRequirements; readonly pin: ModelRef | { readonly identity: string } | null; readonly maxOperationMicroUsd: number }): StudioSelectionPlan {
+ const { facts, operationClass } = input;
+ const entries = facts.catalog.forClass(operationClass);
+ const candidates = entries.map(({ provider, model }) => ({ provider, model }));
+ const rule: SelectionInput["rule"] = { mode: input.pin === null ? "cheapest_eligible" : "pinned", permitted: candidates, fallback: false, estimates: false, ...(input.pin === null ? {} : { pin: input.pin }) };
+ return { status: "ready", draft: { quoteCandidates: candidates, input: { accountId: input.accountId, candidates, rule, requirements: { ...input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...input.requirements.capabilities])] }, catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate }, credentials: [...facts.credentials].map(([provider, value]) => ({ provider, state: value.state === "active" || value.state === "revoked" || value.state === "failing" ? value.state : "missing" })), maxOperationMicroUsd: input.maxOperationMicroUsd, budgets: { kind: "consulted", production: facts.budgets.production, ...(facts.budgets.station ? { station: facts.budgets.station } : {}) } } } };
 }
 
 function heldDetail(considered: readonly CandidateResult[], facts: StudioAdmissionFacts): string {

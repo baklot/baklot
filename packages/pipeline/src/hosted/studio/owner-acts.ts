@@ -89,6 +89,7 @@ export type OwnerAct =
  | { readonly kind: "write_off_many"; readonly operationIds: readonly string[]; readonly productionId?: string }
  | { readonly kind: "stop_waiting_change"; readonly productionId: string; readonly requestId: string; readonly acknowledgeLostAnswer: true }
  | { readonly kind: "clear_breach"; readonly target: BudgetTarget; readonly limitMicros: number; readonly evidence: OwnerBreachEvidence }
+ | { readonly kind: "set_checks_budget"; readonly limitMicros: number }
  | { readonly kind: "withdraw_rights_grant"; readonly layer: StudioWriteLayer; readonly recordId: string }
  | { readonly kind: "approve_asset_fee" | "decline_asset_fee"; readonly actionId: string; readonly revision: number; readonly maximumMicros: number }
  | { readonly kind: "set_limit"; readonly targets: readonly OwnerLimitEntry[]; readonly studioOnly?: true }
@@ -115,6 +116,7 @@ const actSchema = z.union([
  z.object({ kind: z.literal("write_off_many"), operationIds: z.array(nonEmpty).min(1).max(50), productionId: nonEmpty.optional() }).strict(),
  z.object({ kind: z.literal("stop_waiting_change"), productionId: budgetProductionId.refine((id) => Buffer.byteLength(id, "utf8") <= 500), requestId: recordIdSchema, acknowledgeLostAnswer: z.literal(true) }).strict(),
  z.object({ kind: z.literal("clear_breach"), target: budgetTargetSchema, limitMicros: money, evidence: evidenceSchema }).strict(),
+ z.object({ kind: z.literal("set_checks_budget"), limitMicros: money }).strict(),
  z.object({ kind: z.literal("withdraw_rights_grant"), layer: rightsLayerSchema, recordId: recordIdSchema }).strict(),
  z.object({ kind: z.enum(["approve_asset_fee", "decline_asset_fee"]), actionId: nonEmpty, revision: z.number().int().positive().safe(), maximumMicros: z.number().int().positive().safe() }).strict(),
  z.object({ kind: z.literal("set_limit"), targets: z.array(z.union([z.object({ target: budgetTargetSchema, limitMicros: money }).strict(), z.object({ operationClass: operationClassSchema, maxOperationMicroUsd: z.number().int().safe().min(1) }).strict()])).min(1), studioOnly: z.literal(true).optional() }).strict(),
@@ -175,6 +177,7 @@ export type OwnerBound =
  | { readonly kind: "stop_waiting_change"; readonly loss: StudioChangeLossBound; readonly maxClockSkewMs: number }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
+ | { readonly kind: "set_checks_budget"; readonly budget: OwnerBudgetState | null; readonly productionExists: boolean }
  | { readonly kind: "asset_fee"; readonly identity: StudioAssetFee["identity"]; readonly revision: number; readonly quote: StudioAssetFee["quote"]; readonly approval: Pick<NonNullable<StudioAssetFee["approval"]>, "revision" | "maximumMicros" | "actId" | "atMs"> | null; readonly declined: StudioAssetFee["declined"] }
  | { readonly kind: "set_limit_entries"; readonly entries: readonly OwnerLimitBound[] }
  | { readonly kind: "set_limit_cap"; readonly revision: number; readonly cap: OperationCap };
@@ -352,6 +355,9 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
   if (act.evidence.kind === "settled_overrun") for (const id of act.evidence.operationIds) evidence.push(await readOperation(tx, accountId, id));
   return { kind: "clear_breach", budget: await readBudget(tx, accountId, act.target), evidence };
  }
+if (act.kind === "set_checks_budget") {
+ return { kind: "set_checks_budget", budget: await readBudget(tx, accountId, { kind: "production", productionId: STUDIO_CHECKS_PRODUCTION_ID }), productionExists: (await tx.get<Production>(hostedProductionPath(accountId, STUDIO_CHECKS_PRODUCTION_ID))) !== null };
+}
  if (act.kind === "withdraw_rights_grant") {
   return { kind: "withdraw_rights_grant", record: await readStudioRightsRecord(tx, accountId, act.layer, act.recordId) };
  }
@@ -495,6 +501,10 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
   }
   return;
  }
+if (act.kind === "set_checks_budget" && bound.kind === "set_checks_budget") {
+ const figures = bound.budget;
+ if (figures !== null && act.limitMicros < figures.spentMicros + figures.reservedMicros) refuse("below_committed", "the limit is below spent plus reserved");
+}
  if (act.kind === "set_limit" && "targets" in act && bound.kind === "set_limit_entries") {
   for (const [index, entry] of act.targets.entries()) {
    const current = bound.entries[index];
@@ -568,6 +578,20 @@ async function applyAct(db: StateDatabase, tx: StateTransaction, accountId: stri
    evidence: jsonOf(act.evidence),
   };
  }
+if (act.kind === "set_checks_budget") {
+ if (bound.kind !== "set_checks_budget") mismatch();
+ const path = productionBudgetPath(accountId, STUDIO_CHECKS_PRODUCTION_ID);
+ if (!bound.productionExists) tx.create(hostedProductionPath(accountId, STUDIO_CHECKS_PRODUCTION_ID), jsonOf({ id: STUDIO_CHECKS_PRODUCTION_ID, revision: 0, status: "active", state: { format: "studio-checks-v1" }, updatedAtMs: at } satisfies Production));
+ // The ceiling the owner sets covers spent plus reserved (checked at prepare and again at commit), so it lifts the breach:
+ // the overrun itself stays in the operation ledger.
+ if (bound.budget === null) {
+  tx.create(path, jsonOf({ limitMicros: act.limitMicros, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 } satisfies Budget));
+  return { subject: jsonOf({ kind: "checks_budget" }), after: jsonOf({ revision: 1, limitMicros: act.limitMicros, breached: false }), evidence: jsonOf({}) };
+ }
+ const budget = bound.budget;
+ tx.set(path, jsonOf({ limitMicros: act.limitMicros, reservedMicros: budget.reservedMicros, spentMicros: budget.spentMicros, breached: false, revision: budget.revision + 1 } satisfies Budget));
+ return { subject: jsonOf({ kind: "checks_budget" }), after: jsonOf({ revision: budget.revision + 1, limitMicros: act.limitMicros, breached: false }), evidence: jsonOf({}) };
+}
  if ("targets" in act) {
   if (bound.kind !== "set_limit_entries") mismatch();
   // Every read comes before the first write: a cap entry's settings are read here, then the budgets and the cap write.

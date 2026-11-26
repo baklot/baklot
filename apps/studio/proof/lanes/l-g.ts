@@ -31,6 +31,7 @@ import { refreshStudioChecks, runStudioGate, type StudioAdvance, type StudioAdva
 import type { StudioMediaRuntime } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { claimAction, clock, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, lockIntent, reviewStills, shotGateStatuses } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { fixtureCheckRun } from "../../../../packages/pipeline/test/studio/fixtures/check-run.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, seedF3 } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../server/clock.ts";
 import { keysOf } from "../../server/interpreter.ts";
@@ -120,7 +121,7 @@ async function takeFrom(directory: string, still: string, label: string, fps: nu
 }
 
 /** The release with the fake judge armed for one instrument's image read, and the confirmation record that arms it (a fixture: no person accepted it). */
-function armedWithFakeJudge(base: StudioGateRelease): { readonly release: StudioGateRelease; readonly path: string; readonly call: Json } {
+function armedWithFakeJudge(base: StudioGateRelease): { readonly release: StudioGateRelease; readonly path: string; readonly call: Json; readonly writes: readonly { readonly path: string; readonly value: Json }[] } {
   const instrument = JUDGED_INSTRUMENT;
   const medium = "image";
   const entry = base.instruments[instrument];
@@ -130,8 +131,9 @@ function armedWithFakeJudge(base: StudioGateRelease): { readonly release: Studio
   const judge = { model: JUDGE_MODEL, identity: null, instructionsDigest: studioJudgedReadDigest(reads.reads.image) };
   const manifestDigest = studioDigest({ lane: name, instrument, medium });
   const runId = "l-g-fixture-run";
-  const runDigest = studioDigest({ runId });
   const checks = ["text"];
+  const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+  const runDigest = run.head.runDigest;
   const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
   const callId = `check-call-${studioDigest({ instrument, medium })}`;
   const call: Json = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
@@ -139,7 +141,7 @@ function armedWithFakeJudge(base: StudioGateRelease): { readonly release: Studio
     ...base,
     instruments: { ...base.instruments, [instrument]: { ...entry, controls: { ...entry.controls, [medium]: manifestDigest }, armed: { [medium]: { confirmation: { callId, recordDigest }, checks, judge } } } },
   };
-  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call };
+  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call, writes: run.writes };
 }
 
 export async function run(_stack: LaneStack): Promise<readonly string[]> {
@@ -244,7 +246,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       author: { kind: "person", accountId: F3_OWNER_ID }, origin: "human_edit", summary: "gate-instrument routing for the l-g lane's fixture judge",
     }, { clock });
     const armed = armedWithFakeJudge(STUDIO_GATE_RELEASE);
-    await db.transaction(async (tx) => { tx.set(armed.path, armed.call); });
+    await db.transaction(async (tx) => { tx.set(armed.path, armed.call); for (const item of armed.writes) tx.set(item.path, item.value); });
     // The port the studio builds (media-runtime.ts), naming the release that arms the fixture judge instead of the generated one, which arms none. A judged read never reaches the worker.
     const judgedPort = studioMeasurePortOf({
       db, media: media.store, worker: { async measure() { throw new Error("a judged read reached the worker"); } },

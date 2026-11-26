@@ -8,6 +8,8 @@ import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { loadStudioTechniqueRegistry, type StudioTechniqueControls, type StudioTechniqueRegistry } from "../../src/hosted/studio/techniques.ts";
 import { readStudioTechniqueControls, studioTechniqueView, studioToolsView, studioToolView } from "../../src/hosted/studio/tool-views.ts";
+import { fixtureCheckRun } from "./fixtures/check-run.ts";
+import { studioCheckRunHeadPath } from "../../src/hosted/studio/control-sets.ts";
 
 const registry = loadStudioTechniqueRegistry();
 const stages = loadStudioStageRegistry();
@@ -169,7 +171,9 @@ describe("tools and techniques views", () => {
     expect(media).toEqual(["document"]);
     const checks = Object.keys(STUDIO_INSTRUMENTS[id]!.labels).sort();
     const manifestDigest = `sha256:${"a".repeat(64)}`;
-    const runId = "run-one", runDigest = `sha256:${"b".repeat(64)}`;
+    const runId = "run-one";
+    const run = fixtureCheckRun(id, "document", manifestDigest, runId, checks, null);
+    const runDigest = run.head.runDigest;
     const callId = `check-call-sha256:${"c".repeat(64)}`;
     const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: id, medium: "document", manifestDigest, runId, runDigest, checks, judge: null });
     const entry = { implementationDigest: `sha256:${"d".repeat(64)}`, controls: { document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge: null } } };
@@ -179,10 +183,15 @@ describe("tools and techniques views", () => {
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
     await db.transaction(async (tx) => { tx.set(path, { ...record, manifestDigest: `sha256:${"e".repeat(64)}` }); });
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
-    await db.transaction(async (tx) => { tx.set(path, record); });
+    await db.transaction(async (tx) => { tx.set(path, record); for (const item of run.writes) tx.set(item.path, item.value); });
     const controls = await readStudioTechniqueControls(db, release);
     expect(controls.isRegistered(id)).toBe(true);
     expect(controls.isArmed(id)).toBe(true);
+    const headPath = studioCheckRunHeadPath(id, "document", manifestDigest, null);
+    await db.transaction(async (tx) => { tx.set(headPath, { runId: "run-two", runDigest: studioDigest("run-two") }); });
+    expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
+    await db.transaction(async (tx) => { tx.set(headPath, run.head); });
+    expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(true);
     expect(controls.isRegistered("unknown")).toBe(false);
     const staleGraph: StudioGateRelease = { ...release, graphSha256: "0".repeat(64) };
     expect((await readStudioTechniqueControls(db, staleGraph)).isArmed(id)).toBe(false);

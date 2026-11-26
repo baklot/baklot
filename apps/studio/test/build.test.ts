@@ -152,7 +152,7 @@ describe("studio client build", () => {
     expect(app).not.toContain(".check-board");
     expect(SHELL_HTML).not.toContain(sheet);
     // Each Checks screen is only in its own chunk, which the eager scripts import; they name the sheet by its exact path.
-    for (const [chunk, marker] of [[list[0]!, "checks-refused"], [set[0]!, "check-spend-from"]] as const) {
+    for (const [chunk, marker] of [[list[0]!, "checks-refused"], [set[0]!, "check-promotion"]] as const) {
       expect(await readFile(path.join(first, chunk), "utf8")).toContain(marker);
       const others = (await Promise.all(outputs.filter((name) => name.endsWith(".js") && name !== chunk).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
       expect({ chunk, elsewhere: others.includes(marker) }).toEqual({ chunk, elsewhere: false });

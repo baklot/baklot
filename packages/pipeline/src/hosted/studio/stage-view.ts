@@ -30,7 +30,7 @@ import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
-import { STUDIO_HELD_CHECK, STUDIO_UNCONFIRMED_CHECK, STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_HELD_CHECK, STUDIO_UNCONFIRMED_CHECK, STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioConfirmedCall, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
 import { studioContinuationCounts } from "./follow-on.ts";
 import { CHECK_WORDS, measurementReason } from "./check-words.ts";
@@ -1244,7 +1244,7 @@ async function confirmedSets(db: StateDatabase, person: StudioPerson, node: Stud
   const confirmations: StudioStageConfirmation[] = [];
   for (const medium of node.media) {
     if (studioCheckArming({ node, medium, release: reads.release, confirmed, catalog }) === null) continue;
-    const value = confirmed.get(`${node.instrument}\u0000${medium}`);
+    const value = studioConfirmedCall(confirmed.get(`${node.instrument}\u0000${medium}`));
     if (value === null || typeof value !== "object" || Array.isArray(value)) continue;
     const record = value as Record<string, unknown>;
     if (record.actor === null || typeof record.actor !== "object" || Array.isArray(record.actor)) continue;

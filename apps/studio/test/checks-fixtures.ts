@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import type {
-  StudioCheckExampleView, StudioCheckSetView, StudioChecksFileRef, StudioChecksRow, StudioChecksView,
+  StudioCheckExampleView, StudioCheckSetView, StudioChecksBudget, StudioChecksFileRef, StudioChecksRow, StudioChecksView,
 } from "../../../packages/pipeline/src/hosted/studio/checks-view.ts";
 
 /*
@@ -20,8 +21,12 @@ const row = (instrument: string, medium: StudioChecksRow["medium"], name: string
   instrument, medium, name, sentence, status, word, line, href: linked ? `/account/checks/${instrument}/${medium}` : null,
 });
 
+/** The Checks budget as the list sends it: set, with some spent, or not set at all. */
+export const BUDGET_SET: StudioChecksBudget = { set: true, limitMicros: 10_000_000, ceilingLine: "Checks budget: $10.00.", spentLine: "$2.50 spent, $7.50 left." };
+export const BUDGET_UNSET: StudioChecksBudget = { set: false, limitMicros: null, ceilingLine: "Checks has no budget set. Set a Checks budget to run a judge read.", spentLine: null };
+
 /** The list with a row in every word a row can say. */
-export function checksView(files: readonly StudioChecksFileRef[] = CHECK_FILES): StudioChecksView {
+export function checksView(files: readonly StudioChecksFileRef[] = CHECK_FILES, budget: StudioChecksBudget = BUDGET_SET): StudioChecksView {
   return {
     title: "Checks",
     lead: "Every check the studio runs, and the examples that show it can tell good work from bad. A check decides only after you accept its examples.",
@@ -58,6 +63,7 @@ export function checksView(files: readonly StudioChecksFileRef[] = CHECK_FILES):
     ],
     files,
     filesLine: `${files.filter((file) => file.present).length} of ${files.length} named files are stored.`,
+    budget,
     viewDigest: `sha256:${hex(0x01)}`,
   };
 }
@@ -70,12 +76,16 @@ export const CHECK_FILES: readonly StudioChecksFileRef[] = [
   { sha256: STILL_BAD_MISSING, mediaType: "image/png", bytes: 1024, present: false },
 ];
 
-/** The states of one set the page draws. */
-export type CheckSetState = "pre-run" | "run-met" | "run-unmet" | "no-passkey" | "accepted" | "sent-back" | "files-missing" | "in-progress" | "no-productions";
+/** The states of one set the page draws. `partly-armed` decides in the running release for some of its checks and not others;
+ * `unpromotable` can be accepted but not armed as it stands, and `unpromotable-accepted` is that set once accepted.
+ * `budget-unset` and `budget-spent` cannot run the judged read for the Checks budget. */
+export type CheckSetState = "pre-run" | "run-met" | "run-unmet" | "no-passkey" | "accepted" | "sent-back" | "files-missing" | "in-progress" | "budget-unset"
+  | "budget-spent" | "partly-armed" | "unpromotable" | "unpromotable-accepted";
 
-/** The productions a read may be spent from: two, so the page asks which. */
-export const SPEND_FROM = [{ id: "prod_harbour", title: "Harbour at dawn" }, { id: "prod_orchard", title: "The orchard in winter" }] as const;
-const NO_PRODUCTIONS = "Create a production first: a read is spent from a production's budget.";
+/** Why a judged read cannot run for the Checks budget, and what is left of it while it can. */
+export const BUDGET_UNSET_LINE = "Checks has no budget set. Set a Checks budget to run a judge read.";
+export const BUDGET_SPENT_LINE = "The Checks budget is spent. Raise it to run a judge read.";
+const BUDGET_LEFT = "Checks budget: $10.00, $7.50 left.";
 
 const DECIDED = "Decided by Jason Waldrip on 21 November.";
 
@@ -94,9 +104,17 @@ const passed = { outcome: "passed" as const, line: "The check passed it.", asExp
 const failedAsExpected = { outcome: "failed" as const, line: "The check failed it: There is text where the shot allows none.", asExpected: true, expectedLine: "As expected." };
 const passedWrongly = { outcome: "passed" as const, line: "The check passed it.", asExpected: false, expectedLine: "Not as expected." };
 
+/** The checks of the Text in the picture instrument, as the coverage and promotion lines name them. */
+const WORDS_SET_IN = { id: "words", label: "Words set into the picture" } as const;
+const SIGNS = { id: "signs", label: "Signs and labels in the scene" } as const;
+const SUBTITLES = { id: "subtitles", label: "Burned-in subtitles" } as const;
+const CANNOT_ARM = "This set cannot be armed as it stands: it has no bad example for Words set into the picture or Burned-in subtitles, which the committed set covers. Accepting it records your approval and does not arm it.";
+
 /** The Text in the picture set in one state. */
 export function checkSetView(state: CheckSetState): StudioCheckSetView {
-  const ran = state !== "pre-run" && state !== "files-missing" && state !== "in-progress" && state !== "no-productions";
+  const accepted = state === "accepted" || state === "unpromotable-accepted";
+  const noBudget = state === "budget-unset" || state === "budget-spent";
+  const ran = state !== "pre-run" && state !== "files-missing" && state !== "in-progress" && !noBudget;
   const allStored = state !== "files-missing";
   const good = [
     example("sh065", "SH065 still", "pass", STILL_GOOD, true, ran ? passed : null),
@@ -107,9 +125,11 @@ export function checkSetView(state: CheckSetState): StudioCheckSetView {
     example("sh083", "SH083 still, words set in", "not_pass", STILL_BAD_MISSING, allStored, ran ? failedAsExpected : null),
   ];
   const met = ran && state !== "run-unmet";
-  const status: StudioCheckSetView["status"] = state === "accepted" ? "passed" : state === "sent-back" ? "held" : state === "run-unmet" ? "failed" : state === "in-progress" ? "running" : met ? "waiting_human" : "pending";
-  const word: StudioCheckSetView["word"] = state === "accepted" ? "Accepted" : state === "sent-back" ? "Sent back" : state === "run-unmet" ? "Failed" : state === "in-progress" ? "In progress" : met ? "Waiting for you" : "Not started";
+  const status: StudioCheckSetView["status"] = accepted || state === "partly-armed" ? "passed" : state === "sent-back" ? "held" : state === "run-unmet" ? "failed" : state === "in-progress" ? "running" : met ? "waiting_human" : "pending";
+  const word: StudioCheckSetView["word"] = accepted ? "Accepted" : state === "partly-armed" ? "Decides now" : state === "sent-back" ? "Sent back" : state === "run-unmet" ? "Failed" : state === "in-progress" ? "In progress" : met ? "Waiting for you" : "Not started";
   const line = state === "accepted" ? "Accepted on 22 November. It decides once the next release ships."
+    : state === "unpromotable-accepted" ? "Accepted on 22 November. It does not decide: it cannot be armed as it stands."
+    : state === "partly-armed" ? "Examples confirmed by Jason Waldrip on 18 November: 2 known good, 2 known bad."
     : state === "sent-back" ? "Sent back on 22 November."
     : state === "run-unmet" ? "The check got 1 of 4 examples wrong."
     : state === "in-progress" ? "Running on the examples."
@@ -117,6 +137,7 @@ export function checkSetView(state: CheckSetState): StudioCheckSetView {
     : met ? "Waiting for you: 2 good and 2 bad examples, every one as expected."
     : "Not run on these examples yet. A person is the check here.";
   const acceptLine = !allStored ? "Add the example files first." : met ? null : "Every example must come out as expected before you accept.";
+  const unpromotable = state === "unpromotable" || state === "unpromotable-accepted";
   return {
     instrument: "still-forbidden-text",
     medium: "image",
@@ -138,20 +159,27 @@ export function checkSetView(state: CheckSetState): StudioCheckSetView {
         provider: "Gemini",
         label: "Check Gemini 3.8 Flash on these examples",
         costLine: "About $0.0104 at listed prices, on your Gemini key.",
-        enabled: allStored && state !== "no-productions",
-        disabledLine: !allStored ? "Add the example files first." : state === "no-productions" ? NO_PRODUCTIONS : null,
-        productions: state === "no-productions" ? [] : state === "run-met" ? SPEND_FROM.slice(0, 1) : SPEND_FROM,
+        enabled: allStored && !noBudget,
+        disabledLine: !allStored ? "Add the example files first." : state === "budget-unset" ? BUDGET_UNSET_LINE : state === "budget-spent" ? BUDGET_SPENT_LINE : null,
+        budgetLine: noBudget ? null : BUDGET_LEFT,
       },
       accept: { label: "Accept these examples", enabled: met, disabledLine: acceptLine, needsPasskey: state === "no-passkey" },
       sendBack: { label: "Send back", noteLabel: "What should change?", noteHint: "Say which example is wrong and why." },
     },
-    callLine: state === "accepted" ? "Accepted on 22 November. It decides once the next release ships." : state === "sent-back" ? "Sent back on 22 November: SH067 is not a fair bad example." : null,
+    callLine: state === "accepted" ? "Accepted on 22 November. It decides once the next release ships."
+      : state === "unpromotable-accepted" ? "Accepted on 22 November. Your approval is recorded; the set is not armed."
+      : state === "sent-back" ? "Sent back on 22 November: SH067 is not a fair bad example." : null,
+    coverage: state === "partly-armed"
+      ? { armed: [WORDS_SET_IN, SUBTITLES], needsPerson: [SIGNS], needsPersonLine: `A person is the check here for: ${SIGNS.label}.` }
+      : null,
+    promotion: unpromotable ? { promotable: false, missing: [WORDS_SET_IN, SUBTITLES], line: CANNOT_ARM } : { promotable: true, missing: [], line: null },
     details: {
       manifestDigest: `sha256:${hex(0x9a)}`,
       runLine: ran ? "Gemini 3.8 Flash, 22 November: 4 examples" : "Not run yet.",
       commands: ["tesseract still.png - --psm 11", "bun scripts/studio/checks-run.ts still-forbidden-text image"],
       records: ["SH065 still: manifests/studio-controls/candidates/still-forbidden-text.image.json", "SH067 still, words set in: manifests/studio-controls/candidates/still-forbidden-text.image.json"],
     },
-    viewDigest: `sha256:${hex(state.length)}`,
+    // Each state its own digest: two states of the same length must not read as the same view.
+    viewDigest: `sha256:${createHash("sha256").update(state).digest("hex")}`,
   };
 }

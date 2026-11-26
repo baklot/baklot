@@ -34,6 +34,18 @@ export interface StudioChecksFileRef {
  readonly present: boolean;
 }
 
+/** The Checks budget judge reads are spent from: the ceiling the confirmer set, and what it has spent. Money is integer micro-USD. */
+export interface StudioChecksBudget {
+ /** Whether the confirmer has set a Checks budget. */
+ readonly set: boolean;
+ /** The ceiling in micro-USD, or null while unset. */
+ readonly limitMicros: number | null;
+ /** `Checks budget: $10.00.` once set, else `Checks has no budget set. Set a Checks budget to run a judge read.` */
+ readonly ceilingLine: string;
+ /** `$2.50 spent, $7.50 left.` once set, else null. */
+ readonly spentLine: string | null;
+}
+
 export interface StudioChecksView {
  readonly title: "Checks";
  readonly lead: string;
@@ -43,6 +55,8 @@ export interface StudioChecksView {
  readonly files: readonly StudioChecksFileRef[];
  /** A line saying how many named files are stored, for the status line under the action. */
  readonly filesLine: string;
+ /** The Checks budget the judge reads are spent from. */
+ readonly budget: StudioChecksBudget;
  /** Binds the reads this view was made from. */
  readonly viewDigest: string;
 }
@@ -115,14 +129,34 @@ export interface StudioCheckSetView {
    readonly costLine: string;
    readonly enabled: boolean;
    readonly disabledLine: string | null;
-   /** The confirmer's own productions the read may be spent against, newest first. Empty disables the action with a line. */
-   readonly productions: readonly { readonly id: string; readonly title: string }[];
+ /** `Checks budget: $10.00, $7.50 left.` while a budget is set and not spent, else null. `disabledLine` says why the read cannot run. */
+ readonly budgetLine: string | null;
   };
   readonly accept: { readonly label: "Accept these examples"; readonly enabled: boolean; readonly disabledLine: string | null; readonly needsPasskey: boolean };
   readonly sendBack: { readonly label: "Send back"; readonly noteLabel: "What should change?"; readonly noteHint: "Say which example is wrong and why." };
  };
  /** The latest call, as its sentence, or null. */
  readonly callLine: string | null;
+ /**
+  * Which checks of the instrument decide because this set is armed, and which still need a person, for a set that is armed in the
+  * running release (promoted). Null while the set arms nothing: then no check of it decides on this set's acceptance.
+  */
+ readonly coverage: null | {
+  readonly armed: readonly { readonly id: string; readonly label: string }[];
+  readonly needsPerson: readonly { readonly id: string; readonly label: string }[];
+  /** `A person is the check here for: Steady camera, Text in the picture.` Null when every check is armed. */
+  readonly needsPersonLine: string | null;
+ };
+ /**
+  * Whether this set can be armed as it stands, told before the person accepts. A set that drops a check the committed set covers
+  * (contracts/studio/coverage-floor.json) cannot be promoted: accepting it records approval and does not arm it.
+  */
+ readonly promotion: {
+  readonly promotable: boolean;
+  readonly missing: readonly { readonly id: string; readonly label: string }[];
+  /** `This set cannot be armed as it stands: ...`, or null when promotable. */
+  readonly line: string | null;
+ };
  readonly details: {
   readonly manifestDigest: string;
   /** `{model or "Inspection worker"}, {date}: {n} examples` or `Not run yet.` */
@@ -140,8 +174,6 @@ export interface StudioCheckRunRequest {
  readonly viewDigest: string;
  /** True runs the set's read on the quoted model; false or absent runs the measured set. */
  readonly judge?: boolean;
- /** Required with `judge: true`: the production whose budget and cap the read is spent against (the checks address has no budget of its own). */
- readonly productionId?: string;
 }
 
 /** `POST /api/studio/checks/:instrument/:medium/calls/prepare` */
@@ -150,3 +182,31 @@ export interface StudioCheckPrepareRequest {
  readonly call: "accept" | "send_back";
  readonly note: string | null;
 }
+
+/** `POST /api/studio/checks/budget/options`: the ceiling for Checks judge reads. The page converts dollars (up to six decimals) to integer micro-USD. */
+export interface StudioChecksBudgetRequest {
+ readonly checksBudgetMicros: number;
+}
+
+/** The answer to `POST /api/studio/checks/budget/options`: the passkey challenge the confirmer signs. */
+export interface StudioChecksBudgetOptions {
+ readonly challengeId: string;
+ readonly webAuthnChallenge: string;
+ readonly expiresAt: number;
+}
+
+/** `POST /api/studio/checks/budget`: the passkey-signed challenge and its response. */
+export interface StudioChecksBudgetRecordRequest {
+ readonly challengeId: string;
+ readonly response: unknown;
+}
+
+/** The answer to `POST /api/studio/checks/budget`: the owner act that set the ceiling, as the limits form answers. */
+export interface StudioChecksBudgetRecord {
+ readonly kind: "set_checks_budget";
+ readonly at: number;
+ readonly after: unknown;
+}
+
+/** A judge read refused for the Checks budget. Its `line` is the sentence to show; `code` names which of the two it is. */
+export type StudioChecksBudgetRefusal = "checks_budget_unset" | "checks_budget_spent";

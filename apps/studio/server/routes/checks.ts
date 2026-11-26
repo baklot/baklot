@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { controlMediumSchema, type ControlMedium } from "../../../../packages/core/src/studio/common.ts";
 import { checkJudgeSchema } from "../../../../packages/core/src/studio/gate-release.ts";
-import { hostedProductionPath, StateConflict, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { StateConflict, type Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAdmissionHeld } from "../../../../packages/pipeline/src/hosted/studio/admission.ts";
+import { checksBudgetRefusal, readChecksBudget, StudioChecksBudgetHeld } from "../../../../packages/pipeline/src/hosted/studio/checks-budget.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioCheckCandidate, readStudioCheckView, prepareStudioCheckCall, recordStudioCheckCall, StudioCheckRefused, type StudioCheckRefusal } from "../../../../packages/pipeline/src/hosted/studio/control-sets.ts";
 import { quoteStudioCheckRead, runStudioCheckSet, studioCheckLatestReadPath, StudioCheckReadUnresolved, type StudioCheckReadQuote } from "../../../../packages/pipeline/src/hosted/studio/control-runs.ts";
@@ -11,16 +12,15 @@ import { studioWebAuthnChallenge } from "../../../../packages/pipeline/src/hoste
 import { StudioModelCallRefused } from "../../../../packages/pipeline/src/hosted/studio/model-call.ts";
 import { StudioWorkStopped } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StudioReviewChallenge } from "../../../../packages/core/src/studio/review.ts";
-import { readStudioListedProductions } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
-import { readStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { StudioChecksFileRefused, STUDIO_CHECKS_MAX_BYTES } from "../checks-store.ts";
+import { checksBudgetWebAuthnChallenge, prepareChecksBudget, recordChecksBudget } from "../checks-budget.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { keysOf } from "../interpreter.ts";
 import { studioModelPortOf } from "../model-port.ts";
 import { parseMediaRange } from "../media-range.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
-import { browserSessionOf } from "../session.ts";
-import { readBrowserSession, writeBrowserSession } from "./browser-act.ts";
+import { browserSessionOf, sessionCookieName, sessionTokenOf } from "../session.ts";
+import { readBrowserSession, refusals, writeBrowserSession } from "./browser-act.ts";
 import type { PasskeySessionOf } from "./passkeys.ts";
 
 const HEX = /^[a-f0-9]{64}$/;
@@ -50,6 +50,7 @@ async function answer(ctx: StudioContext, work: () => Promise<void>): Promise<vo
  catch (error) {
   if (error instanceof StudioCheckRefused) throw new HttpError(statuses[error.code], error.code);
   if (error instanceof StudioChecksFileRefused) throw new HttpError(error.code === "not_named" ? 409 : error.code === "too_large" ? 413 : 400, error.code);
+  if (error instanceof StudioChecksBudgetHeld) { ctx.json(409, { error: error.code, line: error.detail }); return; }
   if (error instanceof StudioAdmissionHeld) { ctx.json(409, { error: error.reason, line: error.detail }); return; }
   if (error instanceof StudioModelCallRefused) { ctx.json(409, { error: error.code, line: "The read may have been submitted. Its outcome must be resolved before another attempt." }); return; }
   if (error instanceof StudioCheckReadUnresolved) { ctx.json(409, { error: "check_incomplete", line: error.message }); return; }
@@ -78,16 +79,7 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
   const candidate = await loadStudioCheckCandidate(options.sources, target.instrument, target.medium);
   if (candidate.manifest.kind !== "read") {
    const page = await studioCheckSetViewOf({ ...options, ...target });
-   return { ...options, page, quote: null, engineDigest: page.viewDigest, engineJudge: null };
-  }
-  const listed = await readStudioListedProductions(ctx.deps.db, options.actor.accountId);
-  const productions: { id: string; title: string }[] = [];
-  for (const item of listed) {
-   const address = { accountId: options.actor.accountId, productionId: item.productionId };
-   const production = await ctx.deps.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-   if (production?.status !== "active") continue;
-   const title = await readStudioTitle(ctx.deps.db, address);
-   productions.push({ id: item.productionId, title: title ?? item.productionId });
+   return { ...options, page, quote: null, engineDigest: page.viewDigest, engineJudge: null, budgetRefusal: null };
   }
   const pointer = await ctx.deps.db.get<{ manifestDigest?: unknown; judge?: unknown }>(studioCheckLatestReadPath(target.instrument, target.medium));
   const parsedJudge = checkJudgeSchema.safeParse(pointer?.judge);
@@ -96,21 +88,18 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
   const keys = keysOf(ctx.deps);
   let quote: StudioCheckReadQuote | null = null;
   let quoteUnavailable: string | undefined;
-  for (const production of productions) {
-   try {
-    quote = await quoteStudioCheckRead({ db: ctx.deps.db, sources: options.sources, actor: options.actor, ...target, productionId: production.id, port, keys, clock: () => ctx.deps.clock.now(), ...(previous === undefined ? {} : { pin: previous }) });
-    quoteUnavailable = undefined;
-    break;
-   } catch (error) {
-    if (error instanceof StudioAdmissionHeld) quoteUnavailable ??= error.detail;
-    else if (!(error instanceof StudioCheckRefused && error.code === "not_found")) throw error;
-   }
+  try {
+   quote = await quoteStudioCheckRead({ db: ctx.deps.db, sources: options.sources, actor: options.actor, ...target, port, keys, clock: () => ctx.deps.clock.now(), ...(previous === undefined ? {} : { pin: previous }) });
+  } catch (error) {
+   if (error instanceof StudioAdmissionHeld) quoteUnavailable = error.detail;
+   else if (!(error instanceof StudioCheckRefused && error.code === "not_found")) throw error;
   }
   const quoteView = quote === null ? null : { model: quote.model, provider: quote.provider === "gemini" ? "Gemini" : quote.provider === "openai" ? "OpenAI" : quote.provider, identity: quote.identity, instructionsDigest: quote.judge.instructionsDigest, modelRef: quote.judge.model, costMicros: quote.costMicros };
-  const page = await studioCheckSetViewOf({ ...options, ...target, quote: quoteView, productions, ...(quoteUnavailable === undefined ? {} : { quoteUnavailable }) });
+  const budgetRefusal = checksBudgetRefusal(await readChecksBudget(ctx.deps.db, options.actor.accountId), quote?.costMicros);
+  const page = await studioCheckSetViewOf({ ...options, ...target, quote: quoteView, ...(quoteUnavailable === undefined ? {} : { quoteUnavailable }) });
   const engineJudge = previous ?? quote?.judge ?? null;
   const engine = await readStudioCheckView(ctx.deps.db, options.sources, target.instrument, target.medium, options.actor, engineJudge);
-  return { ...options, page, quote, engineDigest: engine.viewDigest, engineJudge };
+  return { ...options, page, quote, budgetRefusal, engineDigest: engine.viewDigest, engineJudge };
  }
  return [
   { method: "GET", path: "/api/studio/checks", bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => { const options = await viewOptions(ctx); ctx.json(200, await studioChecksViewOf(options)); }) },
@@ -134,12 +123,10 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
   { method: "GET", path: "/api/studio/checks/:instrument/:medium", bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => { ctx.json(200, (await detail(ctx, params(ctx))).page); }) },
   { method: "POST", path: "/api/studio/checks/:instrument/:medium/runs", bearerRefusalStatus: 401, handle: ctx => answer(ctx, async () => {
    const { checks, actor } = await access(ctx, true); const target = params(ctx); const body = bodyOf(ctx);
-   if (typeof body.viewDigest !== "string" || !VIEW.test(body.viewDigest) || (body.judge !== undefined && typeof body.judge !== "boolean") || Object.keys(body).some(key => !["viewDigest", "judge", "productionId"].includes(key))) throw new HttpError(400, "invalid_body");
-   if (body.judge === true && (typeof body.productionId !== "string" || !body.productionId || Buffer.byteLength(body.productionId, "utf8") > 500)) throw new HttpError(400, "invalid_body");
-   if (body.judge !== true && body.productionId !== undefined) throw new HttpError(400, "invalid_body");
+   if (typeof body.viewDigest !== "string" || !VIEW.test(body.viewDigest) || (body.judge !== undefined && typeof body.judge !== "boolean") || Object.keys(body).some(key => !["viewDigest", "judge"].includes(key))) throw new HttpError(400, "invalid_body");
    const current = await detail(ctx, target);
    if (current.page.viewDigest !== body.viewDigest || current.page.word === "In progress") throw new StudioCheckRefused("view_changed");
-   if (body.judge === true && !current.page.actions.judge?.productions.some(item => item.id === body.productionId)) throw new HttpError(404, "not_found");
+   if (body.judge === true && current.budgetRefusal !== null) throw new StudioChecksBudgetHeld(current.budgetRefusal);
    if (body.judge === true && current.quote === null) throw new StudioAdmissionHeld("route_unavailable", current.page.actions.judge?.disabledLine ?? "No model is available.");
    if ((body.judge === true) !== (current.page.kind === "read")) throw new HttpError(400, "invalid_body");
    const progressPath = `studioChecks/${target.instrument}~${target.medium}/progress/current`;
@@ -152,7 +139,7 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
    });
    try {
     const run = await runStudioCheckSet({ db: ctx.deps.db, sources: checks.store.sources, measure: checks.measure, actor, ...target, viewDigest: current.engineDigest,
-     ...(body.judge === true && typeof body.productionId === "string" && current.quote !== null ? { productionId: body.productionId, judge: current.quote.judge, port: studioModelPortOf(ctx.deps.vendorFetch), keys: keysOf(ctx.deps), clock: () => ctx.deps.clock.now() } : {}) });
+    ...(body.judge === true && current.quote !== null ? { judge: current.quote.judge, port: studioModelPortOf(ctx.deps.vendorFetch), keys: keysOf(ctx.deps), clock: () => ctx.deps.clock.now() } : {}) });
     ctx.json(200, { runId: run.runId });
    } finally {
     await ctx.deps.db.transaction(async tx => {
@@ -175,6 +162,16 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
    if (typeof body.challengeId !== "string" || !Object.hasOwn(body, "response") || Object.keys(body).some(key => !["challengeId", "response"].includes(key))) throw new HttpError(400, "invalid_body");
    const call = await recordStudioCheckCall(ctx.deps.db, target.instrument, target.medium, { actor, challengeId: body.challengeId, response: body.response as Json }, { sources: checks.store.sources, clock: () => ctx.deps.clock.now(), verifier: createStudioAssertionVerifier({ db: ctx.deps.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
    ctx.json(200, { callId: call.callId });
+  }) },
+  { method: "POST", path: "/api/studio/checks/budget/options", bearerRefusalStatus: 401, handle: ctx => refusals(async () => {
+   const { actor } = await access(ctx, true);
+   const prepared = await prepareChecksBudget(ctx.deps, actor, ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
+   ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: checksBudgetWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
+  }) },
+  { method: "POST", path: "/api/studio/checks/budget", bearerRefusalStatus: 401, handle: ctx => refusals(async () => {
+   const { actor } = await access(ctx, true);
+   const record = await recordChecksBudget(ctx.deps, relyingPartyOf(ctx.deps.config), actor, ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
+   ctx.json(200, { kind: record.kind, at: record.at, after: record.after });
   }) },
  ];
 }

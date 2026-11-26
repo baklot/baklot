@@ -1,7 +1,8 @@
 /**
  * Checks (L-G 11.2), for a confirmer only: every check the studio runs, in its four groups, each row with its stamp, word
- * and line, and the one action of the page, Add example files. Every sentence the page prints is the server's
- * (checks-view.ts); the page's own words are its button's label and the progress of a send.
+ * and line; the one action of the page, Add example files; and the Checks budget judge reads are spent from, with the form
+ * that sets it. Every sentence the page prints is the server's (checks-view.ts); the page's own words are its labels, the
+ * progress of a send and what it says of an amount it cannot read.
  *
  * Adding files: the person picks the folder of example files. Each picked file is read and hashed on its own, one at a
  * time, and only a file whose SHA-256 the view names and the studio does not hold yet is sent, under the media type the
@@ -9,22 +10,26 @@
  * read again once every send has answered.
  */
 
-import type { StudioChecksFileRef, StudioChecksRow, StudioChecksView } from "../api.ts";
+import type { StudioChecksBudget, StudioChecksFileRef, StudioChecksRow, StudioChecksView } from "../api.ts";
 import { h } from "../dom.ts";
-import { checkFileRefusal } from "../refusals.ts";
+import { CHECKS_BUDGET_AMOUNT, CHECKS_BUDGET_SET, checkFileRefusal, checksRefusal } from "../refusals.ts";
 
 /** At most this many files are on their way at once. */
 export const CHECK_UPLOADS_AT_ONCE = 3;
 
-/** What a send leaves on the page after it is read again: its summary and each refused file in words. */
+/** What a send or a budget save leaves on the page after it is read again: its line, where it goes, and each refused file. */
 export interface ChecksNotice {
   readonly line: string;
   readonly refused: readonly string[];
+  /** The budget's form, when the notice is a budget save's; else Add example files. Focus returns to the same place. */
+  readonly place?: "budget";
 }
 
 export interface ChecksActions {
   /** Sends one file's bytes under its digest. Rejects with the server's refusal. */
   putFile(sha256: string, mediaType: string, bytes: ArrayBuffer): Promise<unknown>;
+  /** Sets the Checks budget to an amount in micro-USD: prepared, signed with the passkey, recorded. Rejects with the refusal. */
+  setBudget(checksBudgetMicros: number): Promise<unknown>;
   /** Reads the page again and draws it with the notice. */
   reload(notice: ChecksNotice): Promise<void>;
 }
@@ -77,6 +82,20 @@ export async function sha256Of(file: File): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+/** Dollars typed by the confirmer, with up to six decimals, as integer micro-USD; null when the text is not such an amount. */
+export function budgetMicrosOf(text: string): number | null {
+  const match = /^(\d+)(?:\.(\d{1,6}))?$/.exec(text.trim());
+  if (match === null) return null;
+  const micros = Number(match[1]) * 1_000_000 + Number((match[2] ?? "").padEnd(6, "0"));
+  return Number.isSafeInteger(micros) ? micros : null;
+}
+
+/** An amount in micro-USD as dollars, with at least two decimals and at most six: `10.00`, `0.0105`. */
+export function budgetDollars(micros: number): string {
+  const fraction = String(micros % 1_000_000).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+  return `${Math.floor(micros / 1_000_000)}.${fraction}`;
+}
+
 const files = (n: number): string => (n === 1 ? "file" : "files");
 const was = (n: number): string => (n === 1 ? "was" : "were");
 
@@ -90,13 +109,14 @@ export function sentLine(sent: number, plan: UploadPlan): string {
 }
 
 export function checksScreen(view: StudioChecksView, actions: ChecksActions, notice: ChecksNotice | null = null): HTMLElement {
-  const status = h("p", { class: "status-line checks-status", id: "checks-status", role: "status", "aria-live": "polite" }, notice?.line ?? "");
+  const sent = notice?.place === "budget" ? null : notice;
+  const status = h("p", { class: "status-line checks-status", id: "checks-status", role: "status", "aria-live": "polite" }, sent?.line ?? "");
   const refused = h("ul", { class: "checks-refused", "aria-label": "Files not sent" });
   const showRefused = (lines: readonly string[]): void => {
     refused.replaceChildren(...lines.map((line) => h("li", { class: "call-alert" }, line)));
     refused.hidden = lines.length === 0;
   };
-  showRefused(notice?.refused ?? []);
+  showRefused(sent?.refused ?? []);
   const picker = h("input", { type: "file", id: "checks-files", hidden: true, multiple: true, webkitdirectory: true });
   const add = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "add-example-files", "aria-describedby": "checks-add-hint checks-files-line" }, view.add.label);
   add.addEventListener("click", () => picker.click());
@@ -135,7 +155,57 @@ export function checksScreen(view: StudioChecksView, actions: ChecksActions, not
       h("ul", { class: "item-list" }, group.rows.map(row)),
     );
   });
-  return h("div", { class: "studio checks-page", "data-view": view.viewDigest }, head, groups);
+  return h("div", { class: "studio checks-page", "data-view": view.viewDigest }, head, budgetPane(view.budget, actions, notice?.place === "budget" ? notice.line : ""), groups);
+}
+
+/**
+ * The Checks budget: the server's ceiling and spent lines, then the form that sets it. The amount is typed in dollars and
+ * sent as micro-USD; saving asks for the passkey, and the page is read again with the new budget.
+ */
+function budgetPane(budget: StudioChecksBudget, actions: ChecksActions, notice: string): HTMLElement {
+  const input = h("input", {
+    id: "checks-budget-amount", name: "checksBudget", type: "text", inputmode: "decimal", autocomplete: "off", spellcheck: "false",
+    value: budget.limitMicros === null ? "" : budgetDollars(budget.limitMicros),
+    "aria-describedby": budget.spentLine === null ? "checks-budget-line" : "checks-budget-line checks-budget-spent",
+  });
+  const save = h("button", { type: "submit", "data-action": "set-checks-budget" }, "Set the budget");
+  const status = h("p", { class: "status-line", id: "checks-budget-status", role: "status" }, notice);
+  const form = h(
+    "form",
+    { novalidate: true, "data-action": "checks-budget" },
+    h("div", null, h("label", { for: "checks-budget-amount" }, "Checks budget (USD)"), input),
+    save,
+  );
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    input.removeAttribute("aria-invalid");
+    const micros = budgetMicrosOf(input.value);
+    if (micros === null) {
+      // An amount the page cannot read is refused here, and nothing is sent.
+      input.setAttribute("aria-invalid", "true");
+      status.textContent = CHECKS_BUDGET_AMOUNT;
+      input.focus();
+      return;
+    }
+    save.disabled = true;
+    status.textContent = "Waiting for your passkey.";
+    actions.setBudget(micros).then(
+      () => actions.reload({ line: CHECKS_BUDGET_SET, refused: [], place: "budget" }),
+      (error: unknown) => {
+        status.textContent = checksRefusal(error);
+        save.disabled = false;
+        save.focus();
+      },
+    );
+  });
+  return h(
+    "section",
+    { class: "glass-pane page-list checks-budget", "aria-labelledby": "checks-budget-line" },
+    h("p", { class: "checks-budget-line", id: "checks-budget-line" }, budget.ceilingLine),
+    budget.spentLine === null ? null : h("p", { class: "meta", id: "checks-budget-spent" }, budget.spentLine),
+    form,
+    status,
+  );
 }
 
 function row(item: StudioChecksRow): HTMLElement {

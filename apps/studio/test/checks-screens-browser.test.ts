@@ -16,7 +16,7 @@ import { accountPath } from "../server/identity.ts";
 import { openSession } from "../server/session.ts";
 import { loadStudioBundle, studioStaticRoutes } from "../server/static.ts";
 import { testBundleDirectory } from "./bundle.ts";
-import { checkSetView, checksView, SPEND_FROM, type CheckSetState } from "./checks-fixtures.ts";
+import { BUDGET_SET, BUDGET_SPENT_LINE, BUDGET_UNSET, checkSetView, checksView, type CheckSetState } from "./checks-fixtures.ts";
 import { closeServer, listenLoopback, testDeps } from "./support.ts";
 import { texturedPng } from "./textured-png.ts";
 
@@ -36,6 +36,8 @@ const WIDTHS = [{ width: 1440, height: 900 }, { width: 390, height: 844 }] as co
 const SET_PATH = "/account/checks/still-forbidden-text/image";
 const SET_API = "/api/studio/checks/still-forbidden-text/image";
 const NOTE_REQUIRED = "Add a note first: say what should change.";
+const CHECKS_BUDGET_AMOUNT = "Enter the budget in dollars, with up to six decimal places.";
+const CHECKS_BUDGET_SET = "Checks budget set.";
 
 /** What the routed Checks API saw: each write, in order, with its body. */
 interface Seen {
@@ -60,6 +62,72 @@ interface Fake {
   mostInFlight: number;
   /** While set, a run is answered only once this settles, as the studio answers once the run has finished. */
   runHeld: Promise<void> | null;
+}
+
+/** Reads the set's coverage lists in the head and the promotion line in the call, as a person and a screen reader find them. */
+async function readArming(page: Page) {
+  return page.evaluate(() => {
+    const shown = (element: Element | null | undefined): boolean => element instanceof HTMLElement && element.checkVisibility() && element.getBoundingClientRect().height > 0;
+    const items = (list: Element | null | undefined) => Array.from(list?.querySelectorAll("li") ?? []).map((item) => item.textContent);
+    // A list is named by the visible line its aria-labelledby points at.
+    const named = (list: Element | null) => {
+      const id = list?.getAttribute("aria-labelledby");
+      return id === null || id === undefined ? false : shown(document.getElementById(id));
+    };
+    const coverage = document.querySelector("main .page-head .check-coverage");
+    const promotion = document.querySelector("main .check-call .check-promotion");
+    const lists = Array.from(coverage?.querySelectorAll("ul") ?? []);
+    const accept = document.querySelector('.check-call [data-action="check-accept"]');
+    const line = promotion?.querySelector("p") ?? null;
+    const missing = promotion?.querySelector("ul") ?? null;
+    return {
+      coverage: coverage === null ? null : {
+        afterStatus: coverage.previousElementSibling?.classList.contains("stage-status") === true,
+        visible: shown(coverage) && lists.every((list) => shown(list) && named(list)),
+        labels: Array.from(coverage.querySelectorAll(".check-list-label")).map((label) => label.textContent),
+        armed: items(coverage.querySelector('[data-list="armed"]')),
+        needsPerson: items(coverage.querySelector('[data-list="needs-person"]')),
+      },
+      promotion: promotion === null ? null : {
+        visible: shown(promotion) && shown(line) && (missing === null || (shown(missing) && named(missing))),
+        line: line?.textContent ?? null,
+        missing: items(missing),
+        besideAccept: accept !== null && promotion.previousElementSibling?.contains(accept) === true,
+        describesAccept: line !== null && line.id !== "" && (accept?.getAttribute("aria-describedby")?.split(" ") ?? []).includes(line.id),
+      },
+    };
+  });
+}
+
+/** What readArming must find for a view: its coverage lists in the head, and its promotion line beside Accept while the call is open. */
+function expectedArming(view: StudioCheckSetView) {
+  const open = view.word !== "Accepted" && view.word !== "Sent back";
+  return {
+    coverage: view.coverage === null ? null : {
+      afterStatus: true,
+      visible: true,
+      labels: [view.coverage.armed.length === 0 ? null : "Decides on this set", view.coverage.needsPersonLine].filter((label) => label !== null),
+      armed: view.coverage.armed.map((check) => check.label),
+      needsPerson: view.coverage.needsPerson.map((check) => check.label),
+    },
+    promotion: view.promotion.promotable ? null : {
+      visible: true,
+      line: view.promotion.line,
+      missing: view.promotion.missing.map((check) => check.label),
+      besideAccept: open,
+      describesAccept: open && view.promotion.line !== null,
+    },
+  };
+}
+
+/** The Checks budget pane as a person reads it: its lines, the amount in the form, and the form's status. */
+async function readBudget(page: Page) {
+  return page.evaluate(() => ({
+    ceiling: document.querySelector("main .checks-budget #checks-budget-line")?.textContent ?? null,
+    spent: document.querySelector("main .checks-budget #checks-budget-spent")?.textContent ?? null,
+    amount: document.querySelector<HTMLInputElement>("#checks-budget-amount")?.value ?? null,
+    status: document.querySelector("#checks-budget-status")?.textContent ?? null,
+  }));
 }
 
 describe("Checks screens in the browser", () => {
@@ -137,6 +205,8 @@ describe("Checks screens in the browser", () => {
       }
       if (url.pathname.endsWith("/calls/prepare")) return routed.fulfill({ json: { challengeId: "challenge_1", webAuthnChallenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8" } });
       if (url.pathname.endsWith("/calls/record")) return routed.fulfill({ json: { callId: "call_1" } });
+      if (url.pathname === "/api/studio/checks/budget/options") return routed.fulfill({ json: { challengeId: "challenge_budget", webAuthnChallenge: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", expiresAt: Date.now() + 300_000 } });
+      if (url.pathname === "/api/studio/checks/budget") return routed.fulfill({ json: { kind: "set_checks_budget", at: Date.now(), after: null } });
       return routed.fulfill({ status: 404, json: { error: "not_found" } });
     });
   }
@@ -208,6 +278,8 @@ describe("Checks screens in the browser", () => {
       expect(await page.textContent('main button[data-action="add-example-files"]')).toBe(state.list.add.label);
       expect(await page.textContent("#checks-add-hint")).toBe(state.list.add.hint);
       expect(await page.locator('main input[type="file"][webkitdirectory][multiple][hidden]').count()).toBe(1);
+      // The Checks budget, in the server's lines, with the amount it holds in the form.
+      expect(await readBudget(page)).toEqual({ ceiling: state.list.budget.ceilingLine, spent: state.list.budget.spentLine, amount: "10.00", status: "" });
       const shown = await page.locator("main .checks-group").evaluateAll((groups) => groups.map((group) => ({
         name: group.querySelector("h2")?.textContent,
         rows: Array.from(group.querySelectorAll(".checks-row")).map((row) => ({
@@ -226,6 +298,45 @@ describe("Checks screens in the browser", () => {
       const words = shown.flatMap((group) => group.rows.map((row) => row.word));
       expect(new Set(words)).toEqual(new Set(["Waiting for you", "Failed", "Not started", "In progress", "Accepted", "Sent back", "Not needed", "Decides now"]));
       expect(await measureAndShoot(page, "list")).toEqual([]);
+      expect(session.nonLoopbackRequests()).toEqual([]);
+    });
+  }, BROWSER_TIMEOUT_MS);
+
+  test("the Checks budget is set with the passkey in micro-USD, an amount the page cannot read is refused, and the page is read again", async () => {
+    const state = fake(checksView(undefined, BUDGET_UNSET));
+    await withBrowser(state, async (session) => {
+      const page = session.page;
+      await open(page, "/account/checks", "checks");
+      await addPasskey(page);
+      // No budget yet: the server's line says so, there is no spent line and the amount is empty.
+      expect(await readBudget(page)).toEqual({ ceiling: BUDGET_UNSET.ceilingLine, spent: null, amount: "", status: "" });
+      expect(await measureAndShoot(page, "list-budget-unset")).toEqual([]);
+      // Seven decimals is not an amount the page can send: it says so, marks the field and sends nothing.
+      await page.fill("#checks-budget-amount", "12.1234567");
+      await page.click('[data-action="set-checks-budget"]');
+      expect((await readBudget(page)).status).toBe(CHECKS_BUDGET_AMOUNT);
+      expect(await page.getAttribute("#checks-budget-amount", "aria-invalid")).toBe("true");
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("checks-budget-amount");
+      expect(state.seen).toEqual([]);
+      // Dollars with six decimals at most go as integer micro-USD, prepared, signed and recorded; the page is read again.
+      const reads = state.reads.list;
+      state.list = checksView();
+      await page.fill("#checks-budget-amount", "12.05");
+      await page.click('[data-action="set-checks-budget"]');
+      await page.waitForFunction((line) => document.querySelector("#checks-budget-status")?.textContent === line, CHECKS_BUDGET_SET, { timeout: 20_000 });
+      expect(state.seen.map((seen) => [seen.method, seen.path])).toEqual([["POST", "/api/studio/checks/budget/options"], ["POST", "/api/studio/checks/budget"]]);
+      expect(state.seen[0]?.body).toEqual({ checksBudgetMicros: 12_050_000 });
+      for (const seen of state.seen) expect(seen.csrf).not.toBeNull();
+      const record = state.seen[1]?.body as { challengeId: string; response: { type: string; response: { signature: string } } };
+      expect(record.challengeId).toBe("challenge_budget");
+      expect(record.response.type).toBe("public-key");
+      expect(record.response.response.signature.length).toBeGreaterThan(0);
+      expect(state.reads.list).toBe(reads + 1);
+      expect(await readBudget(page)).toEqual({ ceiling: BUDGET_SET.ceilingLine, spent: BUDGET_SET.spentLine, amount: "10.00", status: CHECKS_BUDGET_SET });
+      // The file send's status is left alone, and focus is back on the budget's button.
+      expect(await page.textContent("#checks-status")).toBe("");
+      expect(await page.evaluate(() => document.activeElement?.getAttribute("data-action"))).toBe("set-checks-budget");
+      expect(await measureAndShoot(page, "list-budget-set")).toEqual([]);
       expect(session.nonLoopbackRequests()).toEqual([]);
     });
   }, BROWSER_TIMEOUT_MS);
@@ -300,7 +411,7 @@ describe("Checks screens in the browser", () => {
   }
 
   test("the set page draws its head, boards, Details and the call in every state, in the server's words", async () => {
-    const states: readonly CheckSetState[] = ["pre-run", "run-met", "run-unmet", "files-missing", "no-passkey", "accepted", "sent-back", "in-progress", "no-productions"];
+    const states: readonly CheckSetState[] = ["pre-run", "run-met", "run-unmet", "files-missing", "no-passkey", "accepted", "sent-back", "in-progress", "budget-unset", "budget-spent", "partly-armed", "unpromotable", "unpromotable-accepted"];
     const state = fake(checksView(), checkSetView("pre-run"));
     await withBrowser(state, async (session) => {
       const page = session.page;
@@ -331,19 +442,26 @@ describe("Checks screens in the browser", () => {
           missing: example.media[0]?.present === true ? null : "Not stored yet.",
         })));
         expect(await page.locator("main .check-absent li").allTextContents()).toEqual(view.absent.map((item) => `${item.label}${item.line}`));
+        // Which checks decide on this set and which still need a person, in the head after the status line, or nothing; and a
+        // set that cannot be armed as it stands says so in the call, beside Accept, with the checks it drops as a list.
+        expect(await readArming(page)).toEqual(expectedArming(view));
+        const closed = view.word === "Accepted" || view.word === "Sent back";
         const call = await readCall(page);
-        if (name === "accepted" || name === "sent-back") {
+        if (closed) {
           expect(call.question).toBe(view.callLine);
           expect(call.accept).toBeNull();
         } else {
+          const acceptsNow = view.actions.accept.enabled && !view.actions.accept.needsPasskey;
           expect(call.question).toBe(view.question);
-          expect(call.judge).toEqual({ label: view.actions.judge?.label ?? "", disabled: view.actions.judge?.enabled !== true, primary: name !== "run-met" && view.actions.judge?.enabled === true });
+          expect(call.judge).toEqual({ label: view.actions.judge?.label ?? "", disabled: view.actions.judge?.enabled !== true, primary: !acceptsNow && view.actions.judge?.enabled === true });
           expect(call.cost).toBe(view.actions.judge?.costLine ?? null);
           // The run is the primary action only when it is the one thing that can be pressed.
-          expect(call.run).toEqual({ label: view.actions.run.label, disabled: !view.actions.run.enabled, primary: name === "no-productions" });
+          expect(call.run).toEqual({ label: view.actions.run.label, disabled: !view.actions.run.enabled, primary: name === "budget-unset" || name === "budget-spent" });
           // Accept is the primary action once it can be pressed, and when nothing on the page can be pressed yet.
-          expect(call.accept).toEqual({ label: view.actions.accept.label, disabled: !view.actions.accept.enabled || view.actions.accept.needsPasskey, primary: name === "run-met" || name === "files-missing" });
-          expect(call.acceptWhy).toBe(view.actions.accept.disabledLine);
+          expect(call.accept).toEqual({ label: view.actions.accept.label, disabled: !acceptsNow, primary: acceptsNow || name === "files-missing" });
+          // Accept's visible reasons: why it is held, and that accepting would not arm the set.
+          const acceptWhy = [view.actions.accept.disabledLine, view.promotion.line].filter((line) => line !== null);
+          expect(call.acceptWhy).toBe(acceptWhy.length === 0 ? null : acceptWhy.join(" "));
           // Every reason an action is held is printed once, as visible text under the question.
           const held = [
             view.actions.accept.enabled ? null : view.actions.accept.disabledLine,
@@ -352,11 +470,11 @@ describe("Checks screens in the browser", () => {
           ].filter((line) => line !== null);
           expect(await page.locator("main .check-call .call-then").allTextContents()).toEqual([...new Set(held)]);
           expect(call.passkey).toBe(name === "no-passkey" ? `/account/passkey?next=${encodeURIComponent(SET_PATH)}` : null);
-          // Spend from is asked only when there is more than one production to spend a read from.
-          const productions = view.actions.judge?.productions ?? [];
-          expect(await page.locator("#check-spend-from option").evaluateAll((options) => options.map((option) => [option.getAttribute("value"), option.textContent])))
-            .toEqual(productions.length < 2 ? [] : productions.map((production) => [production.id, production.title]));
-          if (productions.length > 1) expect(await page.textContent('label[for="check-spend-from"]')).toBe("Spend from");
+          // What is left of the Checks budget sits beside the read's quote, and the read names both.
+          expect(await page.locator("main .check-call #check-budget").allTextContents()).toEqual(view.actions.judge?.budgetLine == null ? [] : [view.actions.judge.budgetLine]);
+          expect(await page.locator("main .check-call #check-spend-from").count()).toBe(0);
+          const judgeNames = (await page.getAttribute('[data-action="check-judge"]', "aria-describedby"))?.split(" ") ?? [];
+          expect(judgeNames.includes("check-budget")).toBe(view.actions.judge?.budgetLine != null);
         }
         await page.locator("main details.check-details summary").click();
         expect(await page.locator("main .check-details .rule").evaluateAll((rows) => rows.map((row) => [row.querySelector("strong")?.textContent, row.querySelector("div")?.textContent])))
@@ -407,21 +525,20 @@ describe("Checks screens in the browser", () => {
     });
   }, BROWSER_TIMEOUT_MS);
 
-  test("Accept and the runs: a met run accepts with the passkey; a judged read's spend refusal prints its line; a changed view is read again", async () => {
+  test("Accept and the runs: a met run accepts with the passkey; a judged read's budget refusal prints its line; a changed view is read again", async () => {
     const state = fake(checksView(), checkSetView("pre-run"));
     await withBrowser(state, async (session) => {
       const page = session.page;
       await open(page, SET_PATH, "check-set");
       await addPasskey(page);
 
-      // The judged read, spent from the production chosen in Spend from, refused on spend: the admission's own line is
-      // printed, and nothing else moves.
-      state.refuse.set(`${SET_API}/runs`, { status: 409, body: { error: "spend_refused", line: "This read needs a cap for gate-instrument on Spending limits." } });
-      await page.selectOption("#check-spend-from", SPEND_FROM[1].id);
+      // The judged read, spent from the Checks budget, refused as the budget is spent: the server's own line is printed, and
+      // nothing else moves.
+      state.refuse.set(`${SET_API}/runs`, { status: 409, body: { error: "checks_budget_spent", line: BUDGET_SPENT_LINE } });
       await page.click('[data-action="check-judge"]');
       await page.waitForSelector('.check-call [role="alert"]:not([hidden])');
-      expect((await readCall(page)).alert).toEqual(["This read needs a cap for gate-instrument on Spending limits."]);
-      expect(state.seen.at(-1)).toEqual({ method: "POST", path: `${SET_API}/runs`, contentType: "application/json", csrf: expect.any(String), body: { viewDigest: checkSetView("pre-run").viewDigest, judge: true, productionId: SPEND_FROM[1].id } });
+      expect((await readCall(page)).alert).toEqual([BUDGET_SPENT_LINE]);
+      expect(state.seen.at(-1)).toEqual({ method: "POST", path: `${SET_API}/runs`, contentType: "application/json", csrf: expect.any(String), body: { viewDigest: checkSetView("pre-run").viewDigest, judge: true } });
       expect(await page.evaluate(() => document.activeElement?.getAttribute("data-action"))).toBe("check-judge");
       expect(await measureAndShoot(page, "set-judge-refused")).toEqual([]);
 
@@ -498,6 +615,7 @@ describe("Checks screens in the browser", () => {
       "Every check the studio runs", "Pick the folder of example files", "Waiting for you:", "Are these the right examples", "What it checks:",
       "Decided by", "The check passed it.", "As expected.", "Not as expected.", "Every example must come out as expected", "Add the example files first.",
       "Run the check on these examples", "at listed prices", "Accept these examples", "What should change?", "Say which example is wrong and why.",
+      "Checks has no budget set", "The Checks budget is spent", "spent, $", "cannot be armed as it stands", "A person is the check here for",
     ];
     expect(serverWords.filter((words) => sources.some((source) => source.includes(words)))).toEqual([]);
   });
@@ -569,6 +687,17 @@ describe("Checks on the local stack", () => {
     const missing = listed.files.filter((file) => !file.present);
     expect(missing.length).toBeGreaterThan(0);
 
+    // The Checks budget, set on the page with the passkey: the studio holds it and the page reads it back in the server's lines.
+    expect((await readBudget(page)).ceiling).toBe(listed.budget.ceilingLine);
+    await page.fill("#checks-budget-amount", "5.25");
+    await page.click('[data-action="set-checks-budget"]');
+    await page.waitForFunction((line) => document.querySelector("#checks-budget-status")?.textContent === line, CHECKS_BUDGET_SET, { timeout: 20_000 });
+    const budgeted = await read<StudioChecksView>("/api/studio/checks");
+    expect(budgeted.budget.set).toBe(true);
+    expect(budgeted.budget.limitMicros).toBe(5_250_000);
+    console.log(`stack budget ${budgeted.budget.ceilingLine} ${budgeted.budget.spentLine ?? ""}`);
+    expect(await readBudget(page)).toEqual({ ceiling: budgeted.budget.ceilingLine, spent: budgeted.budget.spentLine, amount: "5.25", status: CHECKS_BUDGET_SET });
+
     // The folder holds every named file under a name of its own, and one file no check names.
     const folder = path.join(await mkdtemp(path.join(tmpdir(), "checks-folder-")), "examples");
     await mkdir(folder);
@@ -608,6 +737,9 @@ describe("Checks on the local stack", () => {
     const accepted = await read<StudioCheckSetView>("/api/studio/checks/still-decode-dimensions/image");
     expect(accepted.word).toBe("Accepted");
     expect(await page.locator("main .check-call .call-question").allTextContents()).toEqual(accepted.callLine === null ? [] : [accepted.callLine]);
+    // The server's coverage and promotion for the accepted set are drawn as it sends them.
+    console.log(`stack set coverage ${JSON.stringify(accepted.coverage)} promotion ${JSON.stringify(accepted.promotion)}`);
+    expect(await readArming(page)).toEqual(expectedArming(accepted));
     await page.screenshot({ path: path.join(SHOTS, "stack-accepted-1440.png"), fullPage: true });
     expect(session.nonLoopbackRequests()).toEqual([]);
   }, BROWSER_TIMEOUT_MS);

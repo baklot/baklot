@@ -37,6 +37,7 @@ export function checkSetScreen(view: StudioCheckSetView, session: SessionView, a
     h("h1", { tabindex: "-1" }, view.name),
     h("p", { class: "stage-purpose" }, view.checksLine),
     h("p", { class: "stage-status" }, h("span", { class: "stamp", "data-status": view.status }, view.word), h("span", { class: "stage-line" }, view.line)),
+    coverage(view),
     call,
   );
   drawCall(call, view, session, actions, notice, { open: false, draft: "", refused: false });
@@ -88,9 +89,13 @@ function drawCall(region: HTMLElement, view: StudioCheckSetView, session: Sessio
     target?.focus();
   };
 
+  // A set that accepting would not arm says so beside Accept, in the server's line, with the checks it drops as a list.
+  const promotion = promotionOf(view);
+
   if (CLOSED[view.word] === true) {
     replaceChildren(region,
       view.callLine === null ? null : h("p", { class: "call-question" }, view.callLine),
+      promotion,
       status,
       h("div", { class: "toolbar" }, h("a", { class: "button quiet", href: "/account/checks", "data-primary": true }, "Back to Checks")),
     );
@@ -119,17 +124,17 @@ function drawCall(region: HTMLElement, view: StudioCheckSetView, session: Sessio
     return element;
   };
 
-  // A run, measured or read: posted on the view this page shows, then the page is read again. A read is spent against the
-  // production `spendFrom` names; a measured run spends nothing. The route answers once the run has finished; until then the
-  // page reads the set on its own and shows where it stands, and it stops reading the moment the run answers.
-  const runWith = (pressed: HTMLButtonElement, spendFrom: string | null): void => {
+  // A run, measured or read: posted on the view this page shows, then the page is read again. A read is spent from the Checks
+  // budget; a measured run spends nothing. The route answers once the run has finished; until then the page reads the set on
+  // its own and shows where it stands, and it stops reading the moment the run answers.
+  const runWith = (pressed: HTMLButtonElement, judged: boolean): void => {
     busy(true);
     alert.hidden = true;
     status.textContent = "Starting the run.";
     const watching = new AbortController();
     const header = region.closest("header");
     if (header !== null) watchRun(header, view, watching.signal);
-    checksApi.run(session.csrfToken, view.instrument, view.medium, spendFrom === null ? { viewDigest: view.viewDigest } : { viewDigest: view.viewDigest, judge: true, productionId: spendFrom })
+    checksApi.run(session.csrfToken, view.instrument, view.medium, judged ? { viewDigest: view.viewDigest, judge: true } : { viewDigest: view.viewDigest })
       .finally(() => watching.abort())
       .then(() => actions.reload(null, "primary"))
       .catch((error: unknown) => settleRefusal(error, pressed));
@@ -193,23 +198,14 @@ function drawCall(region: HTMLElement, view: StudioCheckSetView, session: Sessio
     return id;
   };
   const acceptEnabled = set.accept.enabled && !set.accept.needsPasskey;
-  const accept = button("accept", set.accept.label, acceptEnabled, why(acceptEnabled, set.accept.disabledLine));
+  const accept = button("accept", set.accept.label, acceptEnabled, [why(acceptEnabled, set.accept.disabledLine), promotion === null || view.promotion.line === null ? null : PROMOTION_LINE].filter((id) => id !== null).join(" ") || null);
   accept.addEventListener("click", () => callWith(accept, "accept", null));
-  const judge = set.judge === null ? null : button("judge", set.judge.label, set.judge.enabled, ["check-cost", why(set.judge.enabled, set.judge.disabledLine)].filter((id) => id !== null).join(" "));
-  // Which production's budget the read is spent from: chosen when there is more than one, the only one sent when there is one.
-  const productions = set.judge?.productions ?? [];
-  const spendFrom = productions.length < 2 ? null : h(
-    "select",
-    { id: "check-spend-from", name: "productionId", disabled: set.judge?.enabled !== true },
-    productions.map((production, index) => h("option", { value: production.id, selected: index === 0 }, production.title)),
-  );
-  judge?.addEventListener("click", () => {
-    const chosen = spendFrom?.value ?? productions[0]?.id;
-    if (chosen !== undefined) runWith(judge, chosen);
-  });
-  const spend: Child = spendFrom === null ? null : h("div", { class: "check-spend" }, h("label", { for: "check-spend-from" }, "Spend from"), spendFrom);
+  // The read's quote and what is left of the Checks budget it is spent from, both beside it.
+  const budgetLine = set.judge?.budgetLine ?? null;
+  const judge = set.judge === null ? null : button("judge", set.judge.label, set.judge.enabled, ["check-cost", budgetLine === null ? null : "check-budget", why(set.judge.enabled, set.judge.disabledLine)].filter((id) => id !== null).join(" "));
+  judge?.addEventListener("click", () => runWith(judge, true));
   const run = button("run", set.run.label, set.run.enabled, why(set.run.enabled, set.run.disabledLine));
-  run.addEventListener("click", () => runWith(run, null));
+  run.addEventListener("click", () => runWith(run, false));
   const sendBack = button("send-back", set.sendBack.label, !set.accept.needsPasskey, null);
   sendBack.addEventListener("click", () => redraw({ open: true, draft: composer.draft, refused: false }));
   const passkey: Child = set.accept.needsPasskey
@@ -218,8 +214,10 @@ function drawCall(region: HTMLElement, view: StudioCheckSetView, session: Sessio
   replaceChildren(region,
     h("p", { class: "call-question" }, view.question),
     Array.from(whys, ([line, id]) => h("p", { class: "call-then", id }, line)),
-    h("div", { class: "toolbar" }, spend, judge, run, accept, sendBack, passkey),
+    h("div", { class: "toolbar" }, judge, run, accept, sendBack, passkey),
+    promotion,
     set.judge === null ? null : h("p", { class: "meta check-cost", id: "check-cost" }, set.judge.costLine),
+    budgetLine === null ? null : h("p", { class: "meta check-budget", id: "check-budget" }, budgetLine),
     status,
     alert,
   );
@@ -249,6 +247,47 @@ function watchRun(header: Element, view: StudioCheckSetView, signal: AbortSignal
     window.setTimeout(() => void read(count + 1), pollWait(MAKING_POLL, count + 1));
   };
   window.setTimeout(() => void read(0), pollWait(MAKING_POLL, 0));
+}
+
+/** The id of the server's line that accepting would not arm the set; Accept names it in its aria-describedby. */
+const PROMOTION_LINE = "check-promotion";
+
+/** Which checks decide because this set is armed, and which still need a person: two lists, or nothing while it arms nothing. */
+function coverage(view: StudioCheckSetView): HTMLElement | null {
+  if (view.coverage === null) return null;
+  const { armed, needsPerson, needsPersonLine } = view.coverage;
+  return h(
+    "div",
+    { class: "check-coverage" },
+    armed.length === 0 ? null : h("div", null,
+      h("p", { class: "check-list-label", id: "check-decides" }, "Decides on this set"),
+      h("ul", { class: "check-checks", "data-list": "armed", "aria-labelledby": "check-decides" }, armed.map((check) => h("li", { "data-check": check.id }, check.label))),
+    ),
+    needsPersonLine === null && needsPerson.length === 0 ? null : h("div", null,
+      needsPersonLine === null ? null : h("p", { class: "check-list-label", id: "check-needs-person" }, needsPersonLine),
+      needsPerson.length === 0 ? null : h(
+        "ul",
+        { class: "check-checks", "data-list": "needs-person", "aria-labelledby": needsPersonLine === null ? undefined : "check-needs-person" },
+        needsPerson.map((check) => h("li", { "data-check": check.id }, check.label)),
+      ),
+    ),
+  );
+}
+
+/** The server's line that accepting would not arm the set, and the checks it drops as a list, or nothing when it would. */
+function promotionOf(view: StudioCheckSetView): HTMLElement | null {
+  const { promotable, missing, line } = view.promotion;
+  if (promotable) return null;
+  return h(
+    "div",
+    { class: "check-promotion" },
+    line === null ? null : h("p", { id: PROMOTION_LINE }, line),
+    missing.length === 0 ? null : h(
+      "ul",
+      { class: "check-checks", "data-list": "missing", "aria-labelledby": line === null ? undefined : PROMOTION_LINE },
+      missing.map((check) => h("li", { "data-check": check.id }, check.label)),
+    ),
+  );
 }
 
 /** A board of examples on the grading surround, under its heading. */

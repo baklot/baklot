@@ -8,7 +8,7 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperat
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { studioDigest, type StudioInstrumentMeasured, type StudioPerson } from "./contract.ts";
 import { loadStudioCheckCandidate, readStudioCheckView, studioCheckFilesMissing, StudioCheckRefused, studioCheckCallHeadPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckRun, type StudioCheckSources } from "./control-sets.ts";
-import { capIn, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld } from "./admission.ts";
+import { capIn, loadStudioAdmissionFacts, sharedAddressDraftOver, StudioAdmissionHeld } from "./admission.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
 import { interpretationQuote } from "./interpretation-pricing.ts";
 import { studioJudgedAnswerSchema, studioJudgedReadDigest, studioJudgedReadValid, studioJudgedVerdicts, type StudioJudgedRead } from "./instruments/media/judged.ts";
@@ -17,6 +17,7 @@ import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMeasurePort, StudioMediaSubject } from "./instruments/media/port.ts";
 import { studioChecksAddress } from "./library.ts";
+import { StudioChecksBudgetHeld } from "./checks-budget.ts";
 
 export interface StudioCheckRunOptions {
  readonly db: StateDatabase;
@@ -27,7 +28,6 @@ export interface StudioCheckRunOptions {
  readonly medium: ControlMedium;
  readonly viewDigest: string;
  readonly registry?: StudioInstrumentRegistry;
- readonly productionId?: string;
  readonly port?: StudioModelPort;
  readonly keys?: StudioModelCallOptions["keys"];
  readonly catalog?: () => ProviderCatalog;
@@ -41,7 +41,6 @@ export interface StudioCheckQuoteOptions {
  readonly actor: StudioPerson;
  readonly instrument: string;
  readonly medium: ControlMedium;
- readonly productionId: string;
  readonly port: StudioModelPort;
  readonly keys: StudioModelCallOptions["keys"];
  readonly catalog?: () => ProviderCatalog;
@@ -55,7 +54,6 @@ export interface StudioCheckReadQuote {
  readonly identity: string | null;
  readonly costMicros: number;
  readonly judge: StudioCheckJudge;
- readonly station: CreativeStation;
 }
 
 /** Resolve only registry-owned reads. Role reads have no executor in this release. */
@@ -70,18 +68,20 @@ function readDefinition(instrument: string, medium: ControlMedium, registry: Stu
 
 /** Quote the full set before any provider call; the real per-call admission still counts and reserves each request. */
 export async function quoteStudioCheckRead(options: StudioCheckQuoteOptions): Promise<StudioCheckReadQuote> {
- const { db, sources, actor, instrument, medium, productionId, port, keys } = options;
+ const { db, sources, actor, instrument, medium, port, keys } = options;
  const candidate = await loadStudioCheckCandidate(sources, instrument, medium);
  if (candidate.manifest.kind !== "read") throw new StudioCheckRefused("not_found");
  if (!await db.transaction(tx => sources.allowed(actor, tx))) throw new StudioCheckRefused("not_found");
- const address = { accountId: actor.accountId, productionId };
- const production = await db.get<Production>(hostedProductionPath(actor.accountId, productionId));
- if (production === null || production.status !== "active") throw new StudioCheckRefused("not_found");
+ const address = studioChecksAddress(actor.accountId);
+ // The checks address keeps its budget row beside its production, so a missing production means no budget.
+ const production = await db.get<Production>(hostedProductionPath(actor.accountId, address.productionId));
+ if (production === null) throw new StudioChecksBudgetHeld("checks_budget_unset");
+ if (production.status !== "active") throw new StudioCheckRefused("not_found");
  const work = await readStudioWorkFence(db, address);
  if (work.state !== "active") throw new StudioCheckRefused("not_found");
  const registry = options.registry ?? STUDIO_INSTRUMENTS;
  const entry = registry[instrument];
- const { read, station } = readDefinition(instrument, medium, registry);
+ const { read } = readDefinition(instrument, medium, registry);
  if (entry?.kind !== "media" || candidate.manifest.controls.length === 0 || new Set(candidate.manifest.controls.map(control => control.id)).size !== candidate.manifest.controls.length || candidate.manifest.controls.some(control => !entry.judged.includes(control.check) || control.reason === "could_not_run")) throw new StudioCheckRefused("run_not_met");
  if (read.classified !== undefined && candidate.manifest.controls.some(control => read.classified?.question(control.input) === null)) throw new StudioAdmissionHeld("route_unavailable", "An example has no supported question. A person is the check here.");
  if (candidate.manifest.controls.some(control => control.subject.media.length === 0 || control.subject.media.some(file => !file.mediaType.startsWith("image/") || file.bytes < 1 || file.bytes > 256 * 1024 * 1024))) {
@@ -89,7 +89,9 @@ export async function quoteStudioCheckRead(options: StudioCheckQuoteOptions): Pr
  }
  const clock = options.clock ?? Date.now;
  const catalog = (options.catalog ?? loadProviderCatalog)();
- const facts = await loadStudioAdmissionFacts(db, address, "gate-instrument", clock, catalog, station);
+ const facts = await loadStudioAdmissionFacts(db, address, "gate-instrument", clock, catalog, null);
+ if (!facts.productionBudgetSet) throw new StudioChecksBudgetHeld("checks_budget_unset");
+ if (facts.budgets.production.breached || facts.budgets.production.availableMicroUsd <= 0) throw new StudioChecksBudgetHeld("checks_budget_spent");
  if (facts.cap.kind === "unset") throw new StudioAdmissionHeld("spend_refused", "Set a gate-instrument cap before running these examples.");
  const usable = new Set<string>();
  for (const [provider, credential] of facts.credentials) {
@@ -98,9 +100,8 @@ export async function quoteStudioCheckRead(options: StudioCheckQuoteOptions): Pr
   if (key !== null && key.trim() !== "") usable.add(provider);
  }
  if (usable.size === 0) throw new StudioAdmissionHeld("credential_unavailable", "Add an active provider key before running these examples.");
- const classRecord = await storedRoutingOf(db, address, "routing/class/gate-instrument");
  const maxBytes = Math.max(...candidate.manifest.controls.map(control => control.subject.media.reduce((total, file) => total + file.bytes, 0)));
- const plan = selectionDraftOver({ accountId: actor.accountId, operationClass: "gate-instrument", facts, requirements: { generatorProhibited: false, capabilities: ["readsImages"], limits: { inputBytes: maxBytes }, commercialUse: true }, routing: () => ({ classRecord, shotRecord: null }) });
+ const plan = sharedAddressDraftOver({ accountId: actor.accountId, operationClass: "gate-instrument", facts, requirements: { generatorProhibited: false, capabilities: ["readsImages"], limits: { inputBytes: maxBytes }, commercialUse: true }, pin: null, maxOperationMicroUsd: facts.cap.maxOperationMicroUsd });
  if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
  const quotes: SelectionQuote[] = [];
  for (const model of plan.draft.quoteCandidates) {
@@ -116,18 +117,25 @@ export async function quoteStudioCheckRead(options: StudioCheckQuoteOptions): Pr
   if (each === null || each < 1) continue;
   const total = each * candidate.manifest.controls.length;
   if (!Number.isSafeInteger(total)) continue;
-  quotes.push({ ...model, ref: `checks-bound:${instrument}:${medium}`, accountId: actor.accountId, maximumMicroUsd: total, source: "provider_facts", current: true });
+  quotes.push({ ...model, ref: `checks-bound:${instrument}:${medium}:${model.provider}/${model.model}`, accountId: actor.accountId, maximumMicroUsd: total, source: "provider_facts", current: true });
  }
  if (quotes.length === 0) throw new StudioAdmissionHeld("quote_unavailable", "No supported model on your keys has a sourced price for these images.");
  const candidates = options.pin === undefined ? plan.draft.input.candidates : plan.draft.input.candidates.filter(model => model.provider === options.pin?.model.provider && model.model === options.pin.model.model);
  const selection = selectProvider({ ...plan.draft.input, candidates, rule: options.pin === undefined ? plan.draft.input.rule : { ...plan.draft.input.rule, mode: "pinned", pin: options.pin.model, fallback: false }, quotes });
- if (selection.status !== "selected") throw new StudioAdmissionHeld("spend_refused", "The quoted examples exceed the operation cap or this production's available budget.");
+ if (selection.status !== "selected") {
+ // The Checks budget is the cause only when it cannot cover the cheapest quoted read. Any other hold keeps its own reason.
+ const cheapest = Math.min(...quotes.map(quote => quote.maximumMicroUsd));
+ if (selection.status === "held" && cheapest > facts.budgets.production.availableMicroUsd) throw new StudioChecksBudgetHeld("checks_budget_spent");
+ if (selection.status !== "held") throw new StudioAdmissionHeld("route_unavailable", selection.status === "refused" ? selection.detail : "The model selection did not choose one model.");
+ const excluded = selection.considered.flatMap(item => item.excluded === undefined ? [] : [item.excluded.detail]).slice(0, 3);
+ throw new StudioAdmissionHeld(selection.reason, excluded.join("; ") || "no candidate is eligible");
+ }
  const chosen = selection.chosen;
  const offered = catalog.entry(chosen.provider, chosen.model);
  const identity = offered?.identity && "value" in offered.identity ? offered.identity.value.id : null;
  const judge = { model: { provider: chosen.provider, model: chosen.model }, identity, instructionsDigest: studioJudgedReadDigest(read) };
  if (options.pin !== undefined && studioDigest(judge) !== studioDigest(options.pin)) throw new StudioAdmissionHeld("route_unavailable", "The quoted model or its instructions changed.");
- return { model: chosen.model, provider: chosen.provider, identity, costMicros: chosen.quote.maximumMicroUsd, judge, station };
+ return { model: chosen.model, provider: chosen.provider, identity, costMicros: chosen.quote.maximumMicroUsd, judge };
 }
 
 /** The current judge for a read set, so later views can find its judge-keyed head. */
@@ -146,15 +154,16 @@ interface ReadAttempt {
 }
 
 async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioCheckJudge): Promise<StudioCheckRun> {
- const { db, sources, actor, instrument, medium, viewDigest, productionId, port, keys } = options;
- if (productionId === undefined || port === undefined || keys === undefined) throw new StudioCheckRefused("not_found");
- const quote = await quoteStudioCheckRead({ db, sources, actor, instrument, medium, productionId, port, keys, pin: judge, ...(options.catalog === undefined ? {} : { catalog: options.catalog }), ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.registry === undefined ? {} : { registry: options.registry }) });
+ const { db, sources, actor, instrument, medium, viewDigest, port, keys } = options;
+ if (port === undefined || keys === undefined) throw new StudioCheckRefused("not_found");
+ const quote = await quoteStudioCheckRead({ db, sources, actor, instrument, medium, port, keys, pin: judge, ...(options.catalog === undefined ? {} : { catalog: options.catalog }), ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.registry === undefined ? {} : { registry: options.registry }) });
  const view = await readStudioCheckView(db, sources, instrument, medium, actor, judge);
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
  if (studioCheckFilesMissing(view.candidate)) throw new StudioCheckRefused("files_missing");
  const candidate = view.candidate;
- const { read, station } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS);
- const address = { accountId: actor.accountId, productionId };
+ const { read } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS);
+ const address = studioChecksAddress(actor.accountId);
+ const productionId = address.productionId;
  const clock = options.clock ?? Date.now;
  const production = await db.get<Production>(hostedProductionPath(actor.accountId, productionId));
  if (!production || production.status !== "active") throw new StudioCheckRefused("not_found");
@@ -242,7 +251,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
    ...control.subject.media.map((file, fileIndex) => ({ kind: "image" as const, input: { artifactId: `example/${neutral}-${fileIndex + 1}`, revision: 1, digest: file.sha256, mediaType: file.mediaType, durationSeconds: null } })),
    ...(question === null ? [] : [{ kind: "text" as const, text: question }]),
   ];
-  const request: StudioModelCallRequest = { operationClass: "gate-instrument", stationId: station, pin: judge.model, instructions: read.instructions, parts, schema: studioJudgedAnswerSchema([control.check], read), maxOutputTokens: read.maxOutputTokens };
+  const request: StudioModelCallRequest = { operationClass: "gate-instrument", stationId: null, pin: judge.model, instructions: read.instructions, parts, schema: studioJudgedAnswerSchema([control.check], read), maxOutputTokens: read.maxOutputTokens };
   let result: StudioCheckRun["results"][number];
   try {
    const answer = await callStudioModel(db, address, { lease, expectedRevision: production.revision }, request, port, {
