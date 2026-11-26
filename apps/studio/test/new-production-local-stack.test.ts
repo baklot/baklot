@@ -3,7 +3,6 @@ import type { Page } from "playwright";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
-import { drawFrames, HELD_FRAMES } from "./held-page.ts";
 
 /**
  * Ordinary creation on the real local stack: the owner signs in with the captured code, fills New production as a person
@@ -14,8 +13,8 @@ import { drawFrames, HELD_FRAMES } from "./held-page.ts";
  * The brief is read once it is drawn, not once the page has its address. main's data-ready stays true from one screen to
  * the next, so it says that some screen is drawn and data-screen says which. A read that waited on data-ready alone found
  * the New production form, still on the page while the brief's data was on its way, and took it for the brief: title and
- * ask false, form true, as in CI. Here the brief's data is held while the test stands at that moment, so the wait for the
- * brief is proven to be one the form cannot satisfy.
+ * ask false, form true, as in CI. Here the brief's data is held while the test stands at that moment and checks that the
+ * page is there: data-ready alone still matches, the brief's own selector does not. Only then is the data let through.
  */
 
 const PERSON = "creator@example.com";
@@ -27,6 +26,8 @@ const CLIENT = "Tidewater Lamps";
 const CAMPAIGN = "Spring window";
 /** The brief, drawn. data-ready alone is true on the screen before it too: only the screen's name says which one is on the page. */
 const BRIEF_DRAWN = 'main[data-screen="brief"][data-ready="true"]';
+/** What the test once waited on instead: true of whichever screen was drawn last, so it matches the page before the brief is drawn. */
+const READY_ALONE = 'main[data-ready="true"]';
 
 let stack: StudioLocalStack;
 let session: BrowserSession;
@@ -90,15 +91,17 @@ describe("New production on the local stack", () => {
     expect(placed).not.toBe("");
     await page.click(CREATE);
     await page.waitForURL((url) => url.pathname === `/studio/${encodeURIComponent(placed)}/brief`, { timeout: 30_000 });
-    // The page has the brief's address and its data is held, so the form the person filled is still the screen. The wait for
-    // the brief must not return here, and must return once the data is let through. It fails as well when the hold catches
-    // nothing, because the brief then draws at once.
-    const drawn = page.waitForSelector(BRIEF_DRAWN).then(() => true);
-    await Promise.race([held.asked(), drawn]);
-    await drawFrames(page, HELD_FRAMES);
-    expect({ drawnWhileHeld: await Promise.race([drawn, Promise.resolve(false)]) }).toEqual({ drawnWhileHeld: false });
+    // The page has the brief's address and has asked for its data, which is held: the window CI read the page in. One
+    // evaluation counts both selectors on the same page. The brief's must match nothing yet, and data-ready alone must match
+    // the form the person filled, so the test stands in the window and the wait below is one the form cannot satisfy.
+    await held.asked();
+    const whileHeld = await page.evaluate((selectors) => ({
+      brief: document.querySelectorAll(selectors.brief).length,
+      readyAlone: document.querySelectorAll(selectors.readyAlone).length,
+    }), { brief: BRIEF_DRAWN, readyAlone: READY_ALONE });
+    expect(whileHeld).toEqual({ brief: 0, readyAlone: 1 });
     await held.release();
-    await drawn;
+    await page.waitForSelector(BRIEF_DRAWN);
     expect(tokens.length).toBe(2);
     expect(tokens[1]).toBe(tokens[0]);
 
