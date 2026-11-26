@@ -53,11 +53,12 @@ function world() {
   };
   const states: string[] = [];
   let redraws = 0;
+  const refusals: number[] = [];
   let reads = 0;
   const controller = new AbortController();
   holdWorkspaceLive({
     signal: controller.signal, csrfToken: "csrf", productionId: "prod 1", kinds: "all", baseline: "C0", env,
-    read: () => { reads += 1; return answer(); }, shown: { view: "same" }, redraw: () => { redraws += 1; },
+    read: () => { reads += 1; return answer(); }, shown: { view: "same" }, redraw: () => { redraws += 1; }, refused: (error) => void refusals.push(error.status),
     lines: { onState: (state) => void states.push(state), stop: () => undefined },
   });
   async function advance(ms: number): Promise<void> {
@@ -73,7 +74,7 @@ function world() {
     now = target;
   }
   return {
-    sources, states, advance, redraws: () => redraws, reads: () => reads,
+    sources, states, advance, redraws: () => redraws, refusals: () => refusals, reads: () => reads,
     answerWith: (next: () => Promise<unknown>) => void (answer = next),
     feedWith: (next: () => Promise<LiveChanges>) => void (feed = next),
   };
@@ -109,11 +110,12 @@ describe("a workspace page that is refused", () => {
     expect(w.redraws()).toBe(0);
     await w.advance(300);
     expect(w.reads()).toBe(3);
-    expect(w.redraws()).toBe(1);
+    expect(w.refusals()).toEqual([404]);
+    expect(w.redraws()).toBe(0);
     expect(w.sources[0]!.closed).toBe(true);
     w.sources[0]!.emit("change", { ...change, seq: "C3" });
     await w.advance(2000);
-    expect(w.redraws()).toBe(1);
+    expect(w.refusals()).toEqual([404]);
   });
 
   test("a session that ended (401) is not asked again", async () => {
@@ -123,7 +125,8 @@ describe("a workspace page that is refused", () => {
     w.sources[0]!.emit("change", change);
     await w.advance(500);
     expect(w.reads()).toBe(1);
-    expect(w.redraws()).toBe(1);
+    expect(w.refusals()).toEqual([401]);
+    expect(w.redraws()).toBe(0);
   });
 
   test("the studio ending the stream for access makes the page check, and the stream opens again", async () => {
@@ -139,6 +142,8 @@ describe("a workspace page that is refused", () => {
   test("a refresh that is stalled does not hold a removal behind it: the studio ending the stream for access clears the page at once", async () => {
     const w = world();
     w.sources[0]!.emit("ready", { seq: "C0" });
+    // The production's change log stalls forever too: the ordinary redraw starts with a read of it, and the confirmed refusal must not.
+    w.feedWith(() => new Promise<LiveChanges>(() => undefined));
     // The page's refresh read never answers; every read after it is refused.
     let calls = 0;
     w.answerWith(() => (++calls === 1 ? new Promise<unknown>(() => undefined) : Promise.reject(refused(404))));
@@ -149,7 +154,8 @@ describe("a workspace page that is refused", () => {
     await flushAll();
     // Confirmed by two more refused reads, 300 ms apart, long before the stalled read's 10 s deadline.
     await w.advance(600);
-    expect(w.redraws()).toBe(1);
+    expect(w.refusals()).toEqual([404]);
+    expect(w.redraws()).toBe(0);
     expect(w.sources[0]!.closed).toBe(true);
   });
 
@@ -186,6 +192,7 @@ describe("a workspace page that is refused", () => {
     await w.advance(LIVE_POLL_MS * 2);
     await w.advance(1000);
     expect(w.reads()).toBeGreaterThan(readsWhileOffline);
-    expect(w.redraws()).toBe(1);
+    expect(w.refusals()).toEqual([404]);
+    expect(w.redraws()).toBe(0);
   });
 });

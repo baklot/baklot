@@ -14,8 +14,13 @@ export interface WorkspaceLivePage {
   /** The page's answers from the server now (its own view and the production's frame), and the answers it was drawn from. It is drawn again only when they differ. */
   readonly read: (signal: AbortSignal) => Promise<unknown>;
   readonly shown: unknown;
-  /** Draws the page again from fresh reads. When the person's access has ended those reads are refused, and the page says so in the refusal view. */
+  /** Draws the page again from fresh reads, when what it shows has changed. */
   readonly redraw: () => void;
+  /**
+   * The person's access has ended: every fresh read was refused (the refusal, 403 or 404) or the session ended (401). The page shows
+   * the refusal itself and reads nothing, so a read that stalls cannot keep the roster on screen.
+   */
+  readonly refused: (error: ApiError) => void;
   /** The connection and the connection lines, when a test supplies its own. A page leaves both out. */
   readonly env?: LiveEnv;
   readonly lines?: { readonly onState: (state: LiveState) => void; readonly stop: () => void };
@@ -56,22 +61,23 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
     env.after(ms, resolve);
     return promise;
   };
-  const readOnce = async (signal: AbortSignal): Promise<"same" | "changed" | "refused" | "session" | "unknown"> => {
+  type Answer = { readonly kind: "same" | "changed" | "unknown" } | { readonly kind: "refused" | "session"; readonly error: ApiError };
+  const readOnce = async (signal: AbortSignal): Promise<Answer> => {
     try {
-      return JSON.stringify(await page.read(signal)) === shown ? "same" : "changed";
+      return { kind: JSON.stringify(await page.read(signal)) === shown ? "same" : "changed" };
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) return "session";
-      if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return "refused";
-      return "unknown";
+      if (error instanceof ApiError && error.status === 401) return { kind: "session", error };
+      if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return { kind: "refused", error };
+      return { kind: "unknown" };
     }
   };
   /** One read with a deadline: a read that stalls is cut off, and counts as the connection failing, never as a refusal. */
-  const attempt = async (): Promise<"same" | "changed" | "refused" | "session" | "unknown"> => {
+  const attempt = async (): Promise<Answer> => {
     const controller = new AbortController();
-    const deadline = Promise.withResolvers<"unknown">();
+    const deadline = Promise.withResolvers<Answer>();
     const cancel = env.after(READ_DEADLINE_MS, () => {
       controller.abort();
-      deadline.resolve("unknown");
+      deadline.resolve({ kind: "unknown" });
     });
     try {
       return await Promise.race([readOnce(controller.signal), deadline.promise]);
@@ -80,27 +86,27 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
     }
   };
   /** A read, asked again twice when refused, so a policy that moved under one valid read does not end the page. */
-  const confirmed = async (): Promise<"same" | "changed" | "refused" | "session" | "unknown"> => {
+  const confirmed = async (): Promise<Answer> => {
     let answer = await attempt();
-    for (let confirmation = 0; answer === "refused" && confirmation < CONFIRMATIONS; confirmation++) {
+    for (let confirmation = 0; answer.kind === "refused" && confirmation < CONFIRMATIONS; confirmation++) {
       await pause(CONFIRM_MS);
-      if (page.signal.aborted || ended) return "unknown";
+      if (page.signal.aborted || ended) return { kind: "unknown" };
       answer = await attempt();
     }
     return answer;
   };
-  const finish = (): void => {
+  const finish = (error: ApiError): void => {
     if (ended) return;
     ended = true;
     stop();
-    if (!page.signal.aborted) page.redraw();
+    if (!page.signal.aborted) page.refused(error);
   };
   const check = async (): Promise<void> => {
     if (page.signal.aborted || ended) return;
     const answer = await confirmed();
     if (page.signal.aborted || ended) return;
-    if (answer === "changed") page.redraw();
-    else if (answer === "refused" || answer === "session") finish();
+    if (answer.kind === "changed") page.redraw();
+    else if (answer.kind === "refused" || answer.kind === "session") finish(answer.error);
   };
   /**
    * The access check, apart from the page's refresh. The refresh is one read at a time, and a read that is stalled would hold a
@@ -114,8 +120,8 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
     try {
       const answer = await confirmed();
       if (page.signal.aborted || ended) return;
-      if (answer === "refused" || answer === "session") finish();
-      else if (answer === "changed") refresh.touch(true);
+      if (answer.kind === "refused" || answer.kind === "session") finish(answer.error);
+      else if (answer.kind === "changed") refresh.touch(true);
     } finally {
       verifying = false;
     }

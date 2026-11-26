@@ -899,6 +899,7 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
     reload: again,
   }))], { keepScroll });
   holdWorkspaceLive({
+    refused: (error) => void failed(error, context.signal),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.team(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame }, redraw: () => again(notice),
   });
@@ -915,6 +916,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   drawChrome({ place: null, frame });
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
+    refused: (error) => void failed(error, context.signal),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.settings(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
     redraw: () => void renderStable(context, () => renderSettings(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
@@ -933,6 +935,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   drawChrome({ place: null, frame });
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
+    refused: (error) => void failed(error, context.signal),
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
     read: async (signal) => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
     redraw: () => void renderStable(context, () => renderCheckpoint(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
