@@ -139,13 +139,13 @@ describe("tools and techniques views", () => {
     expect(studioTechniqueView("constructor", { registry, stages })).toBeNull();
   });
 
-  test("the assembly hold applies only while compose-the-intro lacks an implementation", () => {
+  test("the assembly hold applies only while compose-the-intro lacks an implementation, and the registered one has none", () => {
     const compose = registry.byId["compose-the-intro"]!;
-    expect(compose.implementation).toBeNull();
-    expect(studioTechniqueView(compose.id, { registry, stages })?.availability).toBe("This technique waits for the assembly service.");
-    const implemented = { ...compose, implementation: registry.byId.turntable!.implementation };
-    const withImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: implemented } };
-    expect(studioTechniqueView(compose.id, { registry: withImplementation, stages })?.availability).toBeNull();
+    expect(compose.implementation).not.toBeNull();
+    expect(studioTechniqueView(compose.id, { registry, stages })?.availability).toBeNull();
+    const withdrawn = { ...compose, implementation: null };
+    const withoutImplementation: StudioTechniqueRegistry = { ...registry, byId: { ...registry.byId, [compose.id]: withdrawn } };
+    expect(studioTechniqueView(compose.id, { registry: withoutImplementation, stages })?.availability).toBe("This technique waits for the assembly service.");
     expect(studioTechniqueView("place-the-mark", { registry, stages })?.availability).toBe("The studio cannot use this technique yet.");
     expect(registry.byId["place-the-mark"]?.implementation).toBeNull();
     expect(studioTechniqueView("place-the-mark", { registry, stages })?.stages).toContain("the shared library");

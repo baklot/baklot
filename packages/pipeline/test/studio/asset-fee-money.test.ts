@@ -14,6 +14,7 @@ import { readStudioAssetFee, studioAssetFeePath, verifyStudioAssetFeeDeclineInTr
 import { prepareStudioAssetFeeApprovalInTransaction, prepareStudioAssetFeeDeclineInTransaction, prepareStudioAssetFeeQuoteInTransaction, prepareStudioFeeReservationInTransaction, verifyStudioAssetFeeHistoryInTransaction, verifyStudioFeeWriteOffInTransaction } from "../../src/hosted/studio/asset-fees.ts";
 import { STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
+import { recordSourceGrant } from "./fixtures/source-grant.ts";
 import { ownerActChallengePath, ownerActConsumedPath, ownerActId, ownerActPath } from "../../src/hosted/studio/owner-act-paths.ts";
 
 const ACCOUNT = "fee-owner";
@@ -221,6 +222,7 @@ interface FeeHarness {
 async function feeWorld(): Promise<FeeHarness> {
  const db = new MemoryStateDatabase();
  await ensureStudioLibrary(db, ACCOUNT);
+ await recordSourceGrant(db, ACCOUNT, `sha256:${"a".repeat(64)}`, 0);
  await db.transaction(async (tx) => {
   tx.create("test-owner/current", { accountId: ACCOUNT, owner: true });
   tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "still-edit": { maxOperationMicroUsd: 100 } } });

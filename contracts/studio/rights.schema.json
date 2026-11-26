@@ -109,6 +109,7 @@
     "withdrawnAt": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }, { "type": "null" }], "description": "Null while active; set on withdrawal." },
     "withdrawnBy": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/principal" }, { "type": "null" }], "description": "Null while active; set on withdrawal." },
     "cites": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId" }, { "type": "null" }], "description": "Null for a grant; a use names the grant it relies on." },
+    "replaces": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/recordId" }, { "type": "null" }], "description": "A use that supersedes an earlier use of the same production names that earlier use here. Absent or null for a grant and for a use that replaces nothing. Only this link ends an earlier use: a distinct use, under another grant or territory, never does." },
     "recordedAt": {
       "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp"
     }
@@ -155,6 +156,14 @@
         "description": "Conditional rule on this same record: a withdrawn grant names its time and principal.",
         "required": ["withdrawnAt", "withdrawnBy"],
         "properties": { "withdrawnAt": { "not": { "type": "null" } }, "withdrawnBy": { "not": { "type": "null" } } }
+      }
+    },
+    {
+      "if": { "properties": { "replaces": { "type": "string" } }, "required": ["replaces"] },
+      "then": {
+        "additionalProperties": true,
+        "description": "Conditional rule on this same record: only a use replaces a use, so a replacing entry cites a grant.",
+        "properties": { "cites": { "type": "string" } }
       }
     }
   ]

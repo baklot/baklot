@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "requestId": "req_fedcba9876543210fedcba9876543210",
+  "asset": {
+    "projectId": "p_aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "type": "brand",
+    "key": "brand"
+  },
+  "kind": "brand",
+  "name": "Tellgarrow brand",
+  "words": null,
+  "files": [
+    {
+      "name": "mark.svg",
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "mediaType": "image/svg+xml",
+      "bytes": 2048
+    }
+  ],
+  "createdAt": "2026-11-16T12:00:00Z",
+  "createdBy": {
+    "kind": "person",
+    "accountId": "owner"
+  }
+}

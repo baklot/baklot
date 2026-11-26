@@ -15,7 +15,6 @@
 import type { ArtifactRef, ChangeOrigin, Principal } from "../../../../core/src/studio/common.ts";
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
-import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
@@ -30,6 +29,7 @@ import { currentHostedOperationId, emptyActionOperationIndex, hostedActionOperat
 import { readStudioArtifact, writeStudioArtifact, type StudioGenerator } from "./artifact-store.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { createStudioOperationAuthority, StudioAdmissionHeld, StudioCatalogChanged, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "./admission.ts";
+import { StudioRightsHeld } from "./rights-ledger.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import {
@@ -53,6 +53,7 @@ import {
  INTENT_UNIT,
  shotUnit,
  studioDigest,
+ type StudioAdmissionHoldReason,
  type StudioAttempt,
  type StudioBindingState,
  type StudioControllerHead,
@@ -116,7 +117,7 @@ export type { StudioGenerationClaim } from "./generation-claim.ts";
 export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
- | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
+ | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
  | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
@@ -521,7 +522,11 @@ export async function beginStudioGeneration(db: StateDatabase, address: StudioAd
  const prepared = (await base.prepare?.({ productionId, operationId: payload.logicalStepId, expectedRevision: claim.expectedRevision, lease: claim.lease, phase: "begin" })) as PreparedStudioAdmission | undefined | null;
  if (prepared === undefined || prepared === null) refuse("studio admission was not prepared", []);
  const once: OperationAuthority = { ...base, prepare: async (input) => (input.phase === "begin" ? prepared : ((await base.prepare?.(input)) ?? null)) };
- const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest });
+ const begun = await new OperationRepository(db, accountId, { maxClockSkewMs: runtime.maxClockSkewMs, clock: runtime.clock ?? Date.now, authority: once }).beginOperation({ productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
+  // A grant withdrawn between the preparation and the reservation stops the spend inside the transaction: nothing was reserved, so the work is held with the sentence.
+  if (error instanceof StudioRightsHeld) throw new StudioAdmissionHeld(error.reason, error.detail);
+  throw error;
+ });
  if (begun.disposition !== "send") refuse("the operation is already in flight", [begun.operation.state]);
  return { operation: begun.operation, prepared };
 }
@@ -688,7 +693,7 @@ interface StudioDispatchable {
 }
 
 /** Cancels an operation whose request was never sent, under the lease, and finishes the action not submitted (no budget). */
-async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
+async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
  const operations = repositoryOf(db, address, runtime);
  await operations.cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
@@ -744,6 +749,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
    const current = await operations.getOperation(operation.id);
    if (current === null || current.state !== "reserved") throw new StateConflict("another execution holds this operation's dispatch");
    if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+   if (error instanceof StudioRightsHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
    return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
   }
  }
@@ -751,6 +757,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
  } catch (error) {
   if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
+  if (error instanceof StudioRightsHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
   return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
  }
 
