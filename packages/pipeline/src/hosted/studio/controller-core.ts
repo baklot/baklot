@@ -205,6 +205,18 @@ export async function studioCommitFence(reader: Pick<StateTransaction, "get">, a
  return { artifacts: await studioArtifactFence(reader, address), reviewSequence: head?.sequence ?? null };
 }
 
+/**
+ * The commit fence read with the review head LAST: every artifact read comes first and the head's sequence is the final read.
+ * `studioCommitFence` reads the head first, so a review decision committed during its artifact reads is in neither half of it. A
+ * caller that validates against an earlier fence immediately before an irreversible step with no transaction to compare in (the
+ * wire guard) reads this one, so a decision has only the interval after its last read to land in.
+ */
+export async function studioCommitFenceReviewLast(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioCommitFence> {
+ const artifacts = await studioArtifactFence(reader, address);
+ const head = await reader.get<{ readonly sequence: number }>(studioReviewHeadPath(address.accountId, address.productionId));
+ return { artifacts, reviewSequence: head?.sequence ?? null };
+}
+
 /** Whether two commit fences name the same state. */
 export function sameStudioCommitFence(a: StudioCommitFence, b: StudioCommitFence): boolean {
  return a.artifacts === b.artifacts && a.reviewSequence === b.reviewSequence;

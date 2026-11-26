@@ -21,6 +21,7 @@ import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.t
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { STUDIO_SHOWN_DOCUMENTS } from "./shown-documents.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
@@ -377,7 +378,9 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  const snapshots = loaded.snapshots;
  const stationOf = (station: string) => scope === undefined
   ? station : studioEvidenceStation(loadStudioStageRegistry(), station, scope);
- const artifacts = snapshots.filter((item) => stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
+ // A decision that shows one document alone is a call on that document, though another stage makes it: the stage binds it without owning it.
+ const shown = stage.decision === null ? undefined : STUDIO_SHOWN_DOCUMENTS.only[stage.decision.humanStage];
+ const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
  const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
  if (artifacts.length === 0 || hasPlacedChecks) {
