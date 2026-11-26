@@ -183,7 +183,7 @@ describe("tools and techniques views", () => {
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
     await db.transaction(async (tx) => { tx.set(path, { ...record, manifestDigest: `sha256:${"e".repeat(64)}` }); });
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);
-    await db.transaction(async (tx) => { tx.set(path, record); for (const item of run.writes) tx.set(item.path, item.value); });
+    await db.transaction(async (tx) => { tx.set(path, record); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
     const controls = await readStudioTechniqueControls(db, release);
     expect(controls.isRegistered(id)).toBe(true);
     expect(controls.isArmed(id)).toBe(true);

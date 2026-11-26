@@ -17,7 +17,7 @@ import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentRegistry } from "./instruments/index.ts";
 import type { StudioMeasurePort, StudioMediaSubject } from "./instruments/media/port.ts";
 import { studioChecksAddress } from "./library.ts";
-import { StudioChecksBudgetHeld } from "./checks-budget.ts";
+import { checksBudgetRefusal, readChecksBudget, StudioChecksBudgetHeld } from "./checks-budget.ts";
 
 export interface StudioCheckRunOptions {
  readonly db: StateDatabase;
@@ -153,18 +153,38 @@ interface ReadAttempt {
  readonly state: "running" | "unresolved" | "finished";
 }
 
+interface ChecksBudgetClaim {
+ readonly format: "studio-check-budget-claim-v1";
+ readonly owner: string;
+ readonly runId: string;
+ readonly expiresAtMs: number;
+}
+const CHECKS_CLAIM_LEASE_MS = 30 * 60_000;
+const CHECKS_CLAIM_BUSY = "Another judge read is running. Try again when it finishes.";
+function liveBudgetClaim(claim: ChecksBudgetClaim | null, now: number): boolean {
+ if (claim === null) return false;
+ if (claim.format !== "studio-check-budget-claim-v1" || typeof claim.owner !== "string" || !claim.owner || typeof claim.runId !== "string" || !claim.runId || !Number.isSafeInteger(claim.expiresAtMs)) throw new StateConflict("invalid Checks budget claim");
+ return claim.expiresAtMs > now;
+}
+
 async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioCheckJudge): Promise<StudioCheckRun> {
  const { db, sources, actor, instrument, medium, viewDigest, port, keys } = options;
  if (port === undefined || keys === undefined) throw new StudioCheckRefused("not_found");
+ const address = studioChecksAddress(actor.accountId);
+ const productionId = address.productionId;
+ const clock = options.clock ?? Date.now;
+ const claimPath = `${hostedProductionPath(actor.accountId, productionId)}/accounting/checks-claim`;
+ const existingClaim = await db.transaction(async tx => {
+  if (!await sources.allowed(actor, tx)) throw new StudioCheckRefused("not_found");
+  return tx.get<ChecksBudgetClaim>(claimPath);
+ });
+ if (liveBudgetClaim(existingClaim, clock())) throw new StudioAdmissionHeld("spend_refused", CHECKS_CLAIM_BUSY);
  const quote = await quoteStudioCheckRead({ db, sources, actor, instrument, medium, port, keys, pin: judge, ...(options.catalog === undefined ? {} : { catalog: options.catalog }), ...(options.clock === undefined ? {} : { clock: options.clock }), ...(options.registry === undefined ? {} : { registry: options.registry }) });
  const view = await readStudioCheckView(db, sources, instrument, medium, actor, judge);
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
  if (studioCheckFilesMissing(view.candidate)) throw new StudioCheckRefused("files_missing");
  const candidate = view.candidate;
  const { read } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS);
- const address = studioChecksAddress(actor.accountId);
- const productionId = address.productionId;
- const clock = options.clock ?? Date.now;
  const production = await db.get<Production>(hostedProductionPath(actor.accountId, productionId));
  if (!production || production.status !== "active") throw new StudioCheckRefused("not_found");
  const work = await assertStudioWorkActive(db, address);
@@ -179,7 +199,8 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   if (studioDigest({ head, call }) !== studioDigest({ head: view.runHead, call: view.callHead })) throw new StudioCheckRefused("view_changed");
   return { head, call };
  });
- const guard = async (tx: StateTransaction): Promise<void> => {
+ const claimOwner = randomUUID();
+ const guard = async (tx: StateTransaction, requireClaim = true): Promise<void> => {
   if (!await sources.allowed(actor, tx)) throw new StudioCheckRefused("not_found");
   const current = await tx.get<Production>(hostedProductionPath(actor.accountId, productionId));
   if (!current || current.status !== "active" || current.revision !== production.revision) throw new StudioCheckRefused("view_changed");
@@ -188,25 +209,47 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   if (cap.kind !== "set" || cap.maxOperationMicroUsd < quote.costMicros) throw new StudioAdmissionHeld("spend_refused", "The quoted examples exceed the operation cap.");
   const [head, call] = await Promise.all([tx.get(headPath), tx.get(callPath)]);
   if (studioDigest({ head, call }) !== studioDigest(baseline)) throw new StudioCheckRefused("view_changed");
+  if (requireClaim) {
+   const claim = await tx.get<ChecksBudgetClaim>(claimPath);
+   if (!liveBudgetClaim(claim, clock()) || claim?.owner !== claimOwner || claim.runId !== runId) throw new StudioCheckReadUnresolved();
+  }
  };
  await db.transaction(async tx => {
-  await guard(tx);
-  const previous = await tx.get<ReadAttempt>(attemptPath);
+  await guard(tx, false);
+  const [previous, claim, budget] = await Promise.all([tx.get<ReadAttempt>(attemptPath), tx.get<ChecksBudgetClaim>(claimPath), readChecksBudget(tx, actor.accountId)]);
+  if (liveBudgetClaim(claim, clock())) throw new StudioAdmissionHeld("spend_refused", CHECKS_CLAIM_BUSY);
   if (previous !== null && (previous.format !== "studio-check-read-attempt-v1" || (previous.state !== "finished" && (previous.runId !== runId || previous.state === "unresolved")))) throw new StudioCheckReadUnresolved();
+  if (budget !== null && (![budget.limitMicros, budget.spentMicros, budget.reservedMicros].every(value => Number.isSafeInteger(value) && value >= 0) || !Number.isSafeInteger(budget.spentMicros + budget.reservedMicros) || typeof budget.breached !== "boolean")) throw new StateConflict("invalid Checks budget");
+  const refusal = checksBudgetRefusal(budget, quote.costMicros);
+  if (refusal !== null) throw new StudioChecksBudgetHeld(refusal);
+  tx.set(claimPath, { format: "studio-check-budget-claim-v1", owner: claimOwner, runId, expiresAtMs: clock() + CHECKS_CLAIM_LEASE_MS } satisfies ChecksBudgetClaim);
   if (previous?.runId !== runId || previous.state !== "running") tx.set(attemptPath, { format: "studio-check-read-attempt-v1", runId, state: "running" } satisfies ReadAttempt);
  });
  const results: StudioCheckRun["results"][number][] = [];
  const releaseUnsent = async (actionId: string, completed: number): Promise<void> => {
   try {
+   const actionPath = hostedActionPath(actor.accountId, actionId);
+   const indexPath = hostedActionOperationIndexPath(actor.accountId, actionId);
+   const [initialAction, initialIndex] = await Promise.all([db.get<Action>(actionPath), db.get(indexPath)]);
+   if (initialAction === null && initialIndex === null) {
+    await db.transaction(async tx => {
+     const [claim, attempt, action, index] = await Promise.all([tx.get<ChecksBudgetClaim>(claimPath), tx.get<ReadAttempt>(attemptPath), tx.get<Action>(actionPath), tx.get(indexPath)]);
+     if (claim?.owner !== claimOwner || claim.runId !== runId || attempt?.runId !== runId || attempt.state !== "running" || action !== null || index !== null) return;
+     if (completed === 0) tx.delete(attemptPath);
+     tx.delete(claimPath);
+    });
+    return;
+   }
    const membership = await prepareActionOperationMembership(db, actor.accountId, productionId, actionId);
    await db.transaction(async tx => {
     await assertStudioWorkActive(tx, address, work.epoch);
     const head = await verifyPreparedActionOperationMembershipInTransaction(tx, actor.accountId, membership);
     const action = await tx.get<Action>(hostedActionPath(actor.accountId, actionId));
     const attempt = await tx.get<ReadAttempt>(attemptPath);
+    const claim = await tx.get<ChecksBudgetClaim>(claimPath);
     const operations = await Promise.all(membership.operationIds.map(id => tx.get<ProviderOperation>(hostedOperationPath(actor.accountId, id))));
     const unsent = operations.every(operation => operation !== null && operation.state === "not_submitted" && operation.dispatchConsumed !== true && operation.actualMicros === 0 && operation.costEvidenceDigest === "hosted:cancelled-before-dispatch");
-    if (!action || action.status !== "running" || action.claimId !== `claim-${studioDigest({ actionId })}` || attempt?.runId !== runId || head.stateCounts.not_submitted !== head.count || !unsent) return;
+    if (claim?.owner !== claimOwner || claim.runId !== runId || !action || action.status !== "running" || action.claimId !== `claim-${studioDigest({ actionId })}` || attempt?.runId !== runId || attempt.state !== "running" || head.stateCounts.not_submitted !== head.count || !unsent) return;
     if (head.count === 0) {
      tx.delete(hostedActionPath(actor.accountId, actionId));
      tx.delete(hostedActionOperationIndexPath(actor.accountId, actionId));
@@ -214,11 +257,14 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
      tx.set(hostedActionPath(actor.accountId, actionId), { ...action, status: "failed", owner: null, claimId: null, expiresAtMs: null, result: { format: "checks-unsent-v1" }, updatedAtMs: clock() });
     }
     if (completed === 0) tx.delete(attemptPath);
+    tx.delete(claimPath);
    });
   } catch {
    // Failure to prove non-submission leaves the attempt fenced.
   }
  };
+ let activeActionId: string | null = null;
+ try {
  for (const [index, control] of candidate.manifest.controls.entries()) {
   const partPath = `studioChecks/${instrument}~${medium}/readResults/${Buffer.from(`${runId}/${control.id}`).toString("base64url")}`;
   const prior = await db.get<{ manifestDigest: string; judgeDigest: string; result: StudioCheckRun["results"][number] }>(partPath);
@@ -231,6 +277,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   const now = clock();
   const lease = { actionId, productionId, owner: "studio-checks", claimId: `claim-${studioDigest({ actionId })}`, epoch: 1, expiresAtMs: now + 30 * 60_000, workEpoch: work.epoch };
   const action: Action = { id: actionId, productionId, kind: "studio.agent-work", paid: false, payload: { operationClass: "gate-instrument" }, fingerprint: actionId, status: "running", epoch: lease.epoch, owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, workEpoch: work.epoch, createdAtMs: now, updatedAtMs: now, result: null };
+  activeActionId = actionId;
   await db.transaction(async tx => {
    await guard(tx);
    const existing = await tx.get<Action>(hostedActionPath(actor.accountId, actionId));
@@ -284,7 +331,9 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
    if (!current || current.claimId !== lease.claimId || current.status !== "running") throw new StudioCheckRefused("view_changed");
    tx.create(partPath, { manifestDigest: candidate.manifestDigest, judgeDigest: studioDigest(judge), result });
    tx.set(hostedActionPath(actor.accountId, actionId), { ...current, status: "succeeded", owner: null, claimId: null, expiresAtMs: null, updatedAtMs: clock() });
+   tx.set(claimPath, { format: "studio-check-budget-claim-v1", owner: claimOwner, runId, expiresAtMs: clock() + CHECKS_CLAIM_LEASE_MS } satisfies ChecksBudgetClaim);
   });
+  activeActionId = null;
   results.push(result);
  }
  const current = await loadStudioCheckCandidate(sources, instrument, medium);
@@ -299,8 +348,25 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
   tx.delete(callPath);
   tx.set(studioCheckLatestReadPath(instrument, medium), { manifestDigest: candidate.manifestDigest, judge });
   tx.set(attemptPath, { ...attempt, state: "finished" });
+  tx.delete(claimPath);
  });
  return run;
+ } catch (error) {
+  if (activeActionId !== null) await releaseUnsent(activeActionId, results.length);
+  else {
+   try {
+    await db.transaction(async tx => {
+     const [claim, attempt] = await Promise.all([tx.get<ChecksBudgetClaim>(claimPath), tx.get<ReadAttempt>(attemptPath)]);
+     if (claim?.owner !== claimOwner || claim.runId !== runId) return;
+     if (results.length === 0 && attempt?.runId === runId && attempt.state === "running") tx.delete(attemptPath);
+     tx.delete(claimPath);
+    });
+   } catch {
+    // An unproven cleanup remains fenced until the claim expires.
+   }
+  }
+  throw error;
+ }
 }
 
 /** A measured run is recorded once, with its head advanced in the same transaction. */

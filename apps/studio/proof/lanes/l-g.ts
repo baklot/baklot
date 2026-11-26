@@ -141,7 +141,7 @@ function armedWithFakeJudge(base: StudioGateRelease): { readonly release: Studio
     ...base,
     instruments: { ...base.instruments, [instrument]: { ...entry, controls: { ...entry.controls, [medium]: manifestDigest }, armed: { [medium]: { confirmation: { callId, recordDigest }, checks, judge } } } },
   };
-  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call, writes: run.writes };
+  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call, writes: run.withCall(callId) };
 }
 
 export async function run(_stack: LaneStack): Promise<readonly string[]> {

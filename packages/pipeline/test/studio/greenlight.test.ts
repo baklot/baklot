@@ -122,7 +122,7 @@ const call = { format: "studio-check-call-v1", callId, call: "accept", instrumen
 const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
 const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
   controls: { ...entry.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
-await db.transaction(async (tx) => { tx.set(path, call); for (const item of run.writes) tx.set(item.path, item.value); });
+await db.transaction(async (tx) => { tx.set(path, call); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
  for (const [gate, authority] of [["plan", "instrument"], ...(judge === null ? [] : [["plan", "agent"]]), ["board", "instrument"]] as const) {
   const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: gate as "plan" | "board", authority: authority as "instrument" | "agent" }, { ...OPTIONS, release: armed });
   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `confirmed-${action.action.id}`, LEASE_MS);
@@ -207,7 +207,7 @@ const armed: StudioGateRelease = { ...release, instruments: { ...release.instrum
 await db.transaction(async (tx) => {
   tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
     { format: "studio-check-call-v1", callId, call: "accept", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge, recordDigest });
-  for (const item of run.writes) tx.set(item.path, item.value);
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value);
 });
   for (const gate of ["plan", "board"] as const) {
    const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority: "instrument" }, { ...OPTIONS, release: armed });

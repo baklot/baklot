@@ -162,3 +162,199 @@ describe("running example sets", () => {
   expect(guard.served()).toBe(calls);
  });
 });
+
+async function paidSetsFixture() {
+ const db = new MemoryStateDatabase();
+ let now = Date.parse("2026-11-12T12:00:00Z");
+ const clock = () => now;
+ const model = { provider: "gemini", model: "gemini-3.5-flash-lite" };
+ const original = loadProviderCatalog();
+ const entries = original.forClass("gate-instrument").filter(entry => entry.provider === model.provider && entry.model === model.model);
+ const catalog: ProviderCatalog = { revision: original.revision, entries, entry: (provider, name) => entries.find(entry => entry.provider === provider && entry.model === name), forClass: kind => entries.filter(entry => entry.operationClasses.includes(kind)) };
+ const fake = createGeminiWireFake({ answerText: JSON.stringify({ classification: "none", confidence: 1, explanation: "visible" }) });
+ const fetch = createVendorFetchGuard([{ host: GEMINI_HOST, fetch: fake.fetch }]);
+ const basePort = studioModelPortOf(fetch.fetch);
+ const entered = Promise.withResolvers<void>();
+ const resume = Promise.withResolvers<void>();
+ let blockCount = false;
+ let blockSend = false;
+ let countAdvanceMs = 0;
+ const port = { ...basePort, async count(...args: Parameters<typeof basePort.count>) {
+  if (blockCount) { blockCount = false; entered.resolve(); await resume.promise; }
+  now += countAdvanceMs;
+  return basePort.count(...args);
+ }, async send(...args: Parameters<typeof basePort.send>) {
+  if (blockSend) { blockSend = false; entered.resolve(); await resume.promise; }
+  return basePort.send(...args);
+ } };
+ const content = new TextEncoder().encode("claim example");
+ const sha = `sha256:${createHash("sha256").update(content).digest("hex")}`;
+ const provenance = { class: "recorded", decision: "accepted", decidedBy: "assistant", decidedAt: "2026-11-12T12:00:00Z", why: "example", source: { path: "record", sha256: sha, locator: "one" } };
+ const make = (id: string, check: string, input: object) => ({ schemaVersion: 1, instrument: id, medium, kind: "read", controls: ["one", "two"].map(label => ({ id: label, label, check, expect: "pass", subject: { kind: "still", media: [{ role: "still", sha256: sha, mediaType: "image/png", bytes: content.length }] }, input, where: null, provenance })), absent: [] });
+ const manifests: Record<string, object> = {
+  "still-forbidden-text": make("still-forbidden-text", "text", { forbidText: true }),
+  "still-plate-state": make("still-plate-state", "state", { tracks: [{ subject: "door", states: ["open"], motion: "still" }] }),
+ };
+ let dropAfterQuote: number | null = null;
+ let fileReads = 0;
+ const budgetPath = productionBudgetPath(actor.accountId, STUDIO_CHECKS_PRODUCTION_ID);
+ const claimPath = budgetPath.replace(/\/budget$/, "/checks-claim");
+ const sources: StudioCheckSources = {
+  candidate: async id => new TextEncoder().encode(JSON.stringify(manifests[id])),
+  file: async () => {
+   if (dropAfterQuote !== null && ++fileReads === 3) {
+    const limitMicros = dropAfterQuote; dropAfterQuote = null;
+    await db.transaction(async tx => { const old = await tx.get<object>(budgetPath); tx.set(budgetPath, { ...old, limitMicros }); });
+   }
+   return content;
+  },
+  allowed: async () => true,
+ };
+ await ensureStudioChecks(db, actor.accountId);
+ await db.transaction(async tx => {
+  tx.create(budgetPath, { limitMicros: 100_000_000, reservedMicros: 0, spentMicros: 0, breached: false, revision: 1 });
+  tx.create(`providerCredentials/${hostedCredentialDocumentId(actor.accountId, "gemini")}`, { schema: 1, revision: 1, state: "active" });
+  tx.create(operationClassSettingsPath(actor.accountId), { schemaVersion: 1, revision: 1, classes: { "gate-instrument": { maxOperationMicroUsd: 100_000_000 } } });
+ });
+ const options = { db, sources, actor, medium, port, keys: async () => GEMINI_FAKE_API_KEY, catalog: () => catalog, clock, measure: { measure: async () => ({ unavailable: "not used" }) } };
+ const prepare = async (instrument: string) => {
+  const quote = await quoteStudioCheckRead({ ...options, instrument });
+  const view = await readStudioCheckView(db, sources, instrument, medium, actor, quote.judge);
+  return { ...options, instrument, viewDigest: view.viewDigest, judge: quote.judge, quote };
+ };
+ return { db, fake, fetch, entered, resume, budgetPath, claimPath, prepare,
+  block: () => { blockCount = true; },
+  blockSend: () => { blockSend = true; },
+  advance: (value: number) => { now = value; },
+  advanceEachCount: (value: number) => { countAdvanceMs = value; },
+  dropBudgetAfterQuote: (value: number) => { fileReads = 0; dropAfterQuote = value; },
+  setBudget: async (limitMicros: number) => db.transaction(async tx => { const old = await tx.get<object>(budgetPath); tx.set(budgetPath, { ...old, limitMicros }); }),
+ };
+}
+
+test("one paid set claims the budget before either set can reserve", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ const second = await f.prepare("still-plate-state");
+ const limit = Math.max(first.quote.costMicros, second.quote.costMicros);
+ expect(first.quote.costMicros + second.quote.costMicros).toBeGreaterThan(limit);
+ await f.setBudget(limit); f.block();
+ const running = runStudioCheckSet(first);
+ try {
+  await Promise.race([f.entered.promise, running.then(() => { throw new Error("first read ended before counting"); })]);
+  const before = f.fetch.served();
+  expect(before).toBe(0);
+  await expect(runStudioCheckSet(second)).rejects.toMatchObject({ detail: "Another judge read is running. Try again when it finishes." });
+  expect(f.fetch.served()).toBe(before);
+ } finally { f.resume.resolve(); }
+ const result = await running;
+ expect(result.results).toHaveLength(2);
+ expect(f.fake.generations).toHaveLength(2);
+ expect(await f.db.get(f.claimPath)).toBeNull();
+});
+
+test("a budget reduced after the set quote is refused before claiming or sending", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ expect(first.quote.costMicros).toBeGreaterThan(1);
+ f.dropBudgetAfterQuote(first.quote.costMicros - 1);
+ await expect(runStudioCheckSet(first)).rejects.toMatchObject({ code: "checks_budget_spent" });
+ expect(f.fetch.served()).toBe(0);
+ expect(await f.db.get(f.claimPath)).toBeNull();
+});
+
+test("a failed pre-send read releases the budget for another attempt", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ f.fake.inject("gemini.count-tokens", { kind: "status", status: 503 });
+ await expect(runStudioCheckSet(first)).rejects.toThrow();
+ const result = await runStudioCheckSet(first);
+ expect(result.results).toHaveLength(2);
+ expect(f.fake.generations).toHaveLength(2);
+ expect(await f.db.get(f.claimPath)).toBeNull();
+});
+
+test("an expired budget claim can be taken over and fences its former owner", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ const second = await f.prepare("still-plate-state");
+ f.block();
+ const running = runStudioCheckSet(first);
+ try {
+  await Promise.race([f.entered.promise, running.then(() => { throw new Error("first read ended before counting"); })]);
+  const claim = await f.db.get<{ expiresAtMs: number }>(f.claimPath);
+  expect(claim).not.toBeNull();
+  if (claim === null) throw new Error("missing claim");
+  f.advance(claim.expiresAtMs + 1);
+  const result = await runStudioCheckSet(second);
+  expect(result.results).toHaveLength(2);
+ } finally { f.resume.resolve(); }
+ await expect(running).rejects.toThrow();
+});
+
+test("a replaced claim fences its former owner before any provider request", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ f.block();
+ const running = runStudioCheckSet(first);
+ try {
+  await Promise.race([f.entered.promise, running.then(() => { throw new Error("first read ended before counting"); })]);
+  await f.db.transaction(async tx => {
+   const claim = await tx.get<Record<string, unknown>>(f.claimPath);
+   if (claim === null) throw new Error("missing claim");
+   tx.set(f.claimPath, { ...claim, owner: "replacement-owner" });
+  });
+ } finally { f.resume.resolve(); }
+ await expect(running).rejects.toThrow();
+ expect(f.fetch.served()).toBe(0);
+});
+
+test("expiry and a retry preserve an interrupted dispatched attempt", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ f.blockSend();
+ const running = runStudioCheckSet(first);
+ try {
+  await Promise.race([f.entered.promise, running.then(() => { throw new Error("first read ended before dispatch"); })]);
+  const claim = await f.db.get<{ expiresAtMs: number }>(f.claimPath);
+  if (claim === null) throw new Error("missing claim");
+  f.advance(claim.expiresAtMs + 1);
+  await expect(runStudioCheckSet(first)).rejects.toThrow();
+  const attempt = await f.db.get<{ state: string }>("studioChecks/still-forbidden-text~image/attempt/read");
+  expect(attempt?.state).toBe("running");
+ } finally { f.resume.resolve(); }
+ await expect(running).rejects.toThrow();
+});
+
+test("a progressing set renews its bounded budget claim", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ f.advanceEachCount(16 * 60_000);
+ const result = await runStudioCheckSet(first);
+ expect(result.results).toHaveLength(2);
+ expect(f.fake.generations).toHaveLength(2);
+ expect(await f.db.get(f.claimPath)).toBeNull();
+});
+
+test("a completed set releases its claim for the next read", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ await runStudioCheckSet(first);
+ const second = await f.prepare("still-forbidden-text");
+ expect((await runStudioCheckSet(second)).results).toHaveLength(2);
+ expect(f.fake.generations).toHaveLength(4);
+});
+
+test("an uncertain submission stays fenced after its budget claim expires", async () => {
+ const f = await paidSetsFixture();
+ const first = await f.prepare("still-forbidden-text");
+ f.fake.inject("gemini.generate-content", { kind: "network_after_accept" });
+ await expect(runStudioCheckSet(first)).rejects.toMatchObject({ code: "submission_unknown" });
+ const claim = await f.db.get<{ expiresAtMs: number }>(f.claimPath);
+ expect(claim).not.toBeNull();
+ if (claim === null) throw new Error("missing uncertain claim");
+ f.advance(claim.expiresAtMs + 1);
+ const before = f.fetch.served();
+ await expect(runStudioCheckSet(first)).rejects.toMatchObject({ name: "StudioCheckReadUnresolved" });
+ expect(f.fetch.served()).toBe(before);
+});

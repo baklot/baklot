@@ -200,7 +200,7 @@ const armed = { ...release, instruments: { ...release.instruments, [instrument]:
 await db.transaction(async (tx) => {
   tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
     { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest });
-  for (const item of run.writes) tx.set(item.path, item.value);
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value);
 });
  const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
  const original = registry[instrument]!;

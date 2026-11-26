@@ -5,7 +5,7 @@ import type { StudioCheckArming, StudioCheckJudge, StudioGateRelease } from "../
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
-import { studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath } from "./control-sets.ts";
+import { studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath } from "./control-sets.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioArtifactCurrency } from "./graph.ts";
 import type { StudioMediaSubjects } from "./instruments/media/port.ts";
@@ -28,7 +28,7 @@ const keyOf = (instrument: string, medium: ControlMedium): string => `${instrume
 const sameOffer = (a: ModelRef, b: ModelRef): boolean => a.provider === b.provider && a.model === b.model;
 const identityOf = (offer: StudioJudgeCatalogOffer | undefined): string | undefined =>
  offer?.identity !== undefined && "value" in offer.identity ? offer.identity.value.id : undefined;
-type CheckSnapshot = { readonly call: unknown; readonly head: unknown; readonly run: unknown };
+type CheckSnapshot = { readonly call: unknown; readonly callHead: unknown; readonly head: unknown; readonly run: unknown };
 const objectOf = (value: unknown): Record<string, unknown> | null =>
  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 
@@ -40,10 +40,11 @@ async function checkSnapshot(reader: Pick<StateTransaction, "get">, instrument: 
  const call = await reader.get<unknown>(studioCheckCallPath(instrument, medium, armed.confirmation.callId));
  if (call === null) return null;
  const record = objectOf(call);
+ const callHead = await reader.get<unknown>(studioCheckCallHeadPath(instrument, medium, manifestDigest, armed.judge));
  const head = await reader.get<unknown>(studioCheckRunHeadPath(instrument, medium, manifestDigest, armed.judge));
  const runId = record?.runId;
  const run = typeof runId === "string" && runId.length > 0 ? await reader.get<unknown>(studioCheckRunPath(instrument, medium, runId)) : null;
- return { call, head, run };
+ return { call, callHead, head, run };
 }
 
 /** The Accept inside one entry of a confirmation map from `loadStudioCheckCalls`, or null. Screens that show a call read it here. */
@@ -96,7 +97,7 @@ export function studioCheckArming(input: {
  const record = objectOf(snapshot?.call);
  const head = objectOf(snapshot?.head);
  const run = objectOf(snapshot?.run);
- if (record === null || head === null || run === null) return null;
+ if (record === null || head === null || run === null || objectOf(snapshot?.callHead)?.callId !== armed.confirmation.callId) return null;
  if (record.format !== "studio-check-call-v1" || record.call !== "accept" || record.callId !== armed.confirmation.callId
   || record.instrument !== node.instrument || record.medium !== medium || record.manifestDigest !== manifestDigest
   || record.recordDigest !== armed.confirmation.recordDigest || typeof record.runId !== "string" || !record.runId

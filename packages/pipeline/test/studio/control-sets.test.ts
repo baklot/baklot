@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { loadStudioCheckCalls, readStudioCheckArming, studioCheckArming, studioCheckStanding, STUDIO_UNCONFIRMED_CHECK } from "../../src/hosted/studio/control-standing.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../src/hosted/studio/dependency-graph.ts";
-import { loadStudioCheckCandidate, prepareStudioCheckCall, readStudioCheckView, recordStudioCheckCall, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckRun, type StudioCheckSources } from "../../src/hosted/studio/control-sets.ts";
+import { loadStudioCheckCandidate, prepareStudioCheckCall, readStudioCheckView, recordStudioCheckCall, studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath, type StudioCheckRun, type StudioCheckSources } from "../../src/hosted/studio/control-sets.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 
 const instrument = "still-decode-dimensions";
@@ -135,7 +135,7 @@ describe("check confirmation records", () => {
   expect(studioCheckArming({ node, medium, release, confirmed: await loadStudioCheckCalls(s.db, release) })).toBeNull();
  });
  test("a release stops arming an exported Accept when its run changes or no longer matches", async () => {
-  for (const change of ["newer-passing", "newer-failing", "tampered-run", "missing-run", "missing-head", "wrong-head-digest"] as const) {
+  for (const change of ["newer-passing", "newer-failing", "tampered-run", "missing-run", "missing-head", "wrong-head-digest", "missing-call-head", "wrong-call-head"] as const) {
    const s = setup(); const original = await run(s); const p = await prepare(s); const call = await record(s, p.challengeId);
    const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments: { [instrument]: { implementationDigest: studioDigest("implementation"), controls: { image: call.manifestDigest }, armed: { image: { checks: call.checks, judge: null, confirmation: { callId: call.callId, recordDigest: call.recordDigest } } } } } } as unknown as StudioGateRelease;
    const found = STUDIO_DEPENDENCY_GRAPH.evidence.find(item => item.instrument === instrument && item.media.includes(medium));
@@ -151,6 +151,8 @@ describe("check confirmation records", () => {
      if (change === "missing-run") tx.delete(studioCheckRunPath(instrument, medium, original.runId));
      if (change === "missing-head") tx.delete(studioCheckRunHeadPath(instrument, medium, call.manifestDigest, null));
      if (change === "wrong-head-digest") tx.set(studioCheckRunHeadPath(instrument, medium, call.manifestDigest, null), { runId: original.runId, runDigest: studioDigest("other") });
+     if (change === "missing-call-head") tx.delete(studioCheckCallHeadPath(instrument, medium, call.manifestDigest, null));
+     if (change === "wrong-call-head") tx.set(studioCheckCallHeadPath(instrument, medium, call.manifestDigest, null), { callId: "other-call" });
     });
    }
    const confirmed = await loadStudioCheckCalls(s.db, release);
@@ -158,6 +160,35 @@ describe("check confirmation records", () => {
    expect(studioCheckArming({ node, medium, release, confirmed }), change).toBeNull();
    expect(studioCheckStanding({ node, medium, release, confirmed, judgeModel: null }), change).toEqual({ holds: "confirmation_missing" });
    expect(studioCheckStanding({ node: { ...node, decides: "when_armed" }, medium, release, confirmed, judgeModel: null }), change).toEqual({ decides: false, line: STUDIO_UNCONFIRMED_CHECK });
+  }
+ });
+
+ test.each(["send_back", "accept"] as const)("a later %s on the same run disarms an exported Accept", async (nextCall) => {
+  const s = setup(); await run(s); const accepted = await record(s, (await prepare(s)).challengeId);
+  const armed = { checks: accepted.checks, judge: null, confirmation: { callId: accepted.callId, recordDigest: accepted.recordDigest } };
+  const entry = { implementationDigest: studioDigest("implementation"), controls: { image: accepted.manifestDigest }, armed: { image: armed } };
+  const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments: { [instrument]: entry } } as unknown as StudioGateRelease;
+  const found = STUDIO_DEPENDENCY_GRAPH.evidence.find(item => item.instrument === instrument && item.media.includes(medium));
+  if (!found) throw new Error("missing node");
+  const node = { ...found, decides: "required" as const };
+  expect(await readStudioCheckArming(s.db, { node, medium, release })).not.toBeNull();
+  const reads: string[] = [];
+  await s.db.transaction(async tx => {
+   const reader = { get: async <T>(path: string) => { reads.push(path); return tx.get<T>(path); } };
+   expect(await readStudioCheckArming(reader, { node, medium, release })).not.toBeNull();
+  });
+  expect(reads).toEqual([studioCheckCallPath(instrument, medium, accepted.callId), studioCheckCallHeadPath(instrument, medium, accepted.manifestDigest, null), studioCheckRunHeadPath(instrument, medium, accepted.manifestDigest, null), studioCheckRunPath(instrument, medium, accepted.runId)]);
+  const view = await readStudioCheckView(s.db, s.sources, instrument, medium, actor);
+  const prepared = await prepareStudioCheckCall(s.db, instrument, medium, { actor, viewDigest: view.viewDigest, call: nextCall, note: nextCall === "send_back" ? "Reconsider" : null }, s.options);
+  const latest = await record(s, prepared.challengeId);
+  expect(latest.runId).toBe(accepted.runId);
+  const confirmed = await loadStudioCheckCalls(s.db, release);
+  expect(await readStudioCheckArming(s.db, { node, medium, release }), nextCall).toBeNull();
+  expect(studioCheckStanding({ node, medium, release, confirmed, judgeModel: null }), nextCall).toEqual({ holds: "confirmation_missing" });
+  expect(studioCheckStanding({ node: { ...node, decides: "when_armed" }, medium, release, confirmed, judgeModel: null }), nextCall).toEqual({ decides: false, line: STUDIO_UNCONFIRMED_CHECK });
+  if (nextCall === "accept") {
+   const currentRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry, armed: { image: { ...armed, confirmation: { callId: latest.callId, recordDigest: latest.recordDigest } } } } } };
+   expect(await readStudioCheckArming(s.db, { node, medium, release: currentRelease })).not.toBeNull();
   }
  });
 });

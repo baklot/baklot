@@ -54,7 +54,7 @@ const armed: StudioGateRelease = { ...release, instruments: { ...release.instrum
 await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
   { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest,
    actor: person, credentialId: "fixture", challengeId: "fixture", at: clock() });
-  for (const item of run.writes) tx.set(item.path, item.value); });
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
  const { decides: _advice, ...measured } = check;
  await recordCheck(db, armed, { ...measured, result: "pass" });
  const confirmed = await read(armed);
