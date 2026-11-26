@@ -20,7 +20,8 @@ export const STUDIO_CALL_BUDGET_FORMAT = "studio-call-budget-v1";
 export interface StudioCallBudget {
   readonly format: typeof STUDIO_CALL_BUDGET_FORMAT;
   readonly budgetId: string;
-  readonly ceilingMicros: number;
+  /** Null: the person confirmed a call whose most could not be known, so nothing here limits it. */
+  readonly ceilingMicros: number | null;
   /** The sum of the maximums of every operation admitted under the budget, whatever each went on to cost. */
   readonly committedMicros: number;
 }
@@ -55,7 +56,7 @@ function money(micros: number): string {
 function valid(value: unknown, budgetId: string): value is StudioCallBudget {
   const budget = value as Partial<StudioCallBudget> | null;
   return budget !== null && typeof budget === "object" && budget.format === STUDIO_CALL_BUDGET_FORMAT && budget.budgetId === budgetId
-    && Number.isSafeInteger(budget.ceilingMicros) && (budget.ceilingMicros as number) >= 0
+    && (budget.ceilingMicros === null || (Number.isSafeInteger(budget.ceilingMicros) && (budget.ceilingMicros as number) >= 0))
     && Number.isSafeInteger(budget.committedMicros) && (budget.committedMicros as number) >= 0;
 }
 
@@ -67,8 +68,8 @@ export async function readStudioCallBudget(reader: StudioReader, address: Studio
 }
 
 /** The record a call or decision writes, in its own transaction, for the amount the person was shown. */
-export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number): { readonly path: string; readonly value: StudioCallBudget } {
-  if (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0) throw new StateConflict("invalid call budget ceiling");
+export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number | null): { readonly path: string; readonly value: StudioCallBudget } {
+  if (ceilingMicros !== null && (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0)) throw new StateConflict("invalid call budget ceiling");
   return { path: studioCallBudgetPath(address, budgetId), value: { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros, committedMicros: 0 } };
 }
 
@@ -112,7 +113,7 @@ export async function studioCallBudgetRoom(reader: StudioReader, address: Studio
   const budgetId = await studioActionBudgetId(reader, address, action);
   if (budgetId === null) return null;
   const budget = await readStudioCallBudget(reader, address, budgetId);
-  return budget === null ? null : { budgetId, ceilingMicros: budget.ceilingMicros, remainingMicros: Math.max(0, budget.ceilingMicros - budget.committedMicros) };
+  return budget === null || budget.ceilingMicros === null ? null : { budgetId, ceilingMicros: budget.ceilingMicros, remainingMicros: Math.max(0, budget.ceilingMicros - budget.committedMicros) };
 }
 
 /**
@@ -124,7 +125,7 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
   const budgetId = await studioActionBudgetId(tx, address, action);
   if (budgetId === null) return () => {};
   const budget = await readStudioCallBudget(tx, address, budgetId);
-  if (budget === null) return () => {};
+  if (budget === null || budget.ceilingMicros === null) return () => {};
   const remaining = budget.ceilingMicros - budget.committedMicros;
   if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
   return () => { tx.set(studioCallBudgetPath(address, budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };

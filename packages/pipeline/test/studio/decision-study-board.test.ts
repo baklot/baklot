@@ -2,7 +2,7 @@ import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { hostedAccountKey } from "../../src/hosted/production-state.ts";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -249,6 +249,9 @@ async function rejectStoryboard(w: World, db: StateDatabase): Promise<string> {
   const decisions = await recordStudioDecision(db, address, { actor: OWNER, challengeId: prepared.challengeId, response: {} }, {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: "credential-owner" }) },
   });
+  // The front door records the price the rejection was confirmed at with the decision; this lower-level path records it itself.
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), null);
+  await db.transaction(async (tx) => { tx.create(budget.path, budget.value); });
   expect(decisions).toHaveLength(1);
   return decisions[0]!.id;
 }
@@ -359,7 +362,7 @@ describe("decision-started storyboard study: when the board index appears", () =
     const epoch = await heldAndResumed(w);
     const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
     const shown = shotPlan.startsCeilings?.accept ?? null;
-    if (shown === null) throw new Error("the shot list printed no price");
+    if (typeof shown !== "number") throw new Error("the shot list printed no price");
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, ...(shotPlan.startsDigest === undefined ? {} : { startsDigest: shotPlan.startsDigest }) }, options));
     // The call recorded the amount it showed, as the budget of the work it starts.
     const budgetId = studioCallBudgetId("stage_call", callId);
@@ -414,6 +417,26 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect(reads.every((id) => id === (priced ? other : null))).toBe(true);
   });
 
+  test("(c5) a study with no confirmed ceiling is not queued: the cap unset at the accept leaves no budget, and setting it later does not start the study", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    const settings = (classes: Record<string, { maxOperationMicroUsd: number }>, revision: number) => w.db.transaction(async (tx) => { tx.set(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision, classes }); });
+    await settings({}, 2);
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    expect(shotPlan.startsCeilings?.accept ?? null).toBeNull();
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
+    // The accept held with nothing to confirm, so it recorded no budget.
+    expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
+    const queued = async () => (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((item) => item.kind === STUDIO_MEDIA_ACTION_KIND);
+    await advanceStudioStudyPass(w.rt, address, epoch);
+    expect(await queued()).toEqual([]);
+    // The owner sets the cap afterwards: the study still waits for a price someone confirmed.
+    await settings({ "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } }, 3);
+    await advanceStudioStudyPass(w.rt, address, epoch);
+    expect(await queued()).toEqual([]);
+    expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
+  });
+
   test("(c3) a study the confirmed price has no room for is held with a plain sentence and reserves nothing", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
@@ -421,7 +444,7 @@ describe("decision-started storyboard study: when the board index appears", () =
     const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
     const budgetId = studioCallBudgetId("stage_call", callId);
     const budget = await readStudioCallBudget(w.db, address, budgetId);
-    if (budget === null) throw new Error("the call recorded no budget");
+    if (budget === null || budget.ceilingMicros === null) throw new Error("the call recorded no bounded budget");
     await advanceStudioStudyPass(w.rt, address, epoch);
     // The price was spent: a class cap raised since, or any path the estimate missed, can ask for more than it has left.
     await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(address, budgetId), { ...budget, committedMicros: budget.ceilingMicros }); });

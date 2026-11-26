@@ -444,7 +444,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
   // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
   if (preparedPrice?.ceilingMicros == null) return own;
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros === "unbounded" ? null : preparedPrice.ceilingMicros);
   return [...own, { path: budget.path, value: { ...budget.value }, create: true }];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });

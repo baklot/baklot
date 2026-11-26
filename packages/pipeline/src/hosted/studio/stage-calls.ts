@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import type { StudioCallCeiling } from "./starts.ts";
 import { creativeStationSchema, principalSchema, type ArtifactRef, type CreativeStation, type Principal } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateSeriesState } from "../../../../core/src/studio/documents/series-state.ts";
@@ -126,7 +127,7 @@ export interface StudioStageCallView {
  /** The digest of the starts lines the stage shows (what the call starts and the most it can cost), when it shows any. It is part of `viewDigest`. */
  readonly startsDigest?: string;
  /** The amounts the two calls' starts lines print, in microdollars, or null where no amount is printed. The call records the one it makes as its confirmed price. */
- readonly startsCeilings?: { readonly accept: number | null; readonly sendBack: number | null };
+ readonly startsCeilings?: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
  readonly notReadyLine?: string;
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
@@ -531,7 +532,7 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>; /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */ readonly ceilingMicros?: number | null }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>; /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */ readonly ceilingMicros?: StudioCallCeiling }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
  const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
   if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
@@ -558,7 +559,7 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
   const study = studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
-  const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros);
+  const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
   assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   if (budget !== null) tx.create(budget.path, budget.value);

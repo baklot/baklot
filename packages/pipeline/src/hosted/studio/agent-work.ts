@@ -661,7 +661,9 @@ async function collectAgentReadSubjects(
     const source = await readAgentWork(rt.db, address, state.candidate.workId);
     if (!source || source.state !== "done" || source.kind === "read" || source.startedBy.person.kind !== "person"
       || source.resultId !== state.candidate.candidateId || source.role !== state.candidate.role) return [];
-    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makers: { roles: new Set([state.candidate.role]), unknown: null, fences: new Map() } }];
+    // The review of a candidate draws on what the maker drew on: a retry's origin is Make again, which names no call.
+    const budgetId = await studioActionBudgetId(rt.db, address, { studioWorkId: source.workId });
+    return [{ subject: { kind: "candidate", candidateId: state.candidate.candidateId }, startedBy: source.startedBy, bases: source.bases, makers: { roles: new Set([state.candidate.role]), unknown: null, fences: new Map() }, ...(budgetId === null ? {} : { budgetId }) }];
   }
   if (!await requiredInstrumentsPassed(env, stage.id)) return [];
   let refs: StudioAgentWorkRecord["bases"] = env.bindings.get(stage.id)?.artifacts ?? [];

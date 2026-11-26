@@ -1,5 +1,5 @@
 import { hostedActionPath, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
+import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
@@ -77,12 +77,18 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     return { outcome: "complete", boardChanged, heldReads };
   }
   const job = plan.jobs[0]!;
+  // A study waits for a confirmed ceiling: the price its call or rejection was recorded at, or the record that the person
+  // confirmed knowing it could not be bounded. With none (no cap, no limit, nothing yet able to start), it is not queued.
+  const budget = await studyBudgetOption(rt.db, address, current.trigger);
+  if (budget.spendBudgetId === undefined || await readStudioCallBudget(rt.db, address, budget.spendBudgetId) === null) {
+    return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: make the call again once the spending limit and the study's cap are set." };
+  }
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
   const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     expectedWorkEpoch: epoch,
     // The study counts against the price confirmed for what started it: the call, or the rejection.
-    ...await studyBudgetOption(rt.db, address, current.trigger),
+    ...budget,
     ...(pass !== null && epoch !== null ? { releaseHoldId: epoch, studioStudySource: { stageId: current.stageId, trigger: current.trigger, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest } } : {}),
     guard: async (tx, actionId) => {
       const checked = await assertStudioStudyRequestCurrent(tx, address, current);

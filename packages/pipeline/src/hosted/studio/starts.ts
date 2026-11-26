@@ -26,8 +26,16 @@ export interface StudioCallStartPlans {
 }
 
 type StartLine = { readonly line: string; readonly links: readonly StudioLineLink[] };
+/**
+ * What a call records as its confirmed price: the amount its line prints, `"unbounded"` when the line said the most it can cost is
+ * not known (the person confirmed knowing that), and null where nothing was confirmed (no limit set, nothing can start yet). The
+ * studies a call starts wait for the first two.
+ */
+export type StudioCallCeiling = number | "unbounded" | null;
+const UNBOUNDED = "unbounded" as const;
+
 /** A starts line with the amount it prints in microdollars, null where it prints none. The amount is what the call records as its confirmed price. */
-type StartOf = StartLine & { readonly ceilingMicros: number | null };
+type StartOf = StartLine & { readonly ceilingMicros: StudioCallCeiling };
 
 function joinNames(names: readonly string[]): string {
  if (names.length === 1) return names[0]!;
@@ -63,7 +71,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
  // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
- if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [], ceilingMicros: null };
+ if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [], ceilingMicros: UNBOUNDED };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
  const priced = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "priced" }> => ceiling.kind === "priced");
  if (priced.length === 0 && held.length === 0) return {
@@ -93,7 +101,7 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
 /** The starts lines, and beside them the amount each prints, which a call records as its confirmed price. */
 export interface StudioStageStartsDetail {
  readonly starts: StudioStageStarts;
- readonly ceilings: { readonly accept: number | null; readonly sendBack: number | null };
+ readonly ceilings: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
 }
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {

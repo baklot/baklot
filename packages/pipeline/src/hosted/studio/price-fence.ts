@@ -6,6 +6,7 @@ import { agentExecutorPath } from "./agent-records.ts";
 import { studioDigest } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
 import { StudioStageCallRefused } from "./stage-calls.ts";
+import type { StudioCallCeiling } from "./starts.ts";
 
 /**
  * The stored settings a stage call's price stands on: the account's per-operation caps, the production's spending limit, every
@@ -37,11 +38,11 @@ export function studioPriceFencePath(address: StudioAddress, challengeId: string
 /** The price a decision was prepared under: the fence of the settings it stood on, and the amount the person was shown (null where none was). */
 export interface StudioPreparedPrice {
   readonly fence: string;
-  readonly ceilingMicros: number | null;
+  readonly ceilingMicros: StudioCallCeiling;
 }
 
 /** The record a decision's preparation writes, in the transaction that creates its challenge. */
-export function studioPreparedPriceWrite(address: StudioAddress, challengeId: string, price: StudioPreparedPrice): { readonly path: string; readonly value: { readonly format: "studio-price-fence-v1"; readonly fence: string; readonly ceilingMicros: number | null } } {
+export function studioPreparedPriceWrite(address: StudioAddress, challengeId: string, price: StudioPreparedPrice): { readonly path: string; readonly value: { readonly format: "studio-price-fence-v1"; readonly fence: string; readonly ceilingMicros: StudioCallCeiling } } {
   return { path: studioPriceFencePath(address, challengeId), value: { format: "studio-price-fence-v1", fence: price.fence, ceilingMicros: price.ceilingMicros } };
 }
 
@@ -52,7 +53,7 @@ export async function assertStudioPriceFence(reader: StudioReader, address: Stud
 
 /** The price a decision was prepared under, to be checked where its passkey step records it. Null when none was kept. */
 export async function readStudioPreparedPrice(reader: StudioReader, address: StudioAddress, challengeId: string): Promise<StudioPreparedPrice | null> {
-  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | null } | null>(studioPriceFencePath(address, challengeId));
+  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null } | null>(studioPriceFencePath(address, challengeId));
   if (stored?.format !== "studio-price-fence-v1" || typeof stored.fence !== "string") return null;
-  return { fence: stored.fence, ceilingMicros: typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null };
+  return { fence: stored.fence, ceilingMicros: stored.ceilingMicros === "unbounded" ? "unbounded" : typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null };
 }
