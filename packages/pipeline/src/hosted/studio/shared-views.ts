@@ -19,7 +19,7 @@ import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioProjects, studioProjectUsers } from "./projects.ts";
 import { readStudioListedProductions } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { listStudioRights, listStudioRightsByLayer, readStudioRightsRecord, studioRightsCitedGrant, studioRightsHistoryPath } from "./rights-ledger.ts";
+import { listStudioRights, listStudioRightsByLayer, readStudioRightsRecord, STUDIO_RIGHTS_HELD_SENTENCE, studioRightsCitedGrant, studioRightsHistoryPath } from "./rights-ledger.ts";
 import { loadStudioLayerArtifacts, readStudioLayerArtifact, sharedLayerTypes, studioLayerStateScope, type StudioWriteLayer } from "./scope-store.ts";
 import { readStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { readStudioAssetState, readStudioSharedCall, studioAssetPath, studioSharedBlockedReason, StudioSharedRefused, type StudioAssetState } from "./shared-change.ts";
@@ -741,7 +741,7 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   : project.kind === "series" || project.kind === "campaign" ? `Should every ${noun} use this version?`
   : `Should everything in ${project.title} use this version?`;
  const sharedFrom = current?.revision.copiedFrom === undefined ? null : await readStudioTitle(rt.db, { accountId, productionId: current.revision.copiedFrom.productionId });
- const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. Productions that relied on it are held until a new grant is recorded.`
+ const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. ${STUDIO_RIGHTS_HELD_SENTENCE}`
   : summary.state.kind === "sent_back" ? "You sent this back. Nothing was shared."
   : state.decision?.outcome === "accepted" ? sharedFrom === null ? `You accepted this on ${studioDayMonth(state.decision.at, "UTC")}.` : `You shared this from ${sharedFrom} on ${studioDayMonth(state.decision.at, "UTC")}.`
   : version > 0 ? `Version ${version} is in use.` : "Nothing has been accepted yet.";

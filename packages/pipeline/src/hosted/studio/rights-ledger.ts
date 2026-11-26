@@ -229,3 +229,61 @@ export function studioRightsCitedGrant(records: readonly StudioLayeredRightsReco
  const grant = named[0]!;
  return grant.record.kind === use.kind && grant.record.subject === use.subject ? grant : null;
 }
+
+/** What the asset page says under a withdrawn grant and what a held admission says: one sentence (addendum 79). */
+export const STUDIO_RIGHTS_HELD_SENTENCE = "Productions that relied on it are held until each use is recorded under a new grant.";
+
+const KIND_WORDS: Readonly<Record<RightsKind, string>> = { likeness: "likeness", voice: "voice", consent: "consent", source_licence: "source licence", music_licence: "music licence" };
+
+/** A recorded use that no grant covers any more, with the grant it cites when exactly one grant of that id is on record. */
+export interface StudioRightsHold {
+ readonly reason: "rights_missing" | "rights_withdrawn";
+ readonly use: RightsRecord;
+ readonly grant: RightsRecord | null;
+}
+
+/**
+ * The uses a production relies on now. A use stays live until a later use of the same kind, subject and scope replaces it:
+ * that is how a use is recorded under a new grant. Uses are create-only, so the earlier one stays in the ledger as history.
+ */
+export function studioLiveRightsUses(records: readonly RightsRecord[]): RightsRecord[] {
+ const latest = new Map<string, RightsRecord>();
+ for (const record of records) {
+  if (record.cites === null) continue;
+  const key = JSON.stringify([record.kind, record.subject, record.scope, record.scopeId ?? null]);
+  const held = latest.get(key);
+  if (held === undefined || Date.parse(record.recordedAt) >= Date.parse(held.recordedAt)) latest.set(key, record);
+ }
+ return [...latest.values()];
+}
+
+/**
+ * Whether every use a production relies on is still covered. Each live use is asked of the one grant it cites, so a new grant
+ * covers nothing until a use is recorded under it. A withdrawn grant is reported before a grant that merely no longer covers.
+ */
+export function studioRightsHold(records: readonly RightsRecord[], at: string): StudioRightsHold | null {
+ let missing: StudioRightsHold | null = null;
+ for (const use of studioLiveRightsUses(records)) {
+  const coverage = studioRightsCover(records, { kind: use.kind, subject: use.subject, at, cites: use.cites, terms: use.terms, scope: use.scope, scopeId: use.scopeId });
+  if (coverage.covered) continue;
+  const named = records.filter((record) => record.cites === null && record.useId === use.cites);
+  const hold: StudioRightsHold = { reason: coverage.reason, use, grant: named.length === 1 ? named[0]! : null };
+  if (hold.reason === "rights_withdrawn") return hold;
+  missing ??= hold;
+ }
+ return missing;
+}
+
+function dayMonth(iso: string): string {
+ return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(iso));
+}
+
+/** The detail of a held admission: which grant, and addendum 79's sentence when it was withdrawn. */
+export function studioRightsHoldDetail(hold: StudioRightsHold): string {
+ const what = `${KIND_WORDS[hold.use.kind]} grant for ${hold.use.subject}`;
+ if (hold.reason === "rights_withdrawn") {
+  const on = hold.grant?.withdrawnAt ?? null;
+  return `The ${what} was withdrawn${on === null ? "" : ` on ${dayMonth(on)}`}. ${STUDIO_RIGHTS_HELD_SENTENCE}`;
+ }
+ return `A use of the ${what} is not covered: the grant it cites is not on record, or it no longer covers this use.`;
+}

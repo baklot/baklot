@@ -130,7 +130,7 @@ const priorOutcomeSchema = z.discriminatedUnion("outcome", [
  z.object({ outcome: z.literal("result"), artifactId: artifactIdSchema, revision: z.number().int().positive().safe(), digest: digestSchema, mediaType: nonempty(200), operationId: nonempty(500), provider: nonempty(200), model: nonempty(500) }).strict(),
  z.object({ outcome: z.literal("failed"), reason: nonempty(2000), operationId: nonempty(500).nullable() }).strict(),
  z.object({ outcome: z.literal("not_submitted"), operationId: nonempty(500).nullable() }).strict(),
- z.object({ outcome: z.literal("held"), reason: z.enum(["prohibition", "route_unavailable", "credential_unavailable", "quote_unavailable", "spend_refused", "budget_breached", "submission_unknown"]), detail: nonempty(2000) }).strict(),
+ z.object({ outcome: z.literal("held"), reason: z.enum(["prohibition", "route_unavailable", "credential_unavailable", "quote_unavailable", "spend_refused", "budget_breached", "rights_missing", "rights_withdrawn", "submission_unknown"]), detail: nonempty(2000) }).strict(),
 ]);
 const stepComponent = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._~-]{0,199}$/);
 const studyAuthorizationSchema = z.object({

@@ -15,7 +15,6 @@
 import type { ArtifactRef, ChangeOrigin, Principal } from "../../../../core/src/studio/common.ts";
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
-import type { SpendHoldReason } from "../../../../core/src/provider-vocabulary.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { withHostedExecution, withHostedSpendAuthority } from "../../../../core/src/spend-authority.ts";
@@ -53,6 +52,7 @@ import {
  INTENT_UNIT,
  shotUnit,
  studioDigest,
+ type StudioAdmissionHoldReason,
  type StudioAttempt,
  type StudioBindingState,
  type StudioControllerHead,
@@ -116,7 +116,7 @@ export type { StudioGenerationClaim } from "./generation-claim.ts";
 export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
- | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
+ | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
  | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
@@ -688,7 +688,7 @@ interface StudioDispatchable {
 }
 
 /** Cancels an operation whose request was never sent, under the lease, and finishes the action not submitted (no budget). */
-async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: SpendHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
+async function cancelUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, reason: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused" = "request_changed", detail?: string, catalogRefusal = false): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;
  const operations = repositoryOf(db, address, runtime);
  await operations.cancelReservedOperation(operation.id, { guard: leaseGuard(address, claim, runtime), unconsumedDispatch: true });
