@@ -1,5 +1,6 @@
 import type { StudioInvitedRole } from "../../../../packages/core/src/studio/invitation.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { kickStudioAnimatic } from "../../../../packages/pipeline/src/hosted/studio/animatic-continuation.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { inviteToStudioProduction, listStudioInvitations, StudioInvitationRefused, withdrawStudioInvitation } from "../../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { readStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
@@ -86,6 +87,8 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
             },
           });
           void sendInvitation(ctx, invitation.email, access.ownerEmail, title, invitation.role, access.address.productionId);
+          // Who the screening names moves with the invitation, so a made animatic's screening is advanced now (the sweep and the next act do too).
+          await kickStudioAnimatic(rt, access.address);
           ctx.json(200, { invitationId: invitation.id });
         });
       },
@@ -111,6 +114,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
           if (!INVITATION_ID.test(invitationId)) throw new HttpError(404, "not_found");
           objectBody(ctx, []);
           await withdrawStudioInvitation(rt, access.address, { by: access.person, invitationId });
+          await kickStudioAnimatic(rt, access.address);
           ctx.json(200, { invitationId });
         });
       },

@@ -81,14 +81,18 @@ export async function readStudioAgentReviewSource(
   const primary = binding.artifacts.find((item) => item.artifactId === stage.artifacts.primary);
   if (subject.kind === "revision" && primary && input.version !== null && input.version !== primary.revision) return { kind: "waiting" };
   if (still) return await stillCurrent() ? { kind: "no_source" } : { kind: "waiting" };
-  const hook = STUDIO_STAGE_MODULES[input.stageId].reviewSource;
+  const module = STUDIO_STAGE_MODULES[input.stageId];
+  const hook = module.reviewSource;
   if (!hook) return { kind: "waiting" };
   const primaryRef = refs.find((ref) => ref.artifactId === stage.artifacts.primary);
   const version = subject.kind === "revision" ? primary?.revision : input.version ?? primaryRef?.revision;
   if (version === undefined || !Number.isSafeInteger(version) || version < 1 || (subject.kind === "revision" && input.version !== null && input.version !== version)) return { kind: "waiting" };
-  if (mode === "state" && hook !== genericStage.reviewSource) throw new StateConflict("preview_source_unclassified");
+  if (mode === "state" && hook !== genericStage.reviewSource && module.reviewSourceStateOnly !== true) throw new StateConflict("preview_source_unclassified");
+  const stateStat = (target: StudioAddress, digest: string) => studioGrantedMediaFrom(rt.db, target, digest, true);
   const hookSource = mode === "state"
-    ? await genericStudioReviewSource(rt, address, version, input.stageId, (target, digest) => studioGrantedMediaFrom(rt.db, target, digest, true))
+    ? hook === genericStage.reviewSource
+      ? await genericStudioReviewSource(rt, address, version, input.stageId, stateStat)
+      : await hook(rt, address, version, input.stageId, stateStat)
     : await hook(rt, address, version, input.stageId);
   if (hookSource === null) return { kind: "waiting" };
   const checked = validateReviewSource(hookSource);
