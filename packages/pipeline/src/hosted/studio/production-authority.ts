@@ -7,7 +7,7 @@
  * Finished work, an agent request and a call on any other stage cover nothing.
  *
  * An act covers one try of each step it names. The attempt a generation records carries the digest of the act it ran under (`by`),
- * so a step that ended held again under this act has used it, and only a new act covers the next try (`studioActUsed`).
+ * so a step that any attempt of its history ran under this act has used it, and only a new act covers the next try (`studioActUsedOnStep`).
  *
  * Read from the durable call, its notes, the recorded decisions and the retry record, so the driver (which queues the retry) and
  * admission (which spends on it) ask the same question of the same records. Admission is on a technique's import closure, which the
@@ -87,10 +87,20 @@ export function studioRetryOffer(run: StudioRunValue, shotId: string, kind: "sti
 }
 
 /**
- * Whether this act already made the attempt: the one try a carried act covers is spent, and the step ended held again. Only an act carried
- * through its generations' completions is held to it; a call delivered again by a person's act is the person's to repeat.
+ * Whether this attempt ran under this act: the one try an act covers is spent. The journal delivers at least once, so the same call,
+ * decision or Try again delivered again, or carried through the completions of its generations, covers a step it already tried no more.
  */
 export const studioActUsed = (attempt: StudioAttempt, act: StudioGenerationAuthority): boolean => attempt.by !== undefined && attempt.by === studioDigest(act);
+
+/**
+ * Whether this act made ANY attempt of the shot's step, not only the newest. A completion an earlier act carried can arrive after a newer
+ * act has tried the step again and ended held; the newest attempt then names the newer act, and the earlier act must not cover the step a
+ * second time.
+ */
+export function studioActUsedOnStep(run: StudioRunValue, shotId: string, kind: "still" | "take", act: StudioGenerationAuthority): boolean {
+  const unitId = shotUnit(shotId).id;
+  return (run.attempts ?? []).some((item) => item.unitId === unitId && item.kind === kind && studioActUsed(item, act));
+}
 
 /** Whether a Try again names the hold the run is in now: a retry covers the hold the person saw, never a later one. Any other act names no hold. */
 export function studioRetryNamesHold(act: StudioGenerationAuthority, run: StudioRunValue, shotId: string, kind: "still" | "take"): boolean {

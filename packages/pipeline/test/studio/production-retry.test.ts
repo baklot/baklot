@@ -1,19 +1,30 @@
 /**
- * The third independent review of PR 322, each finding pinned by the case that was wrong.
+ * The independent reviews of PR 322, each finding pinned by the case that was wrong.
  *
+ * Third review
  * 1. One call that covers several held shots started only the first: the port carried the call while it chained free checks, then
  *    returned at the first generation, and that generation's completion was plain finished work, which covers nothing.
  * 2. A free check another invocation holds left the production waiting for an unrelated act: the next call exited at the outstanding
  *    action and reported success, so the delivery that found it was removed.
  * 3. A still held before its first result had no act that covered it: restoring the key or the cap starts nothing, and no round can
  *    name a shot that has no still to judge. The person's own Try again is that act.
+ *
+ * Fourth review
+ * 4. An agent's read, which this driver cannot run, kept every delivery for ever, and a kept act was never rescheduled.
+ * 5. The one try an act covers was used up only by finished work, though the journal delivers every act at least once.
+ *
+ * Fifth review
+ * 6. A check a Resume left held, which the release does not name, was waited for and polled on every delivery. Nothing will run it before
+ *    a later Resume, so the driver neither waits for it nor polls it; nor for generation the sweep does not run.
+ * 7. The one try was read off the newest attempt only: a completion an earlier act carried covered a step a newer act had tried since.
  */
+import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { hostedActionPath, type Action, type Json } from "../../src/hosted/production-state.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
-import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { outstandingStudioActions, studioProduction } from "../../src/hosted/studio/controller-core.ts";
 import { finishStudioGateAction } from "../../src/hosted/studio/controller.ts";
 import { StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
@@ -22,6 +33,7 @@ import { studioActPaths } from "../../src/hosted/studio/production-authority.ts"
 import type { StudioProductionAct } from "../../src/hosted/studio/production-ports.ts";
 import { studioRetryHeldStep } from "../../src/hosted/studio/production-retry.ts";
 import type { StudioProductionDeps } from "../../src/hosted/studio/production-work.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeHoldPath, type StudioResumeGate } from "../../src/hosted/studio/resume-hold.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 import { armStudioActionAfterWork, readStudioAfterWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
@@ -115,6 +127,35 @@ describe("a person's act goes on through every held shot it covers", () => {
     const [open] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, open!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: { kind: "retry", retryId: retry.retryId } });
   });
+
+  test("a completion an earlier act carried covers no step a newer act has tried since: one try per act, however the attempts interleave", async () => {
+    // The cap is missing, so every try ends held.
+    const { world } = await takesHeldWorld({ restore: false });
+    const rt = served(world);
+    const first = { kind: "stage_call", stageId: "takes", callId: await sendBackStage(world.db, "takes", ["SH02", "SH03"]) } as const;
+    // The call tries SH02, which ends held, and goes on to SH03, which is then in flight.
+    await rt.production!.afterAct(rt, ADDRESS, first);
+    const [sh02] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, sh02!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: first });
+    expect((await runAction(world.db, world.runtime, sh02!.id)).outcome.outcome).toBe("held");
+    await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: sh02!.id });
+    const [sh03] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, sh03!.id)).toMatchObject({ shotId: "SH03", artifact: "take", authority: first });
+    // The person presses Try again on SH02's new hold while SH03 is in flight: the press is kept behind it.
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId });
+    const [kept] = await retriesKept(world);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toHaveLength(1);
+    // SH03's try ends held and its completion is delayed. The kept Try again is delivered first: it tries SH02, which ends held again.
+    expect((await runAction(world.db, world.runtime, sh03!.id)).outcome.outcome).toBe("held");
+    expect(await deliverStudioJournalAct({ ...rt, clock: () => clock() + 120_000 }, ADDRESS, { key: kept!.key, tokenId: kept!.tokenId }, null)).toBe("delivered");
+    const [again] = await outstandingStudioActions(world.db, ADDRESS);
+    expect(await payloadOf(world.db, again!.id)).toMatchObject({ shotId: "SH02", artifact: "take", authority: { kind: "retry", retryId: retry.retryId } });
+    expect((await runAction(world.db, world.runtime, again!.id)).outcome.outcome).toBe("held");
+    // The first call's delayed completion arrives. SH02's newest attempt is the Try again's, but the call already used its try there.
+    await afterStudioAct(rt, ADDRESS, { kind: "action_finished", actionId: sh03!.id });
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+  });
 });
 
 describe("a production check that is still outstanding keeps the delivery that found it", () => {
@@ -204,6 +245,50 @@ describe("a production check that is still outstanding keeps the delivery that f
     expect(await retriesKept(world)).toEqual([]);
   });
 
+  test("a check a Resume left held, which its release does not name, is not waited for or polled: the delivery completes", async () => {
+    const { world } = await held();
+    const [gate] = await outstandingStudioActions(world.db, ADDRESS);
+    // The owner's Resume names nothing: the check, written before the hold, is held for a later Resume, and the loop will not claim it.
+    const holdId = await resumed(world);
+    let polled = 0;
+    const rt = served(world, { runGates: async () => { polled += 1; } });
+    expect(await rt.production!.afterAct(rt, ADDRESS, { kind: "work_finished" })).toEqual({ enqueued: [], opened: [], held: [] });
+    expect(polled).toBe(0);
+    // The act the journal delivers is delivered, and not kept for a check nothing will run.
+    const token = await world.db.transaction(async (tx) => {
+      const journal = await prepareStudioActJournal(tx, ADDRESS, clock(), holdId);
+      const appended = journal.append({ kind: "retry", stageId: "sources", retryId: `retry_${"0".repeat(32)}` });
+      journal.write();
+      return appended;
+    });
+    expect(await deliverStudioJournalAct(rt, ADDRESS, token, holdId)).toBe("delivered");
+    expect(await retriesKept(world)).toEqual([]);
+    expect(polled).toBe(0);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([gate!]);
+  });
+
+  test("the same check named by the release is the driver's again: it is run, and the delivery waits for it", async () => {
+    const { world } = await held();
+    const [gate] = await outstandingStudioActions(world.db, ADDRESS);
+    await resumed(world, [{ actionId: gate!.id, fingerprint: gate!.fingerprint }]);
+    let polled = 0;
+    const rt = served(world, { runGates: async () => { polled += 1; } });
+    expect(await rt.production!.afterAct(rt, ADDRESS, { kind: "work_finished" })).toMatchObject({ enqueued: [], waiting: true });
+    // Run once at the start of the call, and once more when the first run left it outstanding.
+    expect(polled).toBeGreaterThan(0);
+  });
+
+  test("generation a Resume left held is not waited for by a person's act either: the sweep will not run it", async () => {
+    const world = await ownedWorld();
+    await acceptStage(world.db, "references");
+    // The driver queued SH01's still before the hold and nothing ran it.
+    const queued = (await driveStudioProduction(world, DEPS)).enqueued[0]!;
+    await resumed(world);
+    const rt = served(world, DEPS);
+    expect(await rt.production!.afterAct(rt, ADDRESS, { kind: "retry", stageId: "sources", retryId: `retry_${"0".repeat(32)}` })).toEqual({ enqueued: [], opened: [], held: [] });
+    expect((await outstandingStudioActions(world.db, ADDRESS)).map((action) => action.id)).toEqual([queued]);
+  });
+
   test("a kept act is due again after a pause with its failures as they were, and the sweep goes on past it to the next entry", async () => {
     const { world, stuck } = await held();
     await world.db.transaction(async (tx) => {
@@ -220,6 +305,23 @@ describe("a production check that is still outstanding keeps the delivery that f
 /** The retry acts the journal holds. The world's own earlier decisions stay in it, delivered, so the journal is never empty here. */
 async function retriesKept(world: World) {
   return Object.values((await readStudioActJournal(world.db, ADDRESS))?.entries ?? {}).filter((entry) => entry.act.kind === "retry");
+}
+
+/** A hold the owner released with a Resume that names only `named`: the production is active under it, and an action made before it is held for a later Resume. */
+async function resumed(world: World, named: readonly StudioResumeGate[] = []): Promise<string> {
+  const holdId = randomUUID(), previewDigest = studioDigest(`release ${holdId}`), at = new Date(clock()).toISOString();
+  const by = { kind: "person" as const, accountId: ADDRESS.accountId };
+  await world.db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), {
+      format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: by, source: { kind: "archive_act", id: `archive-${holdId}` },
+      state: "released", wake: "done", release: { previewDigest, at, by },
+    });
+    tx.create(studioResumeActPath(ADDRESS, holdId), {
+      format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by, approvedHeadroomMicros: 0,
+      journal: [], afterWork: [], rendererWaits: [], agentWork: [], instrumentGates: named,
+    });
+  });
+  return holdId;
 }
 
 /** The work runtime a process builds: the sweep delivers each finished action's after-work through the studio's own after-act. */
