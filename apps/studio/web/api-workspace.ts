@@ -16,10 +16,10 @@ function productionPath(productionId: string): string {
 
 export const workspaceApi = {
   /** Team, for the owner and a delegate. Anyone else is answered 404. */
-  team: (productionId: string) => getJson<StudioTeamView>(`${productionPath(productionId)}/team?tz=${encodeURIComponent(timeZone())}`),
-  settings: (productionId: string) => getJson<StudioProductionSettingsView>(`${productionPath(productionId)}/settings`),
-  checkpoint: (productionId: string, checkpoint: StudioCheckpointId) =>
-    getJson<StudioCheckpointView>(`${productionPath(productionId)}/checkpoints/${encodeURIComponent(checkpoint)}?tz=${encodeURIComponent(timeZone())}`),
+  team: (productionId: string, signal?: AbortSignal) => getJson<StudioTeamView>(`${productionPath(productionId)}/team?tz=${encodeURIComponent(timeZone())}`, undefined, signal),
+  settings: (productionId: string, signal?: AbortSignal) => getJson<StudioProductionSettingsView>(`${productionPath(productionId)}/settings`, undefined, signal),
+  checkpoint: (productionId: string, checkpoint: StudioCheckpointId, signal?: AbortSignal) =>
+    getJson<StudioCheckpointView>(`${productionPath(productionId)}/checkpoints/${encodeURIComponent(checkpoint)}?tz=${encodeURIComponent(timeZone())}`, undefined, signal),
   /** Takes a person off the production: the owner's alone, and their access ends with the answer. */
   removePerson: (csrfToken: string, productionId: string, invitationId: string) =>
     postJson<{ readonly invitationId: string }>(`${productionPath(productionId)}/invitations/${encodeURIComponent(invitationId)}/withdraw`, {}, csrfToken),

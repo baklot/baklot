@@ -900,7 +900,7 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
   }))], { keepScroll });
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
-    read: async () => ({ view: await workspaceApi.team(productionId), frame: await api.productionFrame(productionId) }), shown: { view, frame }, redraw: () => again(notice),
+    read: async (signal) => ({ view: await workspaceApi.team(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame }, redraw: () => again(notice),
   });
 }
 
@@ -916,7 +916,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
-    read: async () => ({ view: await workspaceApi.settings(productionId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
+    read: async (signal) => ({ view: await workspaceApi.settings(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
     redraw: () => void renderStable(context, () => renderSettings(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
   });
 }
@@ -934,7 +934,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
-    read: async () => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
+    read: async (signal) => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
     redraw: () => void renderStable(context, () => renderCheckpoint(context, signedIn, true)).catch((error: unknown) => failed(error, context.signal)),
   });
 }

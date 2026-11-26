@@ -178,7 +178,7 @@ export const api = {
   requestCode: (email: string) => postJson<{ status: string }>("/auth/code", { email }),
   verifyCode: (email: string, code: string) => postJson<{ status: string; accountId: string }>("/auth/verify", { email, code }),
   studioHome: () => getJson<StudioHomeView>(withZone("/api/studio/home")),
-  productionFrame: (productionId: string) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId))),
+  productionFrame: (productionId: string, signal?: AbortSignal) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId)), undefined, signal),
   stage: (productionId: string, stageId: string) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId))),
   pinStageNote: (productionId: string, stageId: string, input: { viewDigest: string; body: string; anchor?: StudioNoteAnchor }) =>
     postJson<{ noteId: string }>(`${stagePath(productionId, stageId)}/notes`, { ...input, tz: timeZone() }, sessionToken),
