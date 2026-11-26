@@ -7,7 +7,8 @@ import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused, type St
 import { readStudioProductionLibrary, readStudioProductionLibraryMedia, StudioProductionLibraryChanged, StudioProductionLibraryKindRefused, type StudioLibraryStageScope } from "../../../../packages/pipeline/src/hosted/studio/production-library.ts";
 import { STUDIO_MEDIA_TYPES, studioGrantedMediaFrom } from "../../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { createStudioProject, readStudioPlacement, readStudioProjects, StudioProjectRefused } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { acceptStudioSharedProposal, pinStudioAssetNote, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, sendBackStudioSharedProposal, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { acceptStudioSharedProposal, proposeStudioShareUp, readStudioAssetState, retryStudioSharedRecompiles, StudioSharedRefused, withdrawStudioAssetNote } from "../../../../packages/pipeline/src/hosted/studio/shared-change.ts";
+import { askStudioSharedChange, sendBackStudioSharedWork } from "../../../../packages/pipeline/src/hosted/studio/shared-work.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { assertStudioAssetVisible, readStudioAssetView, readStudioProductionShared, readStudioProjectView, readStudioSharedLibrary } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { readStudioHomeView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -260,7 +261,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      } else {
       const state = await readStudioAssetState(rt.db, session.accountId, asset);
       if (state.pending === null) throw new StudioSharedRefused("not_waiting", "There is nothing to make a call on yet.");
-      await sendBackStudioSharedProposal(rt, session.accountId, owner(session.accountId), { asset, proposalId: state.pending.proposalId, viewDigest });
+      await sendBackStudioSharedWork(rt, session.accountId, owner(session.accountId), { asset, proposalId: state.pending.proposalId, viewDigest });
      }
      ctx.json(200, { ok: true });
     });
@@ -274,7 +275,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     if (typeof body.body !== "string" || body.body.length === 0 || [...body.body].length > 2000) throw new HttpError(400, "invalid_body");
     await guarded(async () => {
      await assertStudioAssetVisible(rt.db, session.accountId, asset);
-     ctx.json(200, await pinStudioAssetNote(rt, session.accountId, owner(session.accountId), { asset, viewDigest, body: body.body as string }));
+     ctx.json(200, { noteId: (await askStudioSharedChange(rt, session.accountId, owner(session.accountId), { asset, viewDigest, body: body.body as string })).noteId });
     });
    },
   },

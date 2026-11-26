@@ -1,4 +1,5 @@
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
+import type { StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 
@@ -28,4 +29,21 @@ export async function makerAvailability(
     case "none":
       return null;
   }
+}
+
+/**
+ * Work for one shared asset above the production (L-ASSETS 3.10, L-AGENTS E5), kept at `<layer root>/agentWork/<b64(workId)>`.
+ * Only the connected assistant claims it: the library admits no paid work without the owner's fee approval (decision 0019 item 10).
+ * The asset is the project's (`projectId`, `type`, `key`), not the earlier client and place pair.
+ */
+export interface StudioSharedAgentWork {
+  readonly workId: string;
+  readonly accountId: string;
+  readonly asset: StudioAssetRef;
+  readonly role: string;
+  readonly kind: "make" | "revise" | "read";
+  readonly startedBy: { readonly kind: "shared_request" | "asset_note" | "send_back" | "version"; readonly id: string };
+  readonly base: { readonly artifactId: string; readonly revision: number; readonly digest: string } | null;
+  readonly noteIds: readonly string[];
+  readonly contextDigest: string;
 }

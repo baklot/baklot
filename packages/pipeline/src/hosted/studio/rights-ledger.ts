@@ -274,16 +274,13 @@ export function studioRightsHold(records: readonly RightsRecord[], at: string): 
  return missing;
 }
 
-function dayMonth(iso: string): string {
- return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(iso));
-}
-
 /** The detail of a held admission: which grant, and addendum 79's sentence when it was withdrawn. */
 export function studioRightsHoldDetail(hold: StudioRightsHold): string {
  const what = `${KIND_WORDS[hold.use.kind]} grant for ${hold.use.subject}`;
  if (hold.reason === "rights_withdrawn") {
   const on = hold.grant?.withdrawnAt ?? null;
-  return `The ${what} was withdrawn${on === null ? "" : ` on ${dayMonth(on)}`}. ${STUDIO_RIGHTS_HELD_SENTENCE}`;
+  const day = on === null ? "" : ` on ${new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: "UTC" }).format(new Date(on))}`;
+  return `The ${what} was withdrawn${day}. ${STUDIO_RIGHTS_HELD_SENTENCE}`;
  }
  return `A use of the ${what} is not covered: the grant it cites is not on record, or it no longer covers this use.`;
 }
