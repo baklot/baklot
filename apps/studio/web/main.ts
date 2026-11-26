@@ -875,8 +875,8 @@ async function renderTeam(context: RouteContext, signedIn: SessionView, notice =
     reload: again,
   }))], { keepScroll });
   holdWorkspaceLive({
-    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: ["team"], baseline,
-    read: () => workspaceApi.team(productionId), shown: view, redraw: () => again(notice),
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: async () => ({ view: await workspaceApi.team(productionId), frame: await api.productionFrame(productionId) }), shown: { view, frame }, redraw: () => again(notice),
   });
 }
 
@@ -892,7 +892,7 @@ async function renderSettings(context: RouteContext, signedIn: SessionView, keep
   show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
-    read: () => workspaceApi.settings(productionId), shown: view,
+    read: async () => ({ view: await workspaceApi.settings(productionId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
     redraw: () => void renderSettings(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
   });
 }
@@ -910,7 +910,7 @@ async function renderCheckpoint(context: RouteContext, signedIn: SessionView, ke
   show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
   holdWorkspaceLive({
     signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
-    read: () => workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId), shown: view,
+    read: async () => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId), frame: await api.productionFrame(productionId) }), shown: { view, frame },
     redraw: () => void renderCheckpoint(context, signedIn, true).catch((error: unknown) => failed(error, context.signal)),
   });
 }

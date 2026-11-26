@@ -71,7 +71,7 @@ export function studioWorkspaceRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const agentGrants = await listAgentGrants({ db: rt.db }, access.address.accountId);
           const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: true, timeZone: timeZoneOf(ctx) };
-          ctx.json(200, await readStudioCheckpoint(rt, access, checkpoint, options));
+          ctx.json(200, await readStudioCheckpoint(rt, access, checkpoint, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
         });
       },
     },

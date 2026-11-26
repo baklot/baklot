@@ -39,6 +39,8 @@ export interface LiveHandlers {
   /** Who else is on the production's stages, as the server last said. */
   onPresence(viewers: readonly LiveViewer[]): void;
   onState(state: LiveState): void;
+  /** The studio ended the stream because the person's access to the production ended. Optional: a page that does not ask reconnects as before. */
+  onRevoked?(): void;
 }
 
 /** The part of an `EventSource` the connection uses. */
@@ -211,9 +213,16 @@ export function startLive(productionId: string, handlers: LiveHandlers, env: Liv
     opened.addEventListener("presence", (event) => {
       if (mine()) handlers.onPresence(read<{ readonly viewers: readonly LiveViewer[] }>(event).viewers);
     });
-    opened.addEventListener("end", () => {
+    opened.addEventListener("end", (event) => {
       if (!mine()) return;
+      const reason = read<{ readonly reason?: string } | null>(event)?.reason;
       closeStream();
+      // The studio ended the stream because the person no longer has access: a page that asked to hear it says so instead of reconnecting.
+      if (reason === "access" && handlers.onRevoked !== undefined) {
+        stopped = true;
+        handlers.onRevoked();
+        return;
+      }
       openStream();
     });
     opened.onerror = () => {

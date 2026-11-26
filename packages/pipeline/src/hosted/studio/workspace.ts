@@ -18,8 +18,9 @@ import { importedSourceWords, readImportedSettingsSource } from "./imported.ts";
 import { isImportedState } from "./imported-kind.ts";
 import { readStudioPlacement, studioNearestContinuity, type StudioPlacementView } from "./projects.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { readScopedStudioFrame, type StudioOwnerAgentGrants } from "./scope.ts";
 import {
-  readStudioProductionFrame, readStudioProductionSpend, studioMoney, studioStageReasonLine,
+  readStudioProductionSpend, studioMoney, studioStageReasonLine,
   studioEditorialLockWords,
   type StageLink, type StageStamp, type StudioSpendView, type StudioStageViewOptions,
 } from "./stage-view.ts";
@@ -179,10 +180,13 @@ const NOT_BEGUN: Readonly<Record<string, true>> = { "Not started": true, "Not ne
 export function studioCheckpointStatus(checkpoint: StudioCheckpointId, station: StationView | null, stages: readonly CheckpointStage[]): { readonly stamp: StageStamp; readonly word: string; readonly line: string } {
   if (station?.status === "passed") return { stamp: "passed", word: "Passed", line: PASSED_LINES[checkpoint] };
   if (station?.status === "failed") return { stamp: "failed", word: "Failed", line: "A check did not pass." };
-  // The engine marks a station held while it waits on the one before it, with no unit of its own yet: that is not a hold, and
-  // a produce or deliver checkpoint on a new production reads Not started. Held is a unit of this station that is held.
-  const held = station?.status === "held" ? station.units.find((unit) => unit.status === "held") : undefined;
-  if (held !== undefined) return { stamp: "held", word: "Held", line: studioStageReasonLine(held.reason) };
+  // A station the engine holds with no unit at all is an empty downstream station still waiting on its predecessor: that is not a
+  // hold, and a produce or deliver checkpoint on a new production reads Not started. Any other held station is Held, whether a unit
+  // of it is held (its reason) or its units all passed and the station itself is not yet locked (no reason to give).
+  if (station?.status === "held" && station.units.length > 0) {
+    const held = station.units.find((unit) => unit.status === "held");
+    return { stamp: "held", word: "Held", line: held === undefined ? "" : studioStageReasonLine(held.reason) };
+  }
   if (stages.some((stage) => NOT_BEGUN[stage.word] !== true)) {
     // The stage the production opens on, among these phases: the one waiting for a person, else the first not yet passed.
     const opens = stages.find((stage) => stage.stamp === "waiting_human") ?? stages.find((stage) => stage.stamp !== "passed" && stage.word !== "Not needed");
@@ -193,7 +197,7 @@ export function studioCheckpointStatus(checkpoint: StudioCheckpointId, station: 
 }
 
 /** A checkpoint: where the engine's station stands and the stages of its phases, for the owner and a delegate. */
-export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAccess, checkpoint: StudioCheckpointId, options: StudioStageViewOptions): Promise<StudioCheckpointView> {
+export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAccess, checkpoint: StudioCheckpointId, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<StudioCheckpointView> {
   assertWorkspaceReader(access);
   const { address } = access;
   const { db } = rt;
@@ -204,9 +208,10 @@ export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAcce
     await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
     return { productionId: address.productionId, title, checkpoint, heading, stamp: "pending", word: "Not started", line: IMPORTED_CHECKPOINT_LINE, stages: [] };
   }
-  const owner = { kind: "person" as const, accountId: address.accountId };
+  // The stages are the caller's own: a delegate reads the scoped frame, so a stage its review version does not name them for is Held
+  // here as it is everywhere else, and an acceptance or failure the frame conceals stays concealed.
   const [frame, workflow] = await Promise.all([
-    readStudioProductionFrame(rt, address, owner, options),
+    readScopedStudioFrame(rt, access, options, ownerAgentGrants),
     readStudioWorkflow(db, address, { release: rt.release ?? STUDIO_GATE_RELEASE }),
   ]);
   const phases = new Set(CHECKPOINT_PHASES[checkpoint]);

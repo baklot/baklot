@@ -83,7 +83,7 @@ export function teamScreen(frame: StudioProductionFrameView, view: StudioTeamVie
       view.mayManage ? null : h("p", null, "Only the owner changes the team."),
       view.people.length === 0 ? h("p", null, "No one else is on this team.") : h("div", { class: "rules" }, view.people.map((person) => personRow(person, status, view.mayManage, actions))),
       status,
-      view.mayManage ? h("div", { class: "toolbar" }, h("a", { class: "button", href: `/studio/${encodeURIComponent(view.productionId)}/invite` }, "Invite someone")) : null,
+      view.mayManage && !view.imported ? h("div", { class: "toolbar" }, h("a", { class: "button", href: `/studio/${encodeURIComponent(view.productionId)}/invite` }, "Invite someone")) : null,
       view.imported ? null : h(
         "section",
         { class: "team-agents" },
