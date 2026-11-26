@@ -269,7 +269,7 @@ export const api = {
   uploadLibraryFile: async (csrfToken: string, file: File, rights: LibraryFileRights): Promise<LibraryFileReply> => {
     const headers: Record<string, string> = {
       accept: "application/json", "content-type": file.type, "x-csrf-token": csrfToken, "x-file-name": encodeURIComponent(file.name),
-      "x-holder-id": rights.holderId, "x-rights-basis": rights.basis,
+      "x-holder-id": rights.holderId, "x-rights-basis": rights.basis, "x-rights-commercial": String(rights.commercialEditing),
     };
     if (rights.where !== "") headers["x-rights-where"] = encodeURIComponent(rights.where);
     const response = await fetch("/api/studio/library/files", { method: "POST", credentials: "same-origin", headers, body: file });

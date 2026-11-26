@@ -8,7 +8,7 @@
 import { ApiError } from "../api.ts";
 import { assetPath, type LibraryFileReply, type LibraryFileRights, type SharedAssetMakeBody, type SharedAssetMakeReply, type SharedLibraryView, type SharedPlace } from "../api-shared.ts";
 import { h, replaceChildren } from "../dom.ts";
-import { FILE_TOO_LARGE, FILES_FIRST, PICTURE_TYPES, RIGHTS_FIRST, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
+import { COMMERCIAL_FIRST, FILE_TOO_LARGE, FILES_FIRST, PICTURE_TYPES, RIGHTS_FIRST, assetMakeRefusal, libraryFileRefusal } from "../refusals.ts";
 
 export interface NewSharedAssetActions {
   /** Add one client file to the library, with what its owner says about the rights to it. Rejects with the server's refusal. */
@@ -26,8 +26,8 @@ const NEEDS_FILES: readonly string[] = ["brand", "products"];
 /** What a person may say about the rights to a picture. The studio records the answer as their source licence for the file. */
 const RIGHTS_BASES: readonly { readonly id: string; readonly label: string }[] = [
   { id: "made", label: "I made it" },
-  { id: "licensed", label: "It is licensed to me or my client" },
-  { id: "stock", label: "It is stock I have a licence for" },
+  { id: "licensed", label: "It is licensed to me or my client for commercial editing and use" },
+  { id: "stock", label: "It is stock I have a licence for that allows commercial editing" },
 ];
 const PICTURES: readonly string[] = ["image/png", "image/jpeg", "image/webp"];
 /** The largest client file the library takes (packages/pipeline STUDIO_LIBRARY_UPLOAD_MAX_BYTES). */
@@ -46,6 +46,7 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
   const files = h("input", { id: "asset-files", name: "file", type: "file", accept: PICTURES.join(","), "aria-describedby": "asset-files-hint" });
   const rights = h("select", { id: "asset-rights", name: "rights", "aria-describedby": "asset-rights-hint" }, [h("option", { value: "" }, "Choose"), ...RIGHTS_BASES.map((entry) => h("option", { value: entry.id }, entry.label))]);
   const licence = h("input", { id: "asset-licence", name: "licence", type: "text", autocomplete: "off" });
+  const commercial = h("input", { id: "asset-commercial", name: "commercial", type: "checkbox" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
   const make = h("button", { type: "submit", class: "lit", "data-action": "make-asset" }, "Make it");
   const cancel = h("button", { type: "button", class: "quiet" }, "Cancel");
@@ -65,10 +66,12 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     h("p", { class: "hint", id: "asset-files-hint" }, "Marks, guides or photos, as PNG, JPEG or WebP. The studio never draws a client's mark or product from words."),
     files,
     h("label", { for: "asset-rights" }, "Rights for this picture"),
-    h("p", { class: "hint", id: "asset-rights-hint" }, "The studio records this as your source licence for the picture, under Sources & rights, where you can withdraw it."),
+    h("p", { class: "hint", id: "asset-rights-hint" }, "The studio records this as your source licence for the picture, under Sources & rights, where you can withdraw it. It edits the picture for pay, so the rights must allow commercial editing and use."),
     rights,
     h("label", { for: "asset-licence" }, "Where the licence is (optional)"),
     licence,
+    h("label", { for: "asset-commercial" }, "This licence allows commercial editing and use"),
+    commercial,
     h("div", { class: "toolbar dialog-actions" }, make, cancel),
     alert,
   );
@@ -116,6 +119,7 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     if (file !== null && !PICTURES.includes(file.type)) return refuse(PICTURE_TYPES, files);
     if (file !== null && file.size > MAX_FILE_BYTES) return refuse(FILE_TOO_LARGE, files);
     if (file !== null && rights.value === "") return refuse(RIGHTS_FIRST, rights);
+    if (file !== null && !commercial.checked) return refuse(COMMERCIAL_FIRST, commercial);
     sending = true;
     make.disabled = true;
     alert.hidden = true;
@@ -126,7 +130,7 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
         if (file !== null) {
           uploading = true;
           // The declaration is part of what was added: a changed place or a changed word on the rights adds the picture again, and the same one adds it once.
-          const declaration: LibraryFileRights = { holderId: place.value, basis: rights.value, where: licence.value.trim() };
+          const declaration: LibraryFileRights = { holderId: place.value, basis: rights.value, where: licence.value.trim(), commercialEditing: commercial.checked };
           const declared = JSON.stringify(declaration);
           if (uploaded?.file !== file || uploaded.declared !== declared) uploaded = { file, declared, reply: await actions.upload(file, declaration) };
           uploading = false;

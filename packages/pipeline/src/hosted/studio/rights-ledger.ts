@@ -221,22 +221,25 @@ export interface StudioLayeredRightsRecord { readonly layer: StudioWriteLayer; r
 
 /** The same snapshot as listStudioRights, keeping the layer each record is held at. */
 export async function listStudioRightsByLayer(db: StateDatabase, accountId: string, layers: readonly StudioWriteLayer[]): Promise<StudioLayeredRightsRecord[]> {
- return db.transaction(async (tx) => {
-  const records: StudioLayeredRightsRecord[] = [];
-  const seen = new Set<string>();
-  for (const layer of layers) {
-   const indexPath = studioRightsIndexPath(accountId, layer);
-   if (seen.has(indexPath)) throw new StateValueIntegrityError("duplicate rights layer");
-   seen.add(indexPath);
-   const index = checkedIndex(await tx.get<unknown>(indexPath));
-   for (const id of index.recordIds) {
-    const record = await readStudioRightsRecord(tx, accountId, layer, id);
-    if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
-    records.push({ layer, record });
-   }
+ return db.transaction((tx) => readStudioRightsByLayer(tx, accountId, layers));
+}
+
+/** Every record of the given layers with its layer, read through the caller's own reader, so a transaction or a plain read sees one snapshot of them. */
+export async function readStudioRightsByLayer(reader: Reader, accountId: string, layers: readonly StudioWriteLayer[]): Promise<StudioLayeredRightsRecord[]> {
+ const records: StudioLayeredRightsRecord[] = [];
+ const seen = new Set<string>();
+ for (const layer of layers) {
+  const indexPath = studioRightsIndexPath(accountId, layer);
+  if (seen.has(indexPath)) throw new StateValueIntegrityError("duplicate rights layer");
+  seen.add(indexPath);
+  const index = checkedIndex(await reader.get<unknown>(indexPath));
+  for (const id of index.recordIds) {
+   const record = await readStudioRightsRecord(reader, accountId, layer, id);
+   if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
+   records.push({ layer, record });
   }
-  return records;
- });
+ }
+ return records;
 }
 
 /**

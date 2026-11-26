@@ -777,4 +777,14 @@ describe("rights a Shared library make relies on", () => {
   expect(await holdIn(inside, inner)).toBeNull();
   expect(await holdIn(inside, outer)).toMatchObject({ reason: "rights_missing", detail: STUDIO_RIGHTS_ELSEWHERE_SENTENCE });
  });
+
+ // Decided in review: a grant covers its own scope, so a withdrawal in another project holds only a make that has no grant of its own.
+ test("the make's own active grant covers it although another project's grant for the same file was withdrawn", async () => {
+  const { w, job } = await approved();
+  const other = await projectIn(w, "client-withdrawn", null, "client");
+  await grantAt(w, other);
+  await withdrawGrant(w, { kind: "project", projectId: other });
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(w.sent).toHaveLength(1);
+ });
 });

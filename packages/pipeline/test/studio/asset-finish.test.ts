@@ -183,7 +183,7 @@ function proposalsRefusedWhile(db: MemoryStateDatabase, control: { on: boolean }
 
 /** The owner's reference image, uploaded with their declaration, which is the source licence a paid make from a client's file needs. */
 async function uploadReference(w: World) {
-  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence, { holderId: "own", basis: "licensed", where: null });
+  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence, { holderId: "own", basis: "licensed", where: null, commercialEditing: true });
 }
 
 /** A world with the library, the owner, a fal key, a fake provider that finishes, and a fake fal result host. Nothing leaves the process. */

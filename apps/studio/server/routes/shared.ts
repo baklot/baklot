@@ -44,7 +44,7 @@ const STATUS: Readonly<Record<string, number>> = {
  not_author: 403, verifier_refused: 403, not_found: 404, not_studio: 404, not_owner: 404,
  view_changed: 409, moved: 409, consumed: 409, below_committed: 409, too_many_runs: 409, notes_open: 409, not_waiting: 409, blocked: 409, too_many_productions: 409, nothing_to_share: 409, not_open: 409, expired: 410,
  unsupported_type: 415, too_large: 413, invalid_file: 400, invalid_name: 400, library_unavailable: 409, kind_not_made: 409, file_required: 409, name_taken: 409, busy: 409, holder_unavailable: 409,
- rights_missing: 409, rights_withdrawn: 409, rights_required: 409, kind_not_here: 409,
+ rights_missing: 409, rights_withdrawn: 409, rights_required: 409, rights_moved: 409, kind_not_here: 409,
 };
 
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
@@ -434,7 +434,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      let note: string | null = null;
      try { note = typeof where === "string" ? decodeURIComponent(where) : null; }
      catch { throw new HttpError(400, "invalid_body"); }
-     rights = { holderId, basis: basis as StudioLibraryRightsDeclaration["basis"], where: note };
+     rights = { holderId, basis: basis as StudioLibraryRightsDeclaration["basis"], where: note, commercialEditing: ctx.headers["x-rights-commercial"] === "true" };
     }
     await guarded(async () => {
      const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;

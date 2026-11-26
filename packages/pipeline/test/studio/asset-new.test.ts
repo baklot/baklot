@@ -43,7 +43,7 @@ const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const ADDRESS = studioLibraryAddress(ACCOUNT);
 const NOW = Date.UTC(2026, 10, 23);
 /** What the owner says when they add a picture: it is licensed to their client, and where the licence is. The studio records it as their source licence. */
-const DECLARATION: StudioLibraryRightsDeclaration = { holderId: "own", basis: "licensed", where: "Invoice 1042" };
+const DECLARATION: StudioLibraryRightsDeclaration = { holderId: "own", basis: "licensed", where: "Invoice 1042", commercialEditing: true };
 const OWN_LAYER = { kind: "project", projectId: "own" } as const;
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, ...Buffer.from("fake-png-body")]);
 const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, ...Buffer.from("fake-jpeg-body")]);
@@ -538,16 +538,19 @@ describe("an upload records the owner's declaration as their source licence for 
     const grants = await grantsOf(w.db);
     expect(grants).toEqual([expect.objectContaining({ kind: "source_licence", subject: file.digest, scope: "project", scopeId: "own", status: "active", cites: null, terms: { commercialUse: "allowed" }, recordedBy: { kind: "person", accountId: ACCOUNT } })]);
     const evidence = await w.db.get<Json>(studioLibraryRightsPath(ACCOUNT, "own", grants[0]!.useId));
-    expect(evidence).toEqual({ format: "studio-library-rights-v1", subject: file.digest, holderId: "own", basis: "licensed", where: "Invoice 1042" });
+    expect(evidence).toEqual({ format: "studio-library-rights-v1", subject: file.digest, holderId: "own", basis: "licensed", where: "Invoice 1042", commercialEditing: true });
     expect(studioDigest(evidence as Json)).toBe(grants[0]!.evidenceDigest);
   });
 
-  test("refuses a picture with no declaration, an unknown basis, words that are too long or a place that is not there, and keeps nothing", async () => {
+  test("refuses a picture with no declaration, one that does not say the rights allow commercial editing, an unknown basis, words that are too long or a place that is not there, and keeps nothing", async () => {
     const w = await world();
     await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, null)).rejects.toMatchObject({ code: "rights_required" });
-    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { holderId: "own", basis: "owned", where: null } as never)).rejects.toMatchObject({ code: "invalid_body" });
-    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { holderId: "own", basis: "made", where: "x".repeat(301) })).rejects.toMatchObject({ code: "invalid_body" });
-    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { holderId: "p_missing", basis: "made", where: null })).rejects.toMatchObject({ code: "holder_unavailable" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, commercialEditing: false })).rejects.toMatchObject({ code: "rights_required" });
+    const { commercialEditing: _unsaid, ...unsaid } = DECLARATION;
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, unsaid as never)).rejects.toMatchObject({ code: "rights_required" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, basis: "owned" } as never)).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, where: "x".repeat(301) })).rejects.toMatchObject({ code: "invalid_body" });
+    await expect(storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, holderId: "p_missing" })).rejects.toMatchObject({ code: "holder_unavailable" });
     expect(await w.db.get(studioLibraryFilePath(ACCOUNT, artifactId))).toBeNull();
     expect(await w.db.get(hostedArtifactPath(ACCOUNT, digestOf(CLEAN_PNG)))).toBeNull();
     expect(await grantsOf(w.db)).toEqual([]);
@@ -572,8 +575,47 @@ describe("an upload records the owner's declaration as their source licence for 
     const again = await grantsOf(w.db);
     expect(again.map((grant) => grant.status).sort()).toEqual(["active", "withdrawn"]);
     expect(new Set(again.map((grant) => grant.useId)).size).toBe(2);
-    await storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { holderId: "own", basis: "made", where: null });
+    await storeStudioLibraryUpload(w.rt, ACCOUNT, input, OWNER, ownerFence, { ...DECLARATION, basis: "made", where: null });
     expect(await grantsOf(w.db)).toHaveLength(3);
+  });
+
+  test("a withdrawal that lands while a repeat upload is in flight is not undone by it: the upload is refused, no new grant is recorded, and the person declares again deliberately", async () => {
+    const w = await world();
+    await uploadPng(w);
+    const [grant] = await grantsOf(w.db);
+    const store = w.rt.media!.store;
+    const put = store.put.bind(store);
+    // The owner withdraws the grant after the repeat upload began, between its media write and the transaction that records its grant.
+    store.put = async (...args: Parameters<typeof put>) => {
+      const stored = await put(...args);
+      await withdrawGrant(w, grant!.useId);
+      return stored;
+    };
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
+    store.put = put;
+    await uploadPng(w);
+    expect((await grantsOf(w.db)).map((entry) => entry.status).sort()).toEqual(["active", "withdrawn"]);
+  });
+
+  test("a first upload that races an identical upload whose grant is then withdrawn is refused too: it never records a grant the owner withdrew after it began", async () => {
+    const w = await world();
+    const store = w.rt.media!.store;
+    const put = store.put.bind(store);
+    let landed = false;
+    store.put = async (...args: Parameters<typeof put>) => {
+      const stored = await put(...args);
+      if (!landed) {
+        landed = true;
+        // An identical upload completes first and its grant is withdrawn before this one records anything.
+        await storeStudioLibraryUpload({ ...w.rt, media: studioMediaOver(w.db, w.memory) } as unknown as StudioRuntime, ACCOUNT, input, OWNER, ownerFence, DECLARATION);
+        await withdrawGrant(w, (await grantsOf(w.db))[0]!.useId);
+      }
+      return stored;
+    };
+    await expect(uploadPng(w)).rejects.toMatchObject({ code: "rights_moved" });
+    store.put = put;
+    expect((await grantsOf(w.db)).map((entry) => entry.status)).toEqual(["withdrawn"]);
   });
 
   test("a paid make from a declared picture is quoted, and once the owner withdraws the licence it is held with the sentence and nothing is sent", async () => {

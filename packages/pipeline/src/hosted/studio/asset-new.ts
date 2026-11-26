@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { localIdSchema, recordIdSchema } from "../../../../core/src/studio/common.ts";
@@ -12,7 +13,7 @@ import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.t
 import { readStudioProjects } from "./projects.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { normalizeStudioRaster } from "./raster-upload.ts";
-import { prepareStudioRightsInTransaction, readStudioRightsRecord } from "./rights-ledger.ts";
+import { prepareStudioRightsInTransaction, readStudioRightsByLayer, readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
 import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
@@ -30,7 +31,7 @@ export const STUDIO_LIBRARY_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export const STUDIO_ASSET_MAKE_KIND = "characters-voices" as const;
 
 export type StudioAssetNewRefusalCode = "unsupported_type" | "too_large" | "invalid_file" | "invalid_name" | "invalid_body"
-  | "library_unavailable" | "kind_not_made" | "kind_not_here" | "file_required" | "rights_required" | "name_taken" | "busy" | "holder_unavailable" | "view_changed" | "not_found";
+  | "library_unavailable" | "kind_not_made" | "kind_not_here" | "file_required" | "rights_required" | "rights_moved" | "name_taken" | "busy" | "holder_unavailable" | "view_changed" | "not_found";
 
 export class StudioAssetNewRefused extends Error {
   constructor(readonly code: StudioAssetNewRefusalCode, message: string) {
@@ -51,11 +52,16 @@ export interface StudioLibraryFileRecord {
 /** What a person may say about the rights to a picture they add: they made it, it is licensed to them or their client, or it is stock they hold a licence for. */
 export const STUDIO_LIBRARY_RIGHTS_BASES = ["made", "licensed", "stock"] as const;
 export type StudioLibraryRightsBasis = (typeof STUDIO_LIBRARY_RIGHTS_BASES)[number];
-/** The owner's declaration for a picture they add: what rights they hold, where the licence is, and the place it is added for. */
+/**
+ * The owner's declaration for a picture they add: what rights they hold, where the licence is, the place it is added for, and
+ * their word that those rights allow commercial editing and use. The studio edits the picture for pay, so rights that stop short of
+ * that are never recorded: a declaration that does not say so is refused, whatever else it says.
+ */
 export interface StudioLibraryRightsDeclaration {
   readonly holderId: string;
   readonly basis: StudioLibraryRightsBasis;
   readonly where: string | null;
+  readonly commercialEditing: boolean;
 }
 const LICENCE_NOTE = /^[^\u0000-\u001f\u007f]{1,300}$/;
 /** A declaration of the same file made again after a withdrawal is a new grant; this bounds how many the studio will keep for one declaration. */
@@ -141,11 +147,11 @@ function uploadFence(accountId: string, person: StudioAssetGenerationRequestInpu
 }
 
 function checkedRights(rights: StudioLibraryRightsDeclaration | null): StudioLibraryRightsDeclaration {
-  if (rights === null) throw new StudioAssetNewRefused("rights_required", "Say what rights you have for this picture.");
+  if (rights === null || rights.commercialEditing !== true) throw new StudioAssetNewRefused("rights_required", "Say what rights you have for this picture, and that they allow commercial editing and use.");
   const where = rights.where === null ? null : rights.where.trim();
   if (!recordIdSchema.safeParse(rights.holderId).success || !(STUDIO_LIBRARY_RIGHTS_BASES as readonly string[]).includes(rights.basis)
     || (where !== null && where !== "" && !LICENCE_NOTE.test(where))) throw new StudioAssetNewRefused("invalid_body", "The rights for this picture could not be read.");
-  return { holderId: rights.holderId, basis: rights.basis, where: where === "" ? null : where };
+  return { holderId: rights.holderId, basis: rights.basis, where: where === "" ? null : where, commercialEditing: true };
 }
 
 async function requireHolder(db: StateDatabase, accountId: string, holderId: string): Promise<void> {
@@ -153,16 +159,27 @@ async function requireHolder(db: StateDatabase, accountId: string, holderId: str
   catch { throw new StudioAssetNewRefused("holder_unavailable", "This place is not available."); }
 }
 
+/** The source licences of this picture at this place that stand withdrawn in the reader's snapshot. */
+async function withdrawnRightsOf(reader: Pick<StateTransaction, "get">, accountId: string, holderId: string, digest: string): Promise<ReadonlySet<string>> {
+  const records = await readStudioRightsByLayer(reader, accountId, [{ kind: "project", projectId: holderId }]);
+  return new Set(records.filter(({ record }) => record.cites === null && record.kind === "source_licence" && record.subject === digest && record.status === "withdrawn").map(({ record }) => record.useId));
+}
+
 /**
  * The owner's declaration, recorded as the source licence the studio needs before it edits this picture for pay: a grant of kind
  * source licence, its subject the file's digest, its scope the place the picture is added for. The words the owner gave are kept
  * beside it and the grant names them by digest. The same declaration of the same file is one grant; one that was withdrawn is
- * recorded again as a new grant, which is how a withdrawn picture is used again. The reads come first and the writes are returned, so
- * the caller can read what it needs before it writes the file's record.
+ * recorded again as a new grant, which is how a withdrawn picture is used again, but only by an upload that began after the withdrawal:
+ * `begun` is what stood withdrawn when this upload began, and a withdrawal that landed since is the owner's word, which an upload
+ * already in flight must not undo, so it is refused and the person adds the picture again to declare their rights again. The
+ * reads come first and the writes are returned, so the caller can read what it needs before it writes the file's record.
  */
-async function prepareLibraryFileRights(tx: StateTransaction, accountId: string, digest: string, rights: StudioLibraryRightsDeclaration, atMs: number): Promise<() => void> {
+async function prepareLibraryFileRights(tx: StateTransaction, accountId: string, digest: string, rights: StudioLibraryRightsDeclaration, atMs: number, begun: ReadonlySet<string>): Promise<() => void> {
+  for (const id of await withdrawnRightsOf(tx, accountId, rights.holderId, digest)) {
+    if (!begun.has(id)) throw new StudioAssetNewRefused("rights_moved", "The rights for this picture changed while it was being added. Add it again and say what rights you have for it.");
+  }
   const layer = { kind: "project", projectId: rights.holderId } as const;
-  const declaration = { format: "studio-library-rights-v1", subject: digest, holderId: rights.holderId, basis: rights.basis, where: rights.where };
+  const declaration = { format: "studio-library-rights-v1", subject: digest, holderId: rights.holderId, basis: rights.basis, where: rights.where, commercialEditing: true };
   const evidenceDigest = studioDigest(declaration);
   const stem = `source-${evidenceDigest.slice("sha256:".length, "sha256:".length + 16)}`;
   for (let attempt = 1; attempt <= RIGHTS_DECLARATION_LIMIT; attempt += 1) {
@@ -171,6 +188,7 @@ async function prepareLibraryFileRights(tx: StateTransaction, accountId: string,
     if (earlier === null) {
       const grant: RightsRecord = {
         schemaVersion: 1, useId, kind: "source_licence", subject: digest, scope: "project", scopeId: rights.holderId, evidenceDigest,
+        // Commercial use is recorded because the owner said, in the declaration this grant names by digest, that their rights allow commercial editing and use.
         terms: { commercialUse: "allowed" }, recordedBy: { kind: "person", accountId }, recordedAt: new Date(atMs).toISOString(),
         status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
       };
@@ -205,6 +223,9 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   if (clean.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "The picture is larger than 20 MB once it is cleaned. Add a smaller one.");
   const declaration = checkedRights(rights);
   await requireHolder(rt.db, accountId, declaration.holderId);
+  // What the owner had withdrawn when this upload began, read before anything is written: a withdrawal that lands after it is theirs and is never undone.
+  const digest = `sha256:${createHash("sha256").update(clean.bytes).digest("hex")}`;
+  const begun = await withdrawnRightsOf(rt.db, accountId, declaration.holderId, digest);
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
   const fence = uploadFence(accountId, person, ownerFence);
@@ -217,6 +238,7 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
     const owner = { accountId, productionId, unitId: "library-files", operation: "upload" };
     // The object is written under a send permit for the library's work epoch (the library has no hold, so none). The owner fence runs when the permit is armed and again at the wire, so a demotion that lands after the library check publishes no bytes.
     const stored = await withArtifactScope({ untilMs: now + rt.leaseMs }, () => media.store.put(owner, clean.bytes, "image/png", fence, undefined, null));
+    if (stored.digest !== digest) throw new StateConflict("the stored picture is not the one that was declared");
     // The id follows the content, so the same bytes uploaded twice name one artifact.
     const artifactId = `source/library/${stored.digest.slice("sha256:".length, "sha256:".length + 24)}`;
     if (await readStudioArtifact(rt.db, { accountId, productionId, artifactId }) === null) {
@@ -236,7 +258,7 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
     await rt.db.transaction(async (tx) => {
       await fence(tx);
       const known = await tx.get(path) !== null;
-      const declared = await prepareLibraryFileRights(tx, accountId, record.digest, declaration, now);
+      const declared = await prepareLibraryFileRights(tx, accountId, record.digest, declaration, now, begun);
       if (known) tx.set(path, record);
       else tx.create(path, record);
       declared();
