@@ -1,44 +1,104 @@
 import type { StudioBoard } from "../api.ts";
 import { h } from "../dom.ts";
-import { flag } from "../screens/parts.ts";
 import type { StudioClientStageModule } from "./generic.ts";
 
 type BoardCard = StudioBoard["cards"][number];
 
-/** The words a text-only card carries (the mock's `cardTextOnly`). */
-const TEXT_ONLY = "Text-only: generated imagery is prohibited";
+/** The words under a run of shots that carry no sketch (the mock's `NO_SKETCH`). */
+export const NO_SKETCH = "No sketch: this shot is drawn from set type and shapes.";
 
 /**
- * One card: the shot as text is the frame being judged, a neutral card in the neutral surround. Its head (shot, kind,
- * frames), the text-only flag when imagery is prohibited, its sketch when there is one, its clauses and its line.
+ * One shot that has a sketch, or will have one: the sketch on the grading surround labelled as a sketch, then the shot's
+ * id with its length, what it shows and its kind (the mock's board tile). A shot still waiting for its sketch keeps the
+ * surround with only its id on it, so the board never shows a picture that is not there.
  */
-function boardCard(card: BoardCard, index: number): HTMLElement {
-  const id = `card-shot-${index}`;
+function boardTile(card: BoardCard): HTMLElement {
+  const frame = card.sketch === null
+    ? h("div", { class: "no-sketch", "data-shot": card.shotId }, h("p", { class: "no-sketch-id" }, card.shotId))
+    : h(
+      "div",
+      { class: "frame", "data-shot": card.shotId },
+      h("img", {
+        src: card.sketch.url, alt: `${card.shotId} sketch`, width: 1024, height: 576,
+        "data-anchor-artifact": card.sketch.artifactId, "data-anchor-revision": card.sketch.revision, "data-anchor-digest": card.sketch.digest,
+      }),
+      h("span", { class: "study-tag" }, "Sketch"),
+    );
+  const shows = card.line !== "" ? card.line : card.clauses.join(", ");
   return h(
-    "article",
-    { class: "text-card", "aria-labelledby": id, "data-text-only": card.textOnly },
-    h("p", { class: "card-head" }, h("span", { id, class: "card-shot" }, card.shotId), card.label === "" ? null : h("span", null, card.label), h("span", null, `${card.frames} frames`)),
-    card.textOnly ? flag(TEXT_ONLY) : null,
-    card.sketch === null || card.textOnly ? null : h("img", { class: "card-sketch", src: card.sketch.url, alt: `Sketch of ${card.shotId}`, "data-anchor-artifact": card.sketch.artifactId, "data-anchor-revision": card.sketch.revision, "data-anchor-digest": card.sketch.digest }),
-    card.clauses.length === 0 ? null : h("ul", { class: "clauses read" }, card.clauses.map((clause) => h("li", null, clause))),
-    card.line === "" ? null : h("p", { class: "card-line read" }, card.line),
+    "li",
+    null,
+    h(
+      "figure",
+      null,
+      frame,
+      h(
+        "figcaption",
+        { class: "board-caption" },
+        h("span", { class: "board-title" }, card.shotId, h("span", null, `${card.frames} frames`)),
+        shows === "" ? null : h("span", { class: "board-text" }, shows),
+        card.label === "" ? null : h("span", { class: "small" }, card.label),
+      ),
+    ),
   );
 }
 
 /**
- * Storyboard: the board in its viewer. The greenlight is the stage's Accept, with the passkey, in the stage's call region;
- * the board gate's checks are under Measured by tools.
+ * A run of shots that may not be sketched, in their board order, as one row across the board (the mock's
+ * `board-exclusions`): each shot opens to what it must show and its line, which is the frame a person judges, then the
+ * one sentence that says why there is no picture.
+ */
+function exclusionRow(cards: readonly BoardCard[]): HTMLElement {
+  return h(
+    "li",
+    { class: "board-exclusions" },
+    h(
+      "div",
+      { class: "toolbar" },
+      cards.map((card) =>
+        h(
+          "details",
+          { "data-shot": card.shotId },
+          h("summary", null, card.shotId),
+          h(
+            "dl",
+            { class: "shot-contract" },
+            card.clauses.length === 0 ? null : [h("dt", null, "Must show"), h("dd", null, h("ul", { class: "clauses" }, card.clauses.map((clause) => h("li", null, clause))))],
+            card.line === "" ? null : [h("dt", null, "Line"), h("dd", { class: "read" }, card.line)],
+          ),
+        )),
+    ),
+    h("p", null, NO_SKETCH),
+  );
+}
+
+/**
+ * The board in its viewer, as the mock draws it: every shot in board order as a tile, and each run of shots that may not
+ * be sketched folded into one exclusions row where it falls. Returns the list items.
+ */
+export function boardItems(cards: readonly BoardCard[]): HTMLElement[] {
+  const items: HTMLElement[] = [];
+  for (let index = 0; index < cards.length; index++) {
+    const card = cards[index]!;
+    if (!card.textOnly) {
+      items.push(boardTile(card));
+      continue;
+    }
+    const run = [card];
+    while (index + 1 < cards.length && cards[index + 1]!.textOnly) run.push(cards[++index]!);
+    items.push(exclusionRow(run));
+  }
+  return items;
+}
+
+/**
+ * Storyboard: the board on the grading surround, as the mock's `ol.board.viewer`. The greenlight is the stage's Accept,
+ * with the passkey, in the stage's call region; the board gate's checks are under Measured by tools.
  */
 export const stage: StudioClientStageModule = {
   made({ view }) {
     if (view.made.kind !== "board") return null;
-    return [
-      h(
-        "section",
-        { class: "viewer board-viewer glass-page", "data-artifact": true, "aria-labelledby": "board-title" },
-        h("h3", { id: "board-title" }, "Board"),
-        h("div", { class: "board-cards" }, view.made.board.cards.map(boardCard)),
-      ),
-    ];
+    const cards = view.made.board.cards;
+    return [h("ol", { class: "board viewer library-board", "data-artifact": true, "aria-label": `Storyboard, ${cards.length} ${cards.length === 1 ? "shot" : "shots"}` }, boardItems(cards))];
   },
 };

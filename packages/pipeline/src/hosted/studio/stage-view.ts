@@ -52,6 +52,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { studioCallStarts } from "./starts.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
 import { readStudioTitle, STUDIO_COPY, STUDIO_NO_KEY_TEXT, StudioViewRefused, type StudioReads } from "./views.ts";
@@ -235,7 +236,7 @@ export type StudioMadeBy =
   | {
     readonly maker: { readonly kind: "person"; readonly name: string }
     | { readonly kind: "agent"; readonly role: string; readonly label: string; readonly executor: "hosted" | "connected"; readonly model: string | null; readonly client: string | null }
-    | { readonly kind: "generation"; readonly provider: string; readonly model: string; readonly technique: string | null; readonly providerName: string; readonly modelName: string; readonly link: boolean }
+    | { readonly kind: "generation"; readonly provider: string; readonly model: string; readonly technique: { readonly id: string; readonly name: string } | null; readonly providerName: string; readonly modelName: string; readonly link: boolean }
     | { readonly kind: "tool"; readonly tool: string; readonly label: string; readonly version: string | null }
     | { readonly kind: "system"; readonly label: string };
     readonly at: string;
@@ -971,7 +972,10 @@ async function madeByOf(db: StateDatabase, person: StudioPerson, stage: StudioSt
   const latest = [...artifacts].sort((a, b) => b.revision.createdAt.localeCompare(a.revision.createdAt))[0]?.revision;
   if (latest === undefined) return null;
   if (latest.generator !== undefined) {
-    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: null, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
+    // The registered model technique this stage's work runs as, when the record's type is the class its model step makes.
+    const technique = loadStudioTechniqueRegistry().techniques.find((item) => item.kind === "with_model" && item.stages.includes(stage.id)
+      && item.steps.some((step) => step.operationClass === latest.type)) ?? null;
+    return { maker: { kind: "generation", provider: latest.generator.provider, model: latest.generator.model, technique: technique === null ? null : { id: technique.id, name: technique.name }, ...generationNames(latest.generator.provider, latest.generator.model), link: true }, at: latest.createdAt };
   }
   if (latest.author.kind === "person") {
     return { maker: { kind: "person", name: await principalName(db, person, latest.author, reads.agentGrants) }, at: latest.createdAt };
@@ -1129,7 +1133,7 @@ async function changeOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
   };
 }
 
-async function callOf(rt: StudioRuntime, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
+async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, projection: StudioProjection, stage: StageProjection,
   options: StudioStageViewOptions, formatter: Intl.DateTimeFormat): Promise<StudioStageCall> {
   const definition = stage.definition;
   const order = projection.registry.inPhaseOrder;
@@ -1151,7 +1155,7 @@ async function callOf(rt: StudioRuntime, person: StudioPerson, projection: Studi
         : needsPasskey ? "Add a passkey"
           : stage.decisionStage && stage.decisionView?.ready === false ? stage.decisionView.why : null;
     return {
-      kind: "decide", question: definition.question, starts: null, links: [], invite: stage.decisionView?.invite ?? null,
+      kind: "decide", question: definition.question, starts: await studioCallStarts(rt, address, definition.id), links: [], invite: stage.decisionView?.invite ?? null,
       ...(stage.decisionView?.heading === undefined ? {} : { heading: stage.decisionView.heading }),
       ...(stage.decisionView?.note === undefined ? {} : { note: stage.decisionView.note }),
       ...(stage.decisionView?.choices === undefined ? {} : { choices: stage.decisionView.choices }),
@@ -1747,7 +1751,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
-    callOf(rt, person, projection, selected, options, formatter), measurements,
+    callOf(rt, address, person, projection, selected, options, formatter), measurements,
   ]);
   let madeResult = initialMade;
   let sourceFence: StudioStagePinsFence | null = null;
@@ -1872,7 +1876,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      call = await callOf(rt, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter);
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter);
       if (call.kind === "decide") {
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);

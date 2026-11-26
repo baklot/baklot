@@ -39,9 +39,15 @@ describe("tool and technique registries", () => {
   test("loads the shipped records once and keeps unbuilt instruments pending", () => {
     expect(loadStudioToolRegistry()).toBe(tools);
     expect(loadStudioTechniqueRegistry()).toBe(loadStudioTechniqueRegistry());
-    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark"]) {
+    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark", "sketch-each-shot"]) {
       expect(Object.hasOwn(loadStudioTechniqueRegistry().byId, id)).toBe(true);
     }
+    const sketch = loadStudioTechniqueRegistry().byId["sketch-each-shot"]!;
+    expect(sketch.guarantees).toEqual([
+      { id: "sketch-per-shot", checkedBy: { kind: "instrument", id: "board-index" } },
+      { id: "sketch-keeps-the-look", checkedBy: { kind: "agent", role: "art-director" } },
+    ]);
+    expect(sketch.stages).toEqual(["proof-of-concept", "storyboard"]);
     const unregistered = { isRegistered: () => false, isArmed: () => true };
     const unarmed = { isRegistered: () => true, isArmed: () => false };
     const armed = { isRegistered: () => true, isArmed: () => true };

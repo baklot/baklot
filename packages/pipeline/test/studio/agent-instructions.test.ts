@@ -85,7 +85,7 @@ describe("agent instructions and tasks", () => {
       ...entry.reads.filter((read) => read.enabled).map((read) => `${entry.stage}:read:${read.role}`),
     ]).sort();
     const authored = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "deliverable-intent", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "references", "shot-plan", "synopsis", "treatment"];
-    const readStages = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "dialogue-voice", "directions", "episode-arc", "pages", "people", "premise", "proof-of-concept", "references", "shot-plan", "storyboard", "synopsis", "treatment"];
+    const readStages = ["audience", "beat-map", "brief", "claims", "constitution", "constraints", "dialogue-voice", "direction-book", "directions", "episode-arc", "pages", "people", "premise", "proof-of-concept", "references", "shot-plan", "storyboard", "synopsis", "treatment"];
     const expected = authored.flatMap((id) => [`${id}:make`, `${id}:revise`]);
     for (const id of readStages) {
       const task = tasks[id as keyof typeof tasks];

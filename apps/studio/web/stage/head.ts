@@ -190,6 +190,9 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     call.heading == null ? null : h("h3", { class: "call-heading" }, call.heading),
     call.question === null ? null : h("p", { class: "call-question" }, call.question),
     call.note == null ? null : h("p", { class: "call-note" }, call.note),
+    // What each call starts and the most it can cost, as the server printed it from the ceiling admission enforces.
+    call.starts?.accept == null ? null : h("p", { class: "call-then", "data-starts": "accept" }, linkedLine(call.starts.accept.line, call.starts.accept.links)),
+    call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
     controls,
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
     // The person who makes this call may not be on the production yet: the server says whom to invite.

@@ -1,9 +1,13 @@
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
+import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
+import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioRuntime } from "./contract.ts";
+import { loadStudioBindingState } from "./controller.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { studioClassCeiling, type StudioCeilingItem, type StudioCostCeiling } from "./spend.ts";
-import { STAGE_REASON_LINES, studioMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
+import { readStudioProductionSpend, STAGE_REASON_LINES, studioMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
+import { studioStudyForCall, type StudioStudyStage } from "./study-request.ts";
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
 export interface StudioCallStartWork {
@@ -87,4 +91,45 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
  return accept === null && sendBack === null ? null : { accept, sendBack };
+}
+
+const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [] };
+
+/**
+ * The studies a call starts, priced as admission prices them: one `board-study` per plan shot that may be sketched, or one
+ * `poc-study`, each at most its class cap (`planStudioStudies` in intent-generation.ts makes exactly these jobs, and a shot
+ * it skips because its study is current only lowers the cost). A study that cannot be made starts nothing to price.
+ */
+async function studyWork(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage): Promise<StudioCallStartWork> {
+ const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+ const raw = state.artifacts.get("constraints");
+ const constraints = raw?.content == null ? null : validateConstraints(raw.content);
+ if (constraints !== null && !constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+ if (stageId === "proof-of-concept") {
+  if (constraints?.valid === true && constraints.value.prohibitions.some((item) => item.kind === "generated_imagery")) return NO_WORK;
+  return { stages: ["proof-of-concept"], operations: [{ stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 }], agentCeilings: [] };
+ }
+ if (!state.plan.ok) return NO_WORK;
+ const plan = state.plan.plan;
+ const shots = plan.shots.filter((shot) => !plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shot.id))).length;
+ if (shots === 0) return NO_WORK;
+ return { stages: ["storyboard"], operations: [{ stageId: "storyboard", operationClass: "board-study", quantity: shots, attempts: 1 }], agentCeilings: [] };
+}
+
+/** What accepting and sending back a stage would start, for the stage's decision call. */
+export async function studioCallStartPlans(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioCallStartPlans> {
+ const work = (call: "accept" | "send_back"): Promise<StudioCallStartWork> => {
+  const study = studioStudyForCall({ stageId, call, callId: "preview" });
+  return study === null ? Promise.resolve(NO_WORK) : studyWork(rt, address, study.stageId);
+ };
+ const [accept, sendBack] = await Promise.all([work("accept"), work("send_back")]);
+ return { accept, sendBack };
+}
+
+/** The starts lines printed before a stage call: the call's work, through the cost ceiling admission enforces. */
+export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioStageStarts | null> {
+ const plans = await studioCallStartPlans(rt, address, stageId);
+ if (plans.accept.operations.length === 0 && plans.sendBack.operations.length === 0 && plans.accept.agentCeilings.length === 0 && plans.sendBack.agentCeilings.length === 0) return null;
+ const spend = await readStudioProductionSpend(rt.db, address);
+ return studioStageStarts(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
 }
