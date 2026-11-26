@@ -10,6 +10,8 @@ import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts"
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioClassCeiling } from "../../src/hosted/studio/spend.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { AGENT_WORK_ATTEMPT_LIMIT } from "../../src/hosted/studio/agent-answers.ts";
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioProductionSpend, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
 import { studioCallStartPlans, studioCallStarts } from "../../src/hosted/studio/starts.ts";
@@ -17,7 +19,7 @@ import { seedF3 } from "./fixtures/produce-production.ts";
 
 const STUDY_CAP = 40_000;
 
-/** The F3 production with a cap for each study class. The runtime has a media store, which the study planner only checks is there. */
+/** The F3 production with a cap for each class a call can start. The runtime has a media store, which the study planner only checks is there. */
 interface World {
   readonly db: MemoryStateDatabase;
   readonly rt: StudioRuntime;
@@ -25,18 +27,19 @@ interface World {
   readonly release: StudioGateRelease;
 }
 
-async function seeded(cap: number | null): Promise<World> {
+async function seeded(cap: number | null, options: { readonly editorial?: true } = {}): Promise<World> {
   const db = new MemoryStateDatabase();
   const clock = () => Date.UTC(2026, 10, 25);
   const { address, release } = await seedF3(db, { clock });
   const settings = await db.get<{ schemaVersion: 1; revision: number; classes: Record<string, { maxOperationMicroUsd: number }> }>(operationClassSettingsPath(address.accountId));
   if (settings === null) throw new Error("F3 has no class caps");
   const classes = { ...settings.classes };
-  for (const operationClass of ["board-study", "poc-study"]) {
+  for (const operationClass of ["board-study", "poc-study", "scratch-narration", "temp-score", "model-review", "agent-authoring"]) {
     if (cap === null) delete classes[operationClass]; else classes[operationClass] = { maxOperationMicroUsd: cap };
   }
   await db.transaction(async (tx) => { tx.set(operationClassSettingsPath(address.accountId), { ...settings, revision: settings.revision + 1, classes }); });
-  const rt = { db, clock, release, media: {} } as unknown as StudioRuntime;
+  // The media store and the editorial renderer are only checked to be there: the preview reads state and starts nothing.
+  const rt = { db, clock, release, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, media: {}, ...(options.editorial === undefined ? {} : { editorial: {} }) } as unknown as StudioRuntime;
   return { db, rt, address, release };
 }
 
@@ -72,6 +75,14 @@ async function acceptStage(world: World, stageId: "shot-plan" | "directions"): P
     tx.set(studioStageCallPath(world.address, stageId, "call_seeded"), call);
     tx.set(headPath, { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: world.address.productionId, stageId, callIds: [...(head?.callIds ?? []), "call_seeded"] });
   });
+}
+
+/** F3's narrator has a voice id but names no provider; the speech route needs both. */
+async function giveNarratorVoice(world: World): Promise<void> {
+  const cast = await readStudioArtifact(world.db, { ...world.address, artifactId: "cast" });
+  if (cast === null || cast.content === null || typeof cast.content !== "object" || Array.isArray(cast.content) || !Array.isArray(cast.content.members)) throw new Error("F3 cast is missing");
+  const members = cast.content.members.map((member) => ({ ...(member as object), provider: "elevenLabs" }));
+  await writeStudioArtifact(world.db, { ...world.address, artifactId: "cast", type: "cast", baseRevision: cast.revision.revision, content: { ...cast.content, members }, author: person(world), origin: "human_edit", summary: "Narrator voice" });
 }
 
 async function chooseDirection(world: World): Promise<void> {
@@ -212,35 +223,107 @@ test("a call that starts nothing prints nothing, and an unset cap is never shown
   expect(starts?.accept?.line).not.toContain("at most");
 });
 
+/**
+ * Every stage of the registry with both calls: the call prints nothing when it starts nothing, and otherwise the amount
+ * admission's ceiling gives for exactly the items the enumerator names (groups that cannot start are said to be held, and the
+ * rest are summed and held to the production's room). Returns the calls that start something that spends.
+ */
+async function walkStageCalls(world: World): Promise<string[]> {
+  const { db, rt, address } = world;
+  const spend = await readStudioProductionSpend(db, address);
+  if (spend.budgetMicros === null) throw new Error("F3 has no production limit");
+  const room = spend.budgetMicros - spend.spentMicros;
+  const spends: string[] = [];
+  for (const stage of loadStudioStageRegistry().inPhaseOrder) {
+    const plans = await studioCallStartPlans(rt, address, stage.id);
+    const starts = await studioCallStarts(rt, address, stage.id);
+    for (const [call, work, printed] of [["accept", plans.accept, starts?.accept ?? null], ["send_back", plans.sendBack, starts?.sendBack ?? null]] as const) {
+      if (work.operations.length === 0 && work.withheld.length === 0) { expect({ stage: stage.id, call, printed }).toEqual({ stage: stage.id, call, printed: null }); continue; }
+      expect(work.operations.every((item) => item.quantity > 0 && item.attempts >= 1), `${stage.id} ${call}`).toBe(true);
+      const groups = new Map<string, (typeof work.operations)[number][]>();
+      for (const item of work.operations) groups.set(`${item.stageId}/${item.operationClass}`, [...(groups.get(`${item.stageId}/${item.operationClass}`) ?? []), item]);
+      let total = 0;
+      let priced = 0;
+      for (const items of groups.values()) {
+        const ceiling = await studioClassCeiling(rt, address, items);
+        if (ceiling.kind === "priced") { total += ceiling.maximumMicros; priced += 1; }
+      }
+      if (work.withheld.length > 0) expect(printed?.line, `${stage.id} ${call}`).not.toContain("at most");
+      else if (priced > 0) expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys.`);
+      else expect(printed?.line, `${stage.id} ${call}`).toContain("It cannot start yet");
+      spends.push(`${stage.id}:${call}`);
+    }
+  }
+  return spends.sort();
+}
+
 test("for every stage call, what is printed is admission's ceiling for what the call starts, or nothing when it starts nothing", async () => {
   const world = await seeded(STUDY_CAP);
-  const { db, rt, address } = world;
   await rewordShots(world);
   await chooseDirection(world);
   await acceptStage(world, "shot-plan");
   await acceptStage(world, "directions");
-  const spend = await readStudioProductionSpend(db, address);
-  if (spend.budgetMicros === null) throw new Error("F3 has no production limit");
-  const room = spend.budgetMicros - spend.spentMicros;
-  const registry = loadStudioStageRegistry();
-  const priced: string[] = [];
-  for (const stage of registry.inPhaseOrder) {
-    const plans = await studioCallStartPlans(rt, address, stage.id);
-    const starts = await studioCallStarts(rt, address, stage.id);
-    for (const [call, work, printed] of [["accept", plans.accept, starts?.accept ?? null], ["send_back", plans.sendBack, starts?.sendBack ?? null]] as const) {
-      if (work.operations.length === 0) { expect({ stage: stage.id, call, printed }).toEqual({ stage: stage.id, call, printed: null }); continue; }
-      const groups = new Map<string, typeof work.operations[number][]>();
-      for (const item of work.operations) groups.set(`${item.stageId}/${item.operationClass}`, [...(groups.get(`${item.stageId}/${item.operationClass}`) ?? []), item]);
-      let total = 0;
-      for (const items of groups.values()) {
-        const ceiling = await studioClassCeiling(rt, address, items);
-        if (ceiling.kind !== "priced") throw new Error(`${stage.id} ${call} is not priced: ${JSON.stringify(ceiling)}`);
-        total += ceiling.maximumMicros;
-      }
-      expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys.`);
-      priced.push(`${stage.id}:${call}`);
-    }
-  }
   // The calls that start paid study work, every one of them: the three ordinary calls and the storyboard's rejection.
-  expect(priced.sort()).toEqual(["directions:accept", "shot-plan:accept", "storyboard:send_back"]);
+  expect(await walkStageCalls(world)).toEqual(["directions:accept", "shot-plan:accept", "storyboard:send_back"]);
+});
+
+test("with the studio running the agent work and an animatic to buy for, every stage call still prints exactly the ceiling of what it starts", async () => {
+  const world = await seeded(STUDY_CAP, { editorial: true });
+  await hosted(world);
+  await rewordShots(world);
+  await chooseDirection(world);
+  await giveNarratorVoice(world);
+  await acceptStage(world, "shot-plan");
+  await acceptStage(world, "directions");
+  const spends = await walkStageCalls(world);
+  // The study calls and the greenlight, which now also buys the animatic's sources and reads the studies it starts.
+  expect(spends).toEqual(expect.arrayContaining(["directions:accept", "shot-plan:accept", "storyboard:accept", "storyboard:send_back"]));
+});
+
+async function hosted(world: World): Promise<void> {
+  await setAgentExecutor(world.rt, world.address, { person: person(world), executor: "studio", expectedRevision: 0 });
+}
+
+test("a call that starts studies is priced for the reads of those studies, which the engine queues when each study finishes", async () => {
+  const world = await seeded(STUDY_CAP);
+  await hosted(world);
+  await rewordShots(world);
+  const needed = await shotsNeedingStudies(world);
+  // Accepting the shot list: one read of each new storyboard study, at every attempt a read is allowed.
+  const board = await studioCallStartPlans(world.rt, world.address, "shot-plan");
+  expect(board.accept.operations).toEqual(expect.arrayContaining([
+    { stageId: "storyboard", operationClass: "board-study", quantity: needed.length, attempts: 1 },
+    { stageId: "storyboard", operationClass: "model-review", quantity: needed.length, attempts: AGENT_WORK_ATTEMPT_LIMIT },
+  ]));
+  // Accepting the directions: the one proof-of-concept study and its read.
+  await chooseDirection(world);
+  const concept = await studioCallStartPlans(world.rt, world.address, "directions");
+  expect(concept.accept.operations).toEqual(expect.arrayContaining([
+    { stageId: "proof-of-concept", operationClass: "poc-study", quantity: 1, attempts: 1 },
+    { stageId: "proof-of-concept", operationClass: "model-review", quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
+  ]));
+  // With a connected assistant as executor no read spends.
+  await setAgentExecutor(world.rt, world.address, { person: person(world), executor: "assistant", expectedRevision: 1 });
+  const free = await studioCallStartPlans(world.rt, world.address, "shot-plan");
+  expect(free.accept.operations.some((item) => item.operationClass === "model-review")).toBe(false);
+});
+
+test("the storyboard's greenlight is priced for the scratch narration and temporary score the animatic then buys, and no call is while the greenlight does not stand", async () => {
+  const world = await seeded(STUDY_CAP, { editorial: true });
+  await chooseDirection(world);
+  await giveNarratorVoice(world);
+  // F3's script has one line with a start frame, and no scratch audio: one narration and the score.
+  const accepted = await studioCallStartPlans(world.rt, world.address, "storyboard");
+  expect(accepted.accept.operations).toEqual(expect.arrayContaining([
+    { stageId: "animatic", operationClass: "scratch-narration", quantity: 1, attempts: 1 },
+    { stageId: "animatic", operationClass: "temp-score", quantity: 1, attempts: 1 },
+  ]));
+  // The rejection stands the greenlight down: it buys no audio. Another stage's call starts none while no greenlight stands.
+  expect(accepted.sendBack.operations.some((item) => item.stageId === "animatic")).toBe(false);
+  expect((await studioCallStartPlans(world.rt, world.address, "premise")).accept.operations.some((item) => item.stageId === "animatic")).toBe(false);
+  // Without a renderer there is no animatic to buy sources for.
+  const bare = await seeded(STUDY_CAP);
+  await chooseDirection(bare);
+  await giveNarratorVoice(bare);
+  expect((await studioCallStartPlans(bare.rt, bare.address, "storyboard")).accept.operations.some((item) => item.stageId === "animatic")).toBe(false);
 });

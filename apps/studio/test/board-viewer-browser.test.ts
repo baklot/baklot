@@ -9,14 +9,14 @@ import { readStudioArtifact, writeStudioArtifact } from "../../../packages/pipel
 import { deriveStudioBoard } from "../../../packages/pipeline/src/hosted/studio/board.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { createStudioProduction, studioStageCall } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioArtifactInputDigest } from "../../../packages/pipeline/src/hosted/studio/graph.ts";
 import { studioClassCeiling } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { StudioStageCallRefused, readStageBinding, studioStageCallPath, studioStageCallsHeadPath, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
-import { studioExactMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { readStudioStageCallView, studioExactMoney } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { f3Documents } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { openBrowserSession } from "../proof/browser.ts";
 import { measureStudioPage, STUDIO_VIEWPORTS } from "../proof/measure.ts";
@@ -142,6 +142,23 @@ test("the board, the starts line, the direction-book sketch and the source recor
       const measured = await measureStudioPage(page, { keyboard: true });
       expect({ viewport: measured.viewport, failures: measured.failures }).toEqual({ viewport: measured.viewport, failures: [] });
     }
+    // A cap raised in another tab after this page was read: the call it shows is refused as a price change (and one that carries
+    // no price, only the page's digest, as a changed view), and no study starts.
+    const priceOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+    const shown = await readStudioStageCallView(rt, address, person, "shot-plan", priceOptions);
+    if (shown.startsDigest === undefined) throw new Error("the shot list shows no price");
+    await rt.db.transaction(async (tx) => {
+      const settings = await tx.get<{ schemaVersion: 1; revision: number; classes: Record<string, { maxOperationMicroUsd: number }> }>(operationClassSettingsPath(session.accountId));
+      if (settings === null) throw new Error("the account has no class caps");
+      tx.set(operationClassSettingsPath(session.accountId), { ...settings, revision: settings.revision + 1, classes: { ...settings.classes, "board-study": { maxOperationMicroUsd: STUDY_CAP + 10_000 } } });
+    });
+    const refusedAs = async (startsDigest: string | undefined): Promise<string> => {
+      try { await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shown.viewDigest, ...(startsDigest === undefined ? {} : { startsDigest }) }, priceOptions); return "accepted"; }
+      catch (error) { return error instanceof StudioStageCallRefused ? error.code : String(error); }
+    };
+    expect(await refusedAs(shown.startsDigest)).toBe("price_changed");
+    expect(await refusedAs(undefined)).toBe("view_changed");
+    expect((await readStudioStageCallView(rt, address, person, "shot-plan", priceOptions)).viewDigest).not.toBe(shown.viewDigest);
 
     await open("direction-book");
     const look = page.locator(".made-sketch .frame img");

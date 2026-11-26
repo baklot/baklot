@@ -14,6 +14,13 @@ describe("call start ceilings", () => {
   // A $0.040001 cap printed as $0.0401 before: the printed price was above the cap admission enforces.
   expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 40_001, withinLimits: true }] })?.line).toBe("Accepting starts Takes: at most $0.040001 on the production owner's keys.");
  });
+ test("a call with work that cannot be bounded prints no number, whatever else it can price", () => {
+  const withheld = ["a read of the plan, priced when it runs"];
+  expect(studioStartLine({ ...input, withheld, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line)
+   .toBe("Accepting starts Takes. The most it can cost is not known in advance. Also starts a read of the plan, priced when it runs.");
+  expect(studioStartLine({ ...input, withheld, ceilings: [] })?.line).toContain("not known in advance");
+  expect(studioStartLine({ ...input, withheld: [], ceilings: [] })).toBeNull();
+ });
  test("never shows more than the production's room, however many ceilings add up", () => {
   const line = studioStartLine({ ...input, spentMicros: 19_000_000, ceilings: [{ kind: "priced", maximumMicros: 800_000, withinLimits: true }, { kind: "priced", maximumMicros: 800_000, withinLimits: true }] });
   expect(line?.line).toBe("Accepting starts Takes: at most $1.00 on the production owner's keys.");
@@ -37,8 +44,8 @@ describe("call start ceilings", () => {
   const { address } = await seedF3(db, { clock });
   const rt = { db, clock } as unknown as StudioRuntime;
   const starts = await studioStageStarts(rt, address, {
-   accept: { stages: ["takes"], operations: [{ stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 }], agentCeilings: [] },
-   sendBack: { stages: [], operations: [], agentCeilings: [] },
+   accept: { stages: ["takes"], operations: [{ stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 }], agentCeilings: [], withheld: [] },
+   sendBack: { stages: [], operations: [], agentCeilings: [], withheld: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(starts?.accept?.line).toBe("Accepting starts Takes: at most $16.00 on the production owner's keys.");
   expect(starts?.sendBack).toBeNull();
@@ -46,8 +53,8 @@ describe("call start ceilings", () => {
    accept: { stages: ["takes", "sources"], operations: [
     { stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 },
     { stageId: "sources", operationClass: "still-edit", quantity: 1, attempts: 1 },
-   ], agentCeilings: [] },
-   sendBack: { stages: [], operations: [], agentCeilings: [] },
+   ], agentCeilings: [], withheld: [] },
+   sendBack: { stages: [], operations: [], agentCeilings: [], withheld: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(mixed?.accept?.line).toContain("at most $16.00 on the production owner's keys");
   expect(mixed?.accept?.line).toContain("Some work cannot start yet");

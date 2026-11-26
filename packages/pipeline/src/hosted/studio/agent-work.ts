@@ -1928,6 +1928,22 @@ export async function prepareStudioAgentContinuation(
   };
 }
 
+/** One piece of hosted agent work a stage call would start, with the operation it is billed as. */
+export interface StudioCallAgentStart {
+  readonly stageId: CreativeStation;
+  readonly kind: "make" | "revise" | "read";
+  readonly role: StudioAgentWorkRecord["role"];
+  /** A read of a plan gate, linked to its gate action, and not of a document or a candidate. */
+  readonly gate: boolean;
+  readonly operationClass: "agent-authoring" | "model-review";
+}
+
+export interface StudioCallAgentPreview {
+  readonly starts: readonly StudioCallAgentStart[];
+  /** Work the call may start whose inputs could not be resolved before it runs: it cannot be bounded. */
+  readonly unresolved: boolean;
+}
+
 /**
  * The hosted agent work a stage call would start, found by the rules that start it: the engine's own makers, revisions and
  * reads for the call as if recorded, and the gate reads the same call links (the live after-act runs both), with nothing
@@ -1942,8 +1958,31 @@ export async function previewStudioCallAgentWork(rt: StudioRuntime, address: Stu
     reviewSource: (current, target, input) => readStudioAgentReviewSource(current, target, input, "state"),
     readMediaMetadata: (target, digest) => studioGrantedMediaFrom(runtime.db, target, digest, true),
   };
-  await advanceAgentWorkOnce(runtime, address, { kind: "stage_call", stageId: hypothetical.stageId, callId: STUDIO_HYPOTHETICAL_CALL_ID }, taskFor, previewPorts, null, collector, undefined, hypothetical);
-  return collector.effects;
+  const act: StudioAgentAct = { kind: "stage_call", stageId: hypothetical.stageId, callId: STUDIO_HYPOTHETICAL_CALL_ID };
+  let unresolved = false;
+  try {
+    await advanceAgentWorkOnce(runtime, address, act, taskFor, previewPorts, null, makers, undefined, hypothetical);
+    await advanceAgentGateWorkOnce(runtime, address, act, taskFor, previewPorts, null, gates, undefined, hypothetical);
+  } catch (error) {
+    // Work whose inputs cannot be resolved now (a gate's maker source, a task, a record) is resolved only when it runs: say so
+    // instead of pricing it as nothing.
+    if (!(error instanceof StateValueIntegrityError)) throw error;
+    unresolved = true;
+  }
+  if (gates.gateOrigin === "unresolved") unresolved = true;
+  const starts: StudioCallAgentStart[] = [];
+  for (const effect of makers.effects) {
+    const proposal = effect.evidence as { readonly stageId: CreativeStation; readonly kind: "make" | "revise" | "read"; readonly role: StudioAgentWorkRecord["role"]; readonly subject: { readonly kind: string } | null };
+    if (effect.operationClass === null) continue;
+    starts.push({ stageId: proposal.stageId, kind: proposal.kind, role: proposal.role, gate: false, operationClass: effect.operationClass });
+  }
+  for (const effect of gates.effects) {
+    // A gate effect with linked work is work that already exists; only an unlinked gate is a new read.
+    const evidence = effect.evidence as { readonly work?: unknown; readonly role?: StudioAgentWorkRecord["role"] };
+    if (effect.operationClass === null || effect.state !== "ready" || effect.stationId === null || evidence.work !== null || evidence.role === undefined) continue;
+    starts.push({ stageId: effect.stationId, kind: "read", role: evidence.role, gate: true, operationClass: effect.operationClass });
+  }
+  return { starts, unresolved };
 }
 
 /** Resolve prospective gate makers without constructing an action or writing a plan. */

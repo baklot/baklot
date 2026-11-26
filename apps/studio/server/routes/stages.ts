@@ -62,6 +62,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   not_ready: 409,
   not_waiting: 409,
   notes_open: 409,
+  price_changed: 409,
   passkey_required: 409,
   unsupported_in_m1: 409,
   version_superseded: 409,
@@ -131,6 +132,14 @@ function viewDigestOf(body: Record<string, unknown>): string {
   const value = body["viewDigest"];
   if (typeof value !== "string" || value.length === 0 || value.length > DIGEST_MAX_LENGTH) throw new HttpError(400, "invalid_body");
   return value;
+}
+
+/** The digest of the starts lines the page showed, when it showed any. A price that changed since is refused as such. */
+function startsDigestOf(body: Record<string, unknown>): { readonly startsDigest: string } | Record<string, never> {
+  const value = body["startsDigest"];
+  if (value === undefined) return {};
+  if (typeof value !== "string" || value.length === 0 || value.length > DIGEST_MAX_LENGTH) throw new HttpError(400, "invalid_body");
+  return { startsDigest: value };
 }
 
 function callOf(body: Record<string, unknown>): "accept" | "send_back" {
@@ -265,9 +274,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const address = await addressOf(rt, ctx, session.accountId);
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
-          const body = objectBody(ctx, ["viewDigest", "call", "tz", "candidate"]);
+          const body = objectBody(ctx, ["viewDigest", "startsDigest", "call", "tz", "candidate"]);
           const candidate = candidateOf(body);
-          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), call: callOf(body), expectedEpoch, ...(candidate === undefined ? {} : { candidate }) };
+          const input = { person: personOf(session.accountId), stageId, viewDigest: viewDigestOf(body), ...startsDigestOf(body), call: callOf(body), expectedEpoch, ...(candidate === undefined ? {} : { candidate }) };
           const options = await optionsOf(rt, session.accountId, timeZoneOf(body["tz"]));
           ctx.json(200, await studioStageCall(rt, address, input, options));
         }, ctx);
@@ -282,12 +291,12 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const address = access.address;
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
-          const body = objectBody(ctx, ["viewDigest", "call", "tz", "choice", "candidate"]);
+          const body = objectBody(ctx, ["viewDigest", "startsDigest", "call", "tz", "choice", "candidate"]);
           // L-PROD's decision handler and front door validate choices when they ship.
           if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
           const candidate = candidateOf(body);
           const input = {
-            person: access.person, stageId, viewDigest: viewDigestOf(body), call: callOf(body), access, expectedEpoch,
+            person: access.person, stageId, viewDigest: viewDigestOf(body), ...startsDigestOf(body), call: callOf(body), access, expectedEpoch,
             ...(candidate === undefined ? {} : { candidate }),
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };

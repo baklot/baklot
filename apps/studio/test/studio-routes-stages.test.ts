@@ -362,6 +362,9 @@ describe("studio stage routes", () => {
     expect(jsonOf(withdrawal)).toEqual({ noteId });
     refused(await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} }), 409, "not_open");
     const fresh = await stageOf(stack, session, productionId, "pages");
+    // A call that carries the price its page showed is refused as a price change when the stage no longer shows that price.
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: fresh.viewDigest, startsDigest: STALE_VIEW_DIGEST, call: "accept" } }), 409, "price_changed");
+    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: fresh.viewDigest, startsDigest: 4, call: "accept" } }), 400, "invalid_body");
     const accepted = await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: fresh.viewDigest, call: "accept", tz: "not valid" } });
     expect(accepted.status).toBe(200);
     expect(textOf(accepted, "callId")).toMatch(/^call_/);

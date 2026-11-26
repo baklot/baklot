@@ -207,10 +207,13 @@ export type StudioAnimaticSourceProgress =
  * The state is loaded once, and every draft and the graph digest it is pinned to are that one snapshot's: an edit that lands
  * after the load cannot give an old draft the new digest. `options.load` is the seam a test counts the loads through.
  */
-export async function planStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: { readonly preview?: true; readonly load?: typeof loadStudioBindingState } = {}): Promise<StudioStudyPlan> {
+export async function planStudioAnimaticSources(rt: StudioRuntime, address: StudioAddress, options: { readonly preview?: true; readonly pricing?: true; readonly load?: typeof loadStudioBindingState } = {}): Promise<StudioStudyPlan> {
   if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
-  const outstanding = await outstandingStudioActions(rt.db, address);
-  if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  // A pricing preview prices the sources whenever they can run, so work that is only waiting its turn is still counted.
+  if (options.pricing !== true) {
+    const outstanding = await outstandingStudioActions(rt.db, address);
+    if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
+  }
   const state = await (options.load ?? loadStudioBindingState)(rt.db, address, rt.release ?? null);
   if (!state.plan.ok) return { kind: "waiting", reason: "The shot plan is unavailable." };
   const plan = state.plan.plan;

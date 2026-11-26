@@ -29,6 +29,7 @@ import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, ope
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
+import { assertStudioPriceFence, readStudioPriceFence, studioPriceFence, studioPriceFencePath } from "./price-fence.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
@@ -80,13 +81,18 @@ export async function studioStageView(rt: StudioRuntime, address: StudioAddress,
 
 export interface StudioStageCallInput {
  readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string;
+ /** The digest of the starts lines the page showed. A price that changed since is refused as `price_changed`. */
+ readonly startsDigest?: string;
  readonly candidate?: { readonly candidateId: string; readonly viewDigest: string };
  readonly expectedEpoch?: string | null;
 }
 export async function studioStageCall(rt: StudioRuntime, address: StudioAddress, input: StudioStageCallInput, options: StudioStageViewOptions): Promise<{ readonly callId: string | null }> {
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StudioViewRefused("not_found", "studio production not found");
  const expectedEpoch = (await assertStudioWorkActive(rt.db, address, input.expectedEpoch)).epoch;
+ // The settings the price stands on, read before the view and again where the call commits.
+ const priceFence = await studioPriceFence(rt.db, address);
  const view = await readStudioStageCallView(rt, address, input.person, input.stageId, options);
+ if (input.startsDigest !== undefined && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  if (view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (input.candidate === undefined && agent.candidate?.state === "current") throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
@@ -108,6 +114,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  const recorded = await recordStageCall(rt, address, {
   person: input.person, call: input.call, clientViewDigest: input.viewDigest, view, expectedEpoch,
   guard: async (tx) => {
+   await assertStudioPriceFence(tx, address, priceFence);
    const current = await readStageAgentState(tx, address, input.stageId);
    if (current.candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for a call");
   },
@@ -303,7 +310,7 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
-export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
+export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly startsDigest?: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
 export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision & { readonly candidate?: { readonly candidateId: string; readonly viewDigest: string } }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
@@ -317,8 +324,10 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  }
  if (member !== undefined && input.ownerAgentGrants === undefined) throw new Error("member decision requires an owner grant reader");
  const handlerDigest = member === undefined ? null : await assertStudioMemberDecisionCurrent(rt, member, input.stageId, input.viewDigest, options, input.ownerAgentGrants!);
+ const priceFence = await studioPriceFence(rt.db, address);
  const view = await readStudioStageCallView(rt, address, member === undefined ? input.person : { kind: "person", accountId: address.accountId }, input.stageId, options);
  if (!view.decisionStage) throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
+ if (member === undefined && input.startsDigest !== undefined && input.startsDigest !== (view.startsDigest ?? null)) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
  if (member === undefined && view.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
  if (member === undefined && agent.candidate?.state === "current" && input.candidate === undefined) throw new StudioStageCallRefused("not_eligible", "the current candidate must be named");
@@ -350,6 +359,11 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
   }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch });
  }
+ // The price fence this decision was prepared under travels with its challenge to the passkey step that records it.
+ const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
+  await rt.db.transaction(async (tx) => { tx.set(studioPriceFencePath(address, decision.challengeId), { format: "studio-price-fence-v1", fence: priceFence }); });
+  return decision;
+ };
  let prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
  if (candidateBinding !== undefined) {
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
@@ -363,10 +377,10 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
    const final = await refresh();
    if (final.decisionDigest !== candidateDecisionDigest || final.viewDigest !== candidateBinding.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate changed while the decision was prepared");
   }
-  return { ...prepared, candidate: { candidateId: candidateBinding.candidateId, viewDigest: candidateBinding.viewDigest } };
+  return { ...await remember(prepared), candidate: { candidateId: candidateBinding.candidateId, viewDigest: candidateBinding.viewDigest } };
  }
  if (member === undefined && (await readStageAgentState(rt.db, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate appeared while the decision was prepared");
- return prepared;
+ return remember(prepared);
 }
 
 export interface StudioRecordStageDecisionInput {
@@ -413,6 +427,9 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  let decisionEpoch: string | null | undefined;
  const prepareDecisionWrites: StudioDecisionWritePreparation = async (reader, decisions) => {
   decisionEpoch = (await assertStudioWorkActive(reader, address)).epoch;
+  // A price that moved while the passkey step was open: the person confirmed another amount.
+  const preparedFence = await readStudioPriceFence(reader, address, input.challengeId);
+  if (preparedFence !== null) await assertStudioPriceFence(reader, address, preparedFence);
   const currentChallenge = await readStudioReviewChallenge(reader, address, input.challengeId);
   if (studioDigest(currentChallenge?.candidateBinding ?? null) !== studioDigest(binding ?? null)) throw new StudioStageCallRefused("view_changed", "the candidate decision binding changed");
   if (member === undefined && input.candidate === undefined && (await readStageAgentState(reader, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for this decision");

@@ -13,6 +13,11 @@ export interface StudioCallStartWork {
  readonly stages: readonly CreativeStation[];
  readonly operations: readonly StudioCeilingItem[];
  readonly agentCeilings: readonly StudioCostCeiling[];
+ /**
+  * What the call also starts that cannot be bounded before it runs, in words ("agent work whose inputs are resolved only when it runs, priced then"). A
+  * call with any of these prints no number: a partial maximum would be read as the ceiling.
+  */
+ readonly withheld: readonly string[];
 }
 
 export interface StudioCallStartPlans {
@@ -41,11 +46,15 @@ export function studioStartLine(input: {
  readonly budgetMicros: number | null;
  readonly spentMicros: number;
  readonly ceilings: readonly StudioCostCeiling[];
+ readonly withheld?: readonly string[];
 }): StartLine | null {
- if (input.ceilings.length === 0) return null;
+ const withheld = input.withheld ?? [];
+ if (input.ceilings.length === 0 && withheld.length === 0) return null;
  if (input.labels.length === 0) throw new Error("priced work has no stage");
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
+ // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
+ if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [] };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
  const priced = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "priced" }> => ceiling.kind === "priced");
  if (priced.length === 0 && held.length === 0) return {
@@ -71,6 +80,7 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
  const registry = loadStudioStageRegistry();
  const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartLine | null> => {
   const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId)])];
+  if (ids.length === 0 && work.withheld.length > 0) throw new Error("withheld work names no stage");
   const labels = ids.map((id) => {
    const stage = registry.byId[id];
    if (stage === undefined) throw new Error(`unknown start stage ${id}`);
@@ -84,13 +94,13 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
    groups.set(key, group);
   }
   const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
-  return studioStartLine({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings });
+  return studioStartLine({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
  return accept === null && sendBack === null ? null : { accept, sendBack };
 }
 
-const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [] };
+const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], withheld: [] };
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
 
@@ -111,7 +121,7 @@ function studyOfCall(stageId: CreativeStation, call: Call): { readonly stage: St
 function grouped(items: readonly StudioCeilingItem[]): StudioCeilingItem[] {
  const groups = new Map<string, StudioCeilingItem>();
  for (const item of items) {
-  const key = `${item.stageId}\u0000${item.operationClass}`;
+  const key = `${item.stageId}\u0000${item.operationClass}\u0000${item.attempts}`;
   const group = groups.get(key);
   groups.set(key, group === undefined ? item : { ...group, quantity: group.quantity + item.quantity });
  }
@@ -119,48 +129,102 @@ function grouped(items: readonly StudioCeilingItem[]): StudioCeilingItem[] {
 }
 
 /**
- * The studies a call starts, named by the study planner itself on the state the call would leave: a shot whose study is
- * current starts none, the notes a send back would send count, and a study that cannot be made starts nothing to price. The
- * planner is loaded on demand because the front-door import closure must not reach generation.
+ * The reads a piece of finished work is read by: each enabled read of the stage that is not a gate read and is not made by
+ * the same role that made the work (an agent does not read its own work). The engine queues them when the work finishes.
  */
-async function studyItems(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, at: string): Promise<StudioCeilingItem[]> {
- const target = studyOfCall(stageId, call);
- if (target === null) return [];
- const [{ planStudioStudies }, { studioAssumedSend }] = await Promise.all([import("./intent-generation.ts"), import("./study-feedback.ts")]);
- const sends = call === "send_back" ? await studioAssumedSend(rt, address, target.stage, PREVIEW_CALL_ID, at) : [];
- // A send back with no note to send cannot be made, so it starts nothing.
- if (call === "send_back" && sends.length === 0) return [];
- const plan = await planStudioStudies(rt, address, target.stage, { assume: { callId: PREVIEW_CALL_ID, accepts: target.accepts, sends } });
- if (plan.kind !== "jobs") return [];
- return grouped(plan.jobs.map((job) => {
-  if (job.input.stationId === null) throw new Error("a study job names no station");
-  return { stageId: job.input.stationId, operationClass: job.input.operationClass, quantity: 1, attempts: 1 };
- }));
+function readsOf(lookup: StudioAgentTaskLookup, stageId: CreativeStation, madeBy: string | null): number {
+ return (lookup(stageId)?.reads ?? []).filter((read) => read.enabled && !read.gate && read.role !== madeBy).length;
+}
+
+/** What one call can start: bounded operations, and what is started that cannot be bounded. Everything the preview prints comes from here. */
+export interface StudioCallEnumeration {
+ readonly stages: readonly CreativeStation[];
+ readonly items: readonly StudioCeilingItem[];
+ readonly withheld: readonly string[];
 }
 
 /**
- * The hosted agent work a call starts (a maker for each stage the call frees, a revision for a send back), found by the
- * agent engine's own proposals for the call as if recorded. Only work the studio itself runs spends: with a connected
- * assistant as the executor nothing here is priced.
+ * THE enumerator of everything a stage call can start, transitively, as hosted work that spends:
+ *
+ * - the studies the call starts, named by the study planner itself on the state the call would leave (a current study starts
+ *   none; the notes a send back would send count; the storyboard's rejection counts), each at one attempt;
+ * - the reads of those studies: when a study finishes, the engine replays the call and queues the stage's reads of it;
+ * - the hosted agent work (makers, revisions, reads) the agent engine proposes for the call as if recorded, and the gate reads
+ *   the same pass links, each at every attempt the work is allowed (a second, separately capped operation follows an answer
+ *   that could not be used);
+ * - the reads of the makers' and revisions' results, queued when the work finishes;
+ * - the scratch narration and temporary score the animatic buys once the greenlight stands, which any call starts when it
+ *   stands and the storyboard's accept starts by making it stand.
+ *
+ * With a connected assistant as executor no agent work spends. What cannot be resolved before it runs is returned as
+ * `withheld`, never priced as nothing.
  */
-async function agentItems(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, at: string, taskFor: StudioAgentTaskLookup | undefined): Promise<StudioCeilingItem[]> {
- if ((await readAgentExecutor(rt.db, address.accountId)).choice !== "studio") return [];
- const [{ previewStudioCallAgentWork }, { loadStudioAgentTasks }] = await Promise.all([import("./agent-work.ts"), import("./agent-instructions.ts")]);
- const tasks = loadStudioAgentTasks();
- const effects = await previewStudioCallAgentWork(rt, address, { stageId, call, person: { kind: "person", accountId: address.accountId }, at }, taskFor ?? ((id) => tasks[id]));
+export async function enumerateStudioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor?: StudioAgentTaskLookup): Promise<StudioCallEnumeration> {
+ const at = new Date(nowOf(rt)).toISOString();
+ const hosted = (await readAgentExecutor(rt.db, address.accountId)).choice === "studio";
+ const { AGENT_WORK_ATTEMPT_LIMIT } = await import("./agent-answers.ts");
+ const tasks = (await import("./agent-instructions.ts")).loadStudioAgentTasks();
+ const lookup: StudioAgentTaskLookup = taskFor ?? ((id) => tasks[id]);
  const items: StudioCeilingItem[] = [];
- // An effect has an operation class only when the studio itself runs it: the assistant's work carries none.
- for (const { operationClass, stationId } of effects) {
-  if (operationClass !== null && stationId !== null) items.push({ stageId: stationId, operationClass, quantity: 1, attempts: 1 });
+ const stages: CreativeStation[] = [];
+ const withheld: string[] = [];
+ // The reads queued when work of `stage` finishes, `count` pieces of it, each at every attempt it is allowed.
+ const readsAfter = (stage: CreativeStation, count: number, madeBy: string | null): void => {
+  const reads = readsOf(lookup, stage, madeBy);
+  if (reads > 0) items.push({ stageId: stage, operationClass: "model-review", quantity: reads * count, attempts: AGENT_WORK_ATTEMPT_LIMIT });
+ };
+
+ // Studies, and the reads of the studies when they finish.
+ const target = studyOfCall(stageId, call);
+ if (target !== null) {
+  const [{ planStudioStudies }, { studioAssumedSend }] = await Promise.all([import("./intent-generation.ts"), import("./study-feedback.ts")]);
+  const sends = call === "send_back" ? await studioAssumedSend(rt, address, target.stage, PREVIEW_CALL_ID, at) : [];
+  // A send back with no note to send cannot be made, so it starts nothing.
+  if (call !== "send_back" || sends.length > 0) {
+   const plan = await planStudioStudies(rt, address, target.stage, { assume: { callId: PREVIEW_CALL_ID, accepts: target.accepts, sends } });
+   if (plan.kind === "jobs") {
+    for (const job of plan.jobs) {
+     if (job.input.stationId === null) throw new Error("a study job names no station");
+     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, quantity: 1, attempts: 1 });
+    }
+    if (hosted) readsAfter(target.stage, plan.jobs.length, null);
+   }
+  }
  }
- return grouped(items);
+
+ // Hosted agent work, the gate reads, and the reads of what the work makes.
+ if (hosted) {
+  const { previewStudioCallAgentWork } = await import("./agent-work.ts");
+  const preview = await previewStudioCallAgentWork(rt, address, { stageId, call, person: { kind: "person", accountId: address.accountId }, at }, lookup);
+  for (const start of preview.starts) {
+   items.push({ stageId: start.stageId, operationClass: start.operationClass, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT });
+   if (start.kind !== "read") readsAfter(start.stageId, 1, start.role);
+  }
+  if (preview.unresolved) { withheld.push("agent work whose inputs are resolved only when it runs, priced then"); stages.push(stageId); }
+ }
+
+ // The animatic's sources, bought once the greenlight stands.
+ if (rt.media !== undefined && rt.editorial !== undefined && !(stageId === "storyboard" && call === "send_back")) {
+  const [{ planStudioAnimaticSources }, { animaticSpendStillAuthorized }, { loadStudioBindingState }, { STUDIO_GATE_RELEASE }] = await Promise.all([
+   import("./intent-generation.ts"), import("./animatic-greenlight.ts"), import("./controller.ts"), import("./release-data.ts"),
+  ]);
+  const standing = (stageId === "storyboard" && call === "accept") || await animaticSpendStillAuthorized(rt.db, address, await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE));
+  if (standing) {
+   const sources = await planStudioAnimaticSources(rt, address, { pricing: true });
+   if (sources.kind === "jobs") {
+    for (const job of sources.jobs) {
+     if (job.input.stationId === null) throw new Error("a source job names no station");
+     items.push({ stageId: job.input.stationId, operationClass: job.input.operationClass, quantity: 1, attempts: 1 });
+    }
+   }
+  }
+ }
+ return { stages, items: grouped(items), withheld };
 }
 
 async function workOf(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor: StudioAgentTaskLookup | undefined): Promise<StudioCallStartWork> {
- const at = new Date(nowOf(rt)).toISOString();
- const [studies, agents] = await Promise.all([studyItems(rt, address, stageId, call, at), agentItems(rt, address, stageId, call, at, taskFor)]);
- const operations = grouped([...studies, ...agents]);
- return operations.length === 0 ? NO_WORK : { stages: [], operations, agentCeilings: [] };
+ const found = await enumerateStudioCallStarts(rt, address, stageId, call, taskFor);
+ return found.items.length === 0 && found.withheld.length === 0 ? NO_WORK : { stages: found.stages, operations: found.items, agentCeilings: [], withheld: found.withheld };
 }
 
 /** What accepting and sending back a stage would start, for the stage's decision call. The agent tasks default to the shipped ones the engine runs. */
@@ -172,7 +236,8 @@ export async function studioCallStartPlans(rt: StudioRuntime, address: StudioAdd
 /** The starts lines printed before a stage call: the call's work, through the cost ceiling admission enforces. */
 export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStarts | null> {
  const plans = await studioCallStartPlans(rt, address, stageId, taskFor);
- if (plans.accept.operations.length === 0 && plans.sendBack.operations.length === 0 && plans.accept.agentCeilings.length === 0 && plans.sendBack.agentCeilings.length === 0) return null;
+ const none = (work: StudioCallStartWork): boolean => work.operations.length === 0 && work.agentCeilings.length === 0 && work.withheld.length === 0;
+ if (none(plans.accept) && none(plans.sendBack)) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
  return studioStageStarts(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
 }
