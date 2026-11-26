@@ -3,7 +3,7 @@ import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
-import { newStudioCallBudget, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
 import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
 
@@ -77,4 +77,14 @@ test("every decision a challenge recorded draws on one budget, named by the chal
   expect(await studioDecisionBudgetId(w.db, ADDRESS, "decision-missing")).toBeNull();
   expect(await studioActionBudgetId(w.db, ADDRESS, { spendBudgetId: "decision:challenge-1" })).toBe("decision:challenge-1");
   expect(await studioActionBudgetId(w.db, ADDRESS, {})).toBeNull();
+});
+
+test("a study's review draws on the budget of the action that made the study, through the operation its revision records", async () => {
+  const w = await world(100_000);
+  const { operation } = await begin(w, "study");
+  expect(await studioOperationBudgetId(w.db, ADDRESS, operation.id)).toBe(budgetId);
+  const unnamed = await world(100_000, null);
+  const other = await begin(unnamed, "study");
+  expect(await studioOperationBudgetId(unnamed.db, ADDRESS, other.operation.id)).toBeNull();
+  expect(await studioOperationBudgetId(w.db, ADDRESS, "operation-missing")).toBeNull();
 });

@@ -63,6 +63,11 @@ export const studioAgentWorkRecordSchema = z.object({
   noteIds: z.array(nonEmptyStringSchema),
   notesStageId: creativeStationSchema.nullable(),
   inputBindingDigest: digestSchema,
+  /**
+   * The confirmed price this work draws on when it differs from the call or decision that started it: a read of a study draws on
+   * the budget of the action that made the study, and a retry keeps the budget of the work it replaces.
+   */
+  budgetId: nonEmptyStringSchema.optional(),
   /** Epoch in which this work was created; absent on legacy records. */
   authorizedEpoch: workEpochSchema.optional(),
   /** Release whose replay created this work; creation-only. */

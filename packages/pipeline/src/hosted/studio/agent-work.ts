@@ -1,3 +1,4 @@
+import { studioActionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -634,9 +635,11 @@ async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: Crea
     });
   });
 }
-type NewWork = Pick<StudioAgentWorkRecord, "stageId" | "role" | "kind" | "startedBy" | "bases" | "from" | "subject" | "noteIds" | "notesStageId" | "inputBindingDigest" | "attempt">;
+type NewWork = Pick<StudioAgentWorkRecord, "stageId" | "role" | "kind" | "startedBy" | "bases" | "from" | "subject" | "noteIds" | "notesStageId" | "inputBindingDigest" | "attempt"> & { readonly budgetId?: string };
 
 interface AgentReadSubject {
+  /** The budget of the action that made the revision this subject is, when it was generated. */
+  readonly budgetId?: string;
   readonly subject: Extract<NonNullable<StudioAgentWorkRecord["subject"]>, { readonly kind: "candidate" | "revision" }>;
   readonly startedBy: StudioAgentWorkRecord["startedBy"];
   readonly bases: StudioAgentWorkRecord["bases"];
@@ -686,9 +689,11 @@ async function collectAgentReadSubjects(
       ? { kind: "version", stageId: stage.id, id: `${item.artifactId}/${item.revision}`, at: artifact.revision.createdAt, person: artifact.revision.author }
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
     if (startedBy === null) continue;
+    // A generated revision (a study) was paid for under the action that made it: its review shares that amount.
+    const budgetId = artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null : await studioOperationBudgetId(rt.db, address, artifact.revision.operationId);
     const makers = await agentRowMakers(rt.db, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: item.artifactId, revision: item.revision, digest: item.digest });
     mergeProvenance(watchedProvenance, makers.fences);
-    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers });
+    subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers, ...(budgetId === null ? {} : { budgetId }) });
   }
   return subjects;
 }
@@ -1100,7 +1105,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         else subjects.set(key, { value, reads: [read] });
       }
     }
-    for (const { value: { subject, startedBy, bases, makers }, reads } of subjects.values()) {
+    for (const { value: { subject, startedBy, bases, makers, budgetId }, reads } of subjects.values()) {
       if (makers.unknown !== null) continue;
       const eligibleReads = reads.filter((read) => !makers.roles.has(read.role));
       const isMediaStage = act.kind === "media_ready" && stage.id === act.stageId;
@@ -1110,7 +1115,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       for (const read of eligibleReads) {
         const timed = read.medium === "video" || read.medium === "audio";
         if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
-        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1 });
+        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId === undefined ? {} : { budgetId }) });
       }
     }
   }
@@ -2337,11 +2342,13 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
         return { workId: null, dispatch: false, superseded: true };
       }
     }
+    // The retry draws on the budget the held work drew on: a retry of work held for want of room is not a new, unpriced start.
+    const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
     if (await readAgentWork(tx, address, id)) throw new StateConflict("nothing_to_make_again");
     const old = checkedWork({ ...previous, state: "superseded", lease: null, hold: null, updatedAt: at });
     const { connectedFailures: _connectedFailures, authorizedEpoch: _authorizedEpoch, releaseHoldId: _releaseHoldId, ...previousWithoutFailures } = previous;
-    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
+    const next = checkedWork({ ...previousWithoutFailures, workId: id, attempt, authorizedEpoch: expectedEpoch, executor: null, ...(inheritedBudget === null ? {} : { budgetId: inheritedBudget }), startedBy: { kind: "make_again", stageId: input.stageId, id: againId, at, person: input.person }, state: "queued", hold: null, lease: null, instructionsDigest: null, contextDigest: null, context: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open.filter((item) => item.workId !== previous.workId), workEntry(next)] });
     const items = open.items.filter((item) => item.productionId !== address.productionId || item.workId !== previous.workId);
     items.push({ productionId: address.productionId, workId: id });

@@ -1,3 +1,4 @@
+import { hostedOperationPath } from "../operation-paths.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
 import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
@@ -87,9 +88,18 @@ export async function studioActionBudgetId(reader: StudioReader, address: Studio
   if (action.studioWorkId === undefined) return null;
   const work = await readAgentWork(reader, address, action.studioWorkId);
   if (work === null) return null;
+  if (work.budgetId !== undefined) return work.budgetId;
   const { kind, id } = work.startedBy;
   if (kind === "stage_call") return studioCallBudgetId(kind, id);
   return kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;
+}
+
+/** The budget of the action that admitted an operation: what a study's revision, which records its operation, was made under. Null when none. */
+export async function studioOperationBudgetId(reader: StudioReader, address: StudioAddress, operationId: string): Promise<string | null> {
+  const operation = await reader.get<{ readonly parentActionId?: unknown; readonly productionId?: unknown } | null>(hostedOperationPath(address.accountId, operationId));
+  if (operation === null || operation.productionId !== address.productionId || typeof operation.parentActionId !== "string") return null;
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  return action === null ? null : studioActionBudgetId(reader, address, action);
 }
 
 /** The room left under the budget an action draws on, or null when it draws on none (or the record was never written). */
