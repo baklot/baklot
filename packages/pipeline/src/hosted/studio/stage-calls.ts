@@ -54,7 +54,7 @@ export interface StudioStageDecisionHandler {
  record(rt: StudioRuntime, address: StudioAddress, input: { person: StudioPerson; challengeId: string; response: Json }, options: { verifier: StudioAssertionVerifier; prepareWrites?: StudioDecisionWritePreparation }): Promise<{ readonly decisionIds: readonly string[] }>;
 }
 
-export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible" | "price_changed";
+export type StudioStageCallRefusalCode = "not_found" | "view_changed" | "notes_open" | "note_required" | "not_waiting" | "not_ready" | "passkey_required" | "invalid_body" | "not_author" | "not_open" | "not_a_decision" | "not_eligible" | "challenge_expired" | "choice_unavailable" | "model_not_eligible" | "price_changed" | "price_unconfirmed";
 export class StudioStageCallRefused extends Error {
  constructor(readonly code: StudioStageCallRefusalCode, message: string, readonly line?: string) { super(message); this.name = "StudioStageCallRefused"; }
 }

@@ -1,3 +1,4 @@
+import { confirmStudioStudyPrice } from "./study-price.ts";
 import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
@@ -2293,7 +2294,7 @@ export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddre
 }
 
 export interface StudioMakeAgainInput { readonly person: StudioPerson; readonly stageId: CreativeStation; readonly viewDigest: string; readonly options: StudioStageViewOptions }
-export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
+export interface StudioMakeAgainResult { readonly workId: string | null; readonly dispatch: boolean; readonly studyPriced?: true; readonly superseded?: boolean; readonly capacity?: { readonly openWork: number } }
 async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch: string | null): Promise<StudioMakeAgainResult & { readonly token?: StudioActToken }> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const view = await readStudioStageCallView(rt, address, input.person, input.stageId, input.options);
@@ -2382,6 +2383,8 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
 export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, input: StudioMakeAgainInput, expectedEpoch?: string | null): Promise<StudioMakeAgainResult> {
   if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
   const fence = await assertStudioWorkActive(rt.db, address, expectedEpoch);
+  // A held study row waiting for a price: Make again confirms the price shown for it rather than retrying agent work.
+  if (await confirmStudioStudyPrice(rt, address, { person: input.person, stageId: input.stageId, expectedEpoch: fence.epoch })) return { workId: null, dispatch: false, studyPriced: true };
   let result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   if (result.capacity !== undefined && await pruneTerminalAgentWork(rt, address.accountId) > 0) result = await queueMakeAgainOnce(rt, address, input, fence.epoch);
   const { token, ...answer } = result;

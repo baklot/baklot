@@ -1,3 +1,4 @@
+import { STUDIO_STUDY_PRICE_LINE, studioStudyAwaitingPrice } from "./study-price.ts";
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
@@ -1920,6 +1921,13 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links: availability.links };
       call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links: availability.links, ...(retry ? { retry: true } : {}) };
     }
+  }
+  // A study whose call recorded no price waits for one; Make again on this row prices it.
+  const awaitingPrice = selected.notApplicable === null && rt.media !== undefined ? await studioStudyAwaitingPrice(rt.db, address, stageId) : null;
+  if (awaitingPrice !== null) {
+    const links = [{ text: "Spending limits", path: "/account/limits" }];
+    status = { ...status, stamp: "held", word: "Held", line: STUDIO_STUDY_PRICE_LINE, links };
+    call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
   }
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };

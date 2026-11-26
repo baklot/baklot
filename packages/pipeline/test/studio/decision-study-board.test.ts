@@ -1,3 +1,5 @@
+import { queueMakeAgain } from "../../src/hosted/studio/agent-work.ts";
+import { STUDIO_STUDY_PRICE_LINE } from "../../src/hosted/studio/study-price.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
@@ -41,7 +43,7 @@ import { commissionStudioProduction, readStudioPolicy } from "../../src/hosted/s
 import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { openStudioReviewVersion, prepareStudioDecision, recordStudioDecision, studioLiveFence } from "../../src/hosted/studio/review.ts";
 import { readStudioWorkFence } from "../../src/hosted/studio/resume-hold.ts";
-import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
+import { readStudioStageCallView, type StudioStageViewOptions, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { advanceStudioStudyPass } from "../../src/hosted/studio/study-work.ts";
 import { readStudioStudyRequest, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
@@ -417,7 +419,7 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect(reads.every((id) => id === (priced ? other : null))).toBe(true);
   });
 
-  test("(c5) a study with no confirmed ceiling is not queued: the cap unset at the accept leaves no budget, and setting it later does not start the study", async () => {
+  test("(c5) a study with no confirmed ceiling is not queued: the cap unset at the accept leaves no budget, setting it later does not start the study, and Make again on the held row prices and starts it", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     const settings = (classes: Record<string, { maxOperationMicroUsd: number }>, revision: number) => w.db.transaction(async (tx) => { tx.set(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision, classes }); });
@@ -435,6 +437,19 @@ describe("decision-started storyboard study: when the board index appears", () =
     await advanceStudioStudyPass(w.rt, address, epoch);
     expect(await queued()).toEqual([]);
     expect(await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId))).toBeNull();
+    // The held row says what to do, and doing it works: Make again prices the study at what it would be confirmed at now.
+    const row = await readStudioStageView(w.rt, address, person, "storyboard", options);
+    expect(row.status).toMatchObject({ stamp: "held", line: STUDIO_STUDY_PRICE_LINE });
+    expect(row.call).toMatchObject({ kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, retry: true });
+    const priced = await queueMakeAgain(w.rt, address, { person, stageId: "storyboard", viewDigest: row.viewDigest, options }, epoch);
+    expect(priced).toMatchObject({ studyPriced: true });
+    const budget = await readStudioCallBudget(w.db, address, studioCallBudgetId("stage_call", callId));
+    expect(typeof budget?.ceilingMicros).toBe("number");
+    const started = await queued();
+    expect(started.length).toBeGreaterThan(0);
+    for (const action of started) expect(action.spendBudgetId).toBe(studioCallBudgetId("stage_call", callId));
+    // Nothing waits for a price any more, so the row no longer asks for one.
+    expect((await readStudioStageView(w.rt, address, person, "storyboard", options)).call).not.toMatchObject({ retry: true });
   });
 
   test("(c3) a study the confirmed price has no room for is held with a plain sentence and reserves nothing", async () => {

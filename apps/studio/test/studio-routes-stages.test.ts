@@ -520,7 +520,8 @@ describe("studio stage routes", () => {
     const decision = await db.get(studioReviewDecisionPath(session.accountId, productionId, decisionIds[0]!));
     expect(decision).toMatchObject({ decision: "reject", reason: "First change.\n\nSecond change.", credentialId: auth.credentialId });
     const after = await greenlightOf(stack, session, productionId);
-    expect(after.call).toMatchObject({ kind: "made", outcome: "sent_back", passkey: true });
+    // The rejection starts a storyboard study, and with no spending limit or study cap set it has no price to run under: the row says so, and Make again on it prices the study.
+    expect(after.call).toMatchObject({ kind: "waiting", retry: true });
     expect(after.notes.map((note) => note.state)).toEqual(["sent", "sent"]);
   });
 

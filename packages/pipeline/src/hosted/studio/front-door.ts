@@ -30,6 +30,7 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { studioCallStartsDetailed } from "./starts.ts";
 import { assertStudioPriceFence, readStudioPreparedPrice, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
@@ -313,6 +314,8 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
+/** What an approver is told when a decision would start paid work with no price shown to them, or one that cannot be bounded. */
+const PRICE_UNCONFIRMED = "This decision starts paid work with no price shown. The owner must confirm the price.";
 export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly startsDigest?: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
 export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision & { readonly candidate?: { readonly candidateId: string; readonly viewDigest: string } }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
@@ -360,6 +363,11 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  // settings it stood on, and the amount the page showed, which the work the decision starts then counts against. It is written
  // through the work-fenced database, so a pause or archive that commits first refuses the write and leaves nothing under the production.
  const shownCeiling = (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
+ // A person may only record a decision whose price they were shown, and a price that could not be bounded is no price: an
+ // approver's page hides prices, and the owner's preview of one is not theirs to confirm.
+ // What an approver would start is read from the enumerator itself, not from a page they never saw.
+ const approverCeiling = member === undefined ? null : (await studioCallStartsDetailed(rt, address, input.stageId))?.ceilings[input.call === "accept" ? "accept" : "sendBack"] ?? null;
+ if (shownCeiling === "unbounded" || approverCeiling !== null) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
   const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
   await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
@@ -436,6 +444,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   decisionEpoch = (await assertStudioWorkActive(reader, address)).epoch;
   // A price that moved while the passkey step was open: the person confirmed another amount.
   const preparedPrice = await readStudioPreparedPrice(reader, address, input.challengeId);
+  if (preparedPrice?.ceilingMicros === "unbounded") throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
   if (preparedPrice !== null) await assertStudioPriceFence(reader, address, preparedPrice.fence);
   const currentChallenge = await readStudioReviewChallenge(reader, address, input.challengeId);
   if (studioDigest(currentChallenge?.candidateBinding ?? null) !== studioDigest(binding ?? null)) throw new StudioStageCallRefused("view_changed", "the candidate decision binding changed");
@@ -444,7 +453,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
   // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
   if (preparedPrice?.ceilingMicros == null) return own;
-  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros === "unbounded" ? null : preparedPrice.ceilingMicros);
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
   return [...own, { path: budget.path, value: { ...budget.value }, create: true }];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });

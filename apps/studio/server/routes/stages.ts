@@ -63,6 +63,7 @@ const REFUSAL_STATUS: Readonly<Record<string, number>> = {
   not_waiting: 409,
   notes_open: 409,
   price_changed: 409,
+  price_unconfirmed: 409,
   passkey_required: 409,
   unsupported_in_m1: 409,
   version_superseded: 409,
