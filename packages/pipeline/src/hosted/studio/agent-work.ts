@@ -1,4 +1,4 @@
-import { studioActionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
+import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -690,7 +690,8 @@ async function collectAgentReadSubjects(
       : inputDigest(stage.id, env, commission, address.productionId)?.startedBy ?? null;
     if (startedBy === null) continue;
     // A generated revision (a study) was paid for under the action that made it: its review shares that amount.
-    const budgetId = artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null : await studioOperationBudgetId(rt.db, address, artifact.revision.operationId);
+    const budgetId = artifact.revision.author.kind === "person" || artifact.revision.operationId === undefined ? null
+      : await studioOperationBudgetId(rt.db, address, artifact.revision.operationId) ?? STUDIO_UNPRICED_BUDGET;
     const makers = await agentRowMakers(rt.db, address.accountId, { layer: { kind: "production", productionId: address.productionId }, artifactId: item.artifactId, revision: item.revision, digest: item.digest });
     mergeProvenance(watchedProvenance, makers.fences);
     subjects.push({ subject: { kind: "revision", artifactId: item.artifactId, revision: item.revision, digest: item.digest }, startedBy, bases: [item], makers, ...(budgetId === null ? {} : { budgetId }) });

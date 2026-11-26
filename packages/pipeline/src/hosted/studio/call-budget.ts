@@ -27,6 +27,9 @@ export interface StudioCallBudget {
 
 export type StudioCallBudgetKind = "stage_call" | "decision";
 
+/** Recorded on a read of a study made by an action that drew on no budget: the read draws on none either, and is not charged to another call. */
+export const STUDIO_UNPRICED_BUDGET = "unpriced";
+
 export function studioCallBudgetId(kind: StudioCallBudgetKind, id: string): string {
   return `${kind}:${id}`;
 }
@@ -88,7 +91,7 @@ export async function studioActionBudgetId(reader: StudioReader, address: Studio
   if (action.studioWorkId === undefined) return null;
   const work = await readAgentWork(reader, address, action.studioWorkId);
   if (work === null) return null;
-  if (work.budgetId !== undefined) return work.budgetId;
+  if (work.budgetId !== undefined) return work.budgetId === STUDIO_UNPRICED_BUDGET ? null : work.budgetId;
   const { kind, id } = work.startedBy;
   if (kind === "stage_call") return studioCallBudgetId(kind, id);
   return kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;

@@ -1,6 +1,8 @@
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { readAgentWork, readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
-import { readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioCallBudget, studioActionBudgetId, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { hostedAccountKey } from "../../src/hosted/production-state.ts";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -373,6 +375,43 @@ describe("decision-started storyboard study: when the board index appears", () =
     const counted = await readStudioCallBudget(w.db, address, budgetId);
     expect(counted?.committedMicros).toBeGreaterThan(0);
     expect(counted!.committedMicros).toBeLessThanOrEqual(shown);
+  });
+
+  for (const priced of [true, false]) test(`(c4) the review of a proof-of-concept study made by ${priced ? "a priced" : "an unpriced"} action draws on ${priced ? "that action's budget, not the call the accepted inputs were rooted in" : "no budget, and is not charged to another call"}`, async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author: person, origin: "human_edit", summary: "Premise" });
+    await writeStudioArtifact(w.db, { ...address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author: person, origin: "human_edit", summary: "Directions" });
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+    const directions = await readStudioStageCallView(w.rt, address, person, "directions", options);
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "directions", call: "accept", viewDigest: directions.viewDigest }, options));
+    const rooted = studioCallBudgetId("stage_call", callId);
+    const other = studioCallBudgetId("stage_call", "call_that_made_the_study");
+    for (let round = 0; round < 12; round++) {
+      await advanceStudioStudyPass(w.rt, address, epoch);
+      const pending = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((item) => item.kind === STUDIO_MEDIA_ACTION_KIND && item.status !== "succeeded");
+      if (pending.length === 0) break;
+      // The study is made under an action of its own: another call's budget, or none.
+      await w.db.transaction(async (tx) => {
+        const { spendBudgetId: _removed, ...rest } = pending[0]!;
+        tx.set(hostedActionPath(address.accountId, pending[0]!.id), priced ? { ...rest, spendBudgetId: other } : rest);
+      });
+      await completeJob(w, pending[0]!.id, epoch);
+    }
+    await advanceStudioStudyPass(w.rt, address, epoch);
+    const index = await readAgentWorkIndex(w.db, address);
+    const reads: (string | null)[] = [];
+    for (const entry of index.open) {
+      const work = await readAgentWork(w.db, address, entry.workId);
+      if (work?.kind === "read" && work.subject?.kind === "revision" && work.subject.artifactId.startsWith("poc-study/")) {
+        expect(work.startedBy.kind === "stage_call" && studioCallBudgetId("stage_call", work.startedBy.id)).toBe(rooted);
+        reads.push(await studioActionBudgetId(w.db, address, { studioWorkId: work.workId }));
+      }
+    }
+    expect(reads.length).toBeGreaterThan(0);
+    expect(reads.every((id) => id === (priced ? other : null))).toBe(true);
   });
 
   test("(c3) a study the confirmed price has no room for is held with a plain sentence and reserves nothing", async () => {
