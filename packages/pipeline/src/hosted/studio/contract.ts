@@ -486,11 +486,14 @@ export interface StudioMediaActionPayload {
   readonly requiresGreenlight?: true;
 }
 
+/** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */
+export type StudioAdmissionHoldReason = SpendHoldReason | "rights_missing" | "rights_withdrawn";
+
 export type StudioMediaOutcome =
   | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly mediaType: string; readonly operationId: string; readonly provider: string; readonly model: string }
   | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
   | { readonly outcome: "not_submitted"; readonly operationId: string | null }
-  | { readonly outcome: "held"; readonly reason: SpendHoldReason | "submission_unknown"; readonly detail: string };
+  | { readonly outcome: "held"; readonly reason: StudioAdmissionHoldReason | "submission_unknown"; readonly detail: string };
 
 export interface StudioMediaJobView {
   readonly actionId: string;

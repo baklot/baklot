@@ -267,6 +267,8 @@ function makingCall(view: AssetScreenView, making: AssetMakingView, actions: Pag
   switch (making.status) {
     case "pricing":
       return region(h("p", { class: "call-question" }, "The studio is getting a quote for this."), stalled ? stillWorking(actions) : null);
+    case "queued":
+      return region(h("p", { class: "call-question" }, "When it is ready, you will be asked whether it should be used."), stalled ? stillWorking(actions) : null);
     case "held": {
       // A make the studio never sent can be made again as it stands; one that ended after a send cannot, because the charge for it is not settled.
       const again = making.again;

@@ -19,10 +19,11 @@ import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioProjects, studioProjectUsers } from "./projects.ts";
 import { readStudioListedProductions } from "./production-listing.ts";
 import { readStudioLedger } from "./provider-views.ts";
-import { listStudioRights, listStudioRightsByLayer, readStudioRightsRecord, studioRightsCitedGrant, studioRightsHistoryPath } from "./rights-ledger.ts";
+import { listStudioRights, listStudioRightsByLayer, readStudioRightsRecord, STUDIO_RIGHTS_HELD_SENTENCE, studioRightsCitedGrant, studioRightsHistoryPath } from "./rights-ledger.ts";
 import { loadStudioLayerArtifacts, readStudioLayerArtifact, sharedLayerTypes, studioLayerStateScope, type StudioWriteLayer } from "./scope-store.ts";
 import { readStudioSharedAssetIndex } from "./shared-asset-index.ts";
 import { readStudioAssetState, readStudioSharedCall, studioAssetPath, studioSharedBlockedReason, StudioSharedRefused, type StudioAssetState } from "./shared-change.ts";
+import { studioSharedKindHolders } from "./shared-work.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioDayMonth, studioMoney, type StageLink, type StageStamp, type StudioBlock, type StudioHomeView } from "./stage-view.ts";
 import { readStudioTitle } from "./views.ts";
@@ -92,7 +93,7 @@ export interface StudioProjectView {
 }
 export interface StudioSharedLibraryView {
  readonly client: StudioProjectRow;
- readonly kinds: readonly { readonly id: string; readonly label: string }[];
+ readonly kinds: readonly { readonly id: string; readonly label: string; readonly holds: readonly string[] }[];
  readonly places: readonly StudioProjectRow[];
  readonly kind: string;
  readonly where: string;
@@ -426,7 +427,7 @@ export async function readStudioSharedLibrary(rt: StudioRuntime, accountId: stri
   project: projectRow(node, studioProjectChain(projects, node.projectId), projects),
   assets: (await assetsAt(rt, accountId, node)).filter((asset) => kind === "All" || asset.kindId === kind),
  })));
- return { client: projectRow(client, [client], projects), kinds: STUDIO_SHARED_ASSETS.kinds, places: nodes.map((node) => projectRow(node, studioProjectChain(projects, node.projectId), projects)), kind, where, groups: groups.filter((group) => group.assets.length > 0 || group.project.projectId === client.projectId) };
+ return { client: projectRow(client, [client], projects), kinds: STUDIO_SHARED_ASSETS.kinds.map((entry) => ({ id: entry.id, label: entry.label, holds: studioSharedKindHolders(entry.id) })), places: nodes.map((node) => projectRow(node, studioProjectChain(projects, node.projectId), projects)), kind, where, groups: groups.filter((group) => group.assets.length > 0 || group.project.projectId === client.projectId) };
 }
 
 function blocksOf(asset: StudioAssetRef, selected: Json | null): StudioBlock[] {
@@ -741,7 +742,7 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   : project.kind === "series" || project.kind === "campaign" ? `Should every ${noun} use this version?`
   : `Should everything in ${project.title} use this version?`;
  const sharedFrom = current?.revision.copiedFrom === undefined ? null : await readStudioTitle(rt.db, { accountId, productionId: current.revision.copiedFrom.productionId });
- const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. Productions that relied on it are held until a new grant is recorded.`
+ const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. ${STUDIO_RIGHTS_HELD_SENTENCE}`
   : summary.state.kind === "sent_back" ? "You sent this back. Nothing was shared."
   : state.decision?.outcome === "accepted" ? sharedFrom === null ? `You accepted this on ${studioDayMonth(state.decision.at, "UTC")}.` : `You shared this from ${sharedFrom} on ${studioDayMonth(state.decision.at, "UTC")}.`
   : version > 0 ? `Version ${version} is in use.` : "Nothing has been accepted yet.";

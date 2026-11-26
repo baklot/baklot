@@ -3,7 +3,8 @@
  * `selectProvider` over the routing rule and the catalog, priced by a bounded quote (an estimate is never admitted, L28), and
  * admitted through `OperationRepository.beginOperation` under the studio authority. Preparation reads everything outside the
  * transaction and captures the state fence (artifacts and review head) it read. The quote and the dispatch re-read the fence,
- * the credential revision, the cap and the admitted step inside their transactions, so a moved state stops the spend (L18).
+ * the credential revision, the cap, the rights it relies on and the admitted step inside their transactions, so a moved state
+ * stops the spend (L18). A production holds its paid media work while a use it recorded cites a grant that no longer covers it (R7).
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
@@ -24,7 +25,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action, typ
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
+import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioAdmissionHoldReason, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind, type StudioQuotedSettlementRate } from "./quotes.ts";
@@ -33,7 +34,10 @@ import type { StudioReviewHead } from "./review-records.ts";
 import type { StudioReviewState } from "./review.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
-import { isStudioChecks, isStudioLibrary } from "./library.ts";
+import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { readStudioAssetRightsHold, readStudioRightsHold, studioClassExercisesRights } from "./production-rights.ts";
+import { readStudioAssetGenerationRequest } from "./asset-generation-request.ts";
+import { StudioRightsHeld, studioRightsHoldDetail } from "./rights-ledger.ts";
 
 /** The studio state an admission reads: the binding state with its qualified table, the run and the reviews. */
 export interface StudioAdmissionContext {
@@ -43,10 +47,10 @@ export interface StudioAdmissionContext {
  readonly applied?: readonly StudioEscalationApplied[];
 }
 
-/** A selection that spends nothing: the cap, the route, the credential, the quote or the budget held it. */
+/** A selection that spends nothing: the cap, the route, the credential, the quote, the budget or a right held it. */
 export class StudioAdmissionHeld extends Error {
  constructor(
-  readonly reason: SpendHoldReason,
+  readonly reason: StudioAdmissionHoldReason,
   readonly detail: string,
  ) {
   super(`admission held (${reason}): ${detail}`);
@@ -522,11 +526,36 @@ export interface StudioAdmitInput<Request, Payload> {
  readonly maxClockSkewMs?: number | undefined;
 }
 
+/** A hold paid work takes from the rights it relies on, worded for the owner. */
+interface RightsRefusal { readonly reason: "rights_missing" | "rights_withdrawn"; readonly detail: string }
+
+/**
+ * The hold the rights paid work relies on put on it, or null. A production relies on the uses it recorded. A Shared library
+ * make relies on the source licence of the picture it edits, bound from its verified asset request, never from the caller's word.
+ * Reading, judging or writing text uses no right, so it is never asked. A listing is a snapshot and never a fence: a caller
+ * that spends on it asks again inside the transaction that authorizes the spend.
+ */
+async function rightsHoldOf(reader: Pick<StateTransaction, "get">, address: StudioAddress, stationId: string | null | undefined, operationClass: OperationClass, payload: unknown, clock: () => number): Promise<RightsRefusal | null> {
+ if (!studioClassExercisesRights(operationClass)) return null;
+ const at = new Date(clock()).toISOString();
+ if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) {
+  const id = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>)["assetGenerationRequestId"] : undefined;
+  const request = typeof id === "string" ? await readStudioAssetGenerationRequest(reader, address.accountId, id) : null;
+  if (request === null) throw new StateConflict("a shared library make names no asset request");
+  return readStudioAssetRightsHold(reader, address.accountId, request, at);
+ }
+ if (stationId === null || stationId === undefined) return null;
+ const hold = await readStudioRightsHold(reader, address, at);
+ return hold === null ? null : { reason: hold.reason, detail: studioRightsHoldDetail(hold) };
+}
+
 /** Prepares and prices the eligible models, then binds the selected request and its exact quote. */
 export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInput<Request, Payload>): Promise<PreparedStudioAdmission<Request, Payload>> {
  const { db, actionId, operationClass, facts, plan, fence, clock } = input;
  const { accountId, productionId } = input.address;
  if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
+ const rights = await rightsHoldOf(db, input.address, facts.stationId, operationClass, input.payload, clock);
+ if (rights !== null) throw new StudioAdmissionHeld(rights.reason, rights.detail);
  const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
  const signed = input.signedRemaining ?? null;
@@ -800,6 +829,10 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    throw new StateConflict(`studio artifacts or reviews moved after the admission ${when}`);
   }
  }
+ async function verifyRights(tx: StateTransaction, productionId: string, operationClass: OperationClass, stationId: string | undefined, payload: unknown): Promise<void> {
+  const hold = await rightsHoldOf(tx, { accountId, productionId }, stationId, operationClass, payload, clock);
+  if (hold !== null) throw new StudioRightsHeld(hold.reason, hold.detail);
+ }
  function verifyCatalog(revision: string): void {
   if (catalog().revision !== revision) throw new StudioCatalogChanged();
  }
@@ -830,6 +863,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    await verifyCurrent(tx, prepared.operationClass, prepared.quote.provider, prepared.quote.credentialRevision, prepared.quote.maximumMicros);
    await verifyFence(tx, context.action.productionId, prepared.fence, "it was prepared");
    await verifyBoundStartFrame(tx, { accountId, productionId: context.action.productionId }, prepared.payload);
+   await verifyRights(tx, context.action.productionId, prepared.operationClass, prepared.quote.stationId, context.action.payload);
    verifyCatalog(prepared.quote.catalogRevision);
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: context.action.productionId }, context.action.id, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    await verifyStudioQuoteInTransaction(tx, accountId, bindingOf(prepared.quote, context.action.productionId, prepared.actionId), pricing, "quote", clock);
@@ -847,6 +881,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
     return;
    }
    await verifyCurrent(tx, operationClass, operation.provider, operation.credentialRevision, operation.maximumMicros);
+   await verifyRights(tx, operation.productionId, operationClass, operation.stationId, context.action.payload);
    verifyCatalog(operation.catalogRevision);
    if (operation.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: operation.productionId }, operation.parentActionId, operation.readmissionBound) < operation.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
    if (operation.state !== "reserved" && (operation.state !== "dispatching" || operationClass !== "shot-video")) return; // consume keeps the earlier artifact fence, but a take rechecks its approved still

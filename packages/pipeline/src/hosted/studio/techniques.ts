@@ -43,6 +43,7 @@ export const studioTechniqueAskSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("loop"), shotId: localIdSchema, take: artifactRefSchema }).strict(),
   /** A take of a person speaking, and the line and the voice it should speak. */
   z.object({ kind: z.literal("speak-line"), shotId: localIdSchema, take: artifactRefSchema, lineId: localIdSchema, voice: artifactRefSchema }).strict(),
+  z.object({ kind: z.literal("intro-compose"), ident: artifactRefSchema, brand: artifactRefSchema }).strict(),
 ]);
 export type StudioTechniqueAsk = z.infer<typeof studioTechniqueAskSchema>;
 export type MechanicalFixOperation = z.infer<typeof studioMechanicalOperationSchema>;

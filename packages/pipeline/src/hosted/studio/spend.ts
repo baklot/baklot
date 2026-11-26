@@ -20,6 +20,7 @@ import { studioClassReadiness } from "./class-readiness.ts";
 import type { StudioRuntime } from "./contract.ts";
 import { readStudioPolicy } from "./production.ts";
 import { isStudioState } from "./kind.ts";
+import { readStudioRightsHold, studioClassExercisesRights } from "./production-rights.ts";
 
 export interface StudioCeilingItem {
  readonly stageId: StageId;
@@ -394,6 +395,11 @@ export async function studioClassCeiling(rt: StudioRuntime, address: StudioAddre
   let total = 0n;
   let unrestricted = 0n;
   for (const item of items) {
+   // The ceiling never reads below what admission holds: a production whose recorded rights no longer cover a use starts no media work.
+   if (studioClassExercisesRights(item.operationClass)) {
+    const rights = await readStudioRightsHold(db, address, new Date((rt.clock ?? Date.now)()).toISOString());
+    if (rights !== null) return { kind: "held", reason: rights.reason };
+   }
    let cap = classCaps.get(item.operationClass);
    if (cap === undefined) {
     const ready = await studioClassReadiness(db, address.accountId, item.operationClass, { commercial, pin: null, catalog, now: (rt.clock ?? Date.now)(), draft: "any" });
