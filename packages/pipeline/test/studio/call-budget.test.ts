@@ -1,0 +1,80 @@
+import { expect, test } from "bun:test";
+import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
+import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
+import { newStudioCallBudget, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
+import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
+
+const NOW = clock();
+const budgetId = studioCallBudgetId("stage_call", "call_one");
+
+/** A started production with room to spend, one running media action drawing on `call_one`'s budget, and a repository that quotes 60_000 micro-USD per operation. */
+async function world(ceilingMicros: number | null, spendBudgetId: string | null = budgetId): Promise<{ readonly db: MemoryStateDatabase; readonly operations: OperationRepository; readonly lease: Lease; readonly revision: number }> {
+  const db = await startedProduction();
+  await db.transaction(async (tx) => {
+    tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { limitMicros: 10_000_000, spentMicros: 0, reservedMicros: 0, breached: false } satisfies Budget);
+    if (ceilingMicros !== null) { const budget = newStudioCallBudget(ADDRESS, budgetId, ceilingMicros); tx.create(budget.path, budget.value); }
+  });
+  const production = (await db.get<Production>(hostedProductionPath(ADDRESS.accountId, ADDRESS.productionId)))!;
+  const actionId = "action-budget";
+  const lease: Lease = { actionId, productionId: ADDRESS.productionId, owner: "worker", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 };
+  const action: Action = {
+    id: actionId, productionId: ADDRESS.productionId, kind: "studio.media", paid: false, payload: { operationClass: "shot-still" }, fingerprint: "fixture", status: "running", epoch: 1,
+    owner: lease.owner, claimId: lease.claimId, expiresAtMs: lease.expiresAtMs, createdAtMs: NOW, updatedAtMs: NOW, result: null, ...(spendBudgetId === null ? {} : { spendBudgetId }),
+  };
+  await db.transaction(async (tx) => {
+    tx.create(hostedActionPath(ADDRESS.accountId, actionId), action);
+    tx.create(hostedActionOperationIndexPath(ADDRESS.accountId, actionId), emptyActionOperationIndex(ADDRESS.productionId, actionId));
+  });
+  const operations = new OperationRepository(db, ADDRESS.accountId, {
+    clock: () => NOW, maxClockSkewMs: 0, authority: {
+      quote: async () => ({ provider: "fal", model: "fal-ai/flux/dev", credentialRevision: 1, requestDigest: "request", quoteDigest: "quote", maximumMicros: 60_000, stationId: "sources", operationClass: "shot-still" }),
+      dispatch: async () => { }, cost: async () => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: "none" }),
+    },
+  });
+  return { db, operations, lease, revision: production.revision };
+}
+
+const begin = (w: Awaited<ReturnType<typeof world>>, step: string) =>
+  w.operations.beginOperation({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, logicalStepId: step, inputBindingDigest: `binding-${step}` });
+
+test("an operation counts its reservation against the price confirmed for the call that started it, and the one that would pass it is refused before anything is reserved", async () => {
+  const w = await world(100_000);
+  await begin(w, "first");
+  expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toEqual({ format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: 100_000, committedMicros: 60_000 });
+  const reservedBefore = (await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))!.reservedMicros;
+  await expect(begin(w, "second")).rejects.toBeInstanceOf(StudioCallBudgetExceeded);
+  await expect(begin(w, "second")).rejects.toThrow("The price confirmed for this call has no room for this work: up to $0.06 needed, $0.04 left of $0.10. Confirm a new price to continue.");
+  // Nothing was reserved, and the total did not move.
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))!.reservedMicros).toBe(reservedBefore);
+  expect((await readStudioCallBudget(w.db, ADDRESS, budgetId))?.committedMicros).toBe(60_000);
+});
+
+test("work that names no budget, or whose call recorded none (its price was withheld), is not limited here", async () => {
+  const unnamed = await world(100_000, null);
+  await begin(unnamed, "first"); await begin(unnamed, "second");
+  expect((await readStudioCallBudget(unnamed.db, ADDRESS, budgetId))?.committedMicros).toBe(0);
+  const unrecorded = await world(null);
+  await begin(unrecorded, "first"); await begin(unrecorded, "second");
+  expect(await readStudioCallBudget(unrecorded.db, ADDRESS, budgetId)).toBeNull();
+});
+
+test("a budget record that does not validate is refused rather than ignored", async () => {
+  const w = await world(100_000);
+  await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(ADDRESS, budgetId), { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: -1, committedMicros: 0 }); });
+  await expect(begin(w, "first")).rejects.toThrow("invalid call budget");
+});
+
+test("every decision a challenge recorded draws on one budget, named by the challenge", async () => {
+  const w = await world(100_000);
+  await w.db.transaction(async (tx) => {
+    for (const id of ["decision-a", "decision-b"]) tx.create(studioReviewDecisionPath(ADDRESS.accountId, ADDRESS.productionId, id), { id, challengeId: "challenge-1" });
+  });
+  expect(await studioDecisionBudgetId(w.db, ADDRESS, "decision-a")).toBe("decision:challenge-1");
+  expect(await studioDecisionBudgetId(w.db, ADDRESS, "decision-b")).toBe("decision:challenge-1");
+  expect(await studioDecisionBudgetId(w.db, ADDRESS, "decision-missing")).toBeNull();
+  expect(await studioActionBudgetId(w.db, ADDRESS, { spendBudgetId: "decision:challenge-1" })).toBe("decision:challenge-1");
+  expect(await studioActionBudgetId(w.db, ADDRESS, {})).toBeNull();
+});

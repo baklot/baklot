@@ -1,4 +1,5 @@
-import { hostedActionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
+import { hostedActionPath, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
@@ -80,6 +81,8 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     expectedWorkEpoch: epoch,
+    // The study counts against the price confirmed for what started it: the call, or the rejection.
+    ...await studyBudgetOption(rt.db, address, current.trigger),
     ...(pass !== null && epoch !== null ? { releaseHoldId: epoch, studioStudySource: { stageId: current.stageId, trigger: current.trigger, logicalStepId: job.logicalStepId, inputDigest: job.inputDigest } } : {}),
     guard: async (tx, actionId) => {
       const checked = await assertStudioStudyRequestCurrent(tx, address, current);
@@ -212,4 +215,12 @@ export async function prepareStudioStudyContinuation(rt: StudioRuntime, address:
   const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }))
     .sort((a, b) => (a.logicalStepId < b.logicalStepId ? -1 : a.logicalStepId > b.logicalStepId ? 1 : 0));
   return { availability: "ready", jobs, revalidate };
+}
+
+/** The confirmed price a study request's work counts against: its trigger is `call:<id>` or `decision:<id>`. */
+async function studyBudgetOption(db: StateDatabase, address: StudioAddress, trigger: string): Promise<{ readonly spendBudgetId?: string }> {
+  const [kind, ...rest] = trigger.split(":");
+  const id = rest.join(":");
+  const budgetId = kind === "call" ? studioCallBudgetId("stage_call", id) : await studioDecisionBudgetId(db, address, id);
+  return budgetId === null ? {} : { spendBudgetId: budgetId };
 }

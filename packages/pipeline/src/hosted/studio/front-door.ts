@@ -29,7 +29,8 @@ import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, ope
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { assertStudioPriceFence, readStudioPriceFence, studioPriceFence, studioPriceFencePath } from "./price-fence.ts";
+import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
@@ -113,6 +114,8 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  }
  const recorded = await recordStageCall(rt, address, {
   person: input.person, call: input.call, clientViewDigest: input.viewDigest, view, expectedEpoch,
+  // The amount the page showed is the price the call is confirmed at: the work it starts counts against it.
+  ceilingMicros: (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null,
   guard: async (tx) => {
    await assertStudioPriceFence(tx, address, priceFence);
    const current = await readStageAgentState(tx, address, input.stageId);
@@ -353,17 +356,21 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  }
  const shownDigest = handlerDigest ?? (await handler.view(rt, address, input.person, options.reads)).viewDigest;
  await assertDecisionFence(rt.db, address, view);
- if (member !== undefined && handler.id === "greenlight") {
-  return prepareStudioGreenlight(fencedDb, address, {
-   actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE, viewingDigest: shownDigest,
-   decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
-  }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch });
- }
- // The price fence this decision was prepared under travels with its challenge to the passkey step that records it.
+ // The price this decision was prepared under travels with its challenge to the passkey step that records it: the fence of the
+ // settings it stood on, and the amount the page showed, which the work the decision starts then counts against. It is written
+ // through the work-fenced database, so a pause or archive that commits first refuses the write and leaves nothing under the production.
+ const shownCeiling = (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
-  await rt.db.transaction(async (tx) => { tx.set(studioPriceFencePath(address, decision.challengeId), { format: "studio-price-fence-v1", fence: priceFence }); });
+  const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
+  await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
   return decision;
  };
+ if (member !== undefined && handler.id === "greenlight") {
+  return remember(await prepareStudioGreenlight(fencedDb, address, {
+   actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE, viewingDigest: shownDigest,
+   decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
+  }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch }));
+ }
  let prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
  if (candidateBinding !== undefined) {
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
@@ -428,13 +435,17 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  const prepareDecisionWrites: StudioDecisionWritePreparation = async (reader, decisions) => {
   decisionEpoch = (await assertStudioWorkActive(reader, address)).epoch;
   // A price that moved while the passkey step was open: the person confirmed another amount.
-  const preparedFence = await readStudioPriceFence(reader, address, input.challengeId);
-  if (preparedFence !== null) await assertStudioPriceFence(reader, address, preparedFence);
+  const preparedPrice = await readStudioPreparedPrice(reader, address, input.challengeId);
+  if (preparedPrice !== null) await assertStudioPriceFence(reader, address, preparedPrice.fence);
   const currentChallenge = await readStudioReviewChallenge(reader, address, input.challengeId);
   if (studioDigest(currentChallenge?.candidateBinding ?? null) !== studioDigest(binding ?? null)) throw new StudioStageCallRefused("view_changed", "the candidate decision binding changed");
   if (member === undefined && input.candidate === undefined && (await readStageAgentState(reader, address, input.stageId)).candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for this decision");
   if (prepared?.call === "accept") assertStageNotesCanAccept(await decisionNotes(reader, address, input.stageId, undefined, decisionCandidate));
-  return candidateWrites === undefined ? [] : candidateWrites(reader, decisions);
+  const own = candidateWrites === undefined ? [] : await candidateWrites(reader, decisions);
+  // The work this decision starts counts against the amount it was confirmed at, one budget for the challenge however many decisions it records.
+  if (preparedPrice?.ceilingMicros == null) return own;
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", input.challengeId), preparedPrice.ceilingMicros);
+  return [...own, { path: budget.path, value: { ...budget.value }, create: true }];
  };
  const prepareWrites = Object.assign(prepareDecisionWrites, { stageId: input.stageId });
  const recordOptions = { ...options, prepareWrites };

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
+import { productionBudgetPath, stationBudgetPath } from "../../src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { agentExecutorPath } from "../../src/hosted/studio/agent-records.ts";
-import { assertStudioPriceFence, readStudioPriceFence, studioPriceFence, studioPriceFencePath } from "../../src/hosted/studio/price-fence.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioPreparedPriceWrite, studioPriceFence } from "../../src/hosted/studio/price-fence.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 
 const address = { accountId: "account-one", productionId: "production-one" };
@@ -46,11 +46,24 @@ test("a call that commits after the price moved is refused as a price change, an
   expect(await refusal(db.transaction((tx) => assertStudioPriceFence(tx, address, fence)))).toBe("price_changed");
 });
 
-test("a prepared decision keeps its fence for the passkey step that records it", async () => {
+test("a station's spending limit moves the fence, and the spending on it does not", async () => {
   const db = await world();
-  expect(await readStudioPriceFence(db, address, "challenge-one")).toBeNull();
+  const before = await studioPriceFence(db, address);
+  await db.transaction(async (tx) => { tx.set(stationBudgetPath(address.accountId, address.productionId, "animatic"), budget(2_000_000, 0)); });
+  const limited = await studioPriceFence(db, address);
+  expect(limited).not.toBe(before);
+  await db.transaction(async (tx) => { tx.set(stationBudgetPath(address.accountId, address.productionId, "animatic"), budget(2_000_000, 500_000)); });
+  expect(await studioPriceFence(db, address)).toBe(limited);
+  await db.transaction(async (tx) => { tx.set(stationBudgetPath(address.accountId, address.productionId, "animatic"), budget(3_000_000, 500_000)); });
+  expect(await studioPriceFence(db, address)).not.toBe(limited);
+});
+
+test("a prepared decision keeps the price it was prepared under for the passkey step that records it", async () => {
+  const db = await world();
+  expect(await readStudioPreparedPrice(db, address, "challenge-one")).toBeNull();
   const fence = await studioPriceFence(db, address);
-  await db.transaction(async (tx) => { tx.set(studioPriceFencePath(address, "challenge-one"), { format: "studio-price-fence-v1", fence }); });
-  expect(await readStudioPriceFence(db, address, "challenge-one")).toBe(fence);
-  expect(await readStudioPriceFence(db, address, "challenge-two")).toBeNull();
+  const write = studioPreparedPriceWrite(address, "challenge-one", { fence, ceilingMicros: 120_000 });
+  await db.transaction(async (tx) => { tx.set(write.path, write.value); });
+  expect(await readStudioPreparedPrice(db, address, "challenge-one")).toEqual({ fence, ceilingMicros: 120_000 });
+  expect(await readStudioPreparedPrice(db, address, "challenge-two")).toBeNull();
 });

@@ -1,5 +1,10 @@
 import { ACCEPT_UPLOADS, ACCEPT_WRITING_COMMITS } from "./fixtures/decision-study-board-accept-writes.ts";
 import { afterEach, describe, expect, test } from "bun:test";
+import { readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
+import { hostedAccountKey } from "../../src/hosted/production-state.ts";
+import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -209,9 +214,10 @@ async function heldAndResumed(w: World): Promise<string> {
 
 /** The owner's shot-plan accept with the study path off, so the shot plan is accepted and no storyboard study is written. */
 async function acceptShotPlanWithoutStudy(w: World): Promise<void> {
-  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
   const rt: StudioRuntime = { ...w.rt };
   delete rt.media;
+  // Read with the runtime that makes the call: the stage's price depends on whether it has media to make a study with.
+  const shotPlan = await readStudioStageCallView(rt, address, person, "shot-plan", options);
   await studioStageCall(rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
 }
 
@@ -344,6 +350,52 @@ describe("decision-started storyboard study: when the board index appears", () =
     // against origin/main's 101) and two environment preparations (4 against 2), one per pin that finds a queued read.
     expect(normalized.filter((commit) => commit.length > 0)).toEqual(ACCEPT_WRITING_COMMITS);
     expect(w.uploads.slice(uploadsBefore)).toEqual(ACCEPT_UPLOADS);
+  });
+
+  test("(c2) the study an accept starts counts against the price the accept was confirmed at", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    const shown = shotPlan.startsCeilings?.accept ?? null;
+    if (shown === null) throw new Error("the shot list printed no price");
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest, ...(shotPlan.startsDigest === undefined ? {} : { startsDigest: shotPlan.startsDigest }) }, options));
+    // The call recorded the amount it showed, as the budget of the work it starts.
+    const budgetId = studioCallBudgetId("stage_call", callId);
+    expect(await readStudioCallBudget(w.db, address, budgetId)).toEqual({ format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros: shown, committedMicros: 0 });
+    // The study it queues names that budget.
+    await advanceStudioStudyPass(w.rt, address, epoch);
+    const actions = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).filter((action) => action.kind === STUDIO_MEDIA_ACTION_KIND);
+    expect(actions.length).toBeGreaterThan(0);
+    for (const action of actions) expect(action.spendBudgetId).toBe(budgetId);
+    // Running it counts its reservation against the budget.
+    const first = actions[0]!;
+    await completeJob(w, first.id, epoch);
+    const counted = await readStudioCallBudget(w.db, address, budgetId);
+    expect(counted?.committedMicros).toBeGreaterThan(0);
+    expect(counted!.committedMicros).toBeLessThanOrEqual(shown);
+  });
+
+  test("(c3) a study the confirmed price has no room for is held with a plain sentence and reserves nothing", async () => {
+    const w = await world();
+    const epoch = await heldAndResumed(w);
+    const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
+    const callId = callIdOf(await studioStageCall(w.rt, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options));
+    const budgetId = studioCallBudgetId("stage_call", callId);
+    const budget = await readStudioCallBudget(w.db, address, budgetId);
+    if (budget === null) throw new Error("the call recorded no budget");
+    await advanceStudioStudyPass(w.rt, address, epoch);
+    // The price was spent: a class cap raised since, or any path the estimate missed, can ask for more than it has left.
+    await w.db.transaction(async (tx) => { tx.set(studioCallBudgetPath(address, budgetId), { ...budget, committedMicros: budget.ceilingMicros }); });
+    const action = (await w.db.listActions(hostedAccountKey(address.accountId), address.productionId)).find((item) => item.kind === STUDIO_MEDIA_ACTION_KIND)!;
+    const before = await w.db.get<Budget>(productionBudgetPath(address.accountId, address.productionId));
+    for (let step = 0; step < 8 && (await w.db.get<Action>(hostedActionPath(address.accountId, action.id)))?.status !== "failed" && (await w.db.get<Action>(hostedActionPath(address.accountId, action.id)))?.status !== "succeeded"; step++) {
+      await advanceStudioMediaJob(w.db, address, action.id, { ...w.media, claimDeadlineMs: w.clock() + 60_000, expectedWorkEpoch: epoch });
+    }
+    const finished = await w.db.get<Action>(hostedActionPath(address.accountId, action.id));
+    expect(JSON.stringify(finished?.result)).toContain("The price confirmed for this call has no room for this work");
+    expect(JSON.stringify(finished?.result)).toContain("spend_refused");
+    expect((await w.db.get<Budget>(productionBudgetPath(address.accountId, address.productionId)))?.reservedMicros).toBe(before?.reservedMicros);
+    expect((await readStudioCallBudget(w.db, address, budgetId))?.committedMicros).toBe(budget.ceilingMicros);
   });
 
   test("(d) crash after the board derive: the retry leaves one revision and one index, completes once, and reports no board change", async () => {

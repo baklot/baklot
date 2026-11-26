@@ -2,7 +2,7 @@ import type { CreativeStation, StatusReasonCode } from "../../../../core/src/stu
 import type { StudioRuntime } from "./contract.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
-import { studioClassCeiling, type StudioCeilingItem, type StudioCostCeiling } from "./spend.ts";
+import type { StudioCeilingItem, StudioCostCeiling } from "./ceiling-types.ts";
 import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
@@ -26,6 +26,8 @@ export interface StudioCallStartPlans {
 }
 
 type StartLine = { readonly line: string; readonly links: readonly StudioLineLink[] };
+/** A starts line with the amount it prints in microdollars, null where it prints none. The amount is what the call records as its confirmed price. */
+type StartOf = StartLine & { readonly ceilingMicros: number | null };
 
 function joinNames(names: readonly string[]): string {
  if (names.length === 1) return names[0]!;
@@ -40,45 +42,63 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
 }
 
 /** Render only a bounded ceiling. A hold is not a zero-price estimate. */
-export function studioStartLine(input: {
+export function studioStartLine(input: StartLineInput): StartLine | null {
+ const start = studioStartOf(input);
+ return start === null ? null : { line: start.line, links: start.links };
+}
+
+interface StartLineInput {
  readonly call: "accept" | "send_back";
  readonly labels: readonly string[];
  readonly budgetMicros: number | null;
  readonly spentMicros: number;
  readonly ceilings: readonly StudioCostCeiling[];
  readonly withheld?: readonly string[];
-}): StartLine | null {
+}
+
+function studioStartOf(input: StartLineInput): StartOf | null {
  const withheld = input.withheld ?? [];
  if (input.ceilings.length === 0 && withheld.length === 0) return null;
  if (input.labels.length === 0) throw new Error("priced work has no stage");
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
  // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
- if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [] };
+ if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [], ceilingMicros: null };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
  const priced = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "priced" }> => ceiling.kind === "priced");
  if (priced.length === 0 && held.length === 0) return {
-  line: `${lead}. Your connected assistant makes ${input.call === "accept" ? "them" : "it"}, so the studio charges nothing.`, links: [],
+  line: `${lead}. Your connected assistant makes ${input.call === "accept" ? "them" : "it"}, so the studio charges nothing.`, links: [], ceilingMicros: null,
  };
- if (input.budgetMicros === null) return { line: `${lead}. Nothing can be spent until you set a spending limit.`, links: [{ text: "Spending limits", path: "/account/limits" }] };
+ if (input.budgetMicros === null) return { line: `${lead}. Nothing can be spent until you set a spending limit.`, links: [{ text: "Spending limits", path: "/account/limits" }], ceilingMicros: null };
  if (!Number.isSafeInteger(input.budgetMicros) || !Number.isSafeInteger(input.spentMicros) || input.spentMicros < 0 || input.budgetMicros < 0) throw new Error("invalid spending limit");
  if (priced.length === 0) {
   const reason = held[0]!.reason;
-  return { line: `${lead}. It cannot start yet: ${STAGE_REASON_LINES[reason]}`, links: heldLink(reason) };
+  return { line: `${lead}. It cannot start yet: ${STAGE_REASON_LINES[reason]}`, links: heldLink(reason), ceilingMicros: null };
  }
  if (priced.some((ceiling) => !Number.isSafeInteger(ceiling.maximumMicros) || ceiling.maximumMicros < 0)) throw new Error("invalid start ceiling");
  const total = priced.reduce((sum, ceiling) => sum + BigInt(ceiling.maximumMicros), 0n);
  const remaining = BigInt(Math.max(0, input.budgetMicros - input.spentMicros));
  // The amount admission enforces, to the microdollar: rounding it up would print a price above the limit that is set.
- const shown = studioExactMoney(Number(total < remaining ? total : remaining));
+ const ceilingMicros = Number(total < remaining ? total : remaining);
+ const shown = studioExactMoney(ceilingMicros);
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason) };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */
 export async function studioStageStarts(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStarts | null> {
+ return (await studioStageStartsDetailed(rt, address, plans, budget))?.starts ?? null;
+}
+
+/** The starts lines, and beside them the amount each prints, which a call records as its confirmed price. */
+export interface StudioStageStartsDetail {
+ readonly starts: StudioStageStarts;
+ readonly ceilings: { readonly accept: number | null; readonly sendBack: number | null };
+}
+
+export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
  const registry = loadStudioStageRegistry();
- const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartLine | null> => {
+ const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartOf | null> => {
   const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId)])];
   if (ids.length === 0 && work.withheld.length > 0) throw new Error("withheld work names no stage");
   const labels = ids.map((id) => {
@@ -93,11 +113,15 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
    group.push(item);
    groups.set(key, group);
   }
-  const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
-  return studioStartLine({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld });
+  // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
+ const { studioClassCeiling } = await import("./spend.ts");
+ const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
+  return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
- return accept === null && sendBack === null ? null : { accept, sendBack };
+ if (accept === null && sendBack === null) return null;
+ const plain = (start: StartOf | null): StartLine | null => start === null ? null : { line: start.line, links: start.links };
+ return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null } };
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], withheld: [] };
@@ -201,6 +225,20 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
    if (start.kind !== "read") readsAfter(start.stageId, 1, start.role);
   }
   if (preview.unresolved) { withheld.push("agent work whose inputs are resolved only when it runs, priced then"); stages.push(stageId); }
+  // The intent pass an accepted call runs first can compile the plan and queue a gate, whose judge the agent pass then links under
+  // the same call. Where the pass can say which judges it would queue they are priced. A gate that is not in the store yet is new:
+  // the work the agent pass starts once it exists cannot be seen, and neither can what a compile will write, so a call whose pass
+  // will make either, or cannot say, prints no number.
+  const [{ prepareStudioIntentContinuation }, { outstandingStudioActions }, { STUDIO_GATE_ACTION_KIND }] = await Promise.all([import("./loop.ts"), import("./controller-core.ts"), import("./kind.ts")]);
+  const intent = await prepareStudioIntentContinuation(rt, address);
+  const stored = (await outstandingStudioActions(rt.db, address)).filter((action) => action.kind === STUDIO_GATE_ACTION_KIND).map((action) => action.payload as { readonly gate?: unknown; readonly authority?: unknown });
+  const queued = intent.gates.filter((gate) => !preview.starts.some((start) => start.kind === "read" && start.gate && start.stageId === gate.stationId && start.role === gate.role));
+  for (const gate of queued) items.push({ stageId: gate.stationId, operationClass: gate.operationClass, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT });
+  const created = intent.gates.some((gate) => !stored.some((action) => action.gate === gate.gate && action.authority === "agent"));
+  if (intent.state === "unresolved" || created || intent.compiler?.willChange === true) {
+   withheld.push("the judges and agent work the intent pass queues, priced when it runs");
+   stages.push(stageId);
+  }
  }
 
  // The animatic's sources, bought once the greenlight stands.
@@ -235,9 +273,14 @@ export async function studioCallStartPlans(rt: StudioRuntime, address: StudioAdd
 
 /** The starts lines printed before a stage call: the call's work, through the cost ceiling admission enforces. */
 export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStarts | null> {
+ return (await studioCallStartsDetailed(rt, address, stageId, taskFor))?.starts ?? null;
+}
+
+/** The starts lines and the amounts they print, read once so that what a call records is what its page showed. */
+export async function studioCallStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStartsDetail | null> {
  const plans = await studioCallStartPlans(rt, address, stageId, taskFor);
  const none = (work: StudioCallStartWork): boolean => work.operations.length === 0 && work.agentCeilings.length === 0 && work.withheld.length === 0;
  if (none(plans.accept) && none(plans.sendBack)) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
- return studioStageStarts(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
+ return studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
 }

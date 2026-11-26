@@ -33,6 +33,7 @@ import type { StudioReviewState } from "./review.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
 import { isStudioChecks, isStudioLibrary } from "./library.ts";
+import { StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
 
 /** The studio state an admission reads: the binding state with its qualified table, the run and the reviews. */
 export interface StudioAdmissionContext {
@@ -454,7 +455,11 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
  const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
- const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(remaining === null ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, remaining) }) };
+ // The price the person confirmed for the call that started this work: what is left of it caps the request, and none left holds it.
+ const callRoom = await studioCallBudgetRoom(db, input.address, actionId);
+ if (callRoom !== null && callRoom.remainingMicros === 0) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, 0, null).message);
+ const ceilingMicros = Math.min(...[plan.draft.input.maxOperationMicroUsd, remaining, callRoom?.remainingMicros].filter((value): value is number => value !== null && value !== undefined));
+ const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(remaining === null && callRoom === null ? {} : { maxOperationMicroUsd: ceilingMicros }) };
  const keyOf = (model: ModelRef) => JSON.stringify([model.provider, model.model]);
  const permitted = new Set(baseSelection.rule.permitted.map(keyOf));
  const entries = new Map(baseSelection.catalog.kind === "consulted" ? baseSelection.catalog.entries.map((entry) => [keyOf(entry), entry] as const) : []);
@@ -532,6 +537,8 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
    const [provider, model] = JSON.parse(key) as [string, string];
    return `${provider}/${model}: ${reason}`;
   });
+  // A request that no model's quote fits under what is left of the confirmed price is held for that, in words.
+  if (callRoom !== null && callRoom.remainingMicros < plan.draft.input.maxOperationMicroUsd) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, callRoom.remainingMicros, plan.draft.input.maxOperationMicroUsd).message);
   throw new StudioAdmissionHeld(selection.reason, [heldDetail(considered, facts), ...holds].join("; "));
  }
  if (selection.status === "refused") throw new StudioControllerRefused(selection.detail, [selection.reason]);

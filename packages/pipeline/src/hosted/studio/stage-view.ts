@@ -52,7 +52,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { studioCallStarts } from "./starts.ts";
+import { studioCallStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
 import { loadStudioTechniqueRegistry } from "./techniques.ts";
@@ -862,13 +862,14 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 }
 
 /** What the stage's call starts and the most it can cost, when the stage has a call to make. Null when it has none. */
-async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStarts | null> {
-  return stage.notApplicable === null && stage.status.stamp === "waiting_human" ? studioCallStarts(rt, address, stage.definition.id) : null;
+async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
+  return stage.notApplicable === null && stage.status.stamp === "waiting_human" ? studioCallStartsDetailed(rt, address, stage.definition.id) : null;
 }
 
-function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, starts: StudioStageStarts | null = null): StudioStageCallView {
+function currentCallView(stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null): StudioStageCallView {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
+  const starts = detail === null ? null : detail.starts;
   const startsDigest = starts === null ? null : studioDigest(starts);
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
@@ -878,6 +879,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
       decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest
     }),
     ...(startsDigest === null ? {} : { startsDigest }),
+    ...(detail === null ? {} : { startsCeilings: detail.ceilings }),
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
     ...(made?.kind === "player" && made.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
@@ -1756,7 +1758,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const formatter = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: options.timeZone });
   const measurements = selected.notApplicable !== null || module.measurements === undefined
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
-  const starts = await startsOf(rt, address, selected);
+  const startsDetail = await startsOf(rt, address, selected);
+  const starts = startsDetail?.starts ?? null;
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements] = await Promise.all([
     noteViews(rt, address, person, options.reads, selected, formatter, made, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
@@ -1886,7 +1889,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         }))),
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
-      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, starts);
+      // The ordinary call's price describes the synthetic call a stage records, which is not what accepting or sending back a candidate does.
+      call = await callOf(rt, address, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter, null);
       if (call.kind === "decide") {
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);
@@ -1920,7 +1924,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   if (stageId === "storyboard" && selected.notApplicable === null && await readStudioStudyRouteHold(rt.db, address, "storyboard")) {
     status = { ...status, stamp: "held", word: "Held", line: "The storyboard study waits for a verified image route.", links: [] };
   }
-  const callView = currentCallView(selected, madeResult, sourceFence, starts);
+  const callView = currentCallView(selected, madeResult, sourceFence, startsDetail);
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
   const costNote = spend.spentMicros > listedSpent ? "Earlier work on this stage is counted in the total and is not listed here yet." : null;

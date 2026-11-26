@@ -271,6 +271,33 @@ describe("epoch-pinned writes", () => {
     expect(prepared.challengeId).toStartWith("challenge-");
   });
 
+  test("P1: a pause that commits after the challenge is written and before its price is recorded refuses the prepare and leaves no price record under the production", async () => {
+    const world = await memberWorld();
+    const written: string[] = [];
+    let paused = false;
+    const wrapped: StateDatabase = {
+      get: <T>(path: string) => world.db.get<T>(path),
+      listActions: (account, production) => world.db.listActions(account, production),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        const mine: string[] = [];
+        const result = await world.db.transaction((tx) => body({
+          get: <V>(path: string) => tx.get<V>(path),
+          create: (path, value) => { mine.push(path); tx.create(path, value); },
+          set: (path, value) => { mine.push(path); tx.set(path, value); },
+          delete: (path) => { mine.push(path); tx.delete(path); },
+        }));
+        written.push(...mine);
+        // The challenge has just committed: the owner's pause (and resume) lands before anything else the prepare writes.
+        if (!paused && mine.some((path) => path.includes("/reviewChallenges/") || path.includes("/challenges/"))) { paused = true; await pauseAndResume(world.db); }
+        return result;
+      },
+    };
+    const outcome = await studioPrepareStageDecision({ ...world.rt, db: wrapped }, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
+    expect(paused).toBe(true);
+    expect(outcome).toMatchObject({ name: "StudioWorkStopped" });
+    expect(written.filter((path) => path.includes("/priceFences/"))).toEqual([]);
+  });
+
   test("C2: a member revoked after the prepare's access check writes no challenge", async () => {
     const world = await memberWorld();
     // Three committed membership checks come before the challenge write: the member view's, the outside check's and greenlight's own.

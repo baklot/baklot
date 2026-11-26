@@ -20,17 +20,7 @@ import { studioClassReadiness } from "./class-readiness.ts";
 import type { StudioRuntime } from "./contract.ts";
 import { readStudioPolicy } from "./production.ts";
 import { isStudioState } from "./kind.ts";
-
-export interface StudioCeilingItem {
- readonly stageId: StageId;
- readonly operationClass: OperationClass;
- readonly quantity: number;
- readonly attempts: number;
-}
-export type StudioCostCeiling =
- | { readonly kind: "priced"; readonly maximumMicros: number; readonly withinLimits: boolean }
- | { readonly kind: "connected" }
- | { readonly kind: "held"; readonly reason: StatusReasonCode };
+import type { StudioCeilingItem, StudioCostCeiling } from "./ceiling-types.ts";
 
 export interface StudioSpendAmounts {
  readonly spentMicros: number;
