@@ -489,46 +489,7 @@ function fallback(root: string, base: string | undefined, head: string, repo: Re
   }
 }
 
-
-export interface RunRecord { readonly id: number; readonly head_sha: string; readonly head_branch: string | null; readonly event: string; readonly status: string }
-export interface JobRecord { readonly name: string; readonly conclusion: string | null }
-
-/**
- * The newest commit on main that a trusted run proved. The proof is GitHub's own record of a workflow run, not anything a pull request
- * can write: the run is on main, from a push or the schedule (never a pull request, a fork or a manual run with a diff base), and
- * its job of that name finished green. A job of a called workflow is named "verify / verify". Runs come newest first.
- */
-export function findPassingRun(runs: readonly RunRecord[], jobsOf: (runId: number) => readonly JobRecord[], jobPattern: RegExp): string | undefined {
-  for (const run of runs) {
-    if (run.head_branch !== "main" || (run.event !== "push" && run.event !== "schedule") || run.status !== "completed") continue;
-    if (!/^[0-9a-f]{40}$/.test(run.head_sha)) continue;
-    if (jobsOf(run.id).some((job) => jobPattern.test(job.name) && job.conclusion === "success")) return run.head_sha;
-  }
-  return undefined;
-}
-
-const GREEN_JOBS: Readonly<Record<string, RegExp>> = { verify: /^(verify \/ )?verify$/, "studio-image": /^(verify \/ )?studio-image$/ };
-
-function ghJson<T>(path: string, query: string): T {
-  return JSON.parse(execFileSync("gh", ["api", path, "--jq", query], { maxBuffer: 1 << 26, encoding: "utf8" })) as T;
-}
-
-/** Prints the commit, or nothing: any failure to ask means there is no proof, and no proof means a full run. */
-function printPassingRun(check: string): void {
-  const pattern = GREEN_JOBS[check];
-  const repository = process.env["GITHUB_REPOSITORY"];
-  if (pattern === undefined || repository === undefined) return;
-  try {
-    const runs = ghJson<RunRecord[]>(`repos/${repository}/actions/runs?branch=main&status=completed&exclude_pull_requests=true&per_page=60`, "[.workflow_runs[] | {id, head_sha, head_branch, event, status}]");
-    const sha = findPassingRun(runs, (id) => ghJson<JobRecord[]>(`repos/${repository}/actions/runs/${id}/jobs?per_page=100`, "[.jobs[] | {name, conclusion}]"), pattern);
-    if (sha !== undefined) console.log(sha);
-  } catch {
-    // No answer is no proof.
-  }
-}
-if (import.meta.main && arg("find-green") !== undefined) {
-  printPassingRun(arg("find-green") as string);
-} else if (import.meta.main) {
+if (import.meta.main) {
   const root = process.cwd();
   const head = arg("head") ?? "HEAD";
   const repo = repoFromGit(root);
