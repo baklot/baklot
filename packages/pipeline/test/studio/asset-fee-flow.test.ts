@@ -644,6 +644,19 @@ describe("rights a Shared library make relies on", () => {
   expect(w.sent).toHaveLength(0);
  });
 
+ test("a withdrawal that lands while the fee is being quoted holds the make with the sentence, and no fee is recorded for the owner to sign", async () => {
+  const w = await world();
+  await recordStudioRights(w.db, ACCOUNT, LAYER, sourceGrant(w));
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  let withdrawn = false;
+  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { quote: async (input) => { if (!withdrawn) { withdrawn = true; await withdrawGrant(w); } return w.runtime.quotes.quote(input); } } };
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, runtime);
+  expect(withdrawn).toBe(true);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject(heldWith);
+  expect(await readStudioAssetFee(w.db, ACCOUNT, job.actionId)).toBeNull();
+  expect(w.sent).toHaveLength(0);
+ });
+
  test("a withdrawal that lands after admission stops the reservation in its transaction, and the make is held with the sentence", async () => {
   const { w, job } = await approved();
   let withdrawn = false;
