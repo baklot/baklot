@@ -20,7 +20,7 @@ import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/st
 import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
-import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_ASSET_MAKE_KIND, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_ASSET_MAKE_KIND, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord, type StudioLibraryRightsDeclaration } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
 import { recoverStudioMadeAsset } from "../../../../packages/pipeline/src/hosted/studio/asset-result.ts";
 import type { AssetScreenView, SharedProject } from "../../web/api-shared.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
@@ -44,7 +44,7 @@ const STATUS: Readonly<Record<string, number>> = {
  not_author: 403, verifier_refused: 403, not_found: 404, not_studio: 404, not_owner: 404,
  view_changed: 409, moved: 409, consumed: 409, below_committed: 409, too_many_runs: 409, notes_open: 409, not_waiting: 409, blocked: 409, too_many_productions: 409, nothing_to_share: 409, not_open: 409, expired: 410,
  unsupported_type: 415, too_large: 413, invalid_file: 400, invalid_name: 400, library_unavailable: 409, kind_not_made: 409, file_required: 409, name_taken: 409, busy: 409, holder_unavailable: 409,
- rights_missing: 409, rights_withdrawn: 409,
+ rights_missing: 409, rights_withdrawn: 409, rights_required: 409, kind_not_here: 409,
 };
 
 async function guarded<T>(fn: () => Promise<T>): Promise<T> {
@@ -427,10 +427,19 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     try { name = decodeURIComponent(String(ctx.headers["x-file-name"] ?? "")); }
     catch { throw new HttpError(400, "invalid_name"); }
     const declaredType = String(ctx.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
+    // What the owner says about the rights to the picture, and the place it is added for: with neither, the picture is refused, not kept.
+    const basis = ctx.headers["x-rights-basis"], holderId = ctx.headers["x-holder-id"], where = ctx.headers["x-rights-where"];
+    let rights: StudioLibraryRightsDeclaration | null = null;
+    if (typeof basis === "string" && typeof holderId === "string") {
+     let note: string | null = null;
+     try { note = typeof where === "string" ? decodeURIComponent(where) : null; }
+     catch { throw new HttpError(400, "invalid_body"); }
+     rights = { holderId, basis: basis as StudioLibraryRightsDeclaration["basis"], where: note };
+    }
     await guarded(async () => {
      const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
      if (ownerFence === undefined) throw new Error("the owner fence is missing");
-     const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body }, owner(session.accountId), ownerFence);
+     const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body }, owner(session.accountId), ownerFence, rights);
      ctx.json(200, { file: { artifactId: file.artifactId, digest: file.digest, mediaType: file.mediaType, bytes: file.bytes, name: file.name } });
     });
    },
@@ -463,7 +472,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
        ctx.json(200, { asset, actionId: null, requestId: made.requestId, workId: made.work.workId });
       } catch (error) {
        // The page already words these four refusals; the work's own codes become the ones it knows.
-       if (error instanceof StudioSharedWorkRefused) throw new StudioAssetNewRefused(error.code === "name_empty" ? "invalid_name" : error.code === "files_needed" ? "file_required" : error.code === "not_built" ? "kind_not_made" : "invalid_body", error.message);
+       if (error instanceof StudioSharedWorkRefused) throw new StudioAssetNewRefused(error.code === "name_empty" ? "invalid_name" : error.code === "files_needed" ? "file_required" : error.code === "not_built" ? "kind_not_made" : error.code === "kind_not_here" ? "kind_not_here" : "invalid_body", error.message);
        throw error;
       }
       return;

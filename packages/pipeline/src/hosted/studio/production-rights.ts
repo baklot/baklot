@@ -1,18 +1,18 @@
 import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
 import { recordIdSchema } from "../../../../core/src/studio/common.ts";
-import { STUDIO_OWN_PROJECT_ID, studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import { STUDIO_OWN_PROJECT_ID, studioProjectChain, type StudioProjects } from "../../../../core/src/studio/projects.ts";
 import type { RightsRecord } from "../../../../core/src/studio/rights.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
-import { readStudioRightsRecord, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioRightsHold } from "./rights-ledger.ts";
+import { readStudioRightsRecord, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_NONE_SENTENCE, StudioRightsHeld, studioRightsCover, studioRightsHold, studioRightsHoldDetail, studioRightsIndexPath, type StudioLayeredRightsRecord, type StudioRightsHold } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 
-/** Every record of the given layers, read inside the caller's transaction. */
-async function recordsOfLayers(tx: Pick<StateTransaction, "get">, accountId: string, layers: readonly StudioWriteLayer[]): Promise<RightsRecord[]> {
- const records: RightsRecord[] = [];
+/** Every record of the given layers with the layer it is recorded at, read inside the caller's transaction. */
+async function layeredRecordsOfLayers(tx: Pick<StateTransaction, "get">, accountId: string, layers: readonly StudioWriteLayer[]): Promise<StudioLayeredRightsRecord[]> {
+ const records: StudioLayeredRightsRecord[] = [];
  for (const layer of layers) {
   const raw = await tx.get<unknown>(studioRightsIndexPath(accountId, layer));
   if (raw === null) continue;
@@ -23,10 +23,15 @@ async function recordsOfLayers(tx: Pick<StateTransaction, "get">, accountId: str
   for (const id of ids) {
    const record = await readStudioRightsRecord(tx, accountId, layer, id);
    if (record === null) throw new StateValueIntegrityError("rights index names a missing record");
-   records.push(record);
+   records.push({ layer, record });
   }
  }
  return records;
+}
+
+/** Every record of the given layers, read inside the caller's transaction. */
+async function recordsOfLayers(tx: Pick<StateTransaction, "get">, accountId: string, layers: readonly StudioWriteLayer[]): Promise<RightsRecord[]> {
+ return (await layeredRecordsOfLayers(tx, accountId, layers)).map((entry) => entry.record);
 }
 
 /** Read exactly the production's inherited layers inside the caller's transaction. */
@@ -58,29 +63,35 @@ export async function readStudioRightsHold(reader: Pick<StateTransaction, "get">
 /** A Shared library make's hold: why, and the sentence the owner reads. */
 export interface StudioAssetRightsRefusal { readonly reason: "rights_missing" | "rights_withdrawn"; readonly detail: string }
 
-/** Every grant of the account that names this file, in any of its projects: a file is the same file wherever it is used. */
-async function grantsForFile(reader: Pick<StateTransaction, "get">, accountId: string, digest: string): Promise<RightsRecord[]> {
- const projects = await readStudioProjects(reader, accountId);
+/** Every grant of the account that names this file, with the project it is recorded at: a file is the same file wherever it is used. */
+async function grantsForFile(reader: Pick<StateTransaction, "get">, accountId: string, projects: StudioProjects, digest: string): Promise<StudioLayeredRightsRecord[]> {
  const layers = [STUDIO_OWN_PROJECT_ID, ...projects.projects.map((project) => project.projectId)].map((projectId): StudioWriteLayer => ({ kind: "project", projectId }));
- return (await recordsOfLayers(reader, accountId, layers)).filter((record) => record.cites === null && record.kind === "source_licence" && record.subject === digest);
+ return (await layeredRecordsOfLayers(reader, accountId, layers)).filter(({ record }) => record.cites === null && record.kind === "source_licence" && record.subject === digest);
 }
 
 /**
- * Whether the client's own file a Shared library make edits is covered, by the file's identity (its digest) across every grant of
- * the account, never by the project the make is for: a grant withdrawn on this file holds it in every project, and a file no grant
- * names is held as well, since the studio fails closed. A still an earlier make produced carries that make's rights and is not
- * asked. Like the production's hold, a listing of this is a snapshot: whoever spends on it reads it again inside the transaction.
+ * Whether the client's own file a Shared library make edits is covered. The file is found by its identity (its digest) among every
+ * grant of the account, but a grant's authority stays inside the project it is recorded at: only an active grant recorded at the
+ * make's own project, or at a project above it, covers the make, so one client's licence never authorizes another client's use.
+ * The hold reaches further than the cover, deliberately: a grant for this file withdrawn in any project holds a make that has no
+ * covering grant of its own (it reads as withdrawn here though the withdrawal was elsewhere), and a file that no grant names is
+ * held too, since the studio fails closed. A still an earlier make produced carries that make's rights and is not asked. Like the
+ * production's hold, a listing of this is a snapshot: whoever spends on it reads it again inside the transaction.
  */
 export async function readStudioAssetRightsHold(reader: Pick<StateTransaction, "get">, accountId: string, request: Pick<StudioAssetGenerationRequest, "assetRef" | "content">, at: string): Promise<StudioAssetRightsRefusal | null> {
  const base = request.content.draft.base;
  if (!base.artifactId.startsWith("source/")) return null;
- const grants = await grantsForFile(reader, accountId, base.digest);
- if (grants.length === 0) return { reason: "rights_missing", detail: STUDIO_RIGHTS_NONE_SENTENCE };
- const coverage = studioRightsCover(grants, { kind: "source_licence", subject: base.digest, at });
+ const projects = await readStudioProjects(reader, accountId);
+ const named = await grantsForFile(reader, accountId, projects, base.digest);
+ if (named.length === 0) return { reason: "rights_missing", detail: STUDIO_RIGHTS_NONE_SENTENCE };
+ let above: ReadonlySet<string>;
+ try { above = new Set(studioProjectChain(projects, request.assetRef.projectId).map((project) => project.projectId)); }
+ catch { above = new Set(); }
+ const coverage = studioRightsCover(named.filter(({ layer }) => layer.kind === "project" && above.has(layer.projectId)).map(({ record }) => record), { kind: "source_licence", subject: base.digest, at });
  if (coverage.covered) return null;
- if (coverage.reason === "rights_missing") return { reason: "rights_missing", detail: "The source licence on record for this file does not cover this use. Record one that does, under Sources & rights." };
- const grant = grants.find((record) => record.status === "withdrawn") ?? grants[0]!;
- return { reason: "rights_withdrawn", detail: studioRightsHoldDetail({ reason: "rights_withdrawn", use: grant, grant }, "this file") };
+ const withdrawn = named.map(({ record }) => record).find((record) => record.status === "withdrawn");
+ if (withdrawn !== undefined) return { reason: "rights_withdrawn", detail: studioRightsHoldDetail({ reason: "rights_withdrawn", use: withdrawn, grant: withdrawn }, "this file") };
+ return { reason: "rights_missing", detail: STUDIO_RIGHTS_ELSEWHERE_SENTENCE };
 }
 
 /** Refuses with the typed hold when the file a Shared library make edits is no longer covered. */

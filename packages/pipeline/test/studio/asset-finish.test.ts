@@ -36,7 +36,6 @@ import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { validPng } from "./fixtures/raster.ts";
-import { recordSourceGrant } from "./fixtures/source-grant.ts";
 
 interface World {
   readonly db: MemoryStateDatabase;
@@ -182,11 +181,9 @@ function proposalsRefusedWhile(db: MemoryStateDatabase, control: { on: boolean }
   }))) as typeof db.transaction;
 }
 
-/** The owner's reference image, uploaded, with the source licence for that file on record: a paid make from a client's file needs one. */
+/** The owner's reference image, uploaded with their declaration, which is the source licence a paid make from a client's file needs. */
 async function uploadReference(w: World) {
-  const file = await storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence);
-  await recordSourceGrant(w.db, ACCOUNT, file.digest, NOW);
-  return file;
+  return storeStudioLibraryUpload(w.rt, ACCOUNT, { name: "Reference.png", declaredType: "image/png", bytes: REFERENCE }, OWNER, ownerFence, { holderId: "own", basis: "licensed", where: null });
 }
 
 /** A world with the library, the owner, a fal key, a fake provider that finishes, and a fake fal result host. Nothing leaves the process. */

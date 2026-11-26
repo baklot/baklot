@@ -504,7 +504,7 @@ async function renderSharedLibrary(context: RouteContext, signedIn: SessionView)
   show("shared-library", `Shared library · ${view.client.title}`, [screens.sharedLibraryScreen(view, {
     filter: (kind, where) => router.navigate(screens.sharedLibraryPath(projectId, { kind, where })),
     newAsset: {
-      upload: (file) => sent(api.uploadLibraryFile(signedIn.csrfToken, file)),
+      upload: (file, rights) => sent(api.uploadLibraryFile(signedIn.csrfToken, file, rights)),
       make: (body) => sent(api.makeSharedAsset(signedIn.csrfToken, body)),
       go: (path) => router.navigate(path),
     },

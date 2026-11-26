@@ -5,7 +5,8 @@ import { agentExecutorPath } from "../../src/hosted/studio/agent-records.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { studioLayerRoot, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { readStudioAssetState, StudioSharedRefused } from "../../src/hosted/studio/shared-change.ts";
-import { advanceStudioSharedWork, askStudioSharedChange, createStudioSharedAsset, listStudioSharedWork, readStudioSharedWork, readStudioSharedWorkBrief, readStudioSharedWorkById, recordStudioSharedAgentOutput, sendBackStudioSharedWork, StudioSharedWorkRefused } from "../../src/hosted/studio/shared-work.ts";
+import { advanceStudioSharedWork, askStudioSharedChange, createStudioSharedAsset, listStudioSharedWork, readStudioSharedWork, readStudioSharedWorkBrief, readStudioSharedWorkById, recordStudioSharedAgentOutput, sendBackStudioSharedWork, StudioSharedWorkRefused, studioSharedKindHolders } from "../../src/hosted/studio/shared-work.ts";
+import { createStudioProject } from "../../src/hosted/studio/projects.ts";
 
 const accountId = "shared-work-owner";
 const person: StudioPerson = { kind: "person", accountId };
@@ -213,4 +214,22 @@ test("work queued on version 1 stays answerable after a person's edit moves the 
   const { proposalId } = await recordStudioSharedAgentOutput(rt, accountId, work, output(2), allow);
   expect((await readStudioAssetState(db, accountId, asset)).pending).toMatchObject({ proposalId, writes: [{ baseRevision: 2 }] });
   expect(await readStudioSharedWork(db, accountId, asset)).toEqual([]);
+});
+
+test("Make it refuses a kind the project cannot hold before it queues anything, from the shared-assets contract: no intro or ident for a series, no brand for a series", async () => {
+  const { rt } = await accepted();
+  const series = (await createStudioProject(rt, accountId, person, { createToken: "series-holder", parent: "own", kind: "series", title: "Series" })).projectId;
+  const files = [{ name: "mark.svg", digest: `sha256:${"a".repeat(64)}`, mediaType: "image/svg+xml", bytes: 2048 }];
+  await expect(createStudioSharedAsset(rt, accountId, person, { asset: { projectId: series, type: "ident", key: "open" }, kind: "intros-idents", name: "Open", words: null, files: [] })).rejects.toMatchObject({ code: "kind_not_here" });
+  await expect(createStudioSharedAsset(rt, accountId, person, { asset: { projectId: series, type: "brand", key: "brand" }, kind: "brand", name: "Brand", words: null, files })).rejects.toMatchObject({ code: "kind_not_here" });
+  expect(await listStudioSharedWork(rt.db, accountId)).toEqual([]);
+  const look = await createStudioSharedAsset(rt, accountId, person, { asset: { projectId: series, type: "direction-book", key: "direction-book" }, kind: "looks-rules", name: "Look", words: null, files: [] });
+  expect(look.work).toMatchObject({ kind: "make", state: "queued" });
+  const ident = await createStudioSharedAsset(rt, accountId, person, { asset: { projectId: "own", type: "ident", key: "open" }, kind: "intros-idents", name: "Open", words: null, files: [] });
+  expect(ident.work).toMatchObject({ kind: "make", state: "queued" });
+  expect(studioSharedKindHolders("intros-idents")).toEqual(["client", "brand", "campaign"]);
+  expect(studioSharedKindHolders("brand")).toEqual(["client", "brand"]);
+  expect(studioSharedKindHolders("sources-rights")).not.toContain("client");
+  expect(studioSharedKindHolders("characters-voices")).toContain("series");
+  expect(studioSharedKindHolders("characters-voices")).not.toContain("production");
 });

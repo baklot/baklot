@@ -9,7 +9,8 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { readOperationLedger } from "../../src/hosted/operation-ledger.ts";
 import { createStudioProject } from "../../src/hosted/studio/projects.ts";
-import { recordStudioRights, STUDIO_RIGHTS_NONE_SENTENCE } from "../../src/hosted/studio/rights-ledger.ts";
+import { recordStudioRights, STUDIO_RIGHTS_ELSEWHERE_SENTENCE, STUDIO_RIGHTS_NONE_SENTENCE } from "../../src/hosted/studio/rights-ledger.ts";
+import { readStudioAssetRightsHold } from "../../src/hosted/studio/production-rights.ts";
 import { recordSourceGrant, sourceGrantFor } from "./fixtures/source-grant.ts";
 import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
@@ -699,6 +700,7 @@ describe("rights a Shared library make relies on", () => {
   expect(w.sent).toHaveLength(0);
  });
 
+ // Deliberately conservative: a withdrawal found anywhere for the file holds a make that has no covering grant of its own, and it reads as withdrawn here though it happened in another project.
  test("a grant withdrawn on the same file in another project holds the make in this one: the file's identity decides, not the project chain", async () => {
   const w = await world({ grant: false });
   const rt = { db: w.db, clock: () => NOW, maxClockSkewMs: 0 } as unknown as StudioRuntime;
@@ -730,5 +732,49 @@ describe("rights a Shared library make relies on", () => {
   await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
   expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "waiting_approval", outcome: null, fee: { status: "waiting_approval" } });
   expect(w.sent).toHaveLength(0);
+ });
+
+ /** A project of the account, made through the studio's own writer. */
+ const projectIn = async (w: World, token: string, parent: string | null, kind: "client" | "series"): Promise<string> =>
+  (await createStudioProject({ db: w.db, clock: () => NOW, maxClockSkewMs: 0 } as unknown as StudioRuntime, ACCOUNT, OWNER, { createToken: token, parent, kind, title: token })).projectId;
+ /** An active source licence for the world's file, recorded at one project. */
+ const grantAt = (w: World, projectId: string, useId = "source_grant") =>
+  recordStudioRights(w.db, ACCOUNT, { kind: "project", projectId }, { ...sourceGrantFor(ACCOUNT, w.input.content.draft.base.digest, NOW, useId), scopeId: projectId });
+ /** The hold a make of the world's file in one project meets, read as admission reads it. */
+ const holdIn = (w: World, projectId: string) =>
+  w.db.transaction((tx) => readStudioAssetRightsHold(tx, ACCOUNT, { assetRef: { ...w.input.asset, projectId, version: 1 }, content: w.input.content } as never, new Date(NOW).toISOString()));
+
+ test("an active grant on another client does not authorize this make: it is held with the sentence for this place, and nothing is sent", async () => {
+  const w = await world({ grant: false });
+  await grantAt(w, await projectIn(w, "client-b", null, "client"));
+  const job = await enqueueStudioAssetGeneration(w.db, ACCOUNT, w.input, w.options);
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(await readStudioMediaJob(w.db, ADDRESS, job.actionId)).toMatchObject({ state: "held", outcome: { outcome: "held", reason: "rights_missing", detail: STUDIO_RIGHTS_ELSEWHERE_SENTENCE } });
+  expect(w.sent).toHaveLength(0);
+ });
+
+ test("the make's own grant still covers it while another client's grant for the same file is on record", async () => {
+  const { w, job } = await approved();
+  await grantAt(w, await projectIn(w, "client-b", null, "client"));
+  await advanceStudioMediaJob(w.db, ADDRESS, job.actionId, w.runtime);
+  expect(w.sent).toHaveLength(1);
+ });
+
+ test("a grant covers the project it is recorded at and the projects inside it, never the projects above it or beside it", async () => {
+  const w = await world({ grant: false });
+  const client = await projectIn(w, "scope-client", null, "client");
+  const series = await projectIn(w, "scope-series", client, "series");
+  const beside = await projectIn(w, "scope-beside", null, "client");
+  await grantAt(w, client);
+  expect(await holdIn(w, client)).toBeNull();
+  expect(await holdIn(w, series)).toBeNull();
+  expect(await holdIn(w, beside)).toMatchObject({ reason: "rights_missing", detail: STUDIO_RIGHTS_ELSEWHERE_SENTENCE });
+  expect(await holdIn(w, "own")).toMatchObject({ reason: "rights_missing" });
+  const inside = await world({ grant: false });
+  const outer = await projectIn(inside, "inner-client", null, "client");
+  const inner = await projectIn(inside, "inner-series", outer, "series");
+  await grantAt(inside, inner);
+  expect(await holdIn(inside, inner)).toBeNull();
+  expect(await holdIn(inside, outer)).toMatchObject({ reason: "rights_missing", detail: STUDIO_RIGHTS_ELSEWHERE_SENTENCE });
  });
 });

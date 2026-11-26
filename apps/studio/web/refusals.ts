@@ -407,6 +407,8 @@ export function recordingRefusal(error: unknown): string {
 export const FILES_FIRST = "Add the client's files first.";
 /** The one kind the studio makes from words and a file, said when another is chosen (`kind_not_made`). */
 export const KIND_NOT_MADE = "The studio can make characters and voices. It cannot make this kind yet.";
+/** The sentence for a picture added with no word on its rights (`rights_required`): the studio records the answer as the owner's source licence. */
+export const RIGHTS_FIRST = "Say what rights you have for this picture.";
 /** The picture types the library takes. */
 export const PICTURE_TYPES = "Add a PNG, JPEG or WebP picture.";
 /** The sentence for a name the studio cannot use (`invalid_name`). */
@@ -425,6 +427,9 @@ export function libraryFileRefusal(error: unknown): string {
       case "payload_too_large": return FILE_TOO_LARGE;
       case "invalid_name": return NAME_INVALID;
       case "invalid_file": return "This file could not be read. Add another.";
+      case "rights_required": return RIGHTS_FIRST;
+      case "invalid_body": return "The rights for this picture could not be read. Choose them again.";
+      case "holder_unavailable": return "This place is not available. Choose another.";
       case "library_unavailable": return "The library cannot take files right now. Try again.";
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;
@@ -441,6 +446,7 @@ export function assetMakeRefusal(error: unknown): string {
       case "file_required": return FILES_FIRST;
       case "invalid_name": return NAME_INVALID;
       case "holder_unavailable": return HOLDER_UNAVAILABLE;
+      case "kind_not_here": return "This kind cannot be shared in that place. Choose another place, or another kind.";
       case "payload_too_large": return FILE_TOO_LARGE;
       case "name_taken": return "Something shared there already has this name.";
       case "busy": return "Something is already being made there. Try again once it is ready.";
@@ -459,7 +465,7 @@ export function feeRefusal(error: unknown): string {
     switch (error.code) {
       case "moved": return "The quote changed. Reload to see the new one.";
       case "rights_withdrawn": return "The source licence for this file was withdrawn. Productions that relied on it are held until each use is recorded under a new grant.";
-      case "rights_missing": return "No rights are on record for this file. Record a source licence for it, under Sources & rights, before it is used.";
+      case "rights_missing": return "The rights on record for this file do not cover this use. Add the picture again and say what rights you have for it.";
       case "not_found": return "This quote is not open any more. Reload to see where it stands.";
       case "csrf_refused":
       case "origin_refused": return REQUEST_REFUSED;

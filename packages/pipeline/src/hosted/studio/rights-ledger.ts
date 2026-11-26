@@ -162,41 +162,54 @@ function checkLayer(projects: StudioProjects, layer: StudioWriteLayer, record: R
 
 /** Create one grant or use. A cited grant and its withdrawal are read in the same transaction. */
 export async function recordStudioRights(db: StateDatabase, accountId: string, layer: StudioWriteLayer, record: RightsRecord): Promise<void> {
+ await db.transaction((tx) => recordStudioRightsInTransaction(tx, accountId, layer, record));
+}
+
+/**
+ * Everything a new grant or use needs read and checked inside a transaction the caller owns, and the writes that record it, which the
+ * caller runs once its own reads are done: a transaction reads everything before it writes anything.
+ */
+export async function prepareStudioRightsInTransaction(tx: StateTransaction, accountId: string, layer: StudioWriteLayer, record: RightsRecord): Promise<() => void> {
  const entry = checkedRecord(record);
  if (entry.status !== "active" || validMoment(entry.recordedAt) === null || (entry.terms.expires !== undefined && validMoment(entry.terms.expires) === null)) throw new StateConflict("new rights records must be active and dated");
  if ((entry.recordedBy.kind === "person" && entry.recordedBy.accountId !== accountId) || (entry.recordedBy.kind === "agent" && entry.recordedBy.onBehalfOf !== accountId)) throw new StateConflict("rights record belongs to another account");
  if (entry.cites !== null && (layer.kind !== "production" || entry.cites === entry.useId)) throw new StateConflict("a rights use must cite a grant for its production");
- await db.transaction(async (tx) => {
-  const projects = projectsOf(await tx.get<unknown>(studioProjectsPath(accountId)));
-  const layers = checkLayer(projects, layer, entry);
-  if (layer.kind === "production" && await tx.get(hostedProductionPath(accountId, layer.productionId)) === null) throw new StateConflict("rights production does not exist");
-  const indexPath = studioRightsIndexPath(accountId, layer);
-  const indexValue = await tx.get<unknown>(indexPath);
-  const index = checkedIndex(indexValue);
-  const path = studioRightsPath(accountId, layer, entry.useId);
-  if (index.recordIds.includes(entry.useId) || await tx.get(path) !== null || await tx.get(studioRightsHistoryPath(accountId, layer, entry.useId, 1)) !== null) throw new StateConflict("rights record already exists");
-  if (entry.cites !== null) {
-   const grants: RightsRecord[] = [];
-   for (const candidate of layers) {
-    const grant = await readStudioRightsRecord(tx, accountId, candidate, entry.cites);
-    if (grant !== null) grants.push(grant);
-   }
-   const coverage = matchingGrant(grants, { kind: entry.kind, subject: entry.subject, at: entry.recordedAt, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites);
-   if (!coverage.covered) throw new StateConflict(`rights use is not covered: ${coverage.reason}`);
+ const projects = projectsOf(await tx.get<unknown>(studioProjectsPath(accountId)));
+ const layers = checkLayer(projects, layer, entry);
+ if (layer.kind === "production" && await tx.get(hostedProductionPath(accountId, layer.productionId)) === null) throw new StateConflict("rights production does not exist");
+ const indexPath = studioRightsIndexPath(accountId, layer);
+ const indexValue = await tx.get<unknown>(indexPath);
+ const index = checkedIndex(indexValue);
+ const path = studioRightsPath(accountId, layer, entry.useId);
+ if (index.recordIds.includes(entry.useId) || await tx.get(path) !== null || await tx.get(studioRightsHistoryPath(accountId, layer, entry.useId, 1)) !== null) throw new StateConflict("rights record already exists");
+ if (entry.cites !== null) {
+  const grants: RightsRecord[] = [];
+  for (const candidate of layers) {
+   const grant = await readStudioRightsRecord(tx, accountId, candidate, entry.cites);
+   if (grant !== null) grants.push(grant);
   }
-  if (entry.replaces !== undefined && entry.replaces !== null) {
-   // The only way a use ends is a later use that names it: one of the same kind, subject and scope, and never one another use already replaced.
-   const earlier = await readStudioRightsRecord(tx, accountId, layer, entry.replaces);
-   if (earlier === null || earlier.cites === null || earlier.kind !== entry.kind || earlier.subject !== entry.subject || earlier.scope !== entry.scope || (earlier.scopeId ?? null) !== (entry.scopeId ?? null)) throw new StateConflict("a use replaces an earlier use of the same kind, subject and scope");
-   for (const id of index.recordIds) {
-    if ((await readStudioRightsRecord(tx, accountId, layer, id))?.replaces === entry.replaces) throw new StateConflict("that use is already replaced");
-   }
+  const coverage = matchingGrant(grants, { kind: entry.kind, subject: entry.subject, at: entry.recordedAt, terms: entry.terms, scope: entry.scope, scopeId: entry.scopeId }, entry.cites);
+  if (!coverage.covered) throw new StateConflict(`rights use is not covered: ${coverage.reason}`);
+ }
+ if (entry.replaces !== undefined && entry.replaces !== null) {
+  // The only way a use ends is a later use that names it: one of the same kind, subject and scope, and never one another use already replaced.
+  const earlier = await readStudioRightsRecord(tx, accountId, layer, entry.replaces);
+  if (earlier === null || earlier.cites === null || earlier.kind !== entry.kind || earlier.subject !== entry.subject || earlier.scope !== entry.scope || (earlier.scopeId ?? null) !== (entry.scopeId ?? null)) throw new StateConflict("a use replaces an earlier use of the same kind, subject and scope");
+  for (const id of index.recordIds) {
+   if ((await readStudioRightsRecord(tx, accountId, layer, id))?.replaces === entry.replaces) throw new StateConflict("that use is already replaced");
   }
-  const next = { recordIds: [...index.recordIds, entry.useId] };
-  assertStateMutationBudget([entry, next]);
+ }
+ const next = { recordIds: [...index.recordIds, entry.useId] };
+ assertStateMutationBudget([entry, next]);
+ return () => {
   tx.create(path, entry);
   if (indexValue === null) tx.create(indexPath, next); else tx.set(indexPath, next);
- });
+ };
+}
+
+/** The same write inside a transaction the caller owns, so a grant commits with the act that records it, or not at all. */
+export async function recordStudioRightsInTransaction(tx: StateTransaction, accountId: string, layer: StudioWriteLayer, record: RightsRecord): Promise<void> {
+ (await prepareStudioRightsInTransaction(tx, accountId, layer, record))();
 }
 
 /** Read every layer from one snapshot, including each grant's current withdrawal. */
@@ -241,8 +254,11 @@ export function studioRightsCitedGrant(records: readonly StudioLayeredRightsReco
 /** What the asset page says under a withdrawn grant and what a held admission says: one sentence (addendum 79). */
 export const STUDIO_RIGHTS_HELD_SENTENCE = "Productions that relied on it are held until each use is recorded under a new grant.";
 
-/** What a held make says when no grant is on record for its file at all, and how to add one. */
-export const STUDIO_RIGHTS_NONE_SENTENCE = "No rights are on record for this file. Record a source licence for it, under Sources & rights, before it is used.";
+/** What a held make says when no grant is on record for its file at all, and how to add one: a picture's rights are declared when it is added. */
+export const STUDIO_RIGHTS_NONE_SENTENCE = "No rights are on record for this file. Add the picture again and say what rights you have for it.";
+
+/** What a held make says when grants are on record for its file, but none of them is recorded for this place. */
+export const STUDIO_RIGHTS_ELSEWHERE_SENTENCE = "The rights on record for this file do not cover this place. Add the picture again here and say what rights you have for it.";
 
 const KIND_WORDS: Readonly<Record<RightsKind, string>> = { likeness: "likeness", voice: "voice", consent: "consent", source_licence: "source licence", music_licence: "music licence" };
 

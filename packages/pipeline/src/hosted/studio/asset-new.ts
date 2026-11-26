@@ -1,14 +1,18 @@
 import { withArtifactScope } from "../../../../core/src/gcs-store.ts";
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
-import { localIdSchema } from "../../../../core/src/studio/common.ts";
+import { localIdSchema, recordIdSchema } from "../../../../core/src/studio/common.ts";
+import { studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import type { RightsRecord } from "../../../../core/src/studio/rights.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { readStudioAssetFee, type StudioAssetFee } from "./asset-fee-record.ts";
 import { readStudioAssetGenerationRequest, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequestInput, type StudioCastGenerationContent } from "./asset-generation-request.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID, ensureStudioLibrary, isStudioLibrary, studioLibraryAddress } from "./library.ts";
 import { enqueueStudioAssetGeneration, readStudioMediaJob } from "./media-jobs.ts";
+import { readStudioProjects } from "./projects.ts";
 import { readStudioLedger } from "./provider-views.ts";
 import { normalizeStudioRaster } from "./raster-upload.ts";
+import { prepareStudioRightsInTransaction, readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import { readStudioLayerArtifact } from "./scope-store.ts";
 import { prepareStudioSharedAssetIndex } from "./shared-asset-index.ts";
@@ -26,7 +30,7 @@ export const STUDIO_LIBRARY_UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export const STUDIO_ASSET_MAKE_KIND = "characters-voices" as const;
 
 export type StudioAssetNewRefusalCode = "unsupported_type" | "too_large" | "invalid_file" | "invalid_name" | "invalid_body"
-  | "library_unavailable" | "kind_not_made" | "file_required" | "name_taken" | "busy" | "holder_unavailable" | "view_changed" | "not_found";
+  | "library_unavailable" | "kind_not_made" | "kind_not_here" | "file_required" | "rights_required" | "name_taken" | "busy" | "holder_unavailable" | "view_changed" | "not_found";
 
 export class StudioAssetNewRefused extends Error {
   constructor(readonly code: StudioAssetNewRefusalCode, message: string) {
@@ -43,6 +47,19 @@ export interface StudioLibraryFileRecord {
   readonly bytes: number;
   readonly name: string;
 }
+
+/** What a person may say about the rights to a picture they add: they made it, it is licensed to them or their client, or it is stock they hold a licence for. */
+export const STUDIO_LIBRARY_RIGHTS_BASES = ["made", "licensed", "stock"] as const;
+export type StudioLibraryRightsBasis = (typeof STUDIO_LIBRARY_RIGHTS_BASES)[number];
+/** The owner's declaration for a picture they add: what rights they hold, where the licence is, and the place it is added for. */
+export interface StudioLibraryRightsDeclaration {
+  readonly holderId: string;
+  readonly basis: StudioLibraryRightsBasis;
+  readonly where: string | null;
+}
+const LICENCE_NOTE = /^[^\u0000-\u001f\u007f]{1,300}$/;
+/** A declaration of the same file made again after a withdrawal is a new grant; this bounds how many the studio will keep for one declaration. */
+const RIGHTS_DECLARATION_LIMIT = 50;
 
 export interface StudioAssetMakeRecord {
   readonly format: "studio-asset-make-v1";
@@ -99,6 +116,11 @@ export function studioLibraryFilePath(accountId: string, artifactId: string): st
   return `${hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)}/libraryFiles/${Buffer.from(artifactId, "utf8").toString("base64url")}`;
 }
 
+/** The declaration a source licence grant names by digest, kept so the words the owner gave stay readable. */
+export function studioLibraryRightsPath(accountId: string, holderId: string, useId: string): string {
+  return `${hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)}/libraryRights/${Buffer.from(`${holderId}/${useId}`, "utf8").toString("base64url")}`;
+}
+
 export function studioAssetMakePath(accountId: string, projectId: string, key: string): string {
   return `${hostedProductionPath(accountId, STUDIO_LIBRARY_PRODUCTION_ID)}/assetMakes/${Buffer.from(`${projectId}/${key}`, "utf8").toString("base64url")}`;
 }
@@ -118,11 +140,58 @@ function uploadFence(accountId: string, person: StudioAssetGenerationRequestInpu
   };
 }
 
+function checkedRights(rights: StudioLibraryRightsDeclaration | null): StudioLibraryRightsDeclaration {
+  if (rights === null) throw new StudioAssetNewRefused("rights_required", "Say what rights you have for this picture.");
+  const where = rights.where === null ? null : rights.where.trim();
+  if (!recordIdSchema.safeParse(rights.holderId).success || !(STUDIO_LIBRARY_RIGHTS_BASES as readonly string[]).includes(rights.basis)
+    || (where !== null && where !== "" && !LICENCE_NOTE.test(where))) throw new StudioAssetNewRefused("invalid_body", "The rights for this picture could not be read.");
+  return { holderId: rights.holderId, basis: rights.basis, where: where === "" ? null : where };
+}
+
+async function requireHolder(db: StateDatabase, accountId: string, holderId: string): Promise<void> {
+  try { studioProjectChain(await readStudioProjects(db, accountId), holderId); }
+  catch { throw new StudioAssetNewRefused("holder_unavailable", "This place is not available."); }
+}
+
+/**
+ * The owner's declaration, recorded as the source licence the studio needs before it edits this picture for pay: a grant of kind
+ * source licence, its subject the file's digest, its scope the place the picture is added for. The words the owner gave are kept
+ * beside it and the grant names them by digest. The same declaration of the same file is one grant; one that was withdrawn is
+ * recorded again as a new grant, which is how a withdrawn picture is used again. The reads come first and the writes are returned, so
+ * the caller can read what it needs before it writes the file's record.
+ */
+async function prepareLibraryFileRights(tx: StateTransaction, accountId: string, digest: string, rights: StudioLibraryRightsDeclaration, atMs: number): Promise<() => void> {
+  const layer = { kind: "project", projectId: rights.holderId } as const;
+  const declaration = { format: "studio-library-rights-v1", subject: digest, holderId: rights.holderId, basis: rights.basis, where: rights.where };
+  const evidenceDigest = studioDigest(declaration);
+  const stem = `source-${evidenceDigest.slice("sha256:".length, "sha256:".length + 16)}`;
+  for (let attempt = 1; attempt <= RIGHTS_DECLARATION_LIMIT; attempt += 1) {
+    const useId = attempt === 1 ? stem : `${stem}-${attempt}`;
+    const earlier = await readStudioRightsRecord(tx, accountId, layer, useId);
+    if (earlier === null) {
+      const grant: RightsRecord = {
+        schemaVersion: 1, useId, kind: "source_licence", subject: digest, scope: "project", scopeId: rights.holderId, evidenceDigest,
+        terms: { commercialUse: "allowed" }, recordedBy: { kind: "person", accountId }, recordedAt: new Date(atMs).toISOString(),
+        status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
+      };
+      const record = await prepareStudioRightsInTransaction(tx, accountId, layer, grant);
+      return () => {
+        tx.create(studioLibraryRightsPath(accountId, rights.holderId, useId), declaration);
+        record();
+      };
+    }
+    if (earlier.status === "active") return () => {};
+  }
+  throw new StateConflict("this picture has been declared and withdrawn too many times");
+}
+
 /**
  * Keep one client file in the owner's library. The picture is decoded and written again as a clean PNG with one frame and no
- * metadata, and that new file is what is stored. Every write the upload commits runs under the owner's live standing.
+ * metadata, and that new file is what is stored. Every write the upload commits runs under the owner's live standing. The owner
+ * says what rights they hold in the picture, and that declaration is recorded as their source licence for the file in the same
+ * transaction as the file's record: a picture is never kept without it.
  */
-export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence): Promise<StudioLibraryFileRecord> {
+export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: string, input: { readonly name: string; readonly declaredType: string; readonly bytes: Uint8Array }, person: StudioAssetGenerationRequestInput["actor"], ownerFence: StudioAssetGenerationOwnerFence, rights: StudioLibraryRightsDeclaration | null): Promise<StudioLibraryFileRecord> {
   const name = input.name.trim();
   if (name.length < 1 || Buffer.byteLength(name, "utf8") > 200 || !TEXT_LINE.test(name)) throw new StudioAssetNewRefused("invalid_name", "The file name is not valid.");
   if (!isStudioLibraryUploadType(input.declaredType)) throw new StudioAssetNewRefused("unsupported_type", "The studio takes PNG, JPEG or WebP files.");
@@ -134,6 +203,8 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
   const clean = await normalizeStudioRaster(input.bytes, declaredType);
   if (!clean.ok) throw new StudioAssetNewRefused("invalid_file", "The file is not one whole picture the studio can open.");
   if (clean.bytes.length > STUDIO_LIBRARY_UPLOAD_MAX_BYTES) throw new StudioAssetNewRefused("too_large", "The picture is larger than 20 MB once it is cleaned. Add a smaller one.");
+  const declaration = checkedRights(rights);
+  await requireHolder(rt.db, accountId, declaration.holderId);
   const media = rt.media;
   if (media === undefined) throw new StudioAssetNewRefused("library_unavailable", "The shared library is not available.");
   const fence = uploadFence(accountId, person, ownerFence);
@@ -164,12 +235,16 @@ export async function storeStudioLibraryUpload(rt: StudioRuntime, accountId: str
     const path = studioLibraryFilePath(accountId, artifactId);
     await rt.db.transaction(async (tx) => {
       await fence(tx);
-      if (await tx.get(path) === null) tx.create(path, record);
-      else tx.set(path, record);
+      const known = await tx.get(path) !== null;
+      const declared = await prepareLibraryFileRights(tx, accountId, record.digest, declaration, now);
+      if (known) tx.set(path, record);
+      else tx.create(path, record);
+      declared();
     });
     return record;
   } catch (error) {
     if (error instanceof StateConflict && error.message.includes("requires the account owner")) throw new StudioAssetNewRefused("not_found", "Asset not found.");
+    if (error instanceof StateConflict && error.message.includes("rights project does not exist")) throw new StudioAssetNewRefused("holder_unavailable", "This place is not available.");
     throw error;
   }
 }

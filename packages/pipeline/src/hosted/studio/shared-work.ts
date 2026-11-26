@@ -5,6 +5,7 @@ import type { StudioAgentRoleId } from "../../../../core/src/studio/agent-roles.
 import { studioAssetRefSchema, type StudioAssetRef } from "../../../../core/src/studio/asset-ref.ts";
 import { digestSchema, timestampSchema } from "../../../../core/src/studio/common.ts";
 import { STUDIO_OWN_PROJECT_ID, studioProjectChain } from "../../../../core/src/studio/projects.ts";
+import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import { STUDIO_SHARED_ASSET_KINDS, validateSharedRequest, type SharedRequest, type StudioSharedAssetKind } from "../../../../core/src/studio/shared-request.ts";
 import type { Json, StateTransaction } from "../production-state.ts";
@@ -32,7 +33,7 @@ export interface StudioSharedWorkRecord extends StudioSharedAgentWork {
 }
 export type StudioSharedWorkAct = { readonly kind: "shared_request" | "asset_note" | "send_back"; readonly asset: StudioAssetRef; readonly id: string };
 export type StudioSharedWorkStart = { readonly kind: "queued" | "exists"; readonly work: StudioSharedWorkRecord } | { readonly kind: "not_built" };
-export type StudioSharedWorkRefusalCode = "name_empty" | "files_needed" | "not_built" | "invalid_body";
+export type StudioSharedWorkRefusalCode = "name_empty" | "files_needed" | "kind_not_here" | "not_built" | "invalid_body";
 export class StudioSharedWorkRefused extends Error {
   constructor(readonly code: StudioSharedWorkRefusalCode, message: string) { super(message); this.name = "StudioSharedWorkRefused"; }
 }
@@ -82,6 +83,16 @@ export function studioSharedAssetOfKind(kind: string, projectId: string, name: s
     case "sources-rights": return { projectId, type: "references", key: "references" };
     default: return null;
   }
+}
+
+/**
+ * The kinds of project a `Make it` of this kind may be shared with: the layers of the asset it makes, from the shared-assets
+ * contract, never a production. The form lists only these, and the request is refused for any other before work is queued.
+ */
+export function studioSharedKindHolders(kind: string): readonly string[] {
+  const asset = studioSharedAssetOfKind(kind, STUDIO_OWN_PROJECT_ID, "name");
+  const definition = asset === null || asset.type === "rights" ? undefined : sharedAssetDefinitionOf(asset.type);
+  return definition === undefined ? [] : definition.layers.filter((layer) => layer !== "production");
 }
 
 const indexSchema = z.object({ workIds: z.array(z.string().min(1)) }).strict().refine((index) => new Set(index.workIds).size === index.workIds.length);
@@ -248,6 +259,9 @@ export async function createStudioSharedAsset(rt: Pick<StudioRuntime, "db" | "cl
   if (name === "") throw new StudioSharedWorkRefused("name_empty", "Give it a name.");
   if (!STUDIO_SHARED_ASSET_KINDS.includes(input.kind)) throw new StudioSharedWorkRefused("invalid_body", "Choose what to make.");
   if ((input.kind === "brand" || input.kind === "products") && input.files.length === 0) throw new StudioSharedWorkRefused("files_needed", "Add the client's files first.");
+  // The asset must be one the project can hold: a request the proposal writer would always refuse is never queued.
+  const holder = studioProjectChain(await readStudioProjects(rt.db, accountId), input.asset.projectId).at(-1)?.kind;
+  if (holder === undefined || !studioSharedKindHolders(input.kind).includes(holder)) throw new StudioSharedWorkRefused("kind_not_here", "This kind cannot be shared there. Choose another place.");
   const requestId = `req_${randomBytes(16).toString("hex")}`;
   const request = validateSharedRequest({ schemaVersion: 1, requestId, asset: input.asset, kind: input.kind, name, words: input.words, files: input.files, createdAt: timestamp(rt), createdBy: person });
   if (!request.valid) throw new StudioSharedWorkRefused("invalid_body", "The request does not validate.");
