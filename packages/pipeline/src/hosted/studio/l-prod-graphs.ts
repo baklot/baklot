@@ -4,6 +4,7 @@ export const STUDIO_REEL_AUDIO_RATE = 48_000;
 export const STUDIO_LOOP_CROSSFADE_FRAMES = 12;
 export const STUDIO_LOOP_MIN_FRAMES = 24;
 export const STUDIO_LOOP_MAX_FRAMES = 360;
+export const STUDIO_HOLD_MAX_FRAMES = 14_400;
 
 export interface StudioPictureSegmentClip {
   readonly start: number;
@@ -129,6 +130,20 @@ export function studioLoopSeamGraph(s: { quarterWidth: number; quarterHeight: nu
   return graphSize(`[0:v:0]split=2[a][b];[b]trim=end_frame=1,setpts=PTS-STARTPTS[z];[a][z]concat=n=2:v=1:a=0,scale=${width}:${height}:flags=area,format=gray,tblend=all_mode=difference,scale=${Math.floor(width / 10)}:${Math.floor(height / 10)}:flags=area,signalstats,metadata=mode=print:key=lavfi.signalstats.YMAX:file=-[out]`);
 }
 
+/** The approved still held for a shot's frames: the plan's raster and rate, nothing else. */
+export function studioStillHoldGraph(s: { width: number; height: number; fps: number; frames: number }): string {
+  const width = pictureDimension(s.width), height = pictureDimension(s.height), fps = frameRate(s.fps);
+  const frames = integer(s.frames, 1, STUDIO_HOLD_MAX_FRAMES);
+  return graphSize(`[0:v:0]fps=${fps},trim=end_frame=${frames},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[out]`);
+}
+
+/** Licensed footage cut to a shot's frames at the plan's raster and rate. */
+export function studioSourceConformGraph(s: { width: number; height: number; fps: number; start: number; frames: number }): string {
+  const width = pictureDimension(s.width), height = pictureDimension(s.height), fps = frameRate(s.fps);
+  const start = integer(s.start, 0), frames = integer(s.frames, 1, STUDIO_HOLD_MAX_FRAMES);
+  return graphSize(`[0:v:0]fps=${fps},trim=start_frame=${start}:end_frame=${sum(start, frames)},setpts=PTS-STARTPTS,scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[out]`);
+}
+
 export const STUDIO_AUDIO_ENVELOPE_GRAPH = "[0:a:0]aresample=16000,aformat=sample_fmts=fltp:channel_layouts=mono,asetnsamples=n=160:p=1,astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level,ametadata=mode=print:key=lavfi.astats.Overall.RMS_level:file=-[out]";
 
 const PICTURE_SEGMENT_CHAIN = /^\[\d+:v:0\]fps=(\d+),trim=start_frame=(\d+):end_frame=(\d+),setpts=PTS-STARTPTS,scale=(\d+):(\d+):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2,setsar=1,format=yuv420p(?:,tpad=(?:start=(\d+)(?::stop=(\d+))?|stop=(\d+)))?\[v\d+\]$/;
@@ -138,12 +153,22 @@ const AUDIO_SEGMENT_OUTPUT = /^(?:\[a\d+\])+amix=inputs=\d+:duration=longest:nor
 const AUDIO_JOIN_CHAIN = /^\[\d+:a:0\]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=end_sample=(\d+),asetpts=N\/SR\/TB\[j\d+\]$/;
 const LOOP_PALINDROME = /^\[0:v:0\]fps=(\d+),trim=end_frame=(\d+),setpts=PTS-STARTPTS,split=2\[f\]\[r\];\[r\]reverse,setpts=PTS-STARTPTS\[b\];\[f\]\[b\]xfade=transition=fade:duration=\d+\.\d{6}:offset=\d+\.\d{6},format=yuv420p\[out\]$/;
 const LOOP_SEAM = /^\[0:v:0\]split=2\[a\]\[b\];\[b\]trim=end_frame=1,setpts=PTS-STARTPTS\[z\];\[a\]\[z\]concat=n=2:v=1:a=0,scale=(\d+):(\d+):flags=area,format=gray,tblend=all_mode=difference,scale=\d+:\d+:flags=area,signalstats,metadata=mode=print:key=lavfi\.signalstats\.YMAX:file=-\[out\]$/;
+const STILL_HOLD = /^\[0:v:0\]fps=(\d+),trim=end_frame=(\d+),setpts=PTS-STARTPTS,scale=(\d+):(\d+):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2,setsar=1,format=yuv420p\[out\]$/;
+const SOURCE_CONFORM = /^\[0:v:0\]fps=(\d+),trim=start_frame=(\d+):end_frame=(\d+),setpts=PTS-STARTPTS,scale=(\d+):(\d+):force_original_aspect_ratio=decrease:force_divisible_by=2,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2,setsar=1,format=yuv420p\[out\]$/;
 
 /** Count inputs only after the complete graph round-trips through its fixed builder. */
 export function studioProductionGraphInputs(commandId: string, graph: string): number | null {
   if (typeof graph !== "string" || graph.length > MAX_GRAPH_BYTES) return null;
   try {
     if (commandId === "audio-envelope") return graph === STUDIO_AUDIO_ENVELOPE_GRAPH ? 1 : null;
+    if (commandId === "still-hold") {
+      const match = STILL_HOLD.exec(graph);
+      return match && studioStillHoldGraph({ fps: Number(match[1]), frames: Number(match[2]), width: Number(match[3]), height: Number(match[4]) }) === graph ? 1 : null;
+    }
+    if (commandId === "source-conform") {
+      const match = SOURCE_CONFORM.exec(graph);
+      return match && studioSourceConformGraph({ fps: Number(match[1]), start: Number(match[2]), frames: Number(match[3]) - Number(match[2]), width: Number(match[4]), height: Number(match[5]) }) === graph ? 1 : null;
+    }
     if (commandId === "loop-palindrome") {
       const match = LOOP_PALINDROME.exec(graph);
       return match && studioLoopPalindromeGraph({ fps: Number(match[1]), frames: Number(match[2]) }) === graph ? 1 : null;

@@ -59,6 +59,7 @@ function validAct(value: unknown): value is StudioJournalAct {
   switch (act.kind) {
     case "stage_call": return station() && id(act.callId) && Object.keys(act).length === 3;
     case "decision": return station() && Array.isArray(act.decisionIds) && act.decisionIds.length > 0 && act.decisionIds.every(id) && Object.keys(act).length === 3;
+    case "retry": return station() && id(act.retryId) && Object.keys(act).length === 3;
     case "version": return station() && id(act.artifactId) && Number.isSafeInteger(act.revision) && (act.revision as number) > 0 && Object.keys(act).length === 4;
     case "proposal_accepted": return id(act.proposalId) && Object.keys(act).length === 2;
     case "plan_assessed": return id(act.actionId) && Object.keys(act).length === 2;

@@ -95,4 +95,12 @@ describe("production policy", () => {
   expect(() => studioReviewGateRoute(invalid, {})).toThrow("instruments.produce-assessment.armed.cel_animation.confirmation");
   expect(() => studioProducePolicyGates({ medium: "audio", release: invalid, confirmed: {} })).toThrow("instruments.produce-assessment.armed.cel_animation.confirmation");
  });
+
+ test("with no release there is no confirmed judge: a person reviews, and a confirmation is only read against its release", () => {
+  expect(studioReviewGateRoute(undefined, {})).toBe("person");
+  const review = studioProducePolicyGates({ medium: "picture", confirmed: {} }).find((gate) => gate.unitKind === "shot" && gate.gate === "review");
+  expect(review?.authorities).toEqual(["human"]);
+  expect(review?.humanStage).toBe("take");
+  expect(() => studioReviewGateRoute(undefined, confirmed)).toThrow("read against the gate release");
+ });
 });

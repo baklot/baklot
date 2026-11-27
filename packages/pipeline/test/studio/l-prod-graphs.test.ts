@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   STUDIO_AUDIO_ENVELOPE_GRAPH,
+  STUDIO_HOLD_MAX_FRAMES,
   STUDIO_LOOP_CROSSFADE_FRAMES,
   STUDIO_LOOP_MAX_FRAMES,
   STUDIO_LOOP_MIN_FRAMES,
@@ -14,6 +15,8 @@ import {
   studioPictureJoinGraph,
   studioPictureSegmentGraph,
   studioProductionGraphInputs,
+  studioSourceConformGraph,
+  studioStillHoldGraph,
   studioReelSampleOf,
   type StudioAudioSegmentClip,
   type StudioPictureSegmentClip,
@@ -36,6 +39,8 @@ const audio = studioAudioSegmentGraph(audioOptions);
 const audioJoin = studioAudioJoinGraph([240000, 96000]);
 const palindrome = studioLoopPalindromeGraph({ frames: 36, fps: 24 });
 const seam = studioLoopSeamGraph({ quarterWidth: 319, quarterHeight: 180 });
+const hold = studioStillHoldGraph({ width: 640, height: 360, fps: 24, frames: 52 });
+const conform = studioSourceConformGraph({ width: 640, height: 360, fps: 24, start: 6, frames: 52 });
 const graphs: readonly (readonly [string, string, number])[] = [
   ["reel-picture-segment", picture, 3],
   ["reel-picture-join", pictureJoin, 2],
@@ -44,6 +49,8 @@ const graphs: readonly (readonly [string, string, number])[] = [
   ["loop-palindrome", palindrome, 1],
   ["loop-seam", seam, 1],
   ["audio-envelope", STUDIO_AUDIO_ENVELOPE_GRAPH, 1],
+  ["still-hold", hold, 1],
+  ["source-conform", conform, 1],
 ];
 
 describe("production filter graphs", () => {
@@ -193,6 +200,40 @@ describe("production filter graphs", () => {
     for (const size of [0, 9, 2049, 10.5, NaN, Infinity]) {
       expect(() => studioLoopSeamGraph({ quarterWidth: size, quarterHeight: 10 })).toThrow(RangeError);
       expect(() => studioLoopSeamGraph({ quarterWidth: 10, quarterHeight: size })).toThrow(RangeError);
+    }
+  });
+
+  test("builds the exact still hold and licensed footage cut, and keeps them apart", () => {
+    expect(hold).toBe("[0:v:0]fps=24,trim=end_frame=52,setpts=PTS-STARTPTS,scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[out]");
+    expect(conform).toBe("[0:v:0]fps=24,trim=start_frame=6:end_frame=58,setpts=PTS-STARTPTS,scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[out]");
+    expect(studioProductionGraphInputs("still-hold", conform)).toBeNull();
+    expect(studioProductionGraphInputs("source-conform", hold)).toBeNull();
+    expect(studioProductionGraphInputs("loop-palindrome", hold)).toBeNull();
+    expect(studioProductionGraphInputs("still-hold", hold.replace("end_frame=52", "end_frame=052"))).toBeNull();
+    expect(studioProductionGraphInputs("still-hold", hold.replace("end_frame=52", `end_frame=${STUDIO_HOLD_MAX_FRAMES + 1}`))).toBeNull();
+    expect(studioProductionGraphInputs("still-hold", hold.replace("pad=640:360", "pad=642:360"))).toBeNull();
+    expect(studioProductionGraphInputs("still-hold", hold.replace("fps=24", "fps=121"))).toBeNull();
+    expect(studioProductionGraphInputs("source-conform", conform.replace("start_frame=6", "start_frame=06"))).toBeNull();
+    expect(studioProductionGraphInputs("source-conform", conform.replace("end_frame=58", "end_frame=6"))).toBeNull();
+    expect(studioProductionGraphInputs("source-conform", conform.replace("end_frame=58", "end_frame=9007199254740992"))).toBeNull();
+  });
+
+  test("enforces hold and conform frame, frame-rate and picture bounds", () => {
+    expect(studioProductionGraphInputs("still-hold", studioStillHoldGraph({ width: 2, height: 8192, fps: 120, frames: STUDIO_HOLD_MAX_FRAMES }))).toBe(1);
+    for (const frames of [0, -1, 1.5, NaN, Infinity, STUDIO_HOLD_MAX_FRAMES + 1]) {
+      expect(() => studioStillHoldGraph({ width: 640, height: 360, fps: 24, frames })).toThrow(RangeError);
+      expect(() => studioSourceConformGraph({ width: 640, height: 360, fps: 24, start: 0, frames })).toThrow(RangeError);
+    }
+    for (const start of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+      expect(() => studioSourceConformGraph({ width: 640, height: 360, fps: 24, start, frames: 2 })).toThrow(RangeError);
+    }
+    for (const fps of [0, -1, 121, 2.5, NaN]) {
+      expect(() => studioStillHoldGraph({ width: 640, height: 360, fps, frames: 24 })).toThrow(RangeError);
+      expect(() => studioSourceConformGraph({ width: 640, height: 360, fps, start: 0, frames: 24 })).toThrow(RangeError);
+    }
+    for (const size of [0, 1, 3, 8193, 8194, NaN]) {
+      expect(() => studioStillHoldGraph({ width: size, height: 360, fps: 24, frames: 24 })).toThrow(RangeError);
+      expect(() => studioSourceConformGraph({ width: 640, height: size, fps: 24, start: 0, frames: 24 })).toThrow(RangeError);
     }
   });
 

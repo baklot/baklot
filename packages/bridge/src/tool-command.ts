@@ -33,7 +33,7 @@ const SAFE_FILTER = /^scale=\d+:\d+:force_original_aspect_ratio=decrease,pad=\d+
 const SPEED_FACTOR = /^(?:0\.[5-9][0-9]{0,5}|1(?:\.[0-9]{1,6})?|2(?:\.0{1,6})?)$/;
 const PRODUCTION_GRAPHS: Readonly<Record<string, true>> = {
   "reel-picture-segment": true, "reel-picture-join": true, "reel-audio-segment": true, "reel-audio-join": true,
-  "loop-palindrome": true, "loop-seam": true, "audio-envelope": true,
+  "loop-palindrome": true, "loop-seam": true, "audio-envelope": true, "still-hold": true, "source-conform": true,
 };
 function safeFilter(command: string, name: string, value: string): boolean {
   if (Object.hasOwn(PRODUCTION_GRAPHS, command)) return name === "graph" && studioProductionGraphInputs(command, value) !== null;

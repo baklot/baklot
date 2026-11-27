@@ -15,9 +15,10 @@
   "decision": null,
   "artifacts": {
     "patterns": [
-      "voice-take/*/*"
+      "voice-take/*/*",
+      "reel/voice"
     ],
-    "primary": null
+    "primary": "reel/voice"
   },
   "maker": {
     "kind": "generation",

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { studioAgentRolesSchema } from "../../../../core/src/studio/agent-roles.ts";
-import { artifactRefSchema, creativeStationSchema, digestSchema } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, creativeStationSchema, digestSchema, localIdSchema } from "../../../../core/src/studio/common.ts";
 import { validateStudioGuarantees, type StudioGuaranteeCheckedBy, type StudioGuaranteeId, type StudioGuarantees } from "../../../../core/src/studio/guarantees.ts";
 import { validateStudioTechnique, type StudioTechnique } from "../../../../core/src/studio/technique.ts";
 import { studioTechniqueRunSchema, type StudioTechniqueRun } from "../../../../core/src/studio/technique-run.ts";
@@ -37,6 +37,12 @@ export const studioTechniqueMediaRefSchema = artifactRefSchema;
 export const studioTechniqueAskSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("mechanical-change"), base: studioTechniqueMediaRefSchema, operation: studioMechanicalOperationSchema }).strict(),
   z.object({ kind: z.literal("turntable"), product: artifactRefSchema, assembly: z.union([z.literal("none"), digestSchema]) }).strict(),
+  /** A take the studio made from an approved still, to be checked against it. */
+  z.object({ kind: z.literal("shot-from-still"), shotId: localIdSchema, take: artifactRefSchema }).strict(),
+  /** A take to make into a seamless loop. */
+  z.object({ kind: z.literal("loop"), shotId: localIdSchema, take: artifactRefSchema }).strict(),
+  /** A take of a person speaking, and the line and the voice it should speak. */
+  z.object({ kind: z.literal("speak-line"), shotId: localIdSchema, take: artifactRefSchema, lineId: localIdSchema, voice: artifactRefSchema }).strict(),
   z.object({ kind: z.literal("intro-compose"), ident: artifactRefSchema, brand: artifactRefSchema }).strict(),
 ]);
 export type StudioTechniqueAsk = z.infer<typeof studioTechniqueAskSchema>;

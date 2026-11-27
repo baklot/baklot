@@ -82,8 +82,8 @@ describe("tool and technique registries", () => {
       writeFileSync(join(dir, "tools/imagemagick.json"), JSON.stringify(tools.byId.imagemagick));
       const original = tools.commandsById["imagemagick/shared-mark-raster"]!;
       const save = (command: typeof original) => writeFileSync(join(dir, "tool-commands/lane-one.json"), JSON.stringify({ schemaVersion: 1, lane: "lane-one", commands: [command] }));
-      // 51 on main, plus 12 l-edit commands (E2) and 12 assembly commands (CARRY): the sum of the shipped tool-commands files.
-      expect(tools.commands).toHaveLength(75);
+      // 51 on main, plus 12 l-edit commands (E2), 12 assembly commands (CARRY) and the 2 l-prod commands that hold a still and conform licensed footage: the sum of the shipped tool-commands files.
+      expect(tools.commands).toHaveLength(77);
       save(original);
       expect(readStudioToolRegistry(dir).commands).toHaveLength(1);
       const noPattern = structuredClone(original);
@@ -131,6 +131,41 @@ describe("tool and technique registries", () => {
     for (const [name, index] of [["take-%d.mp4", -1], ["take-%d.mp4", 16], ["take-%d.mp4", 1.5], ["take.mp4", 0], ["%d-%d.mp4", 0]] as const) {
       expect(() => studioRepeatedInputName(name, index)).toThrow();
     }
+  });
+  test("loads the still hold and licensed footage cut with fixed decoders, one input and one output name", () => {
+    const hold = tools.commandsById["ffmpeg/still-hold"]!;
+    const conform = tools.commandsById["ffmpeg/source-conform"]!;
+    for (const command of [hold, conform]) {
+      expect(command).toBeDefined();
+      expect(command.timeoutMs).toBe(600000);
+      expect(command.params.graph).toEqual({ kind: "filter", pattern: "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", min: null, max: null });
+      expect(studioRepeatedInput(command)).toBeNull();
+      const altered = structuredClone(command);
+      altered.argv.splice(1, 0, "-report");
+      expect(() => validateStudioCommandSafety(altered)).toThrow("fixed input grammar");
+      const noWhitelist = structuredClone(command);
+      noWhitelist.argv.splice(noWhitelist.argv.indexOf("-protocol_whitelist"), 2);
+      expect(() => validateStudioCommandSafety(noWhitelist)).toThrow("fixed input grammar");
+    }
+    expect(hold.params.output).toEqual({ kind: "output", pattern: "^hold\\.mp4$", min: null, max: null });
+    expect(conform.params.output).toEqual({ kind: "output", pattern: "^conformed\\.mp4$", min: null, max: null });
+    const tail = ["-filter_complex", { param: "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { param: "output" }];
+    expect(studioToolArgvTemplate(hold, ["image/png"])).toEqual([
+      "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-loop", "1",
+      "-format_whitelist", "image2", "-codec_whitelist", "png", "-f", "image2", "-pattern_type", "none", "-c:v", "png",
+      "-i", { param: "input" }, ...tail,
+    ]);
+    expect(studioToolArgvTemplate(hold, ["image/jpeg"])).toContain("mjpeg");
+    expect(studioToolArgvTemplate(hold, ["image/webp"])).toContain("webp");
+    expect(() => studioToolArgvTemplate(hold, ["video/mp4"])).toThrow("unsupported media type");
+    expect(() => studioToolArgvTemplate(hold, ["image/png", "image/png"])).toThrow("invalid media input count");
+    expect(studioToolArgvTemplate(conform, ["video/mp4"])).toEqual([
+      "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+      "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0",
+      "-i", { param: "input" }, ...tail,
+    ]);
+    expect(() => studioToolArgvTemplate(conform, ["image/png"])).toThrow("unsupported media type");
+    expect(() => studioToolArgvTemplate(conform, ["audio/mp4"])).toThrow("unsupported media type");
   });
   test("expands one safe demuxer profile per repeated input and preserves single-file profiles", () => {
     const audio = tools.commandsById["ffmpeg/reel-audio-segment"]!;

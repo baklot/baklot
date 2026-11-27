@@ -137,7 +137,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ]),
   ...family("owner", "work", OPERATING, [
     "calls", "callHeads", "challenges", "runs", "runHeads", "techniqueRuns", "editorialRenders", "editorialRenderIndex", "mediaFacts", "animaticWork",
-    "reviewMedia", "reviewMediaLaunchPermits", "reviewMediaWork", "escalationApplied", "releaseRefresh", "sourceLedger",
+    "reviewMedia", "reviewMediaLaunchPermits", "reviewMediaWork", "escalationApplied", "escalationClaim", "releaseRefresh", "sourceLedger",
   ]),
 ]);
 

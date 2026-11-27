@@ -77,7 +77,7 @@ export function studioCommissionPolicy(productionId: string, owner: StudioPerson
  readonly confirmed: StudioProduceConfirmations;
 }): StudioPolicySnapshot {
  const starter = studioStarterPolicy(productionId, owner, createdAt);
- const intentGates = input.medium === "picture" ? starter.gates : STUDIO_AUDIO_INTENT_GATE_RECORDS;
+ const intentGates = input.medium === "picture" ? starter.gates.filter((gate) => gate.station === "intent") : STUDIO_AUDIO_INTENT_GATE_RECORDS;
  const checked = validateStudioPolicySnapshot({
   ...starter,
   gates: [...intentGates, ...studioProducePolicyGates(input)],

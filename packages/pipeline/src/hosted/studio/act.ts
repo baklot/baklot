@@ -4,6 +4,8 @@ export type StudioAct =
   | { readonly kind: "commission" }
   | { readonly kind: "stage_call"; readonly stageId: CreativeStation; readonly callId: string }
   | { readonly kind: "decision"; readonly stageId: CreativeStation; readonly decisionIds: readonly string[] }
+  /** A person's Try again on a shot whose still or take was held: it covers that one shot's one step (production-authority.ts). */
+  | { readonly kind: "retry"; readonly stageId: CreativeStation; readonly retryId: string }
   | { readonly kind: "version"; readonly stageId: CreativeStation; readonly artifactId: string; readonly revision: number }
   | { readonly kind: "proposal_accepted"; readonly proposalId: string }
   | { readonly kind: "plan_assessed"; readonly actionId: string }
