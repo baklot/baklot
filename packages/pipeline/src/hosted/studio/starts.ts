@@ -61,9 +61,11 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
 export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
 export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.";
 export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
-/** Said when the same action also starts reviews of something the owner wrote: they are in no price, only under the production's spending limits. */
-export const STUDIO_UNCAPPED_ACCEPT = "Accepting this may also start reviews of work you wrote; those are covered only by your production's spending limits.";
-export const STUDIO_UNCAPPED_SEND_BACK = "Sending this back may also start reviews of work you wrote; those are covered only by your production's spending limits.";
+/** Said after a price when the same action also starts reviews of something the owner wrote (or work an earlier call paid for): they are outside that price, covered only by the production's spending limits. */
+export const STUDIO_UNCAPPED_REVIEWS = "Reviews of work you wrote are not included: they are covered only by your production's spending limits.";
+/** The whole line when those reviews are all the call starts: there is no price to print. */
+export const STUDIO_UNCAPPED_ONLY_ACCEPT = "Accepting starts reviews of work you wrote. They are covered only by your production's spending limits.";
+export const STUDIO_UNCAPPED_ONLY_SEND_BACK = "Sending it back starts reviews of work you wrote. They are covered only by your production's spending limits.";
 /** A call whose most cannot be shown has no limit of its own; the production's spending limits, station limits and caps per operation still apply to every provider reservation. */
 export const STUDIO_NO_CAP = "No extra limit is set for this call; your production's spending limits still apply.";
 
@@ -86,16 +88,17 @@ interface StartLineInput {
 
 function studioStartOf(input: StartLineInput): StartOf | null {
  const withheld = input.withheld ?? [];
- const uncapped = input.uncapped === true ? (input.call === "accept" ? STUDIO_UNCAPPED_ACCEPT : STUDIO_UNCAPPED_SEND_BACK) : null;
- if (input.ceilings.length === 0 && withheld.length === 0 && uncapped === null) return null;
+ const uncapped = input.uncapped === true;
+ if (input.ceilings.length === 0 && withheld.length === 0 && !uncapped) return null;
+ // Only reviews of the owner's own work: there is no number to print and no budget to cap them, only the production's limits. The
+ // headline names nothing, because everything it could name is outside any price.
+ if (input.ceilings.length === 0 && withheld.length === 0) {
+  if (input.budgetMicros === null) return { line: `${input.call === "accept" ? "Accepting" : "Sending it back"} starts reviews of work you wrote. Nothing can be spent until you set a spending limit.`, links: [{ text: "Spending limits", path: "/account/limits" }], ceilingMicros: null };
+  return { line: input.call === "accept" ? STUDIO_UNCAPPED_ONLY_ACCEPT : STUDIO_UNCAPPED_ONLY_SEND_BACK, links: [], ceilingMicros: null };
+ }
  if (input.labels.length === 0) throw new Error("priced work has no stage");
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
- // Only reviews of the owner's own work: there is no number to print, and no budget to cap them, only the production's limits.
- if (input.ceilings.length === 0 && withheld.length === 0) {
-  if (input.budgetMicros === null) return { line: `${lead}. Nothing can be spent until you set a spending limit.`, links: [{ text: "Spending limits", path: "/account/limits" }], ceilingMicros: null };
-  return { line: `${lead}. ${uncapped}`, links: [], ceilingMicros: null };
- }
  // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
  if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}. ${STUDIO_NO_CAP}`, links: [], ceilingMicros: UNBOUNDED };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
@@ -116,7 +119,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const ceilingMicros = Number(total < remaining ? total : remaining);
  const shown = studioExactMoney(ceilingMicros);
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}${uncapped === null ? "" : ` ${uncapped}`}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}${uncapped ? ` ${STUDIO_UNCAPPED_REVIEWS}` : ""}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */
@@ -138,7 +141,8 @@ export interface StudioStageStartsDetail {
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
  const registry = loadStudioStageRegistry();
  const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartOf | null> => {
-  const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId), ...work.uncapped.map((item) => item.stageId)])];
+  // The headline names the stations the price covers: reviews outside it are named in their own sentence.
+  const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId)])];
   if (ids.length === 0 && work.withheld.length > 0) throw new Error("withheld work names no stage");
   const labels = ids.map((id) => {
    const stage = registry.byId[id];

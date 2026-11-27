@@ -94,6 +94,17 @@ export function studioWorkBudgetSource(work: { readonly startedBy: { readonly ki
 }
 
 /**
+ * Whether a piece of work draws on exactly this call's budget, as opposed to some other call's (work that was queued earlier and is
+ * found again) or none. The price a call shows counts only the work it bills: a candidate review that inherited an earlier call's
+ * budget is paid work, but it is that call's, not part of this price.
+ */
+export function studioWorkBilledTo(work: { readonly startedBy: { readonly kind: string; readonly id: string }; readonly budgetId?: string | undefined }, budgetId: string): boolean {
+  const source = studioWorkBudgetSource(work);
+  if (source === "explicit") return work.budgetId === budgetId;
+  return source === "stage_call" && studioCallBudgetId("stage_call", work.startedBy.id) === budgetId;
+}
+
+/**
  * The budget an action draws on: the one it was enqueued under, or the call or decision that started its agent work. Null when
  * it draws on none.
  */

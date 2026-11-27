@@ -1,5 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
-import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioOperationBudgetId, studioWorkBudgetSource } from "./call-budget.ts";
+import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -1946,8 +1946,8 @@ export interface StudioCallAgentStart {
   readonly gate: boolean;
   readonly operationClass: "agent-authoring" | "model-review";
   /**
-   * Whether admission debits a call budget for this work (`studioWorkBudgetSource`): only billed work is part of the price the call
-   * shows. Work that is not billed (a read of something the owner wrote) still spends on the production's budget, so the check on
+   * Whether admission debits THIS call's budget for this work (`studioWorkBilledTo`): only billed work is part of the price the call
+   * shows. Work of an earlier call (a candidate review that inherited its budget) or of none is not. Work that is not billed (a read of something the owner wrote) still spends on the production's budget, so the check on
    * who may authorize a start counts every start.
    */
   readonly billed: boolean;
@@ -1959,11 +1959,11 @@ type StudioAgentEffectEvidence =
   | { readonly work: Pick<StudioAgentWorkRecord, "stageId" | "kind" | "role" | "startedBy" | "budgetId"> };
 
 /** One maker effect as a start of paid work, whether it proposes new work or requeues held work; null where nothing the studio spends on starts. */
-export function studioAgentStartOfEffect(effect: Pick<StudioAgentContinuationEffect, "operationClass" | "evidence">): StudioCallAgentStart | null {
+export function studioAgentStartOfEffect(effect: Pick<StudioAgentContinuationEffect, "operationClass" | "evidence">, callBudgetId: string): StudioCallAgentStart | null {
   if (effect.operationClass === null) return null;
   const evidence = effect.evidence as StudioAgentEffectEvidence;
   const record = "work" in evidence ? evidence.work : evidence;
-  return { stageId: record.stageId, kind: record.kind, role: record.role, gate: false, operationClass: effect.operationClass, billed: studioWorkBudgetSource(record) !== null };
+  return { stageId: record.stageId, kind: record.kind, role: record.role, gate: false, operationClass: effect.operationClass, billed: studioWorkBilledTo(record, callBudgetId) };
 }
 
 export interface StudioCallAgentPreview {
@@ -2000,7 +2000,7 @@ export async function previewStudioCallAgentWork(rt: StudioRuntime, address: Stu
   if (gates.gateOrigin === "unresolved") unresolved = true;
   const starts: StudioCallAgentStart[] = [];
   for (const effect of makers.effects) {
-    const start = studioAgentStartOfEffect(effect);
+    const start = studioAgentStartOfEffect(effect, studioCallBudgetId("stage_call", STUDIO_HYPOTHETICAL_CALL_ID));
     if (start !== null) starts.push(start);
   }
   for (const effect of gates.effects) {
