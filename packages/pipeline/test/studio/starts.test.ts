@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { STUDIO_NO_CAP, STUDIO_PRICE_COVERS, STUDIO_PRICE_EXCLUDES, STUDIO_PRICE_SCOPE, studioStageStarts, studioStartLine } from "../../src/hosted/studio/starts.ts";
+import { STUDIO_NO_CAP, STUDIO_UNCAPPED_ACCEPT, STUDIO_UNCAPPED_SEND_BACK, STUDIO_PRICE_COVERS, STUDIO_PRICE_EXCLUDES, STUDIO_PRICE_SCOPE, studioStageStarts, studioStartLine } from "../../src/hosted/studio/starts.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 
 const input = { call: "accept" as const, labels: ["Takes"], budgetMicros: 20_000_000, spentMicros: 0 };
@@ -44,8 +44,8 @@ describe("call start ceilings", () => {
   const { address } = await seedF3(db, { clock });
   const rt = { db, clock } as unknown as StudioRuntime;
   const starts = await studioStageStarts(rt, address, {
-   accept: { stages: ["takes"], operations: [{ stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 }], agentCeilings: [], withheld: [] },
-   sendBack: { stages: [], operations: [], agentCeilings: [], withheld: [] },
+   accept: { stages: ["takes"], operations: [{ stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 }], agentCeilings: [], uncapped: [], withheld: [] },
+   sendBack: { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(starts?.accept?.line).toBe(`Accepting starts Takes: at most $16.00 on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
   expect(starts?.sendBack).toBeNull();
@@ -53,8 +53,8 @@ describe("call start ceilings", () => {
    accept: { stages: ["takes", "sources"], operations: [
     { stageId: "takes", operationClass: "shot-video", quantity: 1, attempts: 2 },
     { stageId: "sources", operationClass: "still-edit", quantity: 1, attempts: 1 },
-   ], agentCeilings: [], withheld: [] },
-   sendBack: { stages: [], operations: [], agentCeilings: [], withheld: [] },
+   ], agentCeilings: [], uncapped: [], withheld: [] },
+   sendBack: { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] },
   }, { budgetMicros: 20_000_000, spentMicros: 0 });
   expect(mixed?.accept?.line).toContain("at most $16.00 on the production owner's keys");
   expect(mixed?.accept?.line).toContain("Some work cannot start yet");
@@ -82,5 +82,17 @@ describe("what the printed price does not cover", () => {
   expect(withheld).not.toContain(STUDIO_PRICE_COVERS);
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "held", reason: "spend_refused" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "connected" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);
+ });
+ test("a call that also starts reviews of something the owner wrote says those are covered only by the production's spending limits", () => {
+  expect(STUDIO_UNCAPPED_ACCEPT).toBe("Accepting this may also start reviews of work you wrote; those are covered only by your production's spending limits.");
+  expect(STUDIO_UNCAPPED_SEND_BACK).toBe("Sending this back may also start reviews of work you wrote; those are covered only by your production's spending limits.");
+  const priced = studioStartLine({ ...input, uncapped: true, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line ?? "";
+  expect(priced).toEndWith(`${STUDIO_PRICE_SCOPE} ${STUDIO_UNCAPPED_ACCEPT}`);
+  expect(studioStartLine({ ...input, call: "send_back", uncapped: true, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line).toEndWith(STUDIO_UNCAPPED_SEND_BACK);
+  // Nothing priced but such reviews: the line says what starts and that only the production's limits cover it, with no number.
+  expect(studioStartLine({ ...input, uncapped: true, ceilings: [] })).toEqual({ line: `Accepting starts Takes. ${STUDIO_UNCAPPED_ACCEPT}`, links: [] });
+  expect(studioStartLine({ ...input, uncapped: true, budgetMicros: null, ceilings: [] })?.line).toBe("Accepting starts Takes. Nothing can be spent until you set a spending limit.");
+  // No such reviews: no sentence.
+  expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line).not.toContain("reviews of work you wrote");
  });
 });

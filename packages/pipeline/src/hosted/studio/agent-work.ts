@@ -1945,6 +1945,25 @@ export interface StudioCallAgentStart {
   /** A read of a plan gate, linked to its gate action, and not of a document or a candidate. */
   readonly gate: boolean;
   readonly operationClass: "agent-authoring" | "model-review";
+  /**
+   * Whether admission debits a call budget for this work (`studioWorkBudgetSource`): only billed work is part of the price the call
+   * shows. Work that is not billed (a read of something the owner wrote) still spends on the production's budget, so the check on
+   * who may authorize a start counts every start.
+   */
+  readonly billed: boolean;
+}
+
+/** The two shapes of a maker effect's evidence: a newly proposed piece of work, or the requeue of work that already exists (`{ work, act, moved, media }`). */
+type StudioAgentEffectEvidence =
+  | (Pick<StudioAgentWorkRecord, "stageId" | "kind" | "role" | "startedBy"> & { readonly budgetId?: string })
+  | { readonly work: Pick<StudioAgentWorkRecord, "stageId" | "kind" | "role" | "startedBy" | "budgetId"> };
+
+/** One maker effect as a start of paid work, whether it proposes new work or requeues held work; null where nothing the studio spends on starts. */
+export function studioAgentStartOfEffect(effect: Pick<StudioAgentContinuationEffect, "operationClass" | "evidence">): StudioCallAgentStart | null {
+  if (effect.operationClass === null) return null;
+  const evidence = effect.evidence as StudioAgentEffectEvidence;
+  const record = "work" in evidence ? evidence.work : evidence;
+  return { stageId: record.stageId, kind: record.kind, role: record.role, gate: false, operationClass: effect.operationClass, billed: studioWorkBudgetSource(record) !== null };
 }
 
 export interface StudioCallAgentPreview {
@@ -1981,18 +2000,14 @@ export async function previewStudioCallAgentWork(rt: StudioRuntime, address: Stu
   if (gates.gateOrigin === "unresolved") unresolved = true;
   const starts: StudioCallAgentStart[] = [];
   for (const effect of makers.effects) {
-    const proposal = effect.evidence as { readonly stageId: CreativeStation; readonly kind: "make" | "revise" | "read"; readonly role: StudioAgentWorkRecord["role"]; readonly subject: { readonly kind: string } | null; readonly startedBy: StudioAgentWorkRecord["startedBy"]; readonly budgetId?: string };
-    if (effect.operationClass === null) continue;
-    // Priced only if admission would debit a call budget for it: the same rule `studioActionBudgetId` resolves by. A read of a
-    // revision a person wrote is started by that version, draws on no call's price, and is not part of the price shown.
-    if (studioWorkBudgetSource(proposal) === null) continue;
-    starts.push({ stageId: proposal.stageId, kind: proposal.kind, role: proposal.role, gate: false, operationClass: effect.operationClass });
+    const start = studioAgentStartOfEffect(effect);
+    if (start !== null) starts.push(start);
   }
   for (const effect of gates.effects) {
     // A gate effect with linked work is work that already exists; only an unlinked gate is a new read.
     const evidence = effect.evidence as { readonly work?: unknown; readonly role?: StudioAgentWorkRecord["role"] };
     if (effect.operationClass === null || effect.state !== "ready" || effect.stationId === null || evidence.work !== null || evidence.role === undefined) continue;
-    starts.push({ stageId: effect.stationId, kind: "read", role: evidence.role, gate: true, operationClass: effect.operationClass });
+    starts.push({ stageId: effect.stationId, kind: "read", role: evidence.role, gate: true, operationClass: effect.operationClass, billed: true });
   }
   return { starts, unresolved };
 }

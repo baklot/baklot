@@ -32,10 +32,10 @@ export async function studioPriceFence(reader: StudioReader, address: StudioAddr
 
 /**
  * Whether a decision would start paid work whose price its recorder was not shown: the owner's own preview could not bound it
- * (`"unbounded"`), or an approver, whose page hides prices, would start work that has one. Either is refused (`price_unconfirmed`).
+ * (`"unbounded"`), or an approver, whose page hides prices, would start any paid work, priced or not (work in no call price still reserves production funds). Either is refused (`price_unconfirmed`).
  */
-export function studioDecisionPriceUnconfirmed(input: { readonly shown: StudioCallCeiling; readonly approverWouldStart: StudioCallCeiling }): boolean {
-  return input.shown === "unbounded" || input.approverWouldStart !== null;
+export function studioDecisionPriceUnconfirmed(input: { readonly shown: StudioCallCeiling; readonly approverStartsPaidWork: boolean }): boolean {
+  return input.shown === "unbounded" || input.approverStartsPaidWork;
 }
 
 /** Where a prepared decision keeps the price it was prepared under, until its passkey step records it. */

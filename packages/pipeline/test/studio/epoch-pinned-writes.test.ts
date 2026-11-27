@@ -1,5 +1,5 @@
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
-import { studioCallStarts } from "../../src/hosted/studio/starts.ts";
+import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
@@ -300,13 +300,15 @@ describe("epoch-pinned writes", () => {
     expect(written.filter((path) => path.includes("/priceFences/"))).toEqual([]);
   });
 
-  test("P2 control: an approver's greenlight that starts nothing with a price is prepared", async () => {
+  test("P2: an approver is refused a greenlight whose only new work is a hosted read of something the owner wrote, which no call price counts", async () => {
     const world = await memberWorld();
     await setAgentExecutor(world.rt, address, { person: owner, executor: "studio", expectedRevision: 0 });
-    // The starter's greenlight starts only reads of documents the owner wrote, which no price counts, so there is no price to hide.
-    expect((await studioCallStarts(world.rt, address, "storyboard"))?.accept ?? null).toBeNull();
-    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
-    expect(prepared.challengeId).toStartWith("challenge-");
+    const detail = await studioCallStartsDetailed(world.rt, address, "storyboard");
+    // Nothing in the price (version-origin reads are billed to no call), but paid work all the same.
+    expect(detail?.ceilings.accept ?? null).toBeNull();
+    expect(detail?.startsPaidWork.accept).toBe(true);
+    const outcome = await studioPrepareStageDecision(world.rt, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
+    expect(outcome).toMatchObject({ code: "price_unconfirmed", message: "This decision starts paid work with no price shown. The owner must confirm the price." });
   });
 
   test("C2: a member revoked after the prepare's access check writes no challenge", async () => {

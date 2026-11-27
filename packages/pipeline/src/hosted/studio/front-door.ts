@@ -365,9 +365,9 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const shownCeiling = (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null;
  // A person may only record a decision whose price they were shown, and a price that could not be bounded is no price: an
  // approver's page hides prices, and the owner's preview of one is not theirs to confirm.
- // What an approver would start is read from the enumerator itself, not from a page they never saw.
- const approverCeiling = member === undefined ? null : (await studioCallStartsDetailed(rt, address, input.stageId))?.ceilings[input.call === "accept" ? "accept" : "sendBack"] ?? null;
- if (studioDecisionPriceUnconfirmed({ shown: shownCeiling, approverWouldStart: approverCeiling })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+ // What an approver would start is read from the enumerator itself, not from a page they never saw: every paid start, priced or not.
+ const approverStartsPaid = member === undefined ? false : (await studioCallStartsDetailed(rt, address, input.stageId))?.startsPaidWork[input.call === "accept" ? "accept" : "sendBack"] ?? false;
+ if (studioDecisionPriceUnconfirmed({ shown: shownCeiling, approverStartsPaidWork: approverStartsPaid })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
   const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
   await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });

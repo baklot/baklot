@@ -68,11 +68,11 @@ test("a prepared decision keeps the price it was prepared under for the passkey 
   expect(await readStudioPreparedPrice(db, address, "challenge-two")).toBeNull();
 });
 
-test("a decision is unconfirmed when its price could not be bounded, or when an approver would start priced work they were not shown", () => {
-  expect(studioDecisionPriceUnconfirmed({ shown: "unbounded", approverWouldStart: null })).toBe(true);
-  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: 120_000 })).toBe(true);
-  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: "unbounded" })).toBe(true);
-  // The owner was shown a number, nothing is priced for an approver, or there is nothing to price: confirmed.
-  expect(studioDecisionPriceUnconfirmed({ shown: 120_000, approverWouldStart: null })).toBe(false);
-  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: null })).toBe(false);
+test("a decision is unconfirmed when its price could not be bounded, or when an approver would start any paid work they were not shown", () => {
+  expect(studioDecisionPriceUnconfirmed({ shown: "unbounded", approverStartsPaidWork: false })).toBe(true);
+  // An approver's page hides prices: any paid start is unconfirmed, whether or not a price counts it.
+  expect(studioDecisionPriceUnconfirmed({ shown: null, approverStartsPaidWork: true })).toBe(true);
+  // The owner was shown a number, or there is nothing paid to start: confirmed.
+  expect(studioDecisionPriceUnconfirmed({ shown: 120_000, approverStartsPaidWork: false })).toBe(false);
+  expect(studioDecisionPriceUnconfirmed({ shown: null, approverStartsPaidWork: false })).toBe(false);
 });

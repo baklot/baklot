@@ -13,6 +13,8 @@ export interface StudioCallStartWork {
  readonly stages: readonly CreativeStation[];
  readonly operations: readonly StudioCeilingItem[];
  readonly agentCeilings: readonly StudioCostCeiling[];
+ /** Paid work the call also starts that admission debits no call budget for (a review of something the owner wrote): not in the price, and covered only by the production's spending limits. */
+ readonly uncapped: readonly StudioCeilingItem[];
  /**
   * What the call also starts that cannot be bounded before it runs, in words ("agent work whose inputs are resolved only when it runs, priced then"). A
   * call with any of these prints no number: a partial maximum would be read as the ceiling.
@@ -59,6 +61,9 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
 export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
 export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.";
 export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
+/** Said when the same action also starts reviews of something the owner wrote: they are in no price, only under the production's spending limits. */
+export const STUDIO_UNCAPPED_ACCEPT = "Accepting this may also start reviews of work you wrote; those are covered only by your production's spending limits.";
+export const STUDIO_UNCAPPED_SEND_BACK = "Sending this back may also start reviews of work you wrote; those are covered only by your production's spending limits.";
 /** A call whose most cannot be shown has no limit of its own; the production's spending limits, station limits and caps per operation still apply to every provider reservation. */
 export const STUDIO_NO_CAP = "No extra limit is set for this call; your production's spending limits still apply.";
 
@@ -75,14 +80,22 @@ interface StartLineInput {
  readonly spentMicros: number;
  readonly ceilings: readonly StudioCostCeiling[];
  readonly withheld?: readonly string[];
+ /** The call also starts paid work that is in no price (reviews of something the owner wrote). */
+ readonly uncapped?: boolean;
 }
 
 function studioStartOf(input: StartLineInput): StartOf | null {
  const withheld = input.withheld ?? [];
- if (input.ceilings.length === 0 && withheld.length === 0) return null;
+ const uncapped = input.uncapped === true ? (input.call === "accept" ? STUDIO_UNCAPPED_ACCEPT : STUDIO_UNCAPPED_SEND_BACK) : null;
+ if (input.ceilings.length === 0 && withheld.length === 0 && uncapped === null) return null;
  if (input.labels.length === 0) throw new Error("priced work has no stage");
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
+ // Only reviews of the owner's own work: there is no number to print, and no budget to cap them, only the production's limits.
+ if (input.ceilings.length === 0 && withheld.length === 0) {
+  if (input.budgetMicros === null) return { line: `${lead}. Nothing can be spent until you set a spending limit.`, links: [{ text: "Spending limits", path: "/account/limits" }], ceilingMicros: null };
+  return { line: `${lead}. ${uncapped}`, links: [], ceilingMicros: null };
+ }
  // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
  if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}. ${STUDIO_NO_CAP}`, links: [], ceilingMicros: UNBOUNDED };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
@@ -103,7 +116,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const ceilingMicros = Number(total < remaining ? total : remaining);
  const shown = studioExactMoney(ceilingMicros);
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}${uncapped === null ? "" : ` ${uncapped}`}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */
@@ -115,12 +128,17 @@ export async function studioStageStarts(rt: StudioRuntime, address: StudioAddres
 export interface StudioStageStartsDetail {
  readonly starts: StudioStageStarts;
  readonly ceilings: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
+ /**
+  * Whether each call starts any paid work at all, priced or not. The check on who may authorize a decision reads this, not the
+  * price: work that is in no price still reserves production funds.
+  */
+ readonly startsPaidWork: { readonly accept: boolean; readonly sendBack: boolean };
 }
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
  const registry = loadStudioStageRegistry();
  const line = async (call: "accept" | "send_back", work: StudioCallStartWork): Promise<StartOf | null> => {
-  const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId)])];
+  const ids = [...new Set([...work.stages, ...work.operations.map((item) => item.stageId), ...work.uncapped.map((item) => item.stageId)])];
   if (ids.length === 0 && work.withheld.length > 0) throw new Error("withheld work names no stage");
   const labels = ids.map((id) => {
    const stage = registry.byId[id];
@@ -137,15 +155,20 @@ export async function studioStageStartsDetailed(rt: StudioRuntime, address: Stud
   // Loaded here, not at the top: admission reaches the media engine, which the front door must not import.
  const { studioClassCeiling } = await import("./spend.ts");
  const ceilings = [...work.agentCeilings, ...await Promise.all([...groups.values()].map((items) => studioClassCeiling(rt, address, items)))];
-  return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld });
+  return studioStartOf({ call, labels, budgetMicros: budget.budgetMicros, spentMicros: budget.spentMicros, ceilings, withheld: work.withheld, uncapped: work.uncapped.length > 0 });
  };
  const [accept, sendBack] = await Promise.all([line("accept", plans.accept), line("send_back", plans.sendBack)]);
  if (accept === null && sendBack === null) return null;
  const plain = (start: StartOf | null): StartLine | null => start === null ? null : { line: start.line, links: start.links };
- return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null } };
+ return { starts: { accept: plain(accept), sendBack: plain(sendBack) }, ceilings: { accept: accept?.ceilingMicros ?? null, sendBack: sendBack?.ceilingMicros ?? null }, startsPaidWork: { accept: startsPaid(plans.accept), sendBack: startsPaid(plans.sendBack) } };
 }
 
-const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], withheld: [] };
+const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
+
+/** Whether a call starts any paid work: priced, in no price, or not yet knowable. */
+function startsPaid(work: StudioCallStartWork): boolean {
+ return work.operations.length > 0 || work.uncapped.length > 0 || work.agentCeilings.length > 0 || work.withheld.length > 0;
+}
 /** The id the preview gives the call the owner has not yet made. */
 const PREVIEW_CALL_ID = "call_preview";
 
@@ -185,6 +208,8 @@ function readsOf(lookup: StudioAgentTaskLookup, stageId: CreativeStation, madeBy
 export interface StudioCallEnumeration {
  readonly stages: readonly CreativeStation[];
  readonly items: readonly StudioCeilingItem[];
+ /** Paid starts admission debits no call budget for: not in `items`, so not in the price. */
+ readonly uncapped: readonly StudioCeilingItem[];
  readonly withheld: readonly string[];
 }
 
@@ -211,6 +236,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  const tasks = (await import("./agent-instructions.ts")).loadStudioAgentTasks();
  const lookup: StudioAgentTaskLookup = taskFor ?? ((id) => tasks[id]);
  const items: StudioCeilingItem[] = [];
+ const uncapped: StudioCeilingItem[] = [];
  const stages: CreativeStation[] = [];
  const withheld: string[] = [];
  // The reads queued when work of `stage` finishes, `count` pieces of it, each at every attempt it is allowed.
@@ -242,7 +268,8 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
   const { previewStudioCallAgentWork } = await import("./agent-work.ts");
   const preview = await previewStudioCallAgentWork(rt, address, { stageId, call, person: { kind: "person", accountId: address.accountId }, at }, lookup);
   for (const start of preview.starts) {
-   items.push({ stageId: start.stageId, operationClass: start.operationClass, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT });
+   // Work admission debits no call budget for (a read of something the owner wrote) is not part of the price, but it is paid work.
+   (start.billed ? items : uncapped).push({ stageId: start.stageId, operationClass: start.operationClass, quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT });
    if (start.kind !== "read") readsAfter(start.stageId, 1, start.role);
   }
   if (preview.unresolved) { withheld.push("agent work whose inputs are resolved only when it runs, priced then"); stages.push(stageId); }
@@ -278,12 +305,12 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
    }
   }
  }
- return { stages, items: grouped(items), withheld };
+ return { stages, items: grouped(items), uncapped: grouped(uncapped), withheld };
 }
 
 async function workOf(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor: StudioAgentTaskLookup | undefined): Promise<StudioCallStartWork> {
  const found = await enumerateStudioCallStarts(rt, address, stageId, call, taskFor);
- return found.items.length === 0 && found.withheld.length === 0 ? NO_WORK : { stages: found.stages, operations: found.items, agentCeilings: [], withheld: found.withheld };
+ return found.items.length === 0 && found.uncapped.length === 0 && found.withheld.length === 0 ? NO_WORK : { stages: found.stages, operations: found.items, agentCeilings: [], uncapped: found.uncapped, withheld: found.withheld };
 }
 
 /** What accepting and sending back a stage would start, for the stage's decision call. The agent tasks default to the shipped ones the engine runs. */
@@ -300,7 +327,7 @@ export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress
 /** The starts lines and the amounts they print, read once so that what a call records is what its page showed. */
 export async function studioCallStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStartsDetail | null> {
  const plans = await studioCallStartPlans(rt, address, stageId, taskFor);
- const none = (work: StudioCallStartWork): boolean => work.operations.length === 0 && work.agentCeilings.length === 0 && work.withheld.length === 0;
+ const none = (work: StudioCallStartWork): boolean => !startsPaid(work);
  if (none(plans.accept) && none(plans.sendBack)) return null;
  const spend = await readStudioProductionSpend(rt.db, address);
  return studioStageStartsDetailed(rt, address, plans, { budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros });
