@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
@@ -18,8 +19,15 @@ import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/sta
 import {
  buildGateRelease,
  DATA_PATH,
+ implementationClosure,
  INSTRUMENT_MODULES,
+ INSTRUMENT_WORKERS,
+ MEDIA_CONTROLS_DIR,
+ MEDIA_FILES_DIR,
  SHARED_IMPLEMENTATION_FILES,
+ SHARED_WORKER_FILES,
+ TOOLS_DIR,
+ WORKER_COMMAND_MODULES,
  importClosure,
  readRepo,
  renderGateRelease,
@@ -41,8 +49,17 @@ const BASE: StudioGateRelease = buildGateRelease(BASE_INPUT);
 const RELEASE_SCHEMA = "contracts/studio/gate-release.schema.json";
 const BOARD_SOURCE = "packages/pipeline/src/hosted/studio/instruments/board-index.ts";
 const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "series-inheritance-digest", "shared-inheritance-digest"];
-const UNARMED = ["animatic-currency", "animatic-render-otio"];
+const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
+const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
+const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
+/** The control sets each media instrument carries: one per medium its graph nodes list that has a whole manifest. An instrument whose checks only a model reads has none. */
+const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
+ "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
+ "still-forbidden-text": [], "still-plate-state": [], "technique-starts-on-still": ["cel_animation", "photoreal"],
+ ...Object.fromEntries(SOUND_INSTRUMENTS.map((id) => [id, ["audio"]])),
+ "archive-matches-request": ["document"], "package-inspection": ["document"],
+};
 const PRODUCTION = "b5-production";
 const OWNER: StudioPerson = { kind: "person", accountId: "b5-account" };
 const POLICY = studioStarterPolicy(PRODUCTION, OWNER, new Date(Date.UTC(2026, 10, 12, 9, 0, 0)).toISOString());
@@ -122,24 +139,21 @@ describe("the committed release value (B5, L54)", () => {
   expect(Object.keys(STUDIO_GATE_RELEASE.instruments).sort()).toEqual(expected);
  });
 
- test("implemented instruments have implementation digests and the two animatic entries have no controls", () => {
+ test("implemented instruments have implementation digests; a document instrument carries controls.document and a media instrument one control set for each medium it has a whole manifest for", () => {
   expect(Object.keys(STUDIO_INSTRUMENTS).sort()).toEqual([...IMPLEMENTED].sort());
   for (const id of IMPLEMENTED) {
    const entry = STUDIO_GATE_RELEASE.instruments[id];
    expect(entry?.implementationDigest).toMatch(DIGEST);
-   if (UNARMED.includes(id)) expect(entry?.controls).toEqual({});
-   else {
-    expect(entry?.controls.document).toMatch(DIGEST);
-    expect(Object.keys(entry?.controls ?? {})).toEqual(["document"]);
-   }
+   const mediums = Object.hasOwn(MEDIA_SETS, id) ? MEDIA_SETS[id]! : ["document"];
+   expect(Object.keys(entry?.controls ?? {}).sort(), id).toEqual([...mediums].sort());
+   for (const digest of Object.values(entry?.controls ?? {})) expect(digest).toMatch(DIGEST);
   }
  });
 
- test("claim-integrity carries none, and every other non-human instrument is {implementationDigest: null, controls: {}}", () => {
+ test("every non-human instrument that is not implemented is {implementationDigest: null, controls: {}}", () => {
   for (const id of NON_HUMAN.filter((item) => !IMPLEMENTED.includes(item))) {
    expect(STUDIO_GATE_RELEASE.instruments[id]).toEqual({ implementationDigest: null, controls: {} });
   }
-  expect(STUDIO_GATE_RELEASE.instruments["claim-integrity"]).toEqual({ implementationDigest: null, controls: {} });
  });
 
  test("every implemented instrument has exactly one module, and the closure of board-index.ts reaches the graph it reads", () => {
@@ -206,8 +220,7 @@ describe("the one-byte change and the failing control (B5)", () => {
    ["packages/pipeline/src/hosted/operation-state.ts", "Ordered arrays are significant"],
   ] as const;
   for (const [file, phrase] of files) {
-   const affected = Object.entries(INSTRUMENT_MODULES).filter(([, module]) =>
-    SHARED_IMPLEMENTATION_FILES.includes(file) || Object.hasOwn(importClosure(module, readRepo), file)).map(([id]) => id).sort();
+   const affected = Object.entries(INSTRUMENT_MODULES).filter(([id, module]) => Object.hasOwn(implementationClosure(id, module, readRepo), file)).map(([id]) => id).sort();
    if (file.endsWith("/production-state.ts")) expect(affected).toEqual(Object.keys(INSTRUMENT_MODULES).sort());
    const changed = buildGateRelease(withChangedByte(file, phrase));
    const moved = Object.keys(BASE.instruments).filter((id) =>
@@ -274,7 +287,7 @@ describe("the shared implementation files (B5, lead decision)", () => {
   const work = "packages/core/src/studio/agent-work.ts";
   const moved = buildGateRelease(withChangedByte(work, "three persisted record schemas"));
   for (const id of IMPLEMENTED) {
-   expect(Object.keys(importClosure(INSTRUMENT_MODULES[id]!, readRepo))).toContain(work);
+   expect(Object.keys(implementationClosure(id, INSTRUMENT_MODULES[id]!, readRepo))).toContain(work);
    expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
    expect(moved.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
   }
@@ -283,11 +296,11 @@ describe("the shared implementation files (B5, lead decision)", () => {
  test("an executed board dependency contributes to each owning instrument without a release-data cycle", () => {
   // board-index.ts calls graph.ts:studioArtifactCurrency when a study and its contract exist.
   const file = "packages/pipeline/src/hosted/studio/graph.ts";
-  const owners = IMPLEMENTED.filter((id) => Object.hasOwn(importClosure(INSTRUMENT_MODULES[id]!, readRepo), file));
+  const owners = IMPLEMENTED.filter((id) => Object.hasOwn(implementationClosure(id, INSTRUMENT_MODULES[id]!, readRepo), file));
   expect(owners).toContain("board-index");
   const moved = buildGateRelease(withChangedByte(file, "export function studioArtifactCurrency"));
   for (const id of IMPLEMENTED) {
-   const closure = importClosure(INSTRUMENT_MODULES[id]!, readRepo);
+   const closure = implementationClosure(id, INSTRUMENT_MODULES[id]!, readRepo);
    expect(Object.keys(closure)).not.toContain(DATA_PATH);
    if (owners.includes(id)) expect(moved.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
    else expect(moved.instruments[id]).toEqual(BASE.instruments[id]);
@@ -396,27 +409,26 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
 describe("registry 18 unimplemented instruments", () => {
- test("required checks hold their gates while unarmed optional checks do not decide", () => {
+ test("required checks hold their gates while unarmed optional checks do not decide", async () => {
   const state = starterState(STUDIO_GATE_RELEASE);
   for (const [kind, gate, instrument, holding] of [
-   ["intent", "animatic", "join-sound-timing", ["narration-overlap"]],
-   ["shot", "technical", "technique-starts-on-still", ["container-facts-ffprobe"]],
-   ["passage", "technical", "technique-starts-on-still", []],
-   ["audio", "technical", "score-duration-continuity", ["audio-duration-transcript-continuity"]],
+   ["intent", "animatic", "join-sound-timing", []],
+   ["audio", "technical", "voice-continuity", []],
   ] as const) {
-   const outcome = instrumentOutcome(state, kind, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+   const outcome = await instrumentOutcome(state, { kind, id: kind, params: {} }, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
    expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
     instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
    });
-   expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
-   expect(outcome.result).toBe(holding.length > 0 ? "env_blocked" : "pass");
-   expect(outcome.instrumentAvailable).toBe(holding.length === 0);
-   expect(outcome.decides).toBe(holding.length > 0 ? undefined : false);
+  const count: number = holding.length;
+  expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
+  expect(outcome.result).toBe(count > 0 ? "env_blocked" : "pass");
+  expect(outcome.instrumentAvailable).toBe(count === 0);
+  expect(outcome.decides).toBe(count > 0 ? undefined : false);
   }
   const audioPlan = studioEvidenceNodes(state, "audio").filter((node) => node.instrument === "audio-plan-preflight");
   expect(audioPlan.map((node) => [node.unitKind, node.gate, node.decides])).toEqual([["intent", "plan", "required"]]);
@@ -428,5 +440,119 @@ describe("registry 18 unimplemented instruments", () => {
   expect(audio.checks).toEqual([{
    instrument: "audio-plan-preflight", check: "release", result: "held", reasons: ["unimplemented: audio-plan-preflight has no registry entry"],
   }]);
+ });
+});
+
+describe("the media control sets and the worker in the release (W2-MEASURE)", () => {
+ const sha = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+ const mediaFile = (id: string, medium: string): string => `${MEDIA_CONTROLS_DIR}/${id}.${medium}.json`;
+ const manifestOf = (id: string, medium: string) => BASE_INPUT.mediaControls.find((item) => item.file === mediaFile(id, medium))!;
+ type Loose = { schemaVersion: number; controls: { check: string; expect: string }[] };
+ /** The input with one media manifest rewritten, so a test can break one example of one set. */
+ function withManifest2(id: string, medium: string, change: (manifest: Loose) => void): GateReleaseInput {
+  const base = manifestOf(id, medium);
+  const manifest = JSON.parse(Buffer.from(base.bytes).toString("utf8")) as Loose;
+  change(manifest);
+  const bytes = new TextEncoder().encode(`${JSON.stringify(manifest, null, 2)}\n`);
+  return { ...BASE_INPUT, mediaControls: BASE_INPUT.mediaControls.map((item) => (item.file === base.file ? { file: base.file, bytes } : item)) };
+ }
+ const appended = (path: string): GateReleaseInput => ({ ...BASE_INPUT, read: (file) => (file === path ? Buffer.concat([Buffer.from(BASE_INPUT.read(file)), Buffer.from("\n// one more byte\n")]) : BASE_INPUT.read(file)) });
+ const controlsOf = (input: GateReleaseInput, id: string): string[] => Object.keys(buildGateRelease(input).instruments[id]!.controls).sort();
+
+ test("a whole set is carried with the sha256 of its manifest, for each medium", () => {
+  for (const [id, mediums] of Object.entries(MEDIA_SETS)) {
+   for (const medium of mediums) expect(BASE.instruments[id]!.controls[medium], `${id} ${medium}`).toBe(`sha256:${sha(manifestOf(id, medium).bytes)}`);
+  }
+ });
+
+ test("a check with no example that must fail, or none that must pass, leaves its instrument with no set", () => {
+  for (const expect2 of ["not_pass", "pass"]) {
+   const broken = withManifest2("loudness-measured", "audio", (manifest) => { manifest.controls = manifest.controls.filter((control) => !(control.check === "integrated" && control.expect === expect2)); });
+   expect(controlsOf(broken, "loudness-measured")).toEqual([]);
+   expect(controlsOf(broken, "narration-overlap")).toEqual(["audio"]);
+  }
+ });
+
+ test("an example for a check the instrument does not have, or a manifest that does not validate, leaves no set", () => {
+  const extra = withManifest2("still-decode-dimensions", "image", (manifest) => { manifest.controls = [...manifest.controls, { ...manifest.controls[0]!, check: "not-a-check" }]; });
+  expect(controlsOf(extra, "still-decode-dimensions")).toEqual([]);
+  const invalid = withManifest2("still-decode-dimensions", "image", (manifest) => { manifest.schemaVersion = 2; });
+  expect(controlsOf(invalid, "still-decode-dimensions")).toEqual([]);
+ });
+
+ test("a manifest under another name, or one more byte of the file it names, or a missing file, leaves no set", () => {
+  const renamed = { ...BASE_INPUT, mediaControls: BASE_INPUT.mediaControls.map((item) => (item.file === mediaFile("still-decode-dimensions", "image") ? { file: mediaFile("still-decode-dimensions", "photoreal"), bytes: item.bytes } : item)) };
+  expect(controlsOf(renamed, "still-decode-dimensions")).toEqual([]);
+  const first = JSON.parse(readFileSync(resolve(REPO_ROOT, mediaFile("still-decode-dimensions", "image")), "utf8")) as { controls: { subject: { media: { sha256: string }[] } }[] };
+  const named = `${MEDIA_FILES_DIR}/${first.controls[0]!.subject.media[0]!.sha256.slice("sha256:".length)}`;
+  expect(controlsOf(appended(named), "still-decode-dimensions")).toEqual([]);
+  expect(controlsOf({ ...BASE_INPUT, read: (file) => { if (file === named) throw new Error("ENOENT"); return BASE_INPUT.read(file); } }, "still-decode-dimensions")).toEqual([]);
+  expect(controlsOf(appended(named), "narration-overlap")).toEqual(["audio"]);
+ });
+
+ test("every media instrument is declared with the worker it runs through, and no document instrument is", () => {
+  const media = Object.entries(STUDIO_INSTRUMENTS).filter(([, entry]) => entry.kind === "media").map(([id]) => id).sort();
+  expect(Object.keys(INSTRUMENT_WORKERS).sort()).toEqual(media);
+  expect(Object.keys(MEDIA_SETS).sort()).toEqual(media);
+ });
+
+ // The files each instrument's implementation digest covers, read once for every case below: an appended byte adds no import, so an
+ // instrument's closure is the same with it as without it.
+ let closures: Readonly<Record<string, Record<string, string>>> | undefined;
+ const closuresOf = (): Readonly<Record<string, Record<string, string>>> =>
+  closures ??= Object.fromEntries(Object.entries(INSTRUMENT_MODULES).map(([id, module]) => [id, implementationClosure(id, module, readRepo)]));
+ const picture = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "technique-starts-on-still"];
+ const cases: readonly (readonly [string, readonly string[]])[] = [
+  ["packages/bridge/inspection-worker/measure-picture-ops.ts", picture],
+  ["packages/bridge/inspection-worker/measure-sound-ops.ts", SOUND_INSTRUMENTS],
+  ["packages/bridge/inspection-worker/delivery-archive.ts", ["archive-matches-request"]],
+  ["packages/bridge/inspection-worker/delivery-package.ts", ["package-inspection"]],
+  ["packages/bridge/inspection-worker/measure-picture.ts", picture],
+  ["packages/bridge/inspection-worker/measure-sound.ts", SOUND_INSTRUMENTS],
+  ["packages/bridge/inspection-worker/measure-delivery.ts", ["archive-matches-request", "package-inspection"]],
+  ["packages/bridge/inspection-worker/decode.ts", [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
+  [SHARED_WORKER_FILES[0]!, [...picture, ...SOUND_INSTRUMENTS, "archive-matches-request", "package-inspection"]],
+  [WORKER_COMMAND_MODULES[0]!, [...picture, ...SOUND_INSTRUMENTS]],
+  [`${TOOLS_DIR}/whisper.json`, SOUND_INSTRUMENTS],
+  [`${TOOLS_DIR}/ffprobe.json`, [...picture, ...SOUND_INSTRUMENTS]],
+ ];
+ // A worker module, the worker's request reader, the command table or a tool contract: one test for each, and one release built in
+ // each, so that none of them comes near the suite's time limit.
+ for (const [path, runs] of cases) {
+  test(`a byte of ${path} moves exactly the instruments that run through it, and no control digest`, () => {
+   const expected = Object.entries(closuresOf()).filter(([, closure]) => Object.hasOwn(closure, path)).map(([id]) => id).sort();
+   expect(expected, path).toEqual([...new Set([...expected, ...runs])].sort());
+   const changed = buildGateRelease(appended(path));
+   const moved = Object.keys(BASE.instruments).filter((id) => changed.instruments[id]!.implementationDigest !== BASE.instruments[id]!.implementationDigest).sort();
+   expect(moved, path).toEqual(expected);
+   for (const id of Object.keys(BASE.instruments)) expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  });
+ }
+
+ test("a model-read-only instrument runs no worker module, so a worker byte never moves it", () => {
+  for (const id of ["still-forbidden-text", "still-plate-state"]) {
+   const closure = implementationClosure(id, INSTRUMENT_MODULES[id]!, readRepo);
+   expect(Object.keys(closure).filter((file) => file.startsWith("packages/bridge/inspection-worker/") || file.startsWith(TOOLS_DIR))).toEqual([]);
+  }
+ });
+
+ test("removing the route to an operation from its dispatch table moves the digest of the instrument that sends it", () => {
+  const dispatch = "packages/bridge/inspection-worker/measure-delivery.ts";
+  const text = Buffer.from(readRepo(dispatch)).toString("utf8");
+  const route = "package_inspect: packageInspectOperation,";
+  expect(text).toContain(route);
+  const changed = buildGateRelease({ ...BASE_INPUT, read: (file) => file === dispatch ? Buffer.from(text.replace(route, "")) : BASE_INPUT.read(file) });
+  expect(changed.instruments["package-inspection"]!.implementationDigest).not.toBe(BASE.instruments["package-inspection"]!.implementationDigest);
+  expect(changed.instruments["package-inspection"]!.controls).toEqual(BASE.instruments["package-inspection"]!.controls);
+ });
+
+ test("the tools an instrument declares are the tools its worker modules name", () => {
+  for (const [id, worker] of Object.entries(INSTRUMENT_WORKERS)) {
+   const closure = worker.modules.flatMap((module) => Object.keys(importClosure(module, readRepo))).filter((file) => file.startsWith("packages/bridge/") && file.endsWith(".ts"));
+   const sources = closure.map((file) => Buffer.from(readRepo(file)).toString("utf8")).join("\n");
+   for (const tool of worker.tools) expect(sources.includes(`"${tool}`), `${id} names no ${tool}`).toBe(true);
+   const named = [...sources.matchAll(/\.tool\(\s*"([a-z][a-z0-9-]*)"/g)].map((match) => match[1]!);
+   for (const tool of named) expect(worker.tools, `${id} runs ${tool} without declaring it`).toContain(tool);
+  }
  });
 });

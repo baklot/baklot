@@ -3,17 +3,12 @@ import { validateTimeline } from "../../../../core/src/studio/documents/timeline
 import { validatePassage } from "../../../../core/src/studio/documents/passage.ts";
 import type { StudioCheckArming, StudioCheckJudge, StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
-import type { StateDatabase } from "../production-state.ts";
+import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioArtifactCurrency } from "./graph.ts";
 import type { StudioMediaSubjects } from "./instruments/media/port.ts";
 import type { StudioInstrumentRegistry } from "./instruments/index.ts";
-
-/** The document checks main released before confirmation records existed: the original five and authoring-checks. This set only shrinks after cutover. */
-export const RELEASED_DOCUMENT_CHECKS: Readonly<Record<string, true>> = {
- "plan-preflight": true, "plan-preflight-new-checks": true, "canon-guard": true, "series-inheritance-digest": true, "board-index": true, "authoring-checks": true,
-};
 
 /** The identity fact added to the provider catalog by L-PROV P1. An absent fact is unknown. */
 export type StudioJudgeCatalogOffer = ModelRef & {
@@ -25,18 +20,21 @@ export type StudioConfirmedChecks = ReadonlyMap<string, unknown>;
 
 export const STUDIO_UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
 export const STUDIO_UNCONFIRMED_READ = "This read does not decide yet: its model has not passed confirmed examples. A person is the check here.";
+/** A required check with no confirmed examples and no committed controls holds its unit, and says so. */
+export const STUDIO_HELD_CHECK = "A person is the check here: this check has no confirmed examples yet.";
 
 const keyOf = (instrument: string, medium: ControlMedium): string => `${instrument}\u0000${medium}`;
 const sameOffer = (a: ModelRef, b: ModelRef): boolean => a.provider === b.provider && a.model === b.model;
 const identityOf = (offer: StudioJudgeCatalogOffer | undefined): string | undefined =>
  offer?.identity !== undefined && "value" in offer.identity ? offer.identity.value.id : undefined;
+const callPathOf = (instrument: string, medium: string, callId: string): string => `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
 
 /** Reads only calls named by this release; each use verifies the call against the release again. */
 export async function loadStudioCheckCalls(db: Pick<StateDatabase, "get">, release: StudioGateRelease, catalog: readonly StudioJudgeCatalogOffer[] = []): Promise<StudioConfirmedChecks> {
  const calls = new Map<string, unknown>();
  await Promise.all(Object.entries(release.instruments).flatMap(([instrument, entry]) =>
   Object.entries(entry.armed ?? {}).map(async ([medium, armed]) => {
-   const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(armed.confirmation.callId).toString("base64url")}`;
+   const path = callPathOf(instrument, medium, armed.confirmation.callId);
    const call = await db.get<unknown>(path);
    if (call !== null) calls.set(keyOf(instrument, medium as ControlMedium), call);
    const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
@@ -90,6 +88,22 @@ export function studioCheckArming(input: {
  }
 }
 
+/**
+ * Reads the one confirmation call that arms this node for this medium through any reader, a transaction included, and
+ * verifies it against the release as `studioCheckArming` does. Null when the release arms nothing or the store has no such call.
+ */
+export async function readStudioCheckArming(reader: Pick<StateTransaction, "get">, input: {
+ readonly node: StudioEvidenceNode;
+ readonly medium: ControlMedium;
+ readonly release: StudioGateRelease;
+ readonly catalog?: readonly StudioJudgeCatalogOffer[];
+}): Promise<StudioCheckArming | null> {
+ const armed = input.release.instruments[input.node.instrument]?.armed?.[input.medium];
+ if (armed === undefined) return null;
+ const call = await reader.get<unknown>(callPathOf(input.node.instrument, input.medium, armed.confirmation.callId));
+ return studioCheckArming({ ...input, confirmed: new Map([[keyOf(input.node.instrument, input.medium), call]]) });
+}
+
 /** The eligible offers of the confirmed model; selection and pricing belong to the providers lane. */
 export function studioJudgeOffers(judge: StudioCheckJudge, catalog: readonly StudioJudgeCatalogOffer[]): readonly ModelRef[] {
  if (judge.identity === null) return [judge.model];
@@ -120,9 +134,11 @@ export function studioCheckStanding(input: {
  const { node, medium, release, confirmed, judgeModel, catalog = [], check, judged = node.authority === "agent" } = input;
  if (node.decides === "never") return { decides: false, line: "This check does not decide. A person is the check here." };
  const entry = release.instruments[node.instrument];
- const exempt = node.authority === "instrument" && medium === "document" && node.media.includes(medium)
-  && Object.hasOwn(RELEASED_DOCUMENT_CHECKS, node.instrument) && release.graphSha256 === STUDIO_DEPENDENCY_GRAPH_SHA256
-  && entry?.implementationDigest != null && entry.controls.document !== undefined && entry.armed?.document === undefined;
+ // D3(c): a required tool check decides without a confirmation once the release carries committed controls for the subject's
+ // medium, which CI proved able to fail, and implements the instrument. A confirmation the release records takes over from it.
+ const exempt = node.authority === "instrument" && node.decides === "required" && node.media.includes(medium)
+  && release.graphSha256 === STUDIO_DEPENDENCY_GRAPH_SHA256
+  && entry?.implementationDigest != null && entry.controls[medium] !== undefined && entry.armed?.[medium] === undefined;
  const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
  if (!exempt && arming === null) {
   const reason = entry?.armed?.[medium] === undefined ? "unarmed" : "confirmation_missing";
@@ -209,20 +225,36 @@ export function studioAuthorityDecides(input: {
  });
 }
 
-/** A required agent node holds until its actual medium has an accepted confirmation. */
+/**
+ * A required agent node holds until its actual medium has an accepted confirmation. A required instrument check the unit gives
+ * nothing to measure (an empty subject list) holds nothing only when its registry entry declares that an empty list means the
+ * check does not apply to the unit (a composite shot has no generated still). Every other one holds, as an input the unit lacks does.
+ */
 export function studioAuthorityUnarmed(input: {
  readonly nodes: readonly StudioEvidenceNode[];
  readonly release: StudioGateRelease | null;
  readonly confirmed: StudioConfirmedChecks;
  readonly catalog: readonly StudioJudgeCatalogOffer[];
  readonly mediaOf?: (node: StudioEvidenceNode) => readonly ControlMedium[] | null;
+ /** The registry that says which media instruments an empty subject list excuses. Without one, none is excused. */
+ readonly registry?: StudioInstrumentRegistry;
 }): boolean {
- const { nodes, release, confirmed, catalog, mediaOf } = input;
+ const { nodes, release, confirmed, catalog, mediaOf, registry } = input;
  return nodes.some((node) => {
   if (node.decides !== "required") return false;
   if (release === null) return true;
   const media = mediaOf?.(node) ?? node.media;
-  if (media.length === 0) return true;
+  if (media.length === 0) return node.authority !== "instrument" || !studioEmptyMeansNotApplicable(registry, node.instrument);
   return media.some((medium) => "holds" in studioCheckStanding({ node, medium, release, confirmed, catalog, judgeModel: null, judged: false }));
  });
+}
+
+/**
+ * Whether an empty subject list means this instrument's check does not apply to the unit, which only the instrument's own registry
+ * entry can say. The evaluated view (studioAuthorityUnarmed) and the gate executor (instrumentOutcome) both ask it, so a required
+ * check with nothing to measure holds its unit in the view and records a hold in the run, never a pass that measured nothing.
+ */
+export function studioEmptyMeansNotApplicable(registry: StudioInstrumentRegistry | undefined, instrument: string): boolean {
+ const entry = registry?.[instrument];
+ return entry?.kind === "media" && entry.emptyMeansNotApplicable === true;
 }

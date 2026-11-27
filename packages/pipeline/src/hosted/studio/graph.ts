@@ -35,6 +35,7 @@ import {
  type StudioEvidenceNode,
  type StudioProjectionNode,
 } from "./dependency-graph.ts";
+import { studioProductionVoiceReads } from "./production-audio.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
@@ -335,6 +336,42 @@ function passagePrevious(state: StudioBindingState, parsed: StudioSelector, para
  return "unavailable" in take ? take : { selector: text, entries: [take] };
 }
 
+/**
+ * The current revision of each artifact a selector's pattern matches. A gate that compares an artifact by its revision (a delivery
+ * manifest records the revision of each master specification) binds the revision as well as the content, since a write can raise a
+ * revision and leave the digest as it was. A revision is a number, so each entry's digest is the digest of that number.
+ */
+function artifactRevisions(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const resolved = resolveArtifactSelector(state, parsed, params, text);
+ if ("unavailable" in resolved) return resolved;
+ return { selector: text, entries: resolved.entries.map(({ id }) => ({ id, digest: studioDigest({ revision: state.artifacts.get(id)?.revision ?? null }) })) };
+}
+
+/** The current revision of the artifact the cut's locked edit decision names. */
+function lockedEditRevision(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ const locked = state.qualified?.get("locked")?.get(CUT_UNIT.id);
+ if (locked === undefined) return unavailable(`${text}: the locked edit decision is not available`);
+ if ("unavailable" in locked) return unavailable(`${text}: ${locked.unavailable}`);
+ const current = state.artifacts.get(locked.artifactId);
+ if (current === undefined) return unavailable(`${text}: ${locked.artifactId} has no current revision`);
+ return { selector: text, entries: [{ id: locked.artifactId, digest: studioDigest({ revision: current.revision }) }] };
+}
+
+/**
+ * production-plan#voice-lines: each line the plan voices, by id, with whether it is narration and its words. The audio technical
+ * gate's voice check requires a take of each narration line and measures each take against its line's words, so the gate binds
+ * these and nothing else of the plan: a shot added, or a frame count moved, leaves the entries as they were. Unavailable while the
+ * plan does not compile or its lines do not read.
+ */
+function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params: Params, text: string): Outcome {
+ if (!state.plan.ok) return unavailable(planUnavailable(state.plan.failures));
+ try {
+  return { selector: text, entries: sortEntries(studioProductionVoiceReads(state.plan.plan).map((read) => ({ id: read.id, digest: studioDigest(read) }))) };
+ } catch (error) {
+  return unavailable(`${text}: ${error instanceof Error ? error.message : "the lines the plan voices cannot be read"}`);
+ }
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
@@ -347,6 +384,9 @@ const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, p
  "constraints#picture": pictureFormat,
  "constraints#prohibitions": (state, _parsed, _params, text) => documentField(state, "constraints", "prohibitions", text),
  "direction-book#shot-defaults": (state, _parsed, _params, text) => documentField(state, "direction-book", "shotDefaults", text),
+ "master-spec#revision": artifactRevisions,
+ "edit-decision#locked-revision": lockedEditRevision,
+ "production-plan#voice-lines": voiceLines,
 };
 
 /** Every artifact id of the type the selector may match: the current revisions, plus the compiled shot contracts. */

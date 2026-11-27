@@ -19,6 +19,8 @@ const PASSKEY_STATUS: Record<PasskeyRefusalCode, number> = {
 };
 
 const OWNER_ACT_STATUS: Record<StudioOwnerActRefusalCode, number> = {
+ rights_missing: 409,
+ rights_withdrawn: 409,
  not_found: 404,
  not_owner: 403,
  expired: 410,

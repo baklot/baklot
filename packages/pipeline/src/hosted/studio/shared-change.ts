@@ -689,7 +689,11 @@ export async function acceptStudioSharedProposal(rt: StudioRuntime, accountId: s
  }
 }
 
-export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string }): Promise<void> {
+/**
+ * `within` runs in the decision's own transaction, after its reads and before its first write, so whatever it writes commits with the
+ * decision or not at all. It is told the notes the decision sends and who made the proposal.
+ */
+export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly proposalId: string; readonly viewDigest: string }, within?: (tx: StateTransaction, sent: { readonly noteIds: readonly string[]; readonly maker: SharedProposal["maker"] }) => Promise<void>): Promise<void> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
  const observed = observeStudioSharedReads(rt.db);
@@ -704,10 +708,15 @@ export async function sendBackStudioSharedProposal(rt: StudioRuntime, accountId:
   if (!same(await tx.get(noteIndex(root, input.asset)), index) || await tx.get(decisionPath(root, input.proposalId)) !== null) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
   for (const note of notes) if (await tx.get(answerPath(root, note.note.id)) !== null || await tx.get(withdrawalPath(root, note.note.id)) !== null) throw new StudioSharedRefused("view_changed", "The notes changed. Reload and try again.");
   const decision: SharedProposalDecision = { schemaVersion: 1, proposalId: input.proposalId, outcome: "sent_back", actor: person, at: timestamp(rt), revisions: [], noteIds: notes.map((item) => item.note.id) };
+  await within?.(tx, { noteIds: decision.noteIds, maker: state.pending!.maker });
   tx.create(decisionPath(root, input.proposalId), decision);
  });
 }
-export async function pinStudioAssetNote(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly viewDigest: string; readonly body: string }): Promise<{ readonly noteId: string }> {
+/**
+ * `within` runs in the note's own transaction, after its reads and before its first write, so whatever it writes commits with the
+ * note or not at all. `pending` says a proposal waits on the asset, in which case the note is answered by its send back.
+ */
+export async function pinStudioAssetNote(rt: StudioRuntime, accountId: string, person: StudioPerson, input: { readonly asset: StudioAssetRef; readonly viewDigest: string; readonly body: string }, within?: (tx: StateTransaction, pinned: { readonly noteId: string; readonly pending: boolean }) => Promise<void>): Promise<{ readonly noteId: string }> {
  personOf(accountId, person);
  const root = await rootFor(rt.db, accountId, input.asset);
  const observed = observeStudioSharedReads(rt.db);
@@ -722,6 +731,7 @@ export async function pinStudioAssetNote(rt: StudioRuntime, accountId: string, p
   if (!same(await tx.get(noteIndex(root, input.asset)), old)) throw new StudioSharedRefused("view_changed", "The notes changed. Reload and try again.");
   if (state.pending !== null && await tx.get(decisionPath(root, state.pending.proposalId)) !== null) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
   const next = { noteIds: [...assertIndex(old, "noteIds"), noteId] };
+  await within?.(tx, { noteId, pending: state.pending !== null });
   tx.create(notePath(root, noteId), checked.value);
   if (old === null) tx.create(noteIndex(root, input.asset), next); else tx.set(noteIndex(root, input.asset), next);
  });
