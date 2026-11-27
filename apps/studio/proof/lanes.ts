@@ -1,3 +1,5 @@
+import type { Page } from "playwright";
+import { FRESH_WINDOW_MS } from "../server/session.ts";
 import { readdir } from "node:fs/promises";
 import type { BrowserSession } from "./browser.ts";
 import { openBrowserSession } from "./browser.ts";
@@ -52,17 +54,7 @@ async function main(): Promise<void> {
   try {
     session = await openBrowserSession();
     const page = session.page;
-    await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
-    await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
-    await page.fill("#email", PERSON);
-    await page.click('form[data-action="send-code"] button[type="submit"]');
-    await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
-    const message = local.resend.messages().filter((entry) => entry.to === PERSON).at(-1);
-    const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];
-    if (code === undefined) throw new Error("the local sign-in message has no code");
-    await page.fill("#code", code);
-    await page.click('form[data-action="sign-in"] button[type="submit"]');
-    await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
+    await signInOwner(local, page);
     const accountId = await page.evaluate(async () => {
       const response = await fetch("/auth/session");
       if (!response.ok) throw new Error(`session: http ${response.status}`);
@@ -77,7 +69,16 @@ async function main(): Promise<void> {
     providers.setAddress({ accountId, productionId });
     const stack: LaneStack = { local, session, accountId, productionId, providers };
     // Lane modules are discovered at runtime so future lanes need no central registry.
+    let signedInAt = Date.now();
     for (const file of files) {
+      // A passkey is enrolled only on a fresh sign-in, which closes FRESH_WINDOW_MS after the code was redeemed. A run on a slow runner reaches
+      // its later lanes past that: the shared owner signs in again before a lane once half the window has gone, so every lane starts inside it.
+      if (Date.now() - signedInAt > FRESH_WINDOW_MS / 2) {
+        const aged = Math.round((Date.now() - signedInAt) / 1000);
+        await signInOwner(local, page);
+        signedInAt = Date.now();
+        console.log(`STUDIO LANE sign-in: the owner signed in again before ${file.slice(0, -3)}, ${aged}s after the last sign-in, so its fresh window is open for the lane`);
+      }
       // The selected filename came from the discovered lane directory.
       const lane: Lane = await import(new URL(file, directory).href);
       if (typeof lane.name !== "string" || lane.name !== file.slice(0, -3) || typeof lane.run !== "function") throw new Error(`${file} does not export the matching lane name and run`);
@@ -92,6 +93,23 @@ async function main(): Promise<void> {
     await local.close();
     await speech.dispose();
   }
+}
+
+/** Signs the owner in through the form with the code in the local mail capture, ending on the passkey page the sign-in lands on. */
+async function signInOwner(local: StudioLocalStack, page: Page): Promise<void> {
+  // A browser that holds a session is sent on from the sign-in page, so the owner leaves the old one by dropping its cookie, as a person signing out does.
+  await page.context().clearCookies();
+  await page.goto(`${local.origin}/signin`, { waitUntil: "load" });
+  await page.waitForSelector('main[data-screen="signin"][data-ready="true"]');
+  await page.fill("#email", PERSON);
+  await page.click('form[data-action="send-code"] button[type="submit"]');
+  await page.waitForSelector('form[data-action="sign-in"]:not([hidden])');
+  const message = local.resend.messages().filter((entry) => entry.to === PERSON).at(-1);
+  const code = message === undefined ? undefined : /\b(\d{8})\b/.exec(message.text)?.[1];
+  if (code === undefined) throw new Error("the local sign-in message has no code");
+  await page.fill("#code", code);
+  await page.click('form[data-action="sign-in"] button[type="submit"]');
+  await page.waitForURL(/\/account\/passkey(?:\?.*)?$/);
 }
 
 if (import.meta.main) main().catch((error: unknown) => {
