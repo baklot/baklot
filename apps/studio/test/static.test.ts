@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -150,6 +150,20 @@ describe("studio static responses", () => {
     for (const [asset, type] of assets) {
       const response = await loopbackRequest(port, { method: "GET", path: asset });
       expect({ asset, status: response.status, type: response.headers["content-type"] }).toEqual({ asset, status: 200, type });
+    }
+  });
+
+  test("the Checks screens' lazy chunks and their own sheet are served from the bundle with their types", async () => {
+    const files = (await readdir(dist)).sort();
+    const lazy = [
+      ...files.filter((name) => /^checks-[0-9a-z]{8}\.js$/.test(name) || /^check-set-[0-9a-z]{8}\.js$/.test(name)).map((name) => [`/${name}`, "text/javascript; charset=utf-8"] as const),
+      ...files.filter((name) => /^l-g-[a-f0-9]{64}\.css$/.test(name)).map((name) => [`/${name}`, "text/css; charset=utf-8"] as const),
+    ];
+    expect(lazy).toHaveLength(3);
+    for (const [asset, type] of lazy) {
+      const response = await loopbackRequest(port, { method: "GET", path: asset });
+      expect({ asset, status: response.status, type: response.headers["content-type"] }).toEqual({ asset, status: 200, type });
+      expect(response.body).toBe(await readFile(path.join(dist, asset.slice(1)), "utf8"));
     }
   });
 

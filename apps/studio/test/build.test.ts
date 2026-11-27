@@ -10,6 +10,9 @@ const IDENTITY_ROOT = path.resolve(STUDIO_APP_ROOT, "../../packages/identity");
 const REPO_ROOT = path.resolve(STUDIO_APP_ROOT, "../..");
 
 const SHARED_STYLES = /^l-assets-[a-f0-9]{64}\.css$/;
+const CHECKS_STYLES = /^l-g-[a-f0-9]{64}\.css$/;
+/** A lazy chunk: its module's name (words joined by hyphens, as `check-set`), then Bun's 8-character hash. */
+const CHUNK = /^[a-z]+(?:-[a-z]+)*-[0-9a-z]{8}\.js$/;
 let work = "";
 let first = "";
 let second = "";
@@ -88,9 +91,9 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/marks/"))).toBe(true);
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
-    const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
-    const sheets = outputs.filter((name) => SHARED_STYLES.test(name));
-    expect(sheets).toHaveLength(1);
+    const chunks = outputs.filter((name) => CHUNK.test(name));
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || CHECKS_STYLES.test(name));
+    expect(sheets).toHaveLength(2);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
@@ -131,6 +134,32 @@ describe("studio client build", () => {
     expect(scripts).not.toContain(marker);
     expect(scripts).toContain(`import("./${chunk}")`);
     expect(scripts).toContain(`/${sheet}`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("the Checks screens load their own provenanced stylesheet and scripts on demand, and app.css carries none of it", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => CHECKS_STYLES.test(name));
+    const list = outputs.filter((name) => /^checks-[0-9a-z]{8}\.js$/.test(name));
+    const set = outputs.filter((name) => /^check-set-[0-9a-z]{8}\.js$/.test(name));
+    expect([sheets.length, list.length, set.length]).toEqual([1, 1, 1]);
+    const sheet = sheets[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-g-${sha256(css).slice(7)}.css`);
+    expect(css.toString()).toContain(".checks-page");
+    expect(css.toString()).toContain(".check-board");
+    const app = await readFile(path.join(first, "app.css"), "utf8");
+    expect(app).not.toContain(".checks-page");
+    expect(app).not.toContain(".check-board");
+    expect(SHELL_HTML).not.toContain(sheet);
+    // Each Checks screen is only in its own chunk, which the eager scripts import; they name the sheet by its exact path.
+    for (const [chunk, marker] of [[list[0]!, "checks-refused"], [set[0]!, "check-promotion"]] as const) {
+      expect(await readFile(path.join(first, chunk), "utf8")).toContain(marker);
+      const others = (await Promise.all(outputs.filter((name) => name.endsWith(".js") && name !== chunk).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
+      expect({ chunk, elsewhere: others.includes(marker) }).toEqual({ chunk, elsewhere: false });
+      expect(others).toContain(`import("./${chunk}")`);
+    }
+    const eager = await readFile(path.join(first, "app.js"), "utf8");
+    expect(eager).toContain(`/${sheet}`);
   }, BUILD_TIMEOUT_MS);
 
   test("the boot fallback is a self-contained classic script", async () => {
@@ -218,7 +247,7 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name))) {
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || CHECKS_STYLES.test(name))) {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }
