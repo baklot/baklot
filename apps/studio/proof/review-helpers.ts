@@ -74,9 +74,17 @@ export async function addVirtualPasskey(page: Page): Promise<string> {
   const origin = new URL(page.url()).origin;
   await page.goto(`${origin}/account/passkey`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="passkey"][data-ready="true"]');
+  // The page offers the button only on a fresh sign-in. Without it, say so now: a click would wait out its own timeout, and the
+  // answer's timeout would fire first and read as a request that never came.
+  const add = page.getByRole("button", { name: "Add a passkey" });
+  if (await add.count() === 0) throw new Error(`the passkey page has no Add a passkey button, so the sign-in is no longer fresh: ${(await page.locator("main").innerText()).replace(/\s+/g, " ")}`);
   const answer = page.waitForResponse((response) => new URL(response.url()).pathname === "/account/passkeys/verify", { timeout: 20_000 });
-  await page.getByRole("button", { name: "Add a passkey" }).click();
-  const response = await answer;
+  const settled = answer.then(() => undefined, () => undefined);
+  await add.click();
+  await settled;
+  const response = await answer.catch(async (error: unknown) => {
+    throw new Error(`no passkey verification was sent in 20s; the page says "${await page.locator("#passkey-status").innerText()}"`, { cause: error });
+  });
   const body = await response.json() as { credentialId?: unknown; error?: unknown };
   if (response.status() !== 200 || typeof body.credentialId !== "string") throw new Error(`virtual passkey refused: ${response.status()} ${String(body.error ?? "")}`);
   await page.waitForSelector('#passkey-status:has-text("Passkey added.")');
