@@ -66,7 +66,7 @@ describe("what the printed price does not cover", () => {
   const line = studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line ?? "";
   expect(line).toEndWith(`${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`);
   expect(STUDIO_PRICE_COVERS).toBe("This price covers the studies and agent reads this call starts.");
-  expect(STUDIO_PRICE_EXCLUDES).toBe("It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, or a decision recorded another way.");
+  expect(STUDIO_PRICE_EXCLUDES).toBe("It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.");
   // A study a Resume releases keeps the budget of the call that requested it, so the sentence does not name Resume.
   expect(STUDIO_PRICE_SCOPE).not.toMatch(/resume/i);
   // Two sentences, no jargon a producer would not use.

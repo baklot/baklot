@@ -140,7 +140,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     expect(await page.locator('.stage-call [data-starts="accept"]').textContent()).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
     // The page shows the words that name only separately authorized work, and does not suggest a Resume lifts a cap.
     const printed = await page.locator('.stage-call [data-starts="accept"]').textContent();
-    expect(printed).toContain("It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, or a decision recorded another way.");
+    expect(printed).toContain("It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.");
     expect(printed).not.toMatch(/resume|nothing caps/i);
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);

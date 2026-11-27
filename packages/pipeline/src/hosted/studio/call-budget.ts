@@ -84,6 +84,16 @@ export async function studioDecisionBudgetId(reader: StudioReader, address: Stud
 }
 
 /**
+ * Which budget a piece of work draws on, as a rule on the record alone: its own `budgetId` (a retry's, a generated study's
+ * review), else the call or decision that started it. Work a version, a commission or an approval started draws on none. The
+ * price preview and admission both use this rule, so the work the price counts is the work the cap debits.
+ */
+export function studioWorkBudgetSource(work: { readonly startedBy: { readonly kind: string }; readonly budgetId?: string | undefined }): "explicit" | "stage_call" | "decision" | null {
+  if (work.budgetId !== undefined) return work.budgetId === STUDIO_UNPRICED_BUDGET ? null : "explicit";
+  return work.startedBy.kind === "stage_call" ? "stage_call" : work.startedBy.kind === "decision" ? "decision" : null;
+}
+
+/**
  * The budget an action draws on: the one it was enqueued under, or the call or decision that started its agent work. Null when
  * it draws on none.
  */
@@ -92,10 +102,11 @@ export async function studioActionBudgetId(reader: StudioReader, address: Studio
   if (action.studioWorkId === undefined) return null;
   const work = await readAgentWork(reader, address, action.studioWorkId);
   if (work === null) return null;
-  if (work.budgetId !== undefined) return work.budgetId === STUDIO_UNPRICED_BUDGET ? null : work.budgetId;
+  const source = studioWorkBudgetSource(work);
+  if (source === "explicit") return work.budgetId ?? null;
   const { kind, id } = work.startedBy;
-  if (kind === "stage_call") return studioCallBudgetId(kind, id);
-  return kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;
+  if (source === "stage_call") return studioCallBudgetId("stage_call", id);
+  return source === "decision" && kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;
 }
 
 /** The budget of the action that admitted an operation: what a study's revision, which records its operation, was made under. Null when none. */

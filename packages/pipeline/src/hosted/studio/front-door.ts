@@ -31,7 +31,7 @@ import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView,
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { newStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
 import { studioCallStartsDetailed } from "./starts.ts";
-import { assertStudioPriceFence, readStudioPreparedPrice, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "./price-fence.ts";
 import { readStudioReviewChallenge, type PreparedStudioDecision, type StudioCandidateDecisionBinding, type StudioDecisionWritePreparation } from "./review.ts";
 import { recordStaleDecisionRefusal } from "./review-refusals.ts";
 import {
@@ -367,7 +367,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  // approver's page hides prices, and the owner's preview of one is not theirs to confirm.
  // What an approver would start is read from the enumerator itself, not from a page they never saw.
  const approverCeiling = member === undefined ? null : (await studioCallStartsDetailed(rt, address, input.stageId))?.ceilings[input.call === "accept" ? "accept" : "sendBack"] ?? null;
- if (shownCeiling === "unbounded" || approverCeiling !== null) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+ if (studioDecisionPriceUnconfirmed({ shown: shownCeiling, approverWouldStart: approverCeiling })) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
  const remember = async <T extends PreparedStudioDecision>(decision: T): Promise<T> => {
   const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros: shownCeiling });
   await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });

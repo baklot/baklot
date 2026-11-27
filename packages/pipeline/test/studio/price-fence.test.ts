@@ -3,7 +3,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { productionBudgetPath, stationBudgetPath } from "../../src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { agentExecutorPath } from "../../src/hosted/studio/agent-records.ts";
-import { assertStudioPriceFence, readStudioPreparedPrice, studioPreparedPriceWrite, studioPriceFence } from "../../src/hosted/studio/price-fence.ts";
+import { assertStudioPriceFence, readStudioPreparedPrice, studioDecisionPriceUnconfirmed, studioPreparedPriceWrite, studioPriceFence } from "../../src/hosted/studio/price-fence.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 
 const address = { accountId: "account-one", productionId: "production-one" };
@@ -66,4 +66,13 @@ test("a prepared decision keeps the price it was prepared under for the passkey 
   await db.transaction(async (tx) => { tx.set(write.path, write.value); });
   expect(await readStudioPreparedPrice(db, address, "challenge-one")).toEqual({ fence, ceilingMicros: 120_000 });
   expect(await readStudioPreparedPrice(db, address, "challenge-two")).toBeNull();
+});
+
+test("a decision is unconfirmed when its price could not be bounded, or when an approver would start priced work they were not shown", () => {
+  expect(studioDecisionPriceUnconfirmed({ shown: "unbounded", approverWouldStart: null })).toBe(true);
+  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: 120_000 })).toBe(true);
+  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: "unbounded" })).toBe(true);
+  // The owner was shown a number, nothing is priced for an approver, or there is nothing to price: confirmed.
+  expect(studioDecisionPriceUnconfirmed({ shown: 120_000, approverWouldStart: null })).toBe(false);
+  expect(studioDecisionPriceUnconfirmed({ shown: null, approverWouldStart: null })).toBe(false);
 });

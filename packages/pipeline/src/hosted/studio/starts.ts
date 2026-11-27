@@ -57,7 +57,7 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
  * requested it, so it is not on this list.
  */
 export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
-export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, or a decision recorded another way.";
+export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, the review of something you wrote yourself, or a decision recorded another way.";
 export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
 /** A call whose most cannot be shown has no limit of its own; the production's spending limits, station limits and caps per operation still apply to every provider reservation. */
 export const STUDIO_NO_CAP = "No extra limit is set for this call; your production's spending limits still apply.";

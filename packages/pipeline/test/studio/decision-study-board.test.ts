@@ -452,7 +452,7 @@ describe("decision-started storyboard study: when the board index appears", () =
     expect((await readStudioStageView(w.rt, address, person, "storyboard", options)).call).not.toMatchObject({ retry: true });
   });
 
-  test("(c6) the art director's read of a direction the owner wrote, which accepting Directions starts and its price counts, draws on that call's budget", async () => {
+  test("(c6) the art director's read of a direction the owner wrote, which accepting Directions starts, draws on no call budget and is not in the price shown", async () => {
     const w = await world();
     const epoch = await heldAndResumed(w);
     await setAgentExecutor(w.rt, address, { person, executor: "studio", expectedRevision: 0 });
@@ -467,8 +467,9 @@ describe("decision-started storyboard study: when the board index appears", () =
       if (work?.kind === "read" && work.stageId === "directions" && work.subject?.kind === "revision" && work.subject.artifactId === "directions") reads.push({ origin: work.startedBy.kind, budget: await studioActionBudgetId(w.db, address, { studioWorkId: work.workId }) });
     }
     expect(epoch).toBeDefined();
-    // The read is of a revision the owner wrote, so its origin is the version; the call that started it still pays for it.
-    expect(reads).toEqual([{ origin: "version", budget: studioCallBudgetId("stage_call", callId) }]);
+    // The read is of a revision the owner wrote, so its origin is the version and admission debits no call budget for it.
+    expect(reads).toEqual([{ origin: "version", budget: null }]);
+    expect(callId).toBeDefined();
   });
 
   test("(c3) a study the confirmed price has no room for is held with a plain sentence and reserves nothing", async () => {

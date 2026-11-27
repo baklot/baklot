@@ -1,6 +1,3 @@
-import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
-import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
-import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioCallStarts } from "../../src/hosted/studio/starts.ts";
 import { describe, expect, test } from "bun:test";
@@ -303,20 +300,13 @@ describe("epoch-pinned writes", () => {
     expect(written.filter((path) => path.includes("/priceFences/"))).toEqual([]);
   });
 
-  test("P2: an approver is refused a decision that starts paid work with no price shown to them", async () => {
+  test("P2 control: an approver's greenlight that starts nothing with a price is prepared", async () => {
     const world = await memberWorld();
-    // With the studio's own keys running the agent work, the owner's preview of the greenlight prints a price the approver never sees.
     await setAgentExecutor(world.rt, address, { person: owner, executor: "studio", expectedRevision: 0 });
-    await world.db.transaction(async (tx) => {
-      const budget = await tx.get<Record<string, unknown>>(productionBudgetPath(accountId, address.productionId));
-      tx.set(operationClassSettingsPath(accountId), { schemaVersion: 1, revision: 1, classes: { "agent-authoring": { maxOperationMicroUsd: 120_000 }, "model-review": { maxOperationMicroUsd: 30_000 } } });
-      for (const provider of ["gemini", "openai"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(accountId, provider)}`, { schema: 1, state: "active", revision: 1 });
-      tx.set(productionBudgetPath(accountId, address.productionId), { ...budget, limitMicros: 20_000_000 });
-    });
-    const preview = (await studioCallStarts(world.rt, address, "storyboard"))?.accept ?? null;
-    const outcome = await studioPrepareStageDecision(world.rt, address, world.input, world.options).then(() => "prepared", (error: unknown) => error);
-    expect(preview).not.toBeNull();
-    expect(outcome).toMatchObject({ code: "price_unconfirmed", message: "This decision starts paid work with no price shown. The owner must confirm the price." });
+    // The starter's greenlight starts only reads of documents the owner wrote, which no price counts, so there is no price to hide.
+    expect((await studioCallStarts(world.rt, address, "storyboard"))?.accept ?? null).toBeNull();
+    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
+    expect(prepared.challengeId).toStartWith("challenge-");
   });
 
   test("C2: a member revoked after the prepare's access check writes no challenge", async () => {
