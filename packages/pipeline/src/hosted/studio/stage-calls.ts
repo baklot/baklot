@@ -122,6 +122,8 @@ export interface StudioStageCallView {
  readonly version: number | null;
  readonly binding: StudioStageBinding;
  readonly viewDigest: string;
+ /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
+ readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;

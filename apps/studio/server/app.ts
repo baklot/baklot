@@ -39,6 +39,7 @@ import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/stud
 import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
+import { createStudioProductionPort } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 import type { StudioShellRoute } from "./static.ts";
@@ -103,6 +104,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     agentReadiness: providersAgentReadiness,
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     ...(tools === undefined ? {} : { tools }),
+    production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
   };
 }

@@ -709,7 +709,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const studio = { ...studioRuntimeOf(local.deps), release: seeded.release, workDispatcher: { async dispatch() { jobs++; } } };
     const jobRuntime = { ...studio, agentExecutor: { async run() { hostedExecutions++; } } };
     const jobOptions = { taskFor: () => null, complete: async () => { throw new Error("a stopped worker attempted completion"); }, budgetMs: 1_000 };
-    const renderer = { maxOutputBytes: 1_000_000, async render(input: { readonly width: number; readonly height: number }) { renders++; return { bytes: syntheticPng(input.width, input.height), mediaType: "image/png" }; } };
+    const renderer = { maxOutputBytes: 1_000_000, async render(input: { readonly width: number; readonly height: number; readonly startFrame: { readonly artifactId: string; readonly revision: number; readonly digest: string } | null }) { renders++; return { bytes: syntheticPng(input.width, input.height), mediaType: "image/png", ...(input.startFrame === null ? {} : { usedStartFrame: input.startFrame }) }; } };
     const worker = studioWorkRuntime(local.deps, studio, { renderer, log: () => undefined });
     const vendorStart = local.vendor.served();
     await unchanged(db, async () => {

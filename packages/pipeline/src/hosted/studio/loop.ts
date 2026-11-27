@@ -408,8 +408,11 @@ async function gateNeedsReview(loop: Loop, action: Action): Promise<boolean> {
  return !await reviewedGate(loop, action);
 }
 
-/** Claim-time lease epochs cannot authorize an older action. */
-async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
+/**
+ * Claim-time lease epochs cannot authorize an older action. This is the one rule for whether a gate may be claimed: the loop claims by it,
+ * and the production driver waits only for a gate it allows, so a gate a Resume left held (the release does not name it) is never waited for.
+ */
+export async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
  await assertStudioWorkActive(reader, address, epoch);
  if (scope !== undefined) {
   const { assertStudioReplayScope } = await import("./after-act.ts");
