@@ -153,7 +153,7 @@ const credentials = {
 };
 
 const renderer: StudioStillRenderer = {
-  render: async ({ width, height }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png" }),
+  render: async ({ width, height, startFrame }) => ({ bytes: syntheticPng(width, height, "gradient"), mediaType: "image/png", ...(startFrame === null ? {} : { usedStartFrame: startFrame }) }),
 };
 
 /** Accepts only a response that names the challenge and the known credential. */

@@ -1,7 +1,7 @@
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateReviewSource } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { studioDigest, type StudioRuntime } from "./contract.ts";
+import { studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "./contract.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { StudioRendererWaiting } from "./renderer-wait.ts";
 import { requestAgentWorkDispatch } from "./agent-dispatch.ts";
@@ -23,6 +23,8 @@ import { advanceStudio } from "./loop.ts";
 import { isStudioState } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { StudioProductionWaiting } from "./held-gates.ts";
+import type { StudioProductionAct } from "./production-ports.ts";
 import type { StudioAct } from "./act.ts";
 
 
@@ -167,7 +169,7 @@ async function mediaSignalSuperseded(rt: StudioRuntime, address: StudioAddress, 
 }
 
 async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
-  if (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished") return;
+  if (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry") return;
   const tasks = loadStudioAgentTasks();
   const taskFor = (stageId: CreativeStation) => tasks[stageId];
   const source = rt.agentReviewSource;
@@ -239,11 +241,59 @@ async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: St
   // Raised after the board-changed intent advance, so one request's held reads cannot skip the others.
   if (pass.held) throw new StudioFollowOnHeld();
 }
+
+/**
+ * The authority a finished generation ran under, when it was a person's act: its completion goes on under that act. Anything else a
+ * payload carries (finished work, an agent request, an authority that does not read as written) covers nothing.
+ */
+function coveringOf(payload: unknown): StudioGenerationAuthority | null {
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const authority = (payload as { readonly authority?: unknown }).authority;
+  if (authority === null || typeof authority !== "object" || Array.isArray(authority)) return null;
+  const item = authority as Record<string, unknown>;
+  const text = (value: unknown): value is string => typeof value === "string" && value.length > 0;
+  if (item["kind"] === "stage_call" && text(item["stageId"]) && text(item["callId"])) return { kind: "stage_call", stageId: item["stageId"], callId: item["callId"] };
+  if (item["kind"] === "retry" && text(item["stageId"]) && text(item["retryId"])) return { kind: "retry", stageId: item["stageId"], retryId: item["retryId"] };
+  const ids = item["decisionIds"];
+  if (item["kind"] === "decision" && text(item["stageId"]) && Array.isArray(ids) && ids.length > 0 && ids.every(text)) return { kind: "decision", stageId: item["stageId"], decisionIds: ids };
+  return null;
+}
+
+/** What the production driver is told brought the call. */
+async function productionActOf(rt: StudioRuntime, address: StudioAddress, act: StudioAct): Promise<StudioProductionAct> {
+  switch (act.kind) {
+    case "stage_call": return { kind: "stage_call", stageId: act.stageId, callId: act.callId };
+    case "decision": return { kind: "decision", stageId: act.stageId, decisionIds: act.decisionIds };
+    case "retry": return { kind: "retry", stageId: act.stageId, retryId: act.retryId };
+    case "action_finished": {
+      // A generation that ran under a person's act goes on under that act when it finishes: one call that covers several held shots
+      // retries each in turn, and the first retry never ends the cover of the rest.
+      const action = await rt.db.get<Action>(hostedActionPath(address.accountId, act.actionId));
+      const covering = action?.kind === STUDIO_GENERATE_ACTION_KIND ? coveringOf(action.payload) : null;
+      return covering === null ? { kind: "work_finished" } : { kind: "work_finished", covering };
+    }
+    default: return { kind: "work_finished" };
+  }
+}
+
+/**
+ * The production step: the driver behind `rt.production` makes what is due after a person's act or finished work. A
+ * retained continuation may derive only the work its release names, and the driver's work is never named there, so it
+ * does nothing under a scope. The port is installed by the process; a runtime without one starts no production. A call
+ * the driver could not look at, because an action it cannot clear is outstanding, keeps its act: the continuation is
+ * delivered again, never reported delivered. A commission is delivered once, inline, with nothing to keep, so it never waits.
+ */
+async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act: StudioAct, _expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  if (scope !== undefined || rt.production === undefined) return;
+  const step = await rt.production.afterAct(rt, address, await productionActOf(rt, address, act));
+  if (step.waiting === true && act.kind !== "commission") throw new StudioProductionWaiting();
+}
 /** Advance intent before agent work, so gate actions exist before the agent step. */
 export const STUDIO_AFTER_ACT_STEPS: readonly { readonly name: (typeof STUDIO_AFTER_ACT_ORDER)[number]; readonly run: StudioAdvancer }[] = [
   { name: "intent", run: advanceIntent },
   { name: "study", run: advanceStudies },
   { name: "agent", run: advanceAgents },
+  { name: "production", run: advanceProduction },
 ];
 
 /** Advance each installed owner in order after the act's record has been written. */
@@ -286,7 +336,7 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
     }
     let held = false;
     for (const step of STUDIO_AFTER_ACT_STEPS) {
-      if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished")) continue;
+      if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
       try { await step.run(rt, address, act, epoch, scope); }

@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
+import { STUDIO_AUDIO_ENVELOPE_GRAPH, studioAudioJoinGraph, studioAudioSegmentGraph, studioLoopPalindromeGraph, studioLoopSeamGraph, studioPictureJoinGraph, studioPictureSegmentGraph, studioSourceConformGraph, studioStillHoldGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
 
@@ -524,6 +524,34 @@ describe("declared tool command boundary", () => {
       expect(built.argv).toContain("wav");
       await expect(runToolCommand(registry, "ffmpeg", "audio-envelope", { ...envelope, graph: `${envelope.graph};movie=file` }, audioWorkspace))
         .rejects.toThrow("unsafe filter parameter: graph");
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+  test("builds the still hold and licensed footage cut from one bound input and refuses another command's graph", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "studio-hold-profiles-"));
+    try {
+      const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13]), Buffer.from("IHDR", "ascii"), Buffer.alloc(8)]);
+      const mov = Buffer.from([0, 0, 0, 16, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 0, 0, 0, 8, 109, 111, 111, 118]);
+      const still = await boundFile(directory, "still.png", png, "image/png");
+      const footage = await boundFile(directory, "source.mp4", mov, "video/mp4");
+      const holdParams = { input: "still.png", output: "hold.mp4", graph: studioStillHoldGraph({ width: 640, height: 360, fps: 24, frames: 52 }) };
+      const conformParams = { input: "source.mp4", output: "conformed.mp4", graph: studioSourceConformGraph({ width: 640, height: 360, fps: 24, start: 6, frames: 52 }) };
+      const stillWorkspace = { directory, resolveInput: async () => still };
+      const footageWorkspace = { directory, resolveInput: async () => footage };
+      const held = await buildToolCommand(registry, "ffmpeg", "still-hold", holdParams, stillWorkspace);
+      expect(held.argv).toContain(await realpath(still.path));
+      expect(held.argv).toContain(holdParams.graph);
+      expect(held.argv.slice(held.argv.indexOf("-loop"), held.argv.indexOf("-loop") + 2)).toEqual(["-loop", "1"]);
+      expect(held.argv).toContain("none");
+      const conformed = await buildToolCommand(registry, "ffmpeg", "source-conform", conformParams, footageWorkspace);
+      expect(conformed.argv).toContain(await realpath(footage.path));
+      expect(conformed.argv).toContain(conformParams.graph);
+      expect(conformed.argv).not.toContain("-loop");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, graph: conformParams.graph }, stillWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "source-conform", { ...conformParams, graph: holdParams.graph }, footageWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, graph: `${holdParams.graph};movie=file` }, stillWorkspace)).rejects.toThrow("unsafe filter parameter: graph");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", { ...holdParams, output: "other.mp4" }, stillWorkspace)).rejects.toThrow("does not match its pattern");
+      await expect(buildToolCommand(registry, "ffmpeg", "still-hold", holdParams, { directory, resolveInput: async () => footage })).rejects.toThrow("unsupported media type");
+      await expect(buildToolCommand(registry, "ffmpeg", "source-conform", conformParams, { directory, resolveInput: async () => still })).rejects.toThrow("unsupported media type");
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
   test("refuses external MP4 data references in repeated inputs before execution", async () => {

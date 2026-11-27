@@ -1,6 +1,7 @@
 import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
 import type { StudioStageModule } from "./generic.ts";
 import { genericStage } from "./generic.ts";
+import { bindStudioRenderedInputStages } from "../rendered-gate-inputs.ts";
 import { stage as stage0 } from "./animatic.ts";
 import { stage as stage1 } from "./archive.ts";
 import { stage as stage2 } from "./audience.ts";
@@ -104,3 +105,6 @@ export function validateStudioStageModules(modules: Readonly<Partial<Record<Crea
 }
 
 validateStudioStageModules(STUDIO_STAGE_MODULES);
+
+/** The controller judges the rendered inputs of the cut and the qc gates from this registry without importing it. */
+bindStudioRenderedInputStages(STUDIO_STAGE_MODULES);

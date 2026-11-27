@@ -697,8 +697,8 @@ describe("studio media route", () => {
       { type: "uploads", items: [{ id: "recording", label: "Recording", line: "", action: "add", path: "/recordings", accept: ["audio/wav"] }] },
       {
         type: "stills", round: null, line: "", cards: [
-          { shotId: "two", says: "", still, sketch: stillSketch, contract: [], source: "", stamp: "passed", word: "", line: "", tries: "", earlier: [{ still: earlier, reason: "", date: "" }] },
-          { shotId: "three", says: "", still: null, sketch: null, contract: [], source: "", stamp: "pending", word: "", line: "", tries: "", earlier: [] },
+          { shotId: "two", says: "", still, sketch: stillSketch, contract: [], source: "", stamp: "passed", word: "", line: "", tries: "", earlier: [{ still: earlier, reason: "", date: "" }], retry: null },
+          { shotId: "three", says: "", still: null, sketch: null, contract: [], source: "", stamp: "pending", word: "", line: "", tries: "", earlier: [], retry: null },
         ]
       },
       {

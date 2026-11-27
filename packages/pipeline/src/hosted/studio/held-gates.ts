@@ -63,6 +63,22 @@ export class StudioFollowOnWaiting extends StateConflict {
   }
 }
 
+/**
+ * The production driver found an action it cannot clear outstanding, so its call decided nothing and its act or obligation must be delivered
+ * again. It is a follow-on waiting like the reviewed one, but its journal entry or obligation is kept due again after a pause
+ * (`STUDIO_WAITING_RETRY_MS`) so the sweep goes on and nothing churns; the reviewed follow-on keeps its entry exactly as it was.
+ */
+export class StudioProductionWaiting extends StudioFollowOnWaiting {
+  constructor() {
+    super();
+    this.name = "StudioProductionWaiting";
+    this.message = "the production is waiting for work it cannot clear";
+  }
+}
+
+/** How long a kept production act or obligation waits before it is delivered again, so it never churns. */
+export const STUDIO_WAITING_RETRY_MS = 15_000;
+
 /** The owner already authorized this blocker: a gate the release names, or other work created under the current epoch, still pending or running. */
 export function studioAuthorizedInFlight(action: Action, epoch: string | null, namedGate: boolean): boolean {
   if (action.status !== "pending" && action.status !== "running") return false;

@@ -128,6 +128,8 @@ export interface StudioStageCallView {
  readonly startsDigest?: string;
  /** The amounts the two calls' starts lines print, in microdollars, or null where no amount is printed. The call records the one it makes as its confirmed price. */
  readonly startsCeilings?: { readonly accept: StudioCallCeiling; readonly sendBack: StudioCallCeiling };
+ /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
+ readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;

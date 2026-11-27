@@ -19,6 +19,7 @@ import {
   studioWithdrawStageNote,
   type StudioRuntime,
 } from "../../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { studioRetryHeldStep } from "../../../../packages/pipeline/src/hosted/studio/production-retry.ts";
 import { StudioGreenlightRefused, studioWebAuthnChallenge } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
@@ -34,6 +35,8 @@ import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const TIME_ZONE = /^[A-Za-z0-9_+\-/]{1,64}$/;
 const NOTE_ID = /^note_[A-Za-z0-9_-]{1,123}$/;
+const SHOT_ID = /^[A-Za-z0-9_.-]{1,100}$/;
+const RETRY_ID = /^retry_[a-f0-9]{32}$/;
 const CHALLENGE_ID = /^[A-Za-z0-9_-]{1,200}$/;
 const DIGEST_MAX_LENGTH = 2000;
 
@@ -147,6 +150,25 @@ function callOf(body: Record<string, unknown>): "accept" | "send_back" {
   const call = body["call"];
   if (call !== "accept" && call !== "send_back") throw new HttpError(400, "invalid_body");
   return call;
+}
+
+/** The call a prepare may name: Accept or Send back, or Choose on a decision that offers choices. */
+function prepareCallOf(body: Record<string, unknown>): "accept" | "send_back" | "choose" {
+  const call = body["call"];
+  if (call !== "accept" && call !== "send_back" && call !== "choose") throw new HttpError(400, "invalid_body");
+  return call;
+}
+
+const CHOICE_ID = /^[A-Za-z0-9._:/-]{1,200}$/;
+/** A choice is named exactly when the call is Choose. */
+function choiceOf(body: Record<string, unknown>, call: "accept" | "send_back" | "choose"): string | undefined {
+  const choice = body["choice"];
+  if (call !== "choose") {
+    if (choice !== undefined) throw new HttpError(400, "invalid_body");
+    return undefined;
+  }
+  if (typeof choice !== "string" || !CHOICE_ID.test(choice)) throw new HttpError(400, "invalid_body");
+  return choice;
 }
 
 function candidateOf(body: Record<string, unknown>): { readonly candidateId: string; readonly viewDigest: string } | undefined {
@@ -284,6 +306,23 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
       },
     },
     {
+      // A person's Try again on one shot's held still (Sources) or take (Takes). The retry id is the hold the page showed: the consent.
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/retry",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireSignedInWrite(ctx);
+        await guarded(async () => {
+          const address = await addressOf(rt, ctx, session.accountId);
+          const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
+          const body = objectBody(ctx, ["shotId", "retryId"]);
+          const shotId = body["shotId"];
+          const retryId = body["retryId"];
+          if (typeof shotId !== "string" || !SHOT_ID.test(shotId) || typeof retryId !== "string" || !RETRY_ID.test(retryId)) throw new HttpError(400, "invalid_body");
+          ctx.json(200, await studioRetryHeldStep(rt, address, { person: personOf(session.accountId), stageId, shotId, retryId, expectedEpoch }));
+        }, ctx);
+      },
+    },
+    {
       method: "POST", path: "/api/studio/productions/:id/stages/:stageId/calls/prepare",
       handle: async (ctx) => {
         const stageId = stageOf(ctx);
@@ -293,11 +332,13 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const address = access.address;
           const expectedEpoch = (await assertStudioWorkActive(rt.db, address)).epoch;
           const body = objectBody(ctx, ["viewDigest", "startsDigest", "call", "tz", "choice", "candidate"]);
-          // L-PROD's decision handler and front door validate choices when they ship.
-          if (body["call"] === "choose" || Object.hasOwn(body, "choice")) throw new HttpError(400, "invalid_body");
+          const call = prepareCallOf(body);
+          // Only a decision that offers choices takes a choose call; any other is refused as an unknown call, before anything is read.
+          if (call === "choose" && STUDIO_STAGE_MODULES[stageId].decision?.id !== "escalation") throw new HttpError(400, "invalid_body");
+          const choice = choiceOf(body, call);
           const candidate = candidateOf(body);
           const input = {
-            person: access.person, stageId, viewDigest: viewDigestOf(body), ...startsDigestOf(body), call: callOf(body), access, expectedEpoch,
+            person: access.person, stageId, viewDigest: viewDigestOf(body), ...startsDigestOf(body), call, ...(choice === undefined ? {} : { choice }), access, expectedEpoch,
             ...(candidate === undefined ? {} : { candidate }),
             ownerAgentGrants: (accountId: string) => listAgentGrants({ db: rt.db }, accountId)
           };

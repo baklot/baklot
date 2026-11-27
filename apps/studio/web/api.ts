@@ -193,6 +193,9 @@ export const api = {
   reviewMedia: (productionId: string, stageId: string, recordId: string) => getJson<{ state: "queued" | "running" | "finished" | "failed"; line: string }>(`${stagePath(productionId, stageId)}/review-media/${encodeURIComponent(recordId)}`),
   stageCall: (productionId: string, stageId: string, input: { viewDigest: string; startsDigest?: string; call: "accept" | "send_back"; candidate?: { candidateId: string; viewDigest: string } }) =>
     postJson<{ callId: string | null }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
+  /** A person's Try again on one shot's held still (on Sources) or take (on Takes): the hold the card showed, named, so a hold that moved is refused. */
+  retryHeldStep: (productionId: string, stageId: string, input: { shotId: string; retryId: string }) =>
+    postJson<{ retryId: string }>(`${stagePath(productionId, stageId)}/retry`, input, sessionToken),
   makeAgentWorkAgain: (productionId: string, stageId: string, viewDigest: string) =>
     postJson<{ readonly workId: string | null; readonly line?: string }>(`${stagePath(productionId, stageId)}/work/again`, { viewDigest, tz: timeZone() }, sessionToken),
   prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; startsDigest?: string; candidate?: { candidateId: string; viewDigest: string } } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>

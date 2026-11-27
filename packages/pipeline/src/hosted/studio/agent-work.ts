@@ -708,7 +708,7 @@ export interface StudioAgentWorkPorts {
   readonly readMediaMetadata?: (address: StudioAddress, digest: string) => Promise<StudioStoredMedia | null>;
 }
 
-export type StudioAgentAct = Exclude<StudioAct, { readonly kind: "proposal_accepted" | "plan_assessed" | "action_finished" }>;
+export type StudioAgentAct = Exclude<StudioAct, { readonly kind: "proposal_accepted" | "plan_assessed" | "action_finished" | "retry" }>;
 export type StudioAgentMediaDisposition = "none" | "unverified" | "confirmed";
 
 export interface StudioAgentAdvanceResult {

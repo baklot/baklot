@@ -10,8 +10,15 @@ export type StudioPolicyGateRecord = StudioPolicySnapshot["gates"][number];
 /** Confirmations already verified against the stored accepted calls for produce-assessment. */
 export type StudioProduceConfirmations = Readonly<Partial<Record<"cel_animation" | "photoreal", StudioCheckConfirmationRef>>>;
 
-/** Picture productions need a verified judge for both media before the agent is the authority. */
-export function studioReviewGateRoute(release: StudioGateRelease, confirmed: StudioProduceConfirmations): "agent" | "person" {
+/**
+ * Picture productions need a verified judge for both media before the agent is the authority. With no release a production has
+ * no confirmed call, so a person is the check; a confirmation is only read against the release it names.
+ */
+export function studioReviewGateRoute(release: StudioGateRelease | undefined, confirmed: StudioProduceConfirmations): "agent" | "person" {
+ if (release === undefined) {
+  if (Object.keys(confirmed).length > 0) throw new Error("a confirmed judge is read against the gate release");
+  return "person";
+ }
  const checked = validateStudioGateRelease(release);
  if (!checked.valid) throw new Error(`invalid gate release: ${JSON.stringify(checked.failures)}`);
  const armed = checked.value.instruments["produce-assessment"]?.armed;
@@ -43,7 +50,7 @@ function produceGate(
 }
 
 /** Gate records for a new policy snapshot. An existing production keeps the records it was commissioned with. */
-export function studioProducePolicyGates(input: { readonly medium: "picture" | "audio"; readonly release: StudioGateRelease; readonly confirmed: StudioProduceConfirmations }): readonly StudioPolicyGateRecord[] {
+export function studioProducePolicyGates(input: { readonly medium: "picture" | "audio"; readonly release?: StudioGateRelease; readonly confirmed: StudioProduceConfirmations }): readonly StudioPolicyGateRecord[] {
  const route = studioReviewGateRoute(input.release, input.confirmed);
  if (input.medium !== "picture" && input.medium !== "audio") throw new Error("invalid production medium");
  const audio = [produceGate("audio", "technical", ["instrument"]), produceGate("audio", "review", ["agent"])];
