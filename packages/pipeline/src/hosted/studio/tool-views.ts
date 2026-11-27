@@ -3,8 +3,8 @@ import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StudioTool } from "../../../../core/src/studio/tool.ts";
 import type { StateDatabase } from "../production-state.ts";
-import { studioDigest } from "./contract.ts";
-import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "./dependency-graph.ts";
+import { readStudioCheckArming } from "./control-standing.ts";
+import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { loadStudioStageRegistry, type StudioStageRegistry } from "./stage-registry.ts";
@@ -113,16 +113,10 @@ export async function readStudioTechniqueControls(db: StateDatabase, release: St
         break;
       }
       const at = typeof record.at === "number" ? record.at : typeof record.at === "string" ? Date.parse(record.at) : NaN;
-      try {
-        if (!Number.isFinite(new Date(at).getTime()) || studioDigest(record.judge) !== studioDigest(armed.judge)
-          || studioDigest({
-            schema: "studio-check-confirmation-v1", instrument: id, medium, manifestDigest,
-            runId: record.runId, runDigest: record.runDigest, checks: armed.checks, judge: armed.judge
-          }) !== armed.confirmation.recordDigest) {
-          complete = false;
-          break;
-        }
-      } catch { complete = false; break; }
+      const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).find((item) => item.instrument === id && item.media.includes(medium));
+      // The Accept must still be the one the release arms: its run is the current verified run (control-standing.ts).
+      const arming = node === undefined || !Number.isFinite(new Date(at).getTime()) ? null : await readStudioCheckArming(db, { node, medium, release });
+      if (arming === null) { complete = false; break; }
     }
     if (complete) confirmed.add(id);
   }

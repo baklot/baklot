@@ -16,7 +16,7 @@ runMirrorAgreement(confirmersSchema, zodMirror(validateStudioCheckConfirmers), S
 
 const media = mediaControlsSchema.parse(readJson("contracts/studio/media-controls/valid-measurement.json"));
 const confirmation = readJson("contracts/studio/check-confirmation/valid-measurement.json");
-const confirmers = readJson("manifests/studio-checks/confirmers.json");
+const confirmers = readJson("manifests/studio-controls/confirmers.json");
 
 function mutate(value: unknown, path: readonly (string | number)[], change: { set: unknown } | { remove: true }): unknown {
   const result: unknown = structuredClone(value);
@@ -183,7 +183,7 @@ describe("confirmer authorization data", () => {
   test("the gate release does not depend on the confirmer list in either location", () => {
     const input = repoInput();
     const expected = renderGateRelease(input);
-    const paths = ["manifests/studio-controls/confirmers.json", "manifests/studio-checks/confirmers.json"];
+    const paths = ["manifests/studio-controls/confirmers.json"];
     expect(input.controls.some((control) => paths.includes(control.file))).toBe(false);
     for (const file of paths) {
       for (const list of [confirmers, { schemaVersion: 1, confirmers: [] }]) {

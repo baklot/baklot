@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -31,6 +31,7 @@ import { refreshStudioChecks, runStudioGate, type StudioAdvance, type StudioAdva
 import type { StudioMediaRuntime } from "../../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { claimAction, clock, ADDRESS, LEASE_MS, OPTIONS, SKEW_MS, lockIntent, reviewStills, shotGateStatuses } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { fixtureCheckRun } from "../../../../packages/pipeline/test/studio/fixtures/check-run.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, seedF3 } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../server/clock.ts";
 import { keysOf } from "../../server/interpreter.ts";
@@ -39,6 +40,8 @@ import { studioMeasurePortOf } from "../../server/measure-port.ts";
 import { studioModelPortOf } from "../../server/model-port.ts";
 import { studioVault } from "../../server/vault.ts";
 import type { LaneStack } from "../lanes.ts";
+import { checksPath, CONFIRMER, OUTSIDER } from "../l-g-checks.ts";
+import { lgCandidate, makeLGMedia, L_G_INSTRUMENT, L_G_MEDIUM } from "../l-g-media.ts";
 
 /**
  * W2-MEASURE lane l-g. A locked production seeded with fixture F3, in its own store and on its own local stack whose media
@@ -46,7 +49,10 @@ import type { LaneStack } from "../lanes.ts";
  * Real stills and takes are stored in that media store, and `refreshStudioChecks` runs the released instruments over them under the
  * generated release (`STUDIO_GATE_RELEASE`), which arms nothing: the required checks decide on their committed controls (D3(c)),
  * and every other check is advice. Then one judged read runs as a metered `gate-instrument` operation against a fake judge on
- * the Gemini wire fake, and the cut and package document checks run on their committed examples.
+ * the Gemini wire fake, and the cut and package document checks run on their committed examples. The second half proves the Checks
+ * path on the same stack: the confirmer signs in and adds a passkey, adds the example files (a file no check names is refused), runs
+ * the set through the worker, accepts it with the passkey, the generator arms the release from that confirmation, and the armed
+ * check decides on stills while an unarmed check and a release naming a missing confirmation do not.
  */
 export const name = "l-g";
 
@@ -115,7 +121,7 @@ async function takeFrom(directory: string, still: string, label: string, fps: nu
 }
 
 /** The release with the fake judge armed for one instrument's image read, and the confirmation record that arms it (a fixture: no person accepted it). */
-function armedWithFakeJudge(base: StudioGateRelease): { readonly release: StudioGateRelease; readonly path: string; readonly call: Json } {
+function armedWithFakeJudge(base: StudioGateRelease): { readonly release: StudioGateRelease; readonly path: string; readonly call: Json; readonly writes: readonly { readonly path: string; readonly value: Json }[] } {
   const instrument = JUDGED_INSTRUMENT;
   const medium = "image";
   const entry = base.instruments[instrument];
@@ -125,8 +131,9 @@ function armedWithFakeJudge(base: StudioGateRelease): { readonly release: Studio
   const judge = { model: JUDGE_MODEL, identity: null, instructionsDigest: studioJudgedReadDigest(reads.reads.image) };
   const manifestDigest = studioDigest({ lane: name, instrument, medium });
   const runId = "l-g-fixture-run";
-  const runDigest = studioDigest({ runId });
   const checks = ["text"];
+  const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+  const runDigest = run.head.runDigest;
   const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
   const callId = `check-call-${studioDigest({ instrument, medium })}`;
   const call: Json = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
@@ -134,12 +141,16 @@ function armedWithFakeJudge(base: StudioGateRelease): { readonly release: Studio
     ...base,
     instruments: { ...base.instruments, [instrument]: { ...entry, controls: { ...entry.controls, [medium]: manifestDigest }, armed: { [medium]: { confirmation: { callId, recordDigest }, checks, judge } } } },
   };
-  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call };
+  return { release, path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, call, writes: run.withCall(callId) };
 }
 
 export async function run(_stack: LaneStack): Promise<readonly string[]> {
   const lines: string[] = [];
   const directory = await mkdtemp(join(tmpdir(), "l-g-"));
+  const lgMedia = await makeLGMedia();
+  const candidatesDir = join(directory, "candidates");
+  await mkdir(candidatesDir);
+  await writeFile(join(candidatesDir, `${L_G_INSTRUMENT}.${L_G_MEDIUM}.json`), `${JSON.stringify(await lgCandidate(lgMedia), null, 2)}\n`);
   const db = new MemoryStateDatabase();
   const vaultMaster = randomBytes(32);
   const gemini = createGeminiWireFake({ answerText: JSON.stringify(TEXT_ANSWER) });
@@ -149,7 +160,10 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     const seeded = await seedF3(db, { clock, generatedTakeFrames: TAKE_FRAMES, generatedMeasures: MEASURES });
     await lockIntent(db, seeded.release);
     // The Gemini host is this lane's own fake, so the judged read is the only request that reaches it.
-    local = await startStudioLocalStack({ db, vaultMaster, accounts: [], wireFakes: [{ host: GEMINI_HOST, fetch: gemini.fetch }] });
+    local = await startStudioLocalStack({
+      db, vaultMaster, accounts: [CONFIRMER, OUTSIDER], wireFakes: [{ host: GEMINI_HOST, fetch: gemini.fetch }],
+      checks: { candidatesDir, confirmers: { schemaVersion: 1, confirmers: [CONFIRMER] } },
+    });
     const serverDeps = local.deps;
     Object.assign(serverDeps.clock, { now: clock });
     const media: StudioMediaRuntime | undefined = serverDeps.media;
@@ -232,7 +246,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
       author: { kind: "person", accountId: F3_OWNER_ID }, origin: "human_edit", summary: "gate-instrument routing for the l-g lane's fixture judge",
     }, { clock });
     const armed = armedWithFakeJudge(STUDIO_GATE_RELEASE);
-    await db.transaction(async (tx) => { tx.set(armed.path, armed.call); });
+    await db.transaction(async (tx) => { tx.set(armed.path, armed.call); for (const item of armed.writes) tx.set(item.path, item.value); });
     // The port the studio builds (media-runtime.ts), naming the release that arms the fixture judge instead of the generated one, which arms none. A judged read never reaches the worker.
     const judgedPort = studioMeasurePortOf({
       db, media: media.store, worker: { async measure() { throw new Error("a judged read reached the worker"); } },
@@ -312,6 +326,7 @@ export async function run(_stack: LaneStack): Promise<readonly string[]> {
     }
     requireThat(missed.length === 0, `the package spec check missed: ${missed.join("; ")}`);
     lines.push(`package-inspection spec: ${specs.length} examples through the production port and the real worker, every one met (${specs.filter((control) => control.expect === "pass").length} as specified passes; ${specs.filter((control) => control.expect === "not_pass").length} fail as spec_mismatch: ${specs.filter((control) => control.expect === "not_pass").map((control) => control.id.replace(/^spec-asks-for-|^manifest-counts-/, "").replace(/-/g, " ")).join(", ")})`);
+    await checksPath({ local, db, lines, media: lgMedia, candidatesDir, laneName: name, address: ADDRESS, store, measure, release: STUDIO_GATE_RELEASE, advisoryInstrument: JUDGED_INSTRUMENT });
 
     requireThat(local.vendor.refused() === 0, `the lane's stack refused ${local.vendor.refused()} vendor requests`);
     lines.push(`network: ${local.vendor.served()} vendor requests served by the Gemini fake, ${local.vendor.refused()} refused, ${gemini.generations.length} generation`);

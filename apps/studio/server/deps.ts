@@ -5,6 +5,7 @@ import type { StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/s
 import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/ports.ts";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { AffiliateLink } from "../../../packages/core/src/affiliate-links.ts";
+import type { StudioChecksRuntime } from "./checks-store.ts";
 
 /** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
 export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -52,6 +53,7 @@ export interface StudioServerDeps {
   readonly catalog?: StudioRuntime["catalog"];
   readonly measure?: StudioRuntime["measure"];
   readonly media?: StudioMediaRuntime;
+  readonly checks?: StudioChecksRuntime;
   /** The editorial renders: the worker they read through and the job that runs them. Absent where none is configured. */
   readonly editorial?: StudioEditorialRuntime;
   readonly sweeperEmail?: string;

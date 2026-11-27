@@ -1,4 +1,4 @@
-import { api, ApiError, archivedFrameOf, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
+import { api, ApiError, archivedFrameOf, checksApi, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell as frameWithPause } from "./frame/rail.ts";
@@ -15,6 +15,11 @@ import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
 /** The archived screens are the owner's and rarely opened, so they load on demand from their own file, not with every page. */
 const archivedScreens = () => import("./screens/archived.ts");
+/** Checks are one confirmer's pages (L-G 11.2), so they load on demand from their own files too. */
+const checksScreens = () => import("./screens/checks.ts");
+const checkSetScreens = () => import("./screens/check-set.ts");
+import type { ChecksNotice } from "./screens/checks.ts";
+import type { CheckSetFocus } from "./screens/check-set.ts";
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { limitsScreen } from "./screens/limits.ts";
@@ -36,6 +41,7 @@ import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
+import { loadChecksStyles } from "./checks-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
@@ -85,6 +91,8 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/account/providers/:provider/models/:model": (context) => guarded(context, renderModel),
   "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(context, signedIn)),
   "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
+  "/account/checks": (context) => guarded(context, (_context, signedIn) => renderChecks(context, signedIn)),
+  "/account/checks/:instrument/:medium": (context) => guarded(context, (_context, signedIn) => renderCheckSet(context, signedIn)),
   "/connect-agent": (context) => guarded(context, renderConsent),
   "/tools": (context) => guarded(context, renderTools),
   "/tools/:tool": (context) => guarded(context, renderTool),
@@ -214,6 +222,7 @@ function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrame
   const frame = options.frame;
   renderChrome(topbar, {
     email: session?.email ?? null,
+    canCheck: session?.canCheck === true,
     standing: session?.standing ?? null,
     place: options.place,
     ...(frame === undefined ? {} : { production: { title: frame.title, scope: frame.scope, spend: "spend" in frame ? frame.spend : null } }),
@@ -334,6 +343,61 @@ async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.agents();
   drawChrome({ place: "agents" });
   show("agents", "Connected agents", [agentsScreen(view, signedIn, (message) => void renderAgents(signedIn, message).catch(failed), notice)]);
+}
+
+/**
+ * Checks, for a confirmer only. Anyone else is answered 404, and reads the not-found page as for a page that does not exist.
+ * After a send the page is read again with what was sent, and focus goes back to Add example files; after the budget is set
+ * it goes back to the budget's button.
+ */
+async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
+  const view = await accountView(signedIn, () => checksApi.list(context.signal));
+  if (view === null || context.signal.aborted) return;
+  const [{ checksScreen }] = await Promise.all([checksScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "checks" });
+  show("checks", "Checks", [checksScreen(view, {
+    putFile: (sha256, mediaType, bytes) => checksApi.putFile(signedIn.csrfToken, sha256, mediaType, bytes),
+    setBudget: async (checksBudgetMicros) => {
+      const started = await checksApi.budgetOptions(signedIn.csrfToken, { checksBudgetMicros });
+      const response = await signWithPasskey(started.webAuthnChallenge);
+      return checksApi.budgetRecord(signedIn.csrfToken, started.challengeId, response);
+    },
+    reload: (next) => renderChecks(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
+  }, notice)], { keepScroll: notice !== null });
+  if (notice !== null) document.querySelector<HTMLElement>(notice.place === "budget" ? 'main [data-action="set-checks-budget"]' : 'main [data-action="add-example-files"]')?.focus();
+}
+
+/** The poll of the check set the page shows while its run is in progress. A new draw of the set ends the one before. */
+let checkSetPoll: AbortController | null = null;
+
+/**
+ * One check's examples. A run, a call or a changed view reads it again in place, with the sentence the call left and focus
+ * on the call. While a run is in progress the page asks again until the set changes.
+ */
+async function renderCheckSet(context: RouteContext, signedIn: SessionView, notice: string | null = null, focus: CheckSetFocus = null, carried: PollProgress | null = null): Promise<void> {
+  checkSetPoll?.abort();
+  const instrument = context.params.instrument ?? "";
+  const medium = context.params.medium ?? "";
+  const view = await accountView(signedIn, () => checksApi.set(instrument, medium, context.signal));
+  if (view === null || context.signal.aborted) return;
+  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "checks" });
+  const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>
+    renderCheckSet(context, signedIn, next, nextFocus, progress).catch((error: unknown) => failed(error, context.signal));
+  show("check-set", `${view.name} · Checks`, [checkSetScreen(view, signedIn, { reload: (next, nextFocus) => again(next, nextFocus) }, notice, focus)], {
+    keepScroll: notice !== null || focus !== null || carried !== null,
+  });
+  if (view.word !== "In progress") return;
+  const poll = new AbortController();
+  checkSetPoll = poll;
+  context.signal.addEventListener("abort", () => poll.abort(), { once: true });
+  const progress = pollProgress(MAKING_POLL, `checks/${instrument}/${medium}`, carried);
+  pollUntilChanged(MAKING_POLL, poll.signal, progress, (signal) => checksApi.set(instrument, medium, signal).then((next) => next.viewDigest === view.viewDigest), {
+    changed: (next) => void again(null, null, next),
+    timedOut: () => undefined,
+  });
 }
 
 async function renderTools(): Promise<void> {
