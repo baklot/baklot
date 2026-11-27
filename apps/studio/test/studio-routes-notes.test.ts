@@ -432,16 +432,24 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     expect((await send(stack, "POST", `${root}/stages/animatic/calls`, { ...owner,
       json: { viewDigest: readyCall.viewDigest, call: "accept" } })).status).toBe(200);
 
+    // Sources lists the plan's shots, each with its still: the page offers the shot the plan names, not the review fixture's SH001.
+    const stillsOf = async () => {
+      const view = await stage(owner, "sources");
+      if (view.made.kind !== "table") throw new Error(`Sources shows ${view.made.kind}, not its stills`);
+      const block = view.made.blocks.find((item) => item.type === "stills");
+      if (block?.type !== "stills" || block.cards.length !== 1) throw new Error("Sources does not offer one shot's still");
+      return block.cards[0]!;
+    };
+    const planShot = (await stillsOf()).shotId;
+    expect((await stillsOf()).still).toBeNull();
     const first = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-one" }, fixture.still.bytes, "image/png"));
-    const stillRef = { artifactId: "shot-still/SH001/1", revision: 1, digest: first.digest };
+    const stillRef = { artifactId: `shot-still/${planShot}/1`, revision: 1, digest: first.digest };
     await writeStudioArtifact(db, { ...address, artifactId: stillRef.artifactId, digest: stillRef.digest, type: "shot-still", baseRevision: null, content: null,
       author: principal, origin: "human_edit", summary: "Still." });
-    const stillView = await stage(owner, "sources");
-    if (stillView.made.kind !== "document") throw new Error("still stage has no document");
-    expect(stillView.made.blocks.some((block) => block.type === "sketch" && block.media.artifactId === stillRef.artifactId)).toBe(true);
-    const stillUrl = stillView.made.blocks.find((block) => block.type === "sketch" && block.media.artifactId === stillRef.artifactId);
-    if (stillUrl?.type !== "sketch") throw new Error("still not shown");
-    expect((await send(stack, "GET", stillUrl.media.url, { cookie: approver.cookie })).status).toBe(200);
+    const shown = (await stillsOf()).still;
+    expect(shown).toMatchObject({ artifactId: stillRef.artifactId, revision: 1, digest: first.digest, kind: "image" });
+    if (shown === null) throw new Error("still not shown");
+    expect((await send(stack, "GET", shown.url, { cookie: approver.cookie })).status).toBe(200);
     const hidden = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "unbound-still" },
       encodePng(1, 1, new Uint8Array([255, 0, 0, 255])), "image/png"));
     expect((await send(stack, "GET", `${root}/stages/sources/media/${hidden.digest.slice(7)}`, { cookie: approver.cookie })).status).toBe(404);
@@ -451,13 +459,15 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     const inferred = await pin(owner, "sources", { kind: "region", frame: 0, x: 0.2, y: 0.2, width: 0.2, height: 0.2 });
     expect(inferred.status).toBe(200);
     expect(await db.get(studioStageNotePath(address, "sources", textOf(inferred, "noteId")))).toMatchObject({ anchor: { artifact: stillRef } });
-    expect((await pin(owner, "sources", { kind: "object", objectId: "SH001", digest: first.digest })).status).toBe(200);
+    expect((await pin(owner, "sources", { kind: "object", objectId: planShot, digest: first.digest })).status).toBe(200);
     await invalid("sources", { ...region, x: 0.9, width: 0.2 });
     await invalid("sources", { ...region, artifact: { ...stillRef, artifactId: "shot-still/SH999/1" } });
+    // A still that is on no shot of the plan is not on the page: it is no target, and it does not make the shown still ambiguous.
     const second = await inRequestScope(() => media.store.put({ ...address, unitId: "fixture", operation: "still-two" }, fixture.still.bytes, "image/png"));
     await writeStudioArtifact(db, { ...address, artifactId: "shot-still/SH002/1", type: "shot-still", baseRevision: null,
       content: null, digest: second.digest, author: principal, origin: "human_edit", summary: "Another still." });
-    await invalid("sources", { kind: "region", frame: 0, x: 0.1, y: 0.1, width: 0.2, height: 0.2 });
+    expect((await stillsOf()).still).toMatchObject({ artifactId: stillRef.artifactId });
+    await invalid("sources", { ...region, artifact: { artifactId: "shot-still/SH002/1", revision: 1, digest: second.digest } });
 
     const script = await readStudioArtifact(db, { ...address, artifactId: "script" });
     if (script?.content === null || script === null || typeof script.content !== "object" || Array.isArray(script.content)) throw new Error("script missing");

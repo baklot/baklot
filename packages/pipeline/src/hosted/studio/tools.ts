@@ -188,6 +188,14 @@ const MEDIA_INPUTS: Readonly<Record<string, {
     argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_MEASURE],
     mediaTypes: REVIEW_MEDIA_TYPES, filter: "graph",
   },
+  "ffmpeg/still-hold": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-loop", "1", "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: STILL_MEDIA, filter: "graph",
+  },
+  "ffmpeg/source-conform": {
+    argv: [...PRODUCTION_BASE, "-protocol_whitelist", "file,pipe", "-i", param("input"), ...PRODUCTION_PICTURE],
+    mediaTypes: REVIEW_VIDEO, filter: "graph",
+  },
 };
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
 export function validateStudioCommandSafety(command: StudioToolCommand): void {
@@ -325,9 +333,9 @@ export function studioMediaInputOptions(command: StudioToolCommand, parameter: s
   const protocol = command.argv.includes("-protocol_whitelist") ? [] : ["-protocol_whitelist", Object.hasOwn(REVIEW_COMMANDS, `${command.tool}/${command.id}`) ? "file" : "file,pipe"];
   if (mediaType.startsWith("image/")) {
     const codec = mediaType === "image/png" ? "png" : mediaType === "image/jpeg" ? "mjpeg" : "webp";
-    if (command.tool === "ffmpeg" && ["contact-sheet", "image-to-video", "encode-turntable"].includes(command.id)) {
+    if (command.tool === "ffmpeg" && ["contact-sheet", "image-to-video", "encode-turntable", "still-hold"].includes(command.id)) {
       return [...protocol, "-format_whitelist", "image2", "-codec_whitelist", codec,
-      ...(command.id === "image-to-video" ? ["-f", "image2", "-pattern_type", "none"] : []), "-c:v", codec];
+      ...(command.id === "image-to-video" || command.id === "still-hold" ? ["-f", "image2", "-pattern_type", "none"] : []), "-c:v", codec];
     }
     const format = mediaType === "image/png" ? "png_pipe" : mediaType === "image/jpeg" ? "jpeg_pipe" : "webp_pipe";
     return [...protocol, "-format_whitelist", format, "-codec_whitelist", codec, "-f", format];

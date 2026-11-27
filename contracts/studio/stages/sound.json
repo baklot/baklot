@@ -14,9 +14,10 @@
   "decision": null,
   "artifacts": {
     "patterns": [
-      "sound/*/*"
+      "sound/*/*",
+      "reel/sound"
     ],
-    "primary": null
+    "primary": "reel/sound"
   },
   "maker": {
     "kind": "generation",

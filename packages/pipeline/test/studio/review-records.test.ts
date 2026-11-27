@@ -60,8 +60,9 @@ const GATE_DIGESTS = {
  implementationDigest: studioDigest("implementation"),
 };
 
-/** One shot of a round. Its binding is the still gate's binding for the shot's still at `revision`. */
-function roundItem(shotId: string, revision = "1"): StudioRoundItem {
+/** One shot of a round of stills. Its binding is the still gate's binding for the shot's still at `revision`. */
+type StillItem = Extract<StudioRoundItem, { readonly canonRefsDigest: string }>;
+function roundItem(shotId: string, revision = "1"): StillItem {
  const binding = { artifactDigest: studioDigest({ still: shotId, revision }), inputDigest: studioDigest({ input: shotId, revision }), ...GATE_DIGESTS };
  return {
   shotId,
@@ -73,10 +74,25 @@ function roundItem(shotId: string, revision = "1"): StudioRoundItem {
 }
 
 /** The round binding of items: the digest of the sorted four-tuples and of the sorted item bindings (L24). */
-function roundBinding(items: readonly StudioRoundItem[]) {
+function roundBinding(items: readonly StillItem[]) {
  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
  return {
   artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
+  inputDigest: studioDigest(sorted.map((item) => item.binding)),
+  ...GATE_DIGESTS,
+ };
+}
+
+/** One shot of a take round: the take's media digest, the contract, the approved still it was made from, and the review gate's binding. */
+function takeItem(shotId: string, revision = "1"): StudioRoundItem {
+ const binding = { artifactDigest: studioDigest({ take: shotId, revision }), inputDigest: studioDigest({ input: shotId, revision }), ...GATE_DIGESTS };
+ return { shotId, takeDigest: binding.artifactDigest, contractDigest: studioDigest({ contract: shotId }), stillDigest: studioDigest({ still: shotId }), binding };
+}
+
+function takeRoundBinding(items: readonly StudioRoundItem[]) {
+ const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
+ return {
+  artifactDigest: studioDigest(sorted.map((item) => ("takeDigest" in item ? { shotId: item.shotId, takeDigest: item.takeDigest, contractDigest: item.contractDigest, stillDigest: item.stillDigest } : null))),
   inputDigest: studioDigest(sorted.map((item) => item.binding)),
   ...GATE_DIGESTS,
  };
@@ -133,7 +149,7 @@ async function productionOf(db: StateDatabase): Promise<Production> {
  return production;
 }
 
-async function openRound(db: StateDatabase, items: readonly StudioRoundItem[], binding = roundBinding(items)) {
+async function openRound(db: StateDatabase, items: readonly StillItem[], binding = roundBinding(items)) {
  return openStudioReviewVersion(
   db,
   ADDRESS,
@@ -153,15 +169,42 @@ async function refusalOf(attempt: Promise<unknown>): Promise<string> {
 }
 
 describe("review records: versions, currency and the round digest (S1, L23 to L25)", () => {
- test("the existing opening API refuses take rounds until the production writer is installed", async () => {
+ test("a take round opens over take items: its artifact digest is the digest of the sorted take tuples, and it is current under each shot's take subject", async () => {
   const db = await commissioned();
-  const items = [roundItem("SH01")];
+  await plantControllerState(db);
+  const items = [takeItem("SH01"), takeItem("SH02")];
   const before = await snapshot(db);
-  await expect(openStudioReviewVersion(db, ADDRESS, {
-   stage: "take", round: items, binding: roundBinding(items), eligibleReviewersByRole: REVIEWERS,
+  const version = await openStudioReviewVersion(db, ADDRESS, {
+   stage: "take", round: items, binding: takeRoundBinding(items), eligibleReviewersByRole: REVIEWERS,
    viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision,
-  }, { clock })).rejects.toMatchObject({ code: "invalid_payload", message: "take rounds are not available yet" });
+  }, { clock });
+  expect(version.stage).toBe("take");
+  expect(version.round!.items.map((item) => item.shotId)).toEqual(["SH01", "SH02"]);
+  const state = await loadStudioReviewState(db, ADDRESS);
+  expect(state.head?.current).toEqual({ "take|shot:SH01": 1, "take|shot:SH02": 1 });
   expect(await snapshot(db)).toBe(before);
+ });
+
+ test("a take round refuses still items, and a round of stills refuses take items, writing nothing", async () => {
+  const db = await commissioned();
+  const stills = [roundItem("SH01")];
+  const takes = [takeItem("SH01")];
+  const before = await snapshot(db);
+  const open = (stage: "take" | "still", round: readonly StudioRoundItem[], binding: ReturnType<typeof roundBinding>) => openStudioReviewVersion(db, ADDRESS, {
+   stage, round, binding, eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: 0,
+  }, { clock });
+  expect(await refusalOf(open("take", stills, roundBinding(stills)))).toBe("invalid_payload");
+  expect(await refusalOf(open("still", takes, takeRoundBinding(takes)))).toBe("invalid_payload");
+  expect(await snapshot(db)).toBe(before);
+  expect((await loadStudioReviewState(db, ADDRESS)).head).toBeNull();
+ });
+
+ test("a take version that is not a round is refused", async () => {
+  const db = await commissioned();
+  expect(await refusalOf(openStudioReviewVersion(db, ADDRESS, {
+   stage: "take", subject: { kind: "shot", shotId: "SH01" }, binding: singleBinding("take"), eligibleReviewersByRole: REVIEWERS,
+   viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: 0,
+  }, { clock }))).toBe("invalid_payload");
   expect((await loadStudioReviewState(db, ADDRESS)).head).toBeNull();
  });
 

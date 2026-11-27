@@ -57,6 +57,8 @@ let browser: BrowserSession;
 let apiPage: Page;
 let owner: Session;
 let fixture: ReviewFixture;
+/** The shot the plan names, whose still the Sources page offers. */
+let stillShot = "";
 /** The animatic at versions 1 and 2, both copies made, and a still on Sources. */
 let compared = "";
 /** The animatic at version 1, its copy made from a review source with no tracks. */
@@ -147,9 +149,16 @@ async function seedAnimatic(productionId: string, programs: readonly Uint8Array[
 
 async function seedStill(productionId: string): Promise<void> {
   const address = { accountId: owner.accountId, productionId };
+  // Sources lists the plan's shots, each with its still: the still is written for the shot the page offers, not for a shot of the review fixture.
+  const offered = await send(stack, "GET", `${apiRoot(productionId)}/stages/sources`, { cookie: owner.cookie });
+  expect(offered.status).toBe(200);
+  const made = (JSON.parse(offered.body) as StudioStageView).made;
+  const block = made.kind === "table" ? made.blocks.find((item) => item.type === "stills") : undefined;
+  if (block?.type !== "stills" || block.cards.length !== 1) throw new Error("Sources does not offer one shot's still");
+  stillShot = block.cards[0]!.shotId;
   const stored = await inRequestScope(() => mediaOf(stack).store.put({ ...address, unitId: "fixture", operation: "still" }, fixture.still.bytes, "image/png"));
   await writeStudioArtifact(stack.deps.db, {
-    ...address, artifactId: "shot-still/SH001/1", type: "shot-still", baseRevision: null, content: null,
+    ...address, artifactId: `shot-still/${stillShot}/1`, type: "shot-still", baseRevision: null, content: null,
     digest: stored.digest, author: { kind: "person", accountId: owner.accountId }, origin: "human_edit", summary: "Still."
   });
 }
@@ -692,7 +701,7 @@ describe("the player on real stage pages", () => {
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);
       await visit(page, compared, "sources");
-      expect(await page.locator('img[data-anchor-artifact="shot-still/SH001/1"]').count()).toBe(1);
+      expect(await page.locator(`img[data-anchor-artifact="shot-still/${stillShot}/1"]`).count()).toBe(1);
       misses.push(...await capture(page, "sources-still", viewport, "sources"));
       await page.click('[data-action="region-start"]');
       await page.waitForSelector(".region-pick .region-surface .region-box");
@@ -731,7 +740,7 @@ describe("the player on real stage pages", () => {
     await page.waitForSelector(".region-surface .region-box");
     await page.keyboard.press("Enter");
     await page.waitForSelector("[data-composer] select");
-    expect(await page.locator("[data-composer] select option:checked").innerText()).toBe("Part of the still for SH001");
+    expect(await page.locator("[data-composer] select option:checked").innerText()).toBe(`Part of the still for ${stillShot}`);
     expect(await page.locator(".region-surface.is-pinned .region-box").count()).toBe(1);
     expect(writes).toEqual([]);
     await page.click('[data-composer] [data-action="note-cancel"]');

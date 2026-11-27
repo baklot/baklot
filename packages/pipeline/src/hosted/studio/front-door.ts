@@ -171,6 +171,7 @@ export async function studioPinStageNote(rt: StudioRuntime, address: StudioAddre
  const blocks = shown.made.kind === "document" || shown.made.kind === "table" || shown.made.kind === "checks" || shown.made.kind === "player" ? shown.made.blocks : [];
  for (const block of blocks) {
   if (imageAnchor && block.type === "sketch") addImage(block.media, block.shotId);
+  if (imageAnchor && block.type === "stills") for (const card of block.cards) if (card.still !== null) addImage(card.still, card.shotId);
   if (imageAnchor && block.type === "board") for (const card of block.board.cards) if (!card.textOnly && card.sketch !== null) addImage(card.sketch, card.shotId);
   if (lineAnchor !== null && block.type === "page" && block.artifactId !== null && block.revision !== null
    && block.artifactId === lineAnchor.artifactId && block.revision === lineAnchor.revision
@@ -306,7 +307,7 @@ function accountOf(person: StudioPerson): string {
  return person.accountId;
 }
 
-export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back"; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
+export interface StudioPrepareStageDecisionInput { readonly person: StudioPerson; readonly stageId: StageId; readonly call: "accept" | "send_back" | "choose"; readonly choice?: string | null; readonly viewDigest: string; readonly candidate?: { readonly candidateId: string; readonly viewDigest: string }; readonly access?: StudioAccess; readonly ownerAgentGrants?: (accountId: string) => Promise<StudioStageViewOptions["reads"]["agentGrants"]>; readonly expectedEpoch?: string | null }
 export async function studioPrepareStageDecision(rt: StudioRuntime, address: StudioAddress, input: StudioPrepareStageDecisionInput, options: StudioStageViewOptions): Promise<PreparedStudioDecision & { readonly candidate?: { readonly candidateId: string; readonly viewDigest: string } }> {
  const member = input.access?.viewer.kind === "member" ? input.access : undefined;
  if (member === undefined) await assertStudioPerson(rt.db, address, input.person);
@@ -339,13 +340,21 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   candidateBinding = { stageId: input.stageId, ...input.candidate };
  }
  const notes = await decisionNotes(rt.db, address, input.stageId, view, decisionCandidate);
+ // A choice is the call of a decision with choices: it is decided like an accept, and never carries a candidate.
+ if (input.call === "choose" && (typeof input.choice !== "string" || input.choice.length === 0 || input.candidate !== undefined || handler.id !== "escalation")) throw new StudioStageCallRefused("invalid_body", "choose names one of the choices this stage offers");
+ if (input.call !== "choose" && input.choice !== undefined && input.choice !== null) throw new StudioStageCallRefused("invalid_body", "only a choose call names a choice");
+ const handlerCall: "accept" | "send_back" = input.call === "send_back" ? "send_back" : "accept";
+ const choice = input.call === "choose" ? input.choice! : null;
  let reason: string | null = null;
- if (input.call === "accept") assertStageNotesCanAccept(notes);
+ if (handlerCall === "accept") assertStageNotesCanAccept(notes);
  else {
   assertStageNotesCanSendBack(notes);
   reason = openNoteBodies(notes).join("\n\n");
  }
- const shownDigest = handlerDigest ?? (await handler.view(rt, address, input.person, options.reads)).viewDigest;
+ const freshDigest = (await handler.view(rt, address, input.person, options.reads)).viewDigest;
+ // What the person was shown is what the call is prepared on: a handler digest that moved since this view was read (a limit raised, a choice closed) is a different call, so the passkey never commits an amount they did not see.
+ if (member === undefined && view.decisionViewDigest != null && freshDigest !== view.decisionViewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
+ const shownDigest = handlerDigest ?? freshDigest;
  await assertDecisionFence(rt.db, address, view);
  if (member !== undefined && handler.id === "greenlight") {
   return prepareStudioGreenlight(fencedDb, address, {
@@ -353,7 +362,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
   }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch });
  }
- let prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
+ let prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: handlerCall, reason, choice, ...(candidateBinding === undefined ? {} : { candidateBinding }) });
  if (candidateBinding !== undefined) {
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
   const refresh = () => readStudioAgentCandidateView(rt, address, { person: input.person, candidateId: candidateBinding!.candidateId, ...(ports === undefined ? {} : { ports }) });
@@ -362,7 +371,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   if (refreshed.viewDigest !== candidateBinding.viewDigest) {
    if ((await handler.view(rt, address, input.person, options.reads)).viewDigest !== shownDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
    candidateBinding = { ...candidateBinding, viewDigest: refreshed.viewDigest };
-   prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: input.call, reason, candidateBinding });
+   prepared = await handler.prepare(fencedRuntime, address, { person: input.person, viewDigest: shownDigest, call: handlerCall, reason, choice, candidateBinding });
    const final = await refresh();
    if (final.decisionDigest !== candidateDecisionDigest || final.viewDigest !== candidateBinding.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate changed while the decision was prepared");
   }

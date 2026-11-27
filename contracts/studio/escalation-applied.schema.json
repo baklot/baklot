@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://backlot.local/contracts/studio/escalation-applied.schema.json",
   "title": "Applied shot escalation",
-  "description": "A create-only record of one person's escalation decision and the routing revision it installed. The mirror requires routing exactly when the outcome names a model.",
+  "description": "A create-only record of one person's escalation decision and the routing revision it installed. The mirror requires routing and ceilingMicros exactly when the outcome names a model.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "format", "decisionId", "shotId", "outcome", "context", "afterAttempt", "appliedAt"],
@@ -15,6 +15,7 @@
     "context": { "enum": ["still", "take"] },
     "afterAttempt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger", "description": "The highest attempt number or numbered artifact in this shot and context before the application. A later attempt counts only if its number is greater." },
     "routing": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactRef" },
+    "ceilingMicros": { "type": "integer", "minimum": 1, "description": "The most, in micro-USD, the person's passkey allowed the new attempts of this shot and context to cost together. Admission prices each of them under the lesser of the live class cap and what is left of this." },
     "appliedAt": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/timestamp" }
   },
   "$defs": {

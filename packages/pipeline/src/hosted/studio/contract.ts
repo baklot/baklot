@@ -326,7 +326,24 @@ export type StudioAttempt = {
   readonly artifactId: string | null;
   readonly outcome: "result" | "failed" | "not_submitted" | "held";
   readonly at: string;
+  /**
+   * The digest of the person's act the action ran under, when it recorded one (`StudioGenerationAuthority`). A held step is
+   * retried once by an act: an attempt this act already made, ended held again, is that retry used.
+   */
+  readonly by?: string;
 };
+
+/**
+ * The act that covers a generation, as the driver ran under it: a person's call or decision on a stage, a person's Try again on one
+ * shot, or work that finished. It is recorded on the action so what was spent can be traced to the act that allowed it, and so the
+ * generation's completion goes on under the same act for the next shot that act covers.
+ */
+export type StudioGenerationAuthority =
+  | { readonly kind: "stage_call"; readonly stageId: string; readonly callId: string }
+  | { readonly kind: "retry"; readonly stageId: string; readonly retryId: string }
+  | { readonly kind: "decision"; readonly stageId: string; readonly decisionIds: readonly string[] }
+  | { readonly kind: "agent_request"; readonly stageId: string; readonly candidateId: string }
+  | { readonly kind: "work_finished" };
 
 /** The payload of a studio generation action, as stored in `hostedAccounts/<acct>/actions/`. */
 export type StudioGenerateActionPayload = {
@@ -342,10 +359,20 @@ export type StudioGenerateActionPayload = {
   readonly inputDigest: string;
   readonly planRevision: number;
   readonly planDigest: string;
+  /** The graph context retained for attempt accounting and artifact currency when request steering changes. */
+  readonly contextDigest?: string;
+  /** New takes bind the exact approved still; actions stored before this field have none. */
+  readonly startFrame?: ArtifactRef | null;
+  /** Reserved for a bridge request, which its owning lane gates. A take with one is refused until that check is armed. */
+  readonly endFrame?: ArtifactRef | null;
+  readonly steering?: readonly string[];
+  readonly technique?: string | null;
+  /** The act the driver ran under when it queued this generation. Absent on actions queued before the driver existed. */
+  readonly authority?: StudioGenerationAuthority;
 };
 
 /** The approved still a take starts from. */
-export type StudioStartFrame = { readonly artifactId: string; readonly digest: string };
+export type StudioStartFrame = { readonly artifactId: string; readonly digest: string; readonly revision?: number };
 
 /** The typed studio generation request. The transport prepares the exact wire request from it. */
 export type StudioGenerationRequest = {
@@ -364,6 +391,8 @@ export type StudioGenerationRequest = {
   readonly durationSeconds: number | null;
   readonly audioMode: AudioMode | null;
   readonly startFrame: StudioStartFrame | null;
+  /** The transitions lane supplies this only after its bridge continuity check is armed. */
+  readonly endFrame?: StudioStartFrame;
   readonly seed: null;
 };
 
@@ -612,7 +641,9 @@ export interface StudioStillRenderer {
     readonly width: number;
     readonly height: number;
     readonly frames: number | null;
-  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }>;
+    /** A take's current approved still, which a transform starts from; null while making a still. */
+    readonly startFrame: ArtifactRef | null;
+  }): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string; /** The still the renderer started from. A take is refused unless it names the bound one. */ readonly usedStartFrame?: ArtifactRef }>;
 }
 
 /** Verifies a person's passkey response to a review challenge and names the credential it used. The process injects it. */
@@ -665,6 +696,11 @@ export const SHOT_CONTRACT_INHERITS: Readonly<Partial<Record<ArtifactType, reado
  */
 export function studioDigest(value: unknown): string {
   return `sha256:${createHash("sha256").update(canonicalStateJson(value), "utf8").digest("hex")}`;
+}
+
+/** Preserve the graph context while distinguishing requests that carry different changes: steering, a technique, a bridge frame. */
+export function studioGenerationInputDigest(contextDigest: string, steering: readonly string[], technique: string | null, endFrame: StudioStartFrame | null = null): string {
+  return steering.length === 0 && technique === null && endFrame === null ? contextDigest : studioDigest({ contextDigest, steering, technique, endFrame });
 }
 
 const pad20 = (value: number): string => String(value).padStart(20, "0");

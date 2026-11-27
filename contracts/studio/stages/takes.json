@@ -15,9 +15,10 @@
   "decision": null,
   "artifacts": {
     "patterns": [
-      "take/*/*"
+      "take/*/*",
+      "reel/takes"
     ],
-    "primary": null
+    "primary": "reel/takes"
   },
   "maker": {
     "kind": "generation",

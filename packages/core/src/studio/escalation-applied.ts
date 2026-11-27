@@ -3,7 +3,7 @@ import { artifactRefSchema, localIdSchema, modelRefSchema, nonNegativeIntegerSch
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** The sha256 of contracts/studio/escalation-applied.schema.json. */
-export const STUDIO_ESCALATION_APPLIED_SCHEMA_SHA256 = "f1da53521d27aef5a855b395154e9443cdcaaea45928351bb06ee72a37d9790a";
+export const STUDIO_ESCALATION_APPLIED_SCHEMA_SHA256 = "ec187f4d13ac19c5ebbfa02e56a3c0b5928f2e8c235a9a98e725b60cb4d0395c";
 
 const outcomeSchema = z.union([
   z.object({ kind: z.literal("execute_substitution"), substitution: z.enum(["same_family", "alternate_model"]), model: modelRefSchema }).strict(),
@@ -21,11 +21,15 @@ export const studioEscalationAppliedSchema = z.object({
   context: z.enum(["still", "take"]),
   afterAttempt: nonNegativeIntegerSchema,
   routing: artifactRefSchema.optional(),
+  ceilingMicros: z.number().int().positive().optional(),
   appliedAt: timestampSchema,
 }).strict().superRefine((record, ctx) => {
   const hasModel = record.outcome.kind === "execute_substitution" && "model" in record.outcome;
   if (hasModel !== (record.routing !== undefined)) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["routing"], message: "routing is present exactly when the outcome names a model" });
+  }
+  if (hasModel !== (record.ceilingMicros !== undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["ceilingMicros"], message: "ceilingMicros is present exactly when the outcome names a model" });
   }
   if (record.routing !== undefined && record.routing.artifactId !== `routing/shot/${record.shotId}`) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["routing", "artifactId"], message: "routing must belong to this shot" });
