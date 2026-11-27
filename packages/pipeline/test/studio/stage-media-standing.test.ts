@@ -8,6 +8,7 @@ import { shotUnit, studioDigest, type StudioInstrumentCheck, type StudioRuntime 
 import { readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { ADDRESS, OPTIONS, clock, claimAction, generate, judgeStillGate, lockIntent, reviewStills, runtimeOf, seedWorld } from "./fixtures/produce-flow.ts";
+import { fixtureCheckRun } from "./fixtures/check-run.ts";
 const person = { kind: "person" as const, accountId: ADDRESS.accountId };
 const proof = { command: ["fixture-measure"], input: ["take revision 1"], sha256: studioDigest("take"), values: {},
  ran: "2026-11-16T00:00:00.000Z", tool: "fixture", toolVersion: "1", read: null };
@@ -41,17 +42,19 @@ test("a media check reports its actual medium, and only that medium's verified e
  const medium = "photoreal";
  const entry = release.instruments[instrument]!;
  const manifestDigest = entry.controls[medium]!;
- const runId = "media-run";
- const runDigest = studioDigest(runId);
- const checks = ["motion"];
- const judge = null;
- const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
- const callId = `check-call-${studioDigest("media-call")}`;
- const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
+const runId = "media-run";
+const checks = ["motion"];
+const judge = null;
+const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+const runDigest = run.head.runDigest;
+const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
+const callId = `check-call-${studioDigest("media-call")}`;
+const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
   armed: { [medium]: { confirmation: { callId, recordDigest }, checks, judge } } } } };
- await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
+await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`,
   { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest,
-   actor: person, credentialId: "fixture", challengeId: "fixture", at: clock() }); });
+   actor: person, credentialId: "fixture", challengeId: "fixture", at: clock() });
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
  const { decides: _advice, ...measured } = check;
  await recordCheck(db, armed, { ...measured, result: "pass" });
  const confirmed = await read(armed);

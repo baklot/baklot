@@ -120,7 +120,10 @@ async function currentSession(ctx: StudioContext): Promise<void> {
   const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) throw new HttpError(401, "unauthenticated");
-  ctx.json(200, { accountId: session.accountId, email: session.email, standing: session.standing, fresh: session.fresh, proofAccount: session.proofAccount, csrfToken: csrfTokenFor(session.token) });
+  const checks = ctx.deps.checks;
+  const canCheck = checks === undefined ? false : await ctx.deps.db.transaction((tx) =>
+    checks.store.sources.allowed({ kind: "person", accountId: session.accountId }, tx));
+  ctx.json(200, { accountId: session.accountId, email: session.email, standing: session.standing, fresh: session.fresh, proofAccount: session.proofAccount, csrfToken: csrfTokenFor(session.token), canCheck });
 }
 
 async function signOut(ctx: StudioContext): Promise<void> {

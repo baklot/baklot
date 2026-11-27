@@ -26,6 +26,8 @@ export interface StudioRoute {
   readonly artifactScope?: "self";
   /** The status a bearer token gets here before anything else runs. Browser routes answer 403; the studio routes answer 401 (SR-1 N7). */
   readonly bearerRefusalStatus?: 401 | 403;
+  /** An optional authorization that runs before a request body is read. It must not read the body. */
+  readonly authorizeBody?: (ctx: StudioContext) => void | Promise<void>;
   readonly handle: (ctx: StudioContext) => void | Promise<void>;
 }
 
@@ -446,6 +448,21 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   if (req.headers.authorization !== undefined && match.route.allowAuthorization !== true && !agentBearerAllowed(url.pathname)) {
     sendJson(res, match.route.bearerRefusalStatus ?? 403, { error: "bearer_refused" });
     return;
+  }
+  if (match.route.authorizeBody !== undefined) {
+    const preflight = createContext({ req, res, url, params: match.params, body: EMPTY_BODY, deps });
+    try {
+      await match.route.authorizeBody(preflight);
+      if (res.headersSent || preflight.signal.aborted) return;
+    } catch (error) {
+      if (preflight.signal.aborted || res.headersSent) return;
+      if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
+      // Do not drain an unauthorized upload: send the refusal and close without reading its body.
+      res.shouldKeepAlive = false;
+      res.writeHead(error instanceof HttpError ? error.status : 500, { ...JSON_HEADERS, connection: "close" });
+      res.end(JSON.stringify({ error: error instanceof HttpError ? error.code : "internal_error" }));
+      return;
+    }
   }
   let body: Buffer = EMPTY_BODY;
   if (BODY_METHODS[method] === true) {

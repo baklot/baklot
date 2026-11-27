@@ -22,6 +22,7 @@ import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, STUDIO_CHALLENGE_LIFETIME_MS } from "../../src/hosted/studio/review.ts";
 import { seedStudioStarter, STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
+import { fixtureCheckRun } from "./fixtures/check-run.ts";
 
 /**
  * Phase D slice B9 (decisions L55 and L56). The greenlight is built over the starter (B1) and its real engine functions.
@@ -109,18 +110,19 @@ async function confirmedGreenlight(instrument: "plan-preflight" | "source-captur
  const medium = "document";
  const entry = release.instruments[instrument]!;
  const manifestDigest = entry.controls.document ?? studioDigest("confirmed plan examples");
- const runId = "greenlight-confirmation-run";
- const runDigest = studioDigest(runId);
- const checks = instrument === "plan-preflight" ? ["schema"] : [];
- const judge = instrument === "plan-preflight" ? null
+const runId = "greenlight-confirmation-run";
+const checks = instrument === "plan-preflight" ? ["schema"] : [];
+const judge = instrument === "plan-preflight" ? null
   : { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("reader instructions") };
- const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
- const callId = `check-call-${studioDigest({ instrument, runId })}`;
- const call = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
- const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
- const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
+const run = fixtureCheckRun(instrument, medium, manifestDigest, runId, checks, judge);
+const runDigest = run.head.runDigest;
+const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium, manifestDigest, runId, runDigest, checks, judge });
+const callId = `check-call-${studioDigest({ instrument, runId })}`;
+const call = { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest };
+const path = `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
+const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...entry,
   controls: { ...entry.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
- await db.transaction(async (tx) => { tx.set(path, call); });
+await db.transaction(async (tx) => { tx.set(path, call); for (const item of run.withCall(callId)) tx.set(item.path, item.value); });
  for (const [gate, authority] of [["plan", "instrument"], ...(judge === null ? [] : [["plan", "agent"]]), ["board", "instrument"]] as const) {
   const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: gate as "plan" | "board", authority: authority as "instrument" | "agent" }, { ...OPTIONS, release: armed });
   const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `confirmed-${action.action.id}`, LEASE_MS);
@@ -194,15 +196,19 @@ describe("greenlight prepare (L55)", () => {
   const existing = release.instruments[instrument]!;
   const manifestDigest = existing.controls.document ?? studioDigest("read examples");
   const judge = { model: { provider: "openai", model: "reader" }, identity: null, instructionsDigest: studioDigest("read instructions") };
-  const runId = "confirmed-run";
-  const runDigest = studioDigest(runId);
-  const checks: string[] = [];
-  const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge });
-  const callId = `check-call-${studioDigest("confirmed call")}`;
-  const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...existing,
-   controls: { ...existing.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
-  await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
-   { format: "studio-check-call-v1", callId, call: "accept", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge, recordDigest }); });
+const runId = "confirmed-run";
+const checks: string[] = [];
+const run = fixtureCheckRun(instrument, "document", manifestDigest, runId, checks, judge);
+const runDigest = run.head.runDigest;
+const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge });
+const callId = `check-call-${studioDigest("confirmed call")}`;
+const armed: StudioGateRelease = { ...release, instruments: { ...release.instruments, [instrument]: { ...existing,
+  controls: { ...existing.controls, document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge } } } } };
+await db.transaction(async (tx) => {
+  tx.set(`studioChecks/${instrument}~document/calls/${Buffer.from(callId).toString("base64url")}`,
+    { format: "studio-check-call-v1", callId, call: "accept", instrument, medium: "document", manifestDigest, runId, runDigest, checks, judge, recordDigest });
+  for (const item of run.withCall(callId)) tx.set(item.path, item.value);
+});
   for (const gate of ["plan", "board"] as const) {
    const action = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate, authority: "instrument" }, { ...OPTIONS, release: armed });
    const lease = await new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: SKEW_MS, clock }).claim(PRODUCTION, action.action.id, action.production.revision, "runner", `armed-${gate}`, LEASE_MS);
