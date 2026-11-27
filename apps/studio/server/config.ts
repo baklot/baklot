@@ -75,6 +75,7 @@ export interface DeployedJobEnvironment {
   readonly proof?: StudioProofEnvironment;
   readonly work?: StudioWorkEnvironment;
   readonly media?: { readonly bucket: string; readonly inspectionUrl: string; readonly region: string; readonly job: string };
+  readonly checksBucket?: string;
   readonly editorial?: { readonly region: string; readonly job: string; readonly assemblyUrl: string };
   readonly sweeperEmail?: string;
   readonly pricing: StudioPricing;
@@ -174,6 +175,11 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     if (!match) throw new Error("STUDIO_MEDIA_JOB must be a region and job name");
     media = { bucket, inspectionUrl: parseInspectionOrigin(mediaValues[1]!), region: match[1]!, job: match[2]! };
   }
+  const checksBucket = optional(env, "STUDIO_CHECKS_BUCKET");
+  if (checksBucket !== undefined) {
+    if (!/^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$/.test(checksBucket)) throw new Error("STUDIO_CHECKS_BUCKET must be a Cloud Storage bucket name");
+    if (media === undefined) throw new Error("STUDIO_CHECKS_BUCKET requires media configuration");
+  }
   // Both or neither (L-EDIT 5.6): the editorial job and the render worker it calls.
   const editorialPair = pair(env, "STUDIO_EDITORIAL_JOB", "STUDIO_ASSEMBLY_URL");
   let editorial: DeployedJobEnvironment["editorial"];
@@ -244,6 +250,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     ...(proof === undefined ? {} : { proof }),
     ...(work === undefined ? {} : { work }),
     ...(media === undefined ? {} : { media }),
+    ...(checksBucket === undefined ? {} : { checksBucket }),
     ...(editorial === undefined ? {} : { editorial }),
     ...(sweeperEmail === undefined ? {} : { sweeperEmail }),
     pricing,

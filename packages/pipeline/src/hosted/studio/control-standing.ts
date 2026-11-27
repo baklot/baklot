@@ -5,6 +5,7 @@ import type { StudioCheckArming, StudioCheckJudge, StudioGateRelease } from "../
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioBindingState, type StudioCheckRead, type StudioUnitRef } from "./contract.ts";
+import { studioCheckCallHeadPath, studioCheckCallPath, studioCheckRunHeadPath, studioCheckRunPath } from "./control-sets.ts";
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { studioArtifactCurrency } from "./graph.ts";
 import type { StudioMediaSubjects } from "./instruments/media/port.ts";
@@ -15,7 +16,7 @@ export type StudioJudgeCatalogOffer = ModelRef & {
  readonly identity?: { readonly value: { readonly id: string } } | { readonly unknown: true };
 };
 
-/** Raw call records keyed by instrument and medium, read from the checks store. */
+/** Confirmation snapshots keyed by instrument and medium, read together from the checks store. */
 export type StudioConfirmedChecks = ReadonlyMap<string, unknown>;
 
 export const STUDIO_UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
@@ -27,24 +28,49 @@ const keyOf = (instrument: string, medium: ControlMedium): string => `${instrume
 const sameOffer = (a: ModelRef, b: ModelRef): boolean => a.provider === b.provider && a.model === b.model;
 const identityOf = (offer: StudioJudgeCatalogOffer | undefined): string | undefined =>
  offer?.identity !== undefined && "value" in offer.identity ? offer.identity.value.id : undefined;
-const callPathOf = (instrument: string, medium: string, callId: string): string => `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`;
+type CheckSnapshot = { readonly call: unknown; readonly callHead: unknown; readonly head: unknown; readonly run: unknown };
+const objectOf = (value: unknown): Record<string, unknown> | null =>
+ value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 
-/** Reads only calls named by this release; each use verifies the call against the release again. */
+async function checkSnapshot(reader: Pick<StateTransaction, "get">, instrument: string, medium: ControlMedium, release: StudioGateRelease): Promise<CheckSnapshot | null> {
+ const entry = release.instruments[instrument];
+ const armed = entry?.armed?.[medium];
+ const manifestDigest = entry?.controls[medium];
+ if (armed === undefined || manifestDigest === undefined) return null;
+ const call = await reader.get<unknown>(studioCheckCallPath(instrument, medium, armed.confirmation.callId));
+ if (call === null) return null;
+ const record = objectOf(call);
+ const callHead = await reader.get<unknown>(studioCheckCallHeadPath(instrument, medium, manifestDigest, armed.judge));
+ const head = await reader.get<unknown>(studioCheckRunHeadPath(instrument, medium, manifestDigest, armed.judge));
+ const runId = record?.runId;
+ const run = typeof runId === "string" && runId.length > 0 ? await reader.get<unknown>(studioCheckRunPath(instrument, medium, runId)) : null;
+ return { call, callHead, head, run };
+}
+
+/** The Accept inside one entry of a confirmation map from `loadStudioCheckCalls`, or null. Screens that show a call read it here. */
+export function studioConfirmedCall(value: unknown): unknown {
+ return objectOf(value)?.call ?? null;
+}
+
+/** Reads only confirmations named by this release, with their run head and immutable run in the same reader. */
 export async function loadStudioCheckCalls(db: Pick<StateDatabase, "get">, release: StudioGateRelease, catalog: readonly StudioJudgeCatalogOffer[] = []): Promise<StudioConfirmedChecks> {
- const calls = new Map<string, unknown>();
- await Promise.all(Object.entries(release.instruments).flatMap(([instrument, entry]) =>
-  Object.entries(entry.armed ?? {}).map(async ([medium, armed]) => {
-   const path = callPathOf(instrument, medium, armed.confirmation.callId);
-   const call = await db.get<unknown>(path);
-   if (call !== null) calls.set(keyOf(instrument, medium as ControlMedium), call);
-   const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
-    .find((item) => item.instrument === instrument && item.media.includes(medium as ControlMedium));
-   if (node !== undefined && studioCheckArming({ node, medium: medium as ControlMedium, release, confirmed: calls, catalog }) === null) {
-    console.warn(`confirmation_missing: ${instrument} (${medium})`);
-   }
-  }),
- ));
- return calls;
+ const load = async (reader: Pick<StateTransaction, "get">): Promise<StudioConfirmedChecks> => {
+  const calls = new Map<string, unknown>();
+  await Promise.all(Object.entries(release.instruments).flatMap(([instrument, entry]) =>
+   Object.entries(entry.armed ?? {}).map(async ([medium]) => {
+    const snapshot = await checkSnapshot(reader, instrument, medium as ControlMedium, release);
+    if (snapshot !== null) calls.set(keyOf(instrument, medium as ControlMedium), snapshot);
+    const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+     .find((item) => item.instrument === instrument && item.media.includes(medium as ControlMedium));
+    if (node !== undefined && studioCheckArming({ node, medium: medium as ControlMedium, release, confirmed: calls, catalog }) === null) {
+     console.warn(`confirmation_missing: ${instrument} (${medium})`);
+    }
+   }),
+  ));
+  return calls;
+ };
+ const transactional = db as Pick<StateDatabase, "get"> & Partial<Pick<StateDatabase, "transaction">>;
+ return typeof transactional.transaction === "function" ? transactional.transaction(load) : load(db);
 }
 
 /** Returns the confirmed arming only if the stored Accept and its full preimage match this release. */
@@ -67,16 +93,25 @@ export function studioCheckArming(input: {
   const offered = catalog.find((offer) => sameOffer(offer, armed.judge!.model));
   if (identityOf(offered) !== armed.judge.identity) return null;
  }
- const value = confirmed.get(keyOf(node.instrument, medium));
- if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
- const record = value as Record<string, unknown>;
+ const snapshot = objectOf(confirmed.get(keyOf(node.instrument, medium)));
+ const record = objectOf(snapshot?.call);
+ const head = objectOf(snapshot?.head);
+ const run = objectOf(snapshot?.run);
+ if (record === null || head === null || run === null || objectOf(snapshot?.callHead)?.callId !== armed.confirmation.callId) return null;
  if (record.format !== "studio-check-call-v1" || record.call !== "accept" || record.callId !== armed.confirmation.callId
   || record.instrument !== node.instrument || record.medium !== medium || record.manifestDigest !== manifestDigest
   || record.recordDigest !== armed.confirmation.recordDigest || typeof record.runId !== "string" || !record.runId
   || typeof record.runDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(record.runDigest)
   || !Array.isArray(record.checks) || record.checks.length !== armed.checks.length
   || record.checks.some((check, index) => check !== armed.checks[index])) return null;
+ // Accept was recorded only after validateRun met every control. Its digest binds the entire immutable run, so a
+ // current head and the same run bytes preserve that validation without another manifest or database read.
+ if (head.runId !== record.runId || head.runDigest !== record.runDigest
+  || run.format !== "studio-check-run-v1" || run.instrument !== node.instrument || run.medium !== medium
+  || run.manifestDigest !== manifestDigest || run.runId !== record.runId) return null;
  try {
+  if (studioDigest(run) !== record.runDigest || studioDigest(run.checks) !== studioDigest(record.checks)
+   || studioDigest(run.judge) !== studioDigest(record.judge)) return null;
   if (studioDigest(record.judge) !== studioDigest(armed.judge)) return null;
   const digest = studioDigest({
    schema: "studio-check-confirmation-v1", instrument: node.instrument, medium, manifestDigest,
@@ -100,8 +135,8 @@ export async function readStudioCheckArming(reader: Pick<StateTransaction, "get"
 }): Promise<StudioCheckArming | null> {
  const armed = input.release.instruments[input.node.instrument]?.armed?.[input.medium];
  if (armed === undefined) return null;
- const call = await reader.get<unknown>(callPathOf(input.node.instrument, input.medium, armed.confirmation.callId));
- return studioCheckArming({ ...input, confirmed: new Map([[keyOf(input.node.instrument, input.medium), call]]) });
+ const snapshot = await checkSnapshot(reader, input.node.instrument, input.medium, input.release);
+ return studioCheckArming({ ...input, confirmed: new Map([[keyOf(input.node.instrument, input.medium), snapshot]]) });
 }
 
 /** The eligible offers of the confirmed model; selection and pricing belong to the providers lane. */

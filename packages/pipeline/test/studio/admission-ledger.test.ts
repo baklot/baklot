@@ -624,7 +624,14 @@ describe("studio admission and lasting operation ledger", () => {
   expect(await checks.budget.getProductionBudget("studio-checks")).toBeNull();
   expect(await readOperationLedger(checks.db, ACCOUNT, "studio-checks")).toEqual([]);
   await checks.db.transaction(async (tx) => { tx.set(productionBudgetPath(ACCOUNT, "studio-checks"), { limitMicros: 1000, spentMicros: 0, reservedMicros: 0, breached: true }); });
-  expect((await loadStudioAdmissionFacts(checks.db, studioChecksAddress(ACCOUNT), "gate-instrument", () => NOW, catalogOf([]), null)).budgets.production).toEqual({ availableMicroUsd: 0, breached: false });
+  // The Checks address reads its own budget row, as the library's does not: a stored row is what its checks may spend against.
+  const stored = await loadStudioAdmissionFacts(checks.db, studioChecksAddress(ACCOUNT), "gate-instrument", () => NOW, catalogOf([]), null);
+  expect(checkFacts.productionBudgetSet).toBe(false);
+  expect(stored.productionBudgetSet).toBe(true);
+  expect(stored.budgets.production).toEqual({ availableMicroUsd: 1000, breached: true });
+  // A stored row that is breached still refuses: reading the row is not permission to spend.
+  await expect(begin(checks, 0)).rejects.toThrow();
+  expect(await readOperationLedger(checks.db, ACCOUNT, "studio-checks")).toEqual([]);
  });
 
  test("change interpretation is available and settles without a pages budget", async () => {
