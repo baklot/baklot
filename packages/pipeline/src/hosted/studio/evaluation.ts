@@ -333,7 +333,7 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
     const standing = {
      nodes: matching, release: state.release, confirmed: input.confirmed,
-     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf?.(state, ref, node) ?? null, registry: STUDIO_INSTRUMENTS
     };
     if (authority === "instrument") {
      for (const cost of ["free", "judged"] as const) {

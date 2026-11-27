@@ -25,6 +25,7 @@ import { commissionStudioProduction } from "../../src/hosted/studio/production.t
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { noteStates, readStageBinding, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, recordStageCall, stageCallFence, stageCallState, stageViewDigest } from "../../src/hosted/studio/stage-calls.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
+import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 
 /**
  * Phase D slice B6: the studio loop and its executor, on the starter (the production the create screen makes) in
@@ -469,6 +470,44 @@ describe("intent continuation preview", () => {
       expect(await preview.revalidate(db)).toBe(false);
     });
   }
+
+  /** The starter with its plan compiled and intent started, and a process that has a measure port, as the server has. */
+  async function measuringRuntime(measure: () => void): Promise<StudioRuntime> {
+    now = START_MS;
+    const db = await seededStarter();
+    await recompileStudioPlan(db, ADDRESS, { clock });
+    await startStudioIntent(db, ADDRESS, { clock });
+    return {
+      db, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, release: STUDIO_GATE_RELEASE,
+      isProven, interpreter: null, agentReadiness: fixedAgentReadiness(),
+      measure: { async measure() { measure(); return { unavailable: "not called" }; } },
+    };
+  }
+
+  test("a media instrument on an intent gate with nothing to measure yet leaves the preview resolvable", async () => {
+    let measurements = 0;
+    const runtime = await measuringRuntime(() => { measurements++; });
+    // The shipped registry puts the narration check, a media instrument, on the intent animatic gate of every production. It has no cue
+    // file to measure before the animatic exists, so Resume has no measurement to bound: the preview was unresolved for every production.
+    expect(STUDIO_INSTRUMENTS["narration-overlap"]?.kind).toBe("media");
+    const preview = await prepareStudioIntentContinuation(runtime, ADDRESS);
+    expect(preview.state).toBe("possible");
+    expect(measurements).toBe(0);
+  });
+
+  test("a media instrument on an intent gate that has a file to measure still makes the preview unresolved", async () => {
+    const runtime = await measuringRuntime(() => undefined);
+    const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
+    const original = registry["plan-preflight"]!;
+    registry["plan-preflight"] = { kind: "media", name: "Fixture", labels: { shape: "Shape" }, judged: [],
+      subject: () => ({ subjects: [{ medium: "document", files: [], input: null, documents: [] }] }),
+      operation: async () => ({ unavailable: "not called" }) };
+    try {
+      expect((await prepareStudioIntentContinuation(runtime, ADDRESS)).state).toBe("unresolved");
+    } finally {
+      registry["plan-preflight"] = original;
+    }
+  });
 });
 
 describe("reviewed Resume wake", () => {
