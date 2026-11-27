@@ -49,6 +49,18 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
  return [];
 }
 
+/**
+ * What the printed price covers and what it does not, in the words the page shows beside it (the PR description repeats them).
+ * The number is enforced for the studies and agent reads a call starts (`call-budget.ts`); the work below is started by other
+ * acts, which record no price: the owner's candidate accept or send back, work started by a version, a commission or an
+ * approval, a decision recorded outside the passkey step, and studies released by a Resume.
+ */
+export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
+export const STUDIO_PRICE_EXCLUDES = "It does not cap anything else you start: accepting or sending back an agent's proposal, your own new versions, decisions recorded another way, or work a Resume releases.";
+export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
+/** A call whose most cannot be shown has no cap at all: it says so beside what it cannot show. */
+export const STUDIO_NO_CAP = "Nothing caps it.";
+
 /** Render only a bounded ceiling. A hold is not a zero-price estimate. */
 export function studioStartLine(input: StartLineInput): StartLine | null {
  const start = studioStartOf(input);
@@ -71,7 +83,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const names = joinNames(input.labels);
  const lead = input.call === "accept" ? `Accepting starts ${names}` : "Sending it back starts a new version";
  // Never a partial number as if it were the ceiling: what cannot be bounded is named where the number would be.
- if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}.`, links: [], ceilingMicros: UNBOUNDED };
+ if (withheld.length > 0) return { line: `${lead}. The most it can cost is not known in advance. Also starts ${joinNames(withheld)}. ${STUDIO_NO_CAP}`, links: [], ceilingMicros: UNBOUNDED };
  const held = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "held" }> => ceiling.kind === "held");
  const priced = input.ceilings.filter((ceiling): ceiling is Extract<StudioCostCeiling, { kind: "priced" }> => ceiling.kind === "priced");
  if (priced.length === 0 && held.length === 0) return {
@@ -90,7 +102,7 @@ function studioStartOf(input: StartLineInput): StartOf | null {
  const ceilingMicros = Number(total < remaining ? total : remaining);
  const shown = studioExactMoney(ceilingMicros);
  const suffix = held.length === 0 ? "" : ` Some work cannot start yet: ${STAGE_REASON_LINES[held[0]!.reason]}`;
- return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
+ return { line: `${lead}: at most ${shown} on the production owner's keys.${suffix} ${STUDIO_PRICE_SCOPE}`, links: held.length === 0 ? [] : heldLink(held[0]!.reason), ceilingMicros };
 }
 
 /** The caller supplies the actual stage hook's operation list and each triggered agent ceiling. */

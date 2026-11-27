@@ -1,3 +1,4 @@
+import { STUDIO_PRICE_SCOPE } from "../../../packages/pipeline/src/hosted/studio/starts.ts";
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
@@ -136,7 +137,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     const ceiling = await studioClassCeiling(rt, address, [{ stageId: "storyboard", operationClass: "board-study", quantity: 1, attempts: 1 }]);
     if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
     expect(ceiling.maximumMicros).toBe(STUDY_CAP);
-    expect(await page.locator('.stage-call [data-starts="accept"]').textContent()).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys.`);
+    expect(await page.locator('.stage-call [data-starts="accept"]').textContent()).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);
       const measured = await measureStudioPage(page, { keyboard: true });

@@ -1,3 +1,4 @@
+import { STUDIO_PRICE_COVERS, STUDIO_PRICE_SCOPE } from "../../src/hosted/studio/starts.ts";
 import { expect, test } from "bun:test";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -13,8 +14,9 @@ import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from 
 import { AGENT_WORK_ATTEMPT_LIMIT } from "../../src/hosted/studio/agent-answers.ts";
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
-import { readStudioProductionSpend, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
+import { readStudioProductionSpend, readStudioStageView, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
 import { studioCallStartPlans, studioCallStarts } from "../../src/hosted/studio/starts.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 
 const STUDY_CAP = 40_000;
@@ -108,7 +110,7 @@ test("accepting the shot list prints the most its storyboard studies can cost: a
   expect(ceiling.maximumMicros).toBe(Math.min(STUDY_CAP * needed.length, spend.budgetMicros - spend.spentMicros));
   const starts = await studioCallStarts(rt, address, "shot-plan");
   expect(starts?.sendBack).toBeNull();
-  expect(starts?.accept).toEqual({ line: `Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys.`, links: [] });
+  expect(starts?.accept).toEqual({ line: `Accepting starts Storyboard: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`, links: [] });
   // The preview names the studies the engine then makes: accept for real and ask the planner.
   await acceptStage(world, "shot-plan");
   const real = await planStudioStudies(rt, address, "storyboard");
@@ -146,7 +148,7 @@ test("accepting the chosen direction prints the most its proof-of-concept study 
   if (spend.budgetMicros === null) throw new Error("F3 has no production limit");
   expect(ceiling.maximumMicros).toBe(Math.min(STUDY_CAP, spend.budgetMicros - spend.spentMicros));
   const starts = await studioCallStarts(rt, address, "directions");
-  expect(starts?.accept).toEqual({ line: `Accepting starts Proof of concept: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys.`, links: [] });
+  expect(starts?.accept).toEqual({ line: `Accepting starts Proof of concept: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`, links: [] });
   // Sending the proof of concept back starts nothing until the directions are accepted, and nothing starts without a note.
   expect((await studioCallStarts(rt, address, "proof-of-concept"))?.sendBack ?? null).toBeNull();
   await acceptStage(world, "directions");
@@ -170,7 +172,7 @@ test("the storyboard's Send back is priced: its rejection starts a study request
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   const starts = await studioCallStarts(rt, address, "storyboard");
   expect(starts?.accept).toBeNull();
-  expect(starts?.sendBack).toEqual({ line: `Sending it back starts a new version: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys.`, links: [] });
+  expect(starts?.sendBack).toEqual({ line: `Sending it back starts a new version: at most ${studioExactMoney(ceiling.maximumMicros)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`, links: [] });
 });
 
 test("when the limit has less room than the studies' caps allow, the printed amount is the room, as admission's ceiling is", async () => {
@@ -184,7 +186,7 @@ test("when the limit has less room than the studies' caps allow, the printed amo
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   expect(ceiling.maximumMicros).toBe(room);
-  expect((await studioCallStarts(rt, address, "shot-plan"))?.accept?.line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(room)} on the production owner's keys.`);
+  expect((await studioCallStarts(rt, address, "shot-plan"))?.accept?.line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(room)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
 });
 
 test("a cap of $0.040001 prints as $0.040001, the amount admission enforces", async () => {
@@ -192,7 +194,7 @@ test("a cap of $0.040001 prints as $0.040001, the amount admission enforces", as
   await rewordShots(world);
   const needed = await shotsNeedingStudies(world);
   const line = (await studioCallStarts(world.rt, world.address, "shot-plan"))?.accept?.line;
-  expect(line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(40_001 * needed.length)} on the production owner's keys.`);
+  expect(line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(40_001 * needed.length)} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
   expect(line).not.toContain("$0.0401");
 });
 
@@ -210,7 +212,7 @@ test("a shot whose generated imagery is prohibited is not priced: the price is f
   const ceiling = await studioClassCeiling(rt, address, plans.accept.operations);
   if (ceiling.kind !== "priced") throw new Error(`expected a priced ceiling, got ${JSON.stringify(ceiling)}`);
   expect(ceiling.maximumMicros).toBe(STUDY_CAP * (all.length - 1));
-  expect((await studioCallStarts(rt, address, "shot-plan"))?.accept?.line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(STUDY_CAP * (all.length - 1))} on the production owner's keys.`);
+  expect((await studioCallStarts(rt, address, "shot-plan"))?.accept?.line).toBe(`Accepting starts Storyboard: at most ${studioExactMoney(STUDY_CAP * (all.length - 1))} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
 });
 
 test("a call that starts nothing prints nothing, and an unset cap is never shown as a price", async () => {
@@ -249,7 +251,7 @@ async function walkStageCalls(world: World): Promise<string[]> {
         if (ceiling.kind === "priced") { total += ceiling.maximumMicros; priced += 1; }
       }
       if (work.withheld.length > 0) expect(printed?.line, `${stage.id} ${call}`).not.toContain("at most");
-      else if (priced > 0) expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys.`);
+      else if (priced > 0) expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
       else expect(printed?.line, `${stage.id} ${call}`).toContain("It cannot start yet");
       spends.push(`${stage.id}:${call}`);
     }
@@ -326,4 +328,18 @@ test("the storyboard's greenlight is priced for the scratch narration and tempor
   await chooseDirection(bare);
   await giveNarratorVoice(bare);
   expect((await studioCallStartPlans(bare.rt, bare.address, "storyboard")).accept.operations.some((item) => item.stageId === "animatic")).toBe(false);
+});
+
+test("the stage view's call data carries the same plain words about what the price does not cover as the starts line", async () => {
+  const world = await seeded(STUDY_CAP);
+  await rewordShots(world);
+  await world.db.transaction(async (tx) => { tx.set(studioTitlePath(world.address.accountId, world.address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Test production" }); });
+  const view = await readStudioStageView(world.rt, world.address, { kind: "person", accountId: world.address.accountId }, "shot-plan", { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  if (view.call.kind !== "decide") throw new Error(`expected a call to decide, got ${view.call.kind}`);
+  const line = view.call.starts?.accept?.line ?? "";
+  expect(line).toContain("at most");
+  expect(line).toEndWith(STUDIO_PRICE_SCOPE);
+  expect(line).toContain(STUDIO_PRICE_COVERS);
+  // The same line is what the call's price digest binds, so the words cannot differ from what a call was confirmed on.
+  expect(view.call.startsDigest).toBeDefined();
 });
