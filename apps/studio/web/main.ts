@@ -37,6 +37,7 @@ import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
+import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import { signWithPasskey } from "./webauthn.ts";
@@ -610,6 +611,8 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
   if (!known) return showStageNotFound(frame);
   const view = await api.stage(productionId, stageId);
+  // The storyboard viewer's sheet is lazy: it is in before the board is drawn, so the board never shows unstyled.
+  if (view.stage.id === "storyboard") await loadBoardStyles();
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),

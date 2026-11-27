@@ -10,6 +10,7 @@ const IDENTITY_ROOT = path.resolve(STUDIO_APP_ROOT, "../../packages/identity");
 const REPO_ROOT = path.resolve(STUDIO_APP_ROOT, "../..");
 
 const SHARED_STYLES = /^l-assets-[a-f0-9]{64}\.css$/;
+const BOARD_STYLES = /^l-board-[a-f0-9]{64}\.css$/;
 let work = "";
 let first = "";
 let second = "";
@@ -89,8 +90,8 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => /^[a-z]+-[0-9a-z]{8}\.js$/.test(name));
-    const sheets = outputs.filter((name) => SHARED_STYLES.test(name));
-    expect(sheets).toHaveLength(1);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name));
+    expect(sheets).toHaveLength(2);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
@@ -130,6 +131,23 @@ describe("studio client build", () => {
     const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js") && name !== chunk).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(scripts).not.toContain(marker);
     expect(scripts).toContain(`import("./${chunk}")`);
+    expect(scripts).toContain(`/${sheet}`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("the storyboard viewer loads its own provenanced stylesheet on demand, and app.css carries none of it", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => BOARD_STYLES.test(name));
+    expect(sheets).toHaveLength(1);
+    const sheet = sheets[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-board-${sha256(css).slice(7)}.css`);
+    expect(css.toString()).toContain(".no-sketch");
+    expect(css.toString()).toContain(".board-exclusions");
+    const app = await readFile(path.join(first, "app.css"), "utf8");
+    expect(app).not.toContain(".no-sketch");
+    expect(app).not.toContain(".board-exclusions");
+    expect(SHELL_HTML).not.toContain(sheet);
+    const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js")).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(scripts).toContain(`/${sheet}`);
   }, BUILD_TIMEOUT_MS);
 
@@ -218,7 +236,7 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name))) {
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name))) {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }

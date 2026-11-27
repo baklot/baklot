@@ -114,8 +114,10 @@ test("the board, the starts line, the direction-book sketch and the source recor
       const geometry = await board.evaluate((element) => {
         const row = element.querySelector(".board-exclusions")!.getBoundingClientRect();
         const box = element.getBoundingClientRect();
-        return { row: row.width, board: box.width, right: box.right, window: window.innerWidth };
+        return { row: row.width, board: box.width, right: box.right, window: window.innerWidth, display: getComputedStyle(element).display, sheets: document.querySelectorAll('link[rel="stylesheet"][href^="/l-board-"]').length };
       });
+      // The board's own sheet is lazy: it is linked once, and it is applied by the time the board is drawn.
+      expect({ display: geometry.display, sheets: geometry.sheets }).toEqual({ display: "grid", sheets: 1 });
       expect(geometry.row).toBeGreaterThan(geometry.board - 2 * 32);
       expect(geometry.right).toBeLessThanOrEqual(geometry.window);
     }

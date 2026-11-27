@@ -68,10 +68,14 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const stylesDir = path.join(here, "web/styles");
   const styleFiles = (await listFiles(stylesDir)).filter((file) => !file.includes("/") && file.endsWith(".css"));
   const sharedStyleFiles = styleFiles.filter((file) => file.startsWith("65-l-assets"));
-  const appStyleFiles = styleFiles.filter((file) => !file.startsWith("65-l-assets"));
+  const boardStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-board"));
+  const appStyleFiles = styleFiles.filter((file) => !sharedStyleFiles.includes(file) && !boardStyleFiles.includes(file));
   const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
   const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, sharedStyleName), sharedStyles);
+  const boardStyles = new Uint8Array(await (await bundleStyles(stylesDir, boardStyleFiles)).arrayBuffer());
+  const boardStyleName = `l-board-${digest(boardStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, boardStyleName), boardStyles);
   await Bun.write(path.join(outDir, "app.css"), await bundleStyles(stylesDir, appStyleFiles));
 
   const built = await Bun.build({
@@ -83,7 +87,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
     sourcemap: "none",
     metafile: true,
     splitting: true,
-    define: { STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`) },
+    define: { STUDIO_SHARED_STYLESHEET_URL: JSON.stringify(`/${sharedStyleName}`), STUDIO_BOARD_STYLESHEET_URL: JSON.stringify(`/${boardStyleName}`) },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });
   if (!built.success) {

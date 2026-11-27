@@ -31,26 +31,7 @@
 .review-checks .chk-name { font-weight: 650; }
 .review-checks .why { padding: 0 0 14px; color: var(--ink-2); }
 
-/* ---- The board (full-studio.css): a sketch per shot on the grading surround, runs of unsketched shots as one row ---- */
-.board { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 28px 22px; margin: 0; padding: 22px; list-style: none; }
-.board > li { min-width: 0; }
-.board figure { margin: 0; }
-.board .frame { box-shadow: none; }
-.board-caption { display: grid; gap: 4px; padding: 10px 2px 0; }
-.no-sketch { display: grid; align-content: center; gap: 8px; aspect-ratio: 16 / 9; padding: 18px; color: var(--surround-ink); background: var(--surround); border: 1.5px dashed #6e6e6e; border-radius: 4px; }
-.no-sketch-id, .board-exclusions summary { font-family: var(--face-code); font-weight: 600; overflow-wrap: anywhere; }
-.board-title { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 10px; }
-.board-title > span, .board-caption .small, .board-exclusions > p { font-family: var(--face-ui); font-size: var(--size-small); font-weight: 500; color: var(--surround-ink-2); }
-.board-text, .board-must { font-size: var(--size-meta); line-height: 1.45; color: var(--surround-ink); }
-.board-must { font-size: var(--size-small); color: var(--surround-ink-2); }
-.board-must strong { font-weight: 650; color: var(--surround-ink); }
-.board-exclusions { grid-column: 1 / -1; padding-bottom: 14px; color: var(--surround-ink); border-bottom: 1px solid var(--surround-edge); }
-.board-exclusions summary { display: flex; align-items: center; min-width: 44px; min-height: 44px; padding: 0 12px; cursor: pointer; }
-.board-exclusions dd { margin: 0 0 8px; }
 .source-records > .rules + .rules { margin-top: 18px; padding-top: 6px; border-top: 2px solid var(--hair); }
-@media (max-width: 700px) {
-  .board { grid-template-columns: minmax(0, 1fr); gap: 24px; padding: 12px; }
-}
 
 /* ---- Proposal ------------------------------------------------------------------------------------------------ */
 .proposal { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 24px; align-items: start; }
