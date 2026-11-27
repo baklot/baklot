@@ -1,5 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
-import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
+import { STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "./call-budget.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
@@ -1109,6 +1109,10 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         else subjects.set(key, { value, reads: [read] });
       }
     }
+    // A read the call itself starts, of a revision a person wrote, draws on the call's price: the preview counts it, so the
+    // reservation must too. The read's origin stays the version, which is what makes it the same read however it is reached.
+    const actBudgetId = act.kind === "stage_call" ? studioCallBudgetId("stage_call", act.callId)
+      : act.kind === "decision" ? await studioDecisionBudgetId(rt.db, address, act.decisionIds[0]!) : null;
     for (const { value: { subject, startedBy, bases, makers, budgetId }, reads } of subjects.values()) {
       if (makers.unknown !== null) continue;
       const eligibleReads = reads.filter((read) => !makers.roles.has(read.role));
@@ -1119,7 +1123,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       for (const read of eligibleReads) {
         const timed = read.medium === "video" || read.medium === "audio";
         if (timed && media?.kind !== "ready" && media?.kind !== "no_source") continue;
-        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId === undefined ? {} : { budgetId }) });
+        proposals.push({ stageId: stage.id, role: read.role, kind: "read", startedBy, bases, from: null, subject, noteIds: [], notesStageId: null, inputBindingDigest: studioDigest({ subject, role: read.role }), attempt: 1, ...(budgetId !== undefined ? { budgetId } : startedBy.kind === "version" && actBudgetId !== null ? { budgetId: actBudgetId } : {}) });
       }
     }
   }

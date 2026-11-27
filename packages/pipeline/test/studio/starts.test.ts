@@ -66,7 +66,9 @@ describe("what the printed price does not cover", () => {
   const line = studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line ?? "";
   expect(line).toEndWith(`${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`);
   expect(STUDIO_PRICE_COVERS).toBe("This price covers the studies and agent reads this call starts.");
-  expect(STUDIO_PRICE_EXCLUDES).toBe("It does not cap anything else you start: accepting or sending back an agent's proposal, your own new versions, decisions recorded another way, or work a Resume releases.");
+  expect(STUDIO_PRICE_EXCLUDES).toBe("It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, or a decision recorded another way.");
+  // A study a Resume releases keeps the budget of the call that requested it, so the sentence does not name Resume.
+  expect(STUDIO_PRICE_SCOPE).not.toMatch(/resume/i);
   // Two sentences, no jargon a producer would not use.
   expect(`${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`.match(/\. /g)).toHaveLength(1);
   expect(STUDIO_PRICE_SCOPE).not.toMatch(/budget|passkey|epoch|origin|ceiling|candidate/i);
@@ -74,6 +76,9 @@ describe("what the printed price does not cover", () => {
  test("a line with no number does not claim a cap, and a call whose most cannot be shown says nothing caps it", () => {
   const withheld = studioStartLine({ ...input, withheld: ["a read of the plan, priced when it runs"], ceilings: [] })?.line ?? "";
   expect(withheld).toEndWith(STUDIO_NO_CAP);
+  // The production's spending limits still bind it: the line must not say nothing does.
+  expect(STUDIO_NO_CAP).toBe("No extra limit is set for this call; your production's spending limits still apply.");
+  expect(STUDIO_NO_CAP).not.toMatch(/nothing caps/i);
   expect(withheld).not.toContain(STUDIO_PRICE_COVERS);
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "held", reason: "spend_refused" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "connected" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);

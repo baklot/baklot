@@ -53,13 +53,14 @@ function heldLink(reason: StatusReasonCode): readonly StudioLineLink[] {
  * What the printed price covers and what it does not, in the words the page shows beside it (the PR description repeats them).
  * The number is enforced for the studies and agent reads a call starts (`call-budget.ts`); the work below is started by other
  * acts, which record no price: the owner's candidate accept or send back, work started by a version, a commission or an
- * approval, a decision recorded outside the passkey step, and studies released by a Resume.
+ * approval, and a decision recorded outside the passkey step. A study a Resume releases keeps the budget of the call that
+ * requested it, so it is not on this list.
  */
 export const STUDIO_PRICE_COVERS = "This price covers the studies and agent reads this call starts.";
-export const STUDIO_PRICE_EXCLUDES = "It does not cap anything else you start: accepting or sending back an agent's proposal, your own new versions, decisions recorded another way, or work a Resume releases.";
+export const STUDIO_PRICE_EXCLUDES = "It does not cap work you authorize separately, such as accepting or sending back an agent's proposal, a new version of your own, or a decision recorded another way.";
 export const STUDIO_PRICE_SCOPE = `${STUDIO_PRICE_COVERS} ${STUDIO_PRICE_EXCLUDES}`;
-/** A call whose most cannot be shown has no cap at all: it says so beside what it cannot show. */
-export const STUDIO_NO_CAP = "Nothing caps it.";
+/** A call whose most cannot be shown has no limit of its own; the production's spending limits, station limits and caps per operation still apply to every provider reservation. */
+export const STUDIO_NO_CAP = "No extra limit is set for this call; your production's spending limits still apply.";
 
 /** Render only a bounded ceiling. A hold is not a zero-price estimate. */
 export function studioStartLine(input: StartLineInput): StartLine | null {

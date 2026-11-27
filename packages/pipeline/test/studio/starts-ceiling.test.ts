@@ -340,6 +340,9 @@ test("the stage view's call data carries the same plain words about what the pri
   expect(line).toContain("at most");
   expect(line).toEndWith(STUDIO_PRICE_SCOPE);
   expect(line).toContain(STUDIO_PRICE_COVERS);
+  // The sentence names only separately authorized work: Resume keeps the budget of the call that requested a study, so it is not named.
+  expect(line).toContain("It does not cap work you authorize separately");
+  expect(line).not.toMatch(/resume/i);
   // The same line is what the call's price digest binds, so the words cannot differ from what a call was confirmed on.
   expect(view.call.startsDigest).toBeDefined();
 });
