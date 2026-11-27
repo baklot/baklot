@@ -19,6 +19,9 @@ import { reviewReadyMail } from "./invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { cloudRunMediaJobs, localMediaJobs } from "./media-jobs.ts";
 import { isolatedReviewMediaTool } from "./media-tool.ts";
+import { studioMeasurePortOf } from "./measure-port.ts";
+import { keysOf } from "./interpreter.ts";
+import { studioModelPortOf } from "./model-port.ts";
 
 /** The long-lived Studio server shares one scoped artifact cache across its stores. */
 export const STUDIO_ARTIFACT_CACHE_MAX_BYTES = 1_073_741_824;
@@ -54,7 +57,11 @@ export function deployedStudioMediaRuntime(deps: StudioServerDeps, settings: Non
   const source = new GcsArtifactStore({ bucket: settings.bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const client = new IsolatedMediaClient(source, { decoderServiceUrl: settings.inspectionUrl });
   const store = createStudioMediaStore({ db: deps.db, bucket: settings.bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: isolatedStudioMediaProbe(client), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-  return { store, tool: null, jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event) };
+  return {
+    store, tool: null,
+    measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
+    jobs: cloudRunMediaJobs({ project: input.project, region: settings.region, job: settings.job, ...(input.token === undefined ? {} : { token: input.token }), fetch: deps.vendorFetch }), notify: (event) => notifyStudioReviewOpened(deps, event),
+  };
 }
 
 /** `inspectionSpawn` lets a test run the decoder with other tools on its path; it is for local stacks and tests only. */
@@ -65,9 +72,11 @@ export function localStudioMediaRuntime(deps: StudioServerDeps, options: { reado
   const cacheDir = join(tmpdir(), `baklot-studio-local-media-${randomUUID()}`);
   const source = new GcsArtifactStore({ bucket, storageDriver: driver, localCacheDir: cacheDir, prefix: STUDIO_MEDIA_PREFIX, immutableWrites: true, cache: STUDIO_ARTIFACT_CACHE });
   const store = createStudioMediaStore({ db: deps.db, bucket, driver, cacheDir, cache: STUDIO_ARTIFACT_CACHE, probe: localStudioMediaProbe(source), clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS });
-  const tool = isolatedReviewMediaTool(new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) }), store);
+  const client = new IsolatedMediaClient(source, { localRunner: localInspectionRunner(runnerOptions) });
+  const tool = isolatedReviewMediaTool(client, store);
   const media: StudioMediaRuntime = {
     store, tool,
+    measure: studioMeasurePortOf({ db: deps.db, media: store, worker: client, model: { port: studioModelPortOf(deps.vendorFetch), keys: keysOf(deps) }, offers: () => deps.catalog ?? [], clock: () => deps.clock.now(), maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
     jobs: {
       start: async (target) => {
         const jobCacheDir = join(tmpdir(), `baklot-studio-local-job-${randomUUID()}`);
