@@ -604,6 +604,7 @@ describe("the committed graph and its contract checks", () => {
     expect(evidence("loudness-measured").inputs).toStrictEqual([["program-mix", "binds"], ["mix", "binds"]]);
     expect(evidence("text-integrity-titled-windows").inputs).toStrictEqual([["titles", "binds"], ["finished-cut", "binds"]]);
     expect(evidence("conformance-to-locked-edit").inputs).toStrictEqual([["finished-cut", "binds"], ["edit-decision", "binds"]]);
+    expect(evidence("caption-timing-vs-narration-cues").inputs).toStrictEqual([["captions", "binds"], ["sound-edit", "binds"], ["timeline", "binds"]]);
     expect(evidence("archive-matches-request").inputs).toStrictEqual([["finished-cut", "binds"]]);
     expect(graph.evidence.some((entry) => entry.instrument === "final-evaluation-report")).toBe(false);
   });
@@ -1107,7 +1108,11 @@ describe("the committed C3 and C4 graph", () => {
       { selector: "cast", edge: "generated_from" },
     ]);
     const inputs = (instrument: string) => graph.evidence.find((node) => node.instrument === instrument);
-    expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" }]);
+    // The voice check requires a take of each narration line the compiled plan voices and measures each take against its line's words, and requires the recordings the recording plan lists, so it binds those lines (production-plan#voice-lines, not the whole plan, so a shot added does not stale an audio pass) and the recording plan beside the takes and the recordings.
+    expect(inputs("audio-duration-transcript-continuity")?.inputs).toStrictEqual([
+      { selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" },
+      { selector: "production-plan#voice-lines", edge: "binds" }, { selector: "recording-plan", edge: "binds" },
+    ]);
     expect(inputs("audio-review")?.inputs).toStrictEqual([{ selector: "voice-take", edge: "binds" }, { selector: "recording", edge: "binds" }, { selector: "rubric", edge: "binds" }]);
     for (const [instrument, station, medium, bound] of [
       ["score-duration-continuity", "score", "audio", ["score-take"]],

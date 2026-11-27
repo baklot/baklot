@@ -40,6 +40,7 @@ import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/s
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
+import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 import type { StudioShellRoute } from "./static.ts";
 
 // Not /healthz: Cloud Run answers some paths ending in z itself, and that one never reached the container.
@@ -65,6 +66,7 @@ export function studioRenderOutputStore(store: StudioMediaStore, address: Studio
 export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   let predicate: IsProvenPredicate | undefined;
   const media = deps.media;
+  const measure = deps.measure ?? media?.measure;
   const renderUrl = deps.renderUrl;
   const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
     async run(address, job, owner, expectedEpoch) {
@@ -89,7 +91,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     leaseMs: LEASE_MS,
     maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
     ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
-    ...(deps.measure === undefined ? {} : { measure: deps.measure }),
+    ...(measure === undefined ? {} : { measure }),
+    editJudge: assemblyEditJudge,
     isProven: (gate, kind, medium) => {
       predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
       return predicate(gate, kind, medium);

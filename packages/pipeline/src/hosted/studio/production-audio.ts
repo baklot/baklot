@@ -100,6 +100,23 @@ export function studioProductionVoiceLines(plan: ProductionPlanV3): readonly Stu
  return lines;
 }
 
+/** One line the plan voices, as the voice check reads it: whether it is narration (a voice take is required of it) and its words. */
+export interface StudioProductionVoiceRead {
+ readonly id: string;
+ readonly narrated: boolean;
+ readonly text: string;
+}
+
+/**
+ * What the voice check reads of a plan: each line the plan voices, narration first, with its words and whether it is narration.
+ * The audio technical gate binds exactly this (production-plan#voice-lines), so a change the check can see moves the binding. It
+ * throws as studioProductionVoiceLines does, for a line with an invalid placement or two speeches under one id.
+ */
+export function studioProductionVoiceReads(plan: ProductionPlanV3): readonly StudioProductionVoiceRead[] {
+ const narration = new Set(plan.narration.map((cue) => cue.id));
+ return studioProductionVoiceLines(plan).map((line) => ({ id: line.id, narrated: narration.has(line.id), text: line.text }));
+}
+
 /** A cast voice must explicitly name both its provider and voice id; this function makes no rights decision. */
 export function studioProductionSpeechDraft(line: StudioProductionVoiceLine, cast: Cast): VoiceDraftResult {
  const member = cast.members.find((item) => item.id === line.speakerId);

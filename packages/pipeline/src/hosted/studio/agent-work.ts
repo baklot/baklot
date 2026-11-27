@@ -938,7 +938,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   // The study engine queues its art-director reads through stage_call and decision acts, which can reach this step without
   // the intent step first. Those reads need the board's free instrument evidence before they are judged.
   const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
-  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
+  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch });
   const prepared = await prepareEnvironment(rt, address);
   const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();

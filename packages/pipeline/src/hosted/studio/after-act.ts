@@ -78,7 +78,7 @@ type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   const holdNewGates = scope === undefined && expectedEpoch !== null;
-  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}) });
+  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}) });
   if ((scope !== undefined || holdNewGates) && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
 }
 

@@ -603,6 +603,7 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     });
   }
   if (key === "voice-direction#cues") return declareCues(input, args, params);
+  if (key === "production-plan#voice-lines") return declareVoiceLines(input);
   throw new Error(`oracle: projection ${key} has no declaration rule`);
 }
 
@@ -619,6 +620,25 @@ function declareCues(input: OracleInput, args: string | undefined, params: Reado
   for (const artifact of input.artifacts) {
     if (["voice-direction", "script", "beats", "cast", "constraints"].includes(artifact.type)) entries.push({ artifact: artifact.artifactId, pointer: "" });
     if (artifact.type === "shot-contract") entries.push({ artifact: artifact.artifactId, pointer: "/narration" });
+  }
+  return entries;
+}
+
+/**
+ * production-plan#voice-lines: the lines the compiled plan voices, with whether each is narration and its words. A line's id and
+ * words come from the script (and, for dialogue, from a shot contract's performance audio); whether it is narration comes from
+ * the voice direction's speaker, the cast's narrator, the beats and each shot's narration start. The graph names none of those as
+ * pointers, so, as for voice-direction#cues, the oracle declares the whole driving documents. A coarse rule: a leaf of a line the
+ * check does not read is declared and does not move the binding, and a leaf that breaks the plan's compile moves the binding
+ * without being declared; the parity run reports those rows rather than hiding them.
+ */
+function declareVoiceLines(input: OracleInput): Entry[] {
+  const entries: Entry[] = [];
+  for (const artifact of input.artifacts) {
+    if (["voice-direction", "script", "beats", "cast"].includes(artifact.type)) entries.push({ artifact: artifact.artifactId, pointer: "" });
+    if (artifact.type === "shot-contract") {
+      entries.push({ artifact: artifact.artifactId, pointer: "/narration" }, { artifact: artifact.artifactId, pointer: "/performance/audio" });
+    }
   }
   return entries;
 }
