@@ -159,11 +159,12 @@ function sourceLine(tool: StudioTool): string | null {
   const date = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(`${source.read}T00:00:00Z`));
   return `Licence: ${source.url}, read ${date}.`;
 }
+/** The tools a line names exactly once, in the order the line names them: the order the page draws the anchors in. */
 function linksIn(line: string, registry: StudioTechniqueRegistry): StudioLineLink[] {
   return registry.tools.tools.flatMap((tool) => {
     const first = line.indexOf(tool.name);
-    return first >= 0 && first === line.lastIndexOf(tool.name) ? [{ text: tool.name, path: toolLink(tool).path }] : [];
-  });
+    return first >= 0 && first === line.lastIndexOf(tool.name) ? [{ at: first, link: { text: tool.name, path: toolLink(tool).path } }] : [];
+  }).sort((a, b) => a.at - b.at).map((entry) => entry.link);
 }
 
 /** Registry values are captured once by the route factory, not read from disk per request. */
