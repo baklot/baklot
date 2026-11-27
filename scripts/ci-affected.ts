@@ -106,22 +106,56 @@ export function repoFromGit(root: string): Repo {
   return { files, read: (path) => readFileSync(posix.join(root, path), "utf8") };
 }
 
-/** The tree of a commit, read without checking it out. Only code and JSON are read: those are what the graph looks at. */
-export function repoFromRev(root: string, rev: string): Repo {
-  const names = execFileSync("git", ["ls-tree", "-r", "-z", "--name-only", rev], { cwd: root, maxBuffer: 1 << 28 }).toString("utf8").split("\0").filter((f) => f !== "").sort();
-  const wanted = names.filter((file) => CODE_EXTENSION.test(file) || file.endsWith(".json"));
-  const out = execFileSync("git", ["cat-file", "--batch"], { cwd: root, input: wanted.map((file) => `${rev}:${file}\n`).join(""), maxBuffer: 1 << 30 });
+export interface TreeEntry { readonly mode: string; readonly type: string; readonly sha: string; readonly path: string }
+
+/**
+ * Parses `git ls-tree -r -z`: records end in NUL, and each is `<mode> <type> <sha>\t<path>`. The path is the only part that can hold a
+ * newline or a tab, and it comes last, so the first tab ends the header. A malformed record is an error, never skipped.
+ */
+export function parseTreeListing(listing: string): TreeEntry[] {
+  const entries: TreeEntry[] = [];
+  for (const record of listing.split("\0")) {
+    if (record === "") continue;
+    const tab = record.indexOf("\t");
+    const header = tab === -1 ? [] : record.slice(0, tab).split(" ");
+    if (header.length !== 3 || !/^[0-9a-f]{40,64}$/.test(header[2] as string)) throw new Error("malformed git ls-tree record");
+    entries.push({ mode: header[0] as string, type: header[1] as string, sha: header[2] as string, path: record.slice(tab + 1) });
+  }
+  return entries;
+}
+
+/**
+ * Parses `git cat-file --batch` output for the object ids that were asked for, in order. Each answer is `<sha> <type> <size>\n`, the
+ * content, and a newline. The request is object ids, which never hold a newline, so no filename can shift the answers; an answer for
+ * another object, a missing object or a short read is an error.
+ */
+export function parseBatch(output: Buffer, shas: readonly string[]): Map<string, string> {
   const contents = new Map<string, string>();
   let pos = 0;
-  for (const file of wanted) {
-    const newline = out.indexOf(10, pos);
-    const [, kind, size] = out.subarray(pos, newline).toString("utf8").split(" ");
-    if (kind !== "blob") { pos = newline + 1; continue; }
+  for (const sha of shas) {
+    const newline = output.indexOf(10, pos);
+    if (newline === -1) throw new Error("git cat-file ended before every object was answered");
+    const [answered, kind, size] = output.subarray(pos, newline).toString("utf8").split(" ");
+    if (answered !== sha || kind !== "blob" || !/^\d+$/.test(size ?? "")) throw new Error(`git cat-file answered ${JSON.stringify(answered)} for ${sha}`);
     const length = Number(size);
-    contents.set(file, out.subarray(newline + 1, newline + 1 + length).toString("utf8"));
+    if (newline + 1 + length + 1 > output.length) throw new Error(`git cat-file returned a short blob for ${sha}`);
+    contents.set(sha, output.subarray(newline + 1, newline + 1 + length).toString("utf8"));
     pos = newline + 1 + length + 1;
   }
-  return { files: names, read: (path) => contents.get(path) ?? "" };
+  if (pos !== output.length) throw new Error("git cat-file returned more than was asked for");
+  return contents;
+}
+
+/** The tree of a commit, read without checking it out. Only code and JSON are read: those are what the graph looks at. */
+export function repoFromRev(root: string, rev: string): Repo {
+  const entries = parseTreeListing(execFileSync("git", ["ls-tree", "-r", "-z", rev], { cwd: root, maxBuffer: 1 << 28 }).toString("utf8")).filter((entry) => entry.type === "blob");
+  const files = entries.map((entry) => entry.path).sort();
+  const readable = entries.filter((entry) => CODE_EXTENSION.test(entry.path) || entry.path.endsWith(".json"));
+  const shas = [...new Set(readable.map((entry) => entry.sha))];
+  const output = execFileSync("git", ["cat-file", "--batch"], { cwd: root, input: shas.map((sha) => `${sha}\n`).join(""), maxBuffer: 1 << 30 });
+  const blobs = parseBatch(output, shas);
+  const byPath = new Map(readable.map((entry) => [entry.path, entry.sha] as const));
+  return { files, read: (path) => blobs.get(byPath.get(path) ?? "") ?? "" };
 }
 
 export type Graph = {
