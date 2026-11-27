@@ -30,9 +30,10 @@ import { readStudioCommission } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, studioSubjectKey, type StudioArtifactSnapshot, type StudioBindingState, type StudioCheckRead, type StudioEffectiveSource, type StudioPerson, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { unitViewOf, type StudioProductionView } from "./controller.ts";
-import { STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
+import { STUDIO_HELD_CHECK, STUDIO_UNCONFIRMED_CHECK, STUDIO_UNCONFIRMED_READ, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { studioAssetVersionRefs } from "./effective.ts";
 import { studioContinuationCounts } from "./follow-on.ts";
+import { CHECK_WORDS, measurementReason } from "./check-words.ts";
 import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-graph.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { studioArtifactCurrency, studioDecisionBinding, studioEvidenceNodes } from "./graph.ts";
@@ -343,13 +344,13 @@ export interface StudioStageVersion { readonly version: number; readonly date: s
 export interface StudioStageCost { readonly provider: string; readonly model: string; readonly providerName: string; readonly modelName: string; readonly link: boolean; readonly quoted: string; readonly reserved: string; readonly hasReservation: boolean; readonly spent: string | null; readonly provisional: boolean; readonly record: string; readonly exact: { readonly quotedMicros: number; readonly reservedMicros: number; readonly spentMicros: number | null } }
 export interface StudioStageFile { readonly name: string; readonly bytes: number; readonly sha256: string }
 
-const UNCONFIRMED_CHECK = "This check does not decide yet: it has no confirmed examples. A person is the check here.";
+const UNCONFIRMED_CHECK = STUDIO_UNCONFIRMED_CHECK;
 
 export const STAGE_STATUS_WORDS = ["Accepted", "Waiting for you", "Sent back", "Out of date", "Not started", "Not needed", "In progress", "Held", "Failed", "Waiting for picture lock", "Waiting for the edit lock", "Cancelled"] as const;
 export const STAGE_REASON_LINES: Readonly<Record<StatusReasonCode, string>> = {
   evidence_missing: "A check ran but its result was not recorded.",
   instrument_unavailable: "A check could not run, so nothing was judged.",
-  unarmed: UNCONFIRMED_CHECK,
+  unarmed: STUDIO_HELD_CHECK,
   inconclusive: "A read came back without an answer.",
   policy_invalid: "Who decides this is not set for this production.",
   binding_unavailable: "What this was checked against could not be worked out.",
@@ -1218,28 +1219,6 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
 
 const NEVER_READ = "This read is advice and never decides. A person is the check here.";
 
-// These are presentation words for checks not registered until their lane's instrument ships.
-export const CHECK_WORDS: Readonly<Record<string, { readonly name: string; readonly labels: Readonly<Record<string, string>> }>> = {
-  "still-decode-dimensions": { name: "Checked with ffprobe", labels: { decodes: "Opens", size: "Size", shape: "Shape", blank: "Not blank" } },
-  "still-forbidden-text": { name: "Read with Tesseract, then a vision model", labels: { text: "Text in the picture" } },
-  "container-facts-ffprobe": { name: "Checked with ffprobe on the take", labels: { frames: "Length", rate: "Frame rate", size: "Size", sound: "Sound" } },
-  "shot-inspection": { name: "Measured with ffmpeg", labels: { motion: "Movement", continuity: "No jumps", camera: "Steady camera", text: "Text in the picture", state: "What happens", eyes: "Eyes", orbit: "Circling", dissolve: "No melting" } },
-  "audio-duration-transcript-continuity": { name: "Measured with ffmpeg and speech recognition", labels: { duration: "Length", words: "Heard back", continuity: "No clicks or cuts" } },
-  "narration-overlap": { name: "Checked against the cue sheet", labels: { overlap: "Talk-over", truncation: "Cut off", crowding: "Room to breathe", order: "Order" } },
-  "audio-cohesion-rendered-mix": { name: "The studio's audio check, with speech recognition", labels: { talk_over: "Talk-over", lines: "Lines heard back", bed: "Bed check", seams: "Joins", ending: "Ending" } },
-  "loudness-measured": { name: "Measured with ffmpeg ebur128", labels: { integrated: "How loud it plays", true_peak: "Loudest peak" } },
-  "animatic-render-otio": { name: "Checked with ffprobe and the timeline file", labels: { frames: "Frame timing", bundle: "Timeline file" } },
-  "animatic-currency": { name: "Checked against the plan", labels: { current: "Made from the current plan" } },
-  "edit-validity-buildtimeline": { name: "Built from the edit", labels: { builds: "Builds", handles: "Footage to spare", placed: "Every shot accepted" } },
-  "conformance-to-locked-edit": { name: "Compared with the locked edit", labels: { order: "Order", timing: "Timing" } },
-  "archive-matches-request": { name: "Checked with SHA-256 over each file", labels: { files: "Every file", request: "As asked" } },
-  "caption-timing-vs-narration-cues": { name: "Checked against the narration cues", labels: { timing: "Captions on cue" } },
-  "technique-starts-on-still": { name: "Frame match", labels: { start: "Starts on its still" } },
-  "package-inspection": { name: "Checked the package", labels: { manifest: "Manifest", files: "Every file", sizes: "Sizes", spec: "As specified" } },
-  "claim-integrity": { name: "Checked for banned claims", labels: { claims: "Banned claims" } },
-  "text-integrity-titled-windows": { name: "Read with Tesseract, then a vision model", labels: { text: "Titles read cleanly" } },
-};
-
 function measurementOf(value: unknown): { command: string; input: readonly string[]; sha256: string; values: Readonly<Record<string, string | number>>; ran: string; tool: string; toolVersion: string; read: StudioCheckRead | null } | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const item = value as Record<string, unknown>;
@@ -1262,24 +1241,6 @@ function measurementOf(value: unknown): { command: string; input: readonly strin
     command: item.command.join("; "), input: item.input as string[], sha256: item.sha256,
     values: item.values as Record<string, string | number>, ran: item.ran, tool: item.tool, toolVersion: item.toolVersion, read
   };
-}
-
-export function measurementReason(reason: string, values: Readonly<Record<string, string | number>>): string | null {
-  const words: Readonly<Record<string, string>> = {
-    does_not_decode: "It does not open.", wrong_shape: "Its shape does not match the plan.", blank: "It is blank.",
-    text_present: "There is text where the shot allows none.", abrupt_end: "The sound stops abruptly.",
-    overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
-    handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
-    sound_missing: "The take has no sound, but the plan requires it.",
-    measurement_unavailable: "The measurement is not available.",
-  };
-  if (words[reason] !== undefined) return words[reason];
-  if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
-  if (reason === "wrong_rate" && values.f !== undefined && values.F !== undefined) return `It runs at ${values.f} frames a second; the plan asks for ${values.F}.`;
-  if (reason === "too_few_frames" && values.n !== undefined && values.N !== undefined) return `It has ${values.n} frames; the shot needs ${values.N}.`;
-  if (reason === "words_missing" && values.words !== undefined) return `Speech recognition did not hear: ${values.words}.`;
-  if ((reason === "too_loud" || reason === "too_quiet") && values.x !== undefined && values.t !== undefined) return `It plays at ${values.x} LUFS; the target is ${values.t}.`;
-  return null;
 }
 
 async function confirmedSets(db: StateDatabase, person: StudioPerson, node: StudioEvidenceNode, reads: StudioReads,
@@ -1444,7 +1405,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         const doesNotDecide = raw.decides === false || outcome.decides === false || evidence.decides === false || inapplicable
           || standing === null || ("decides" in standing && standing.decides === false);
         const heldUnarmed = !doesNotDecide && standing !== null && "holds" in standing;
-        const note = heldUnarmed ? UNCONFIRMED_CHECK : doesNotDecide
+        const note = heldUnarmed ? STUDIO_HELD_CHECK : doesNotDecide
           ? (confirmations.length > 0 || (standing !== null && "decides" in standing && standing.decides === true)
             ? "This check does not decide. A person is the check here." : UNCONFIRMED_CHECK) : null;
         const code = raw.reasons.length === 0 ? null : reasonCode(raw.reasons[0] as string);
@@ -1556,7 +1517,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         && item.gate === node.gate && item.authority === "instrument" && (item.cost === "judged" || item.cost === undefined));
       const unconfirmed = instrument !== undefined && node.media.length === 1
         && reads.release.instruments[node.instrument]?.controls[node.media[0]!] === undefined;
-      const waiting = unconfirmed ? `Waiting to run. ${UNCONFIRMED_CHECK}` : "Waiting to run.";
+      const waiting = unconfirmed ? `Waiting to run. ${node.decides === "required" ? STUDIO_HELD_CHECK : UNCONFIRMED_CHECK}` : "Waiting to run.";
       if (stationOf(node.station) !== stage.definition.id && !selectedNode(stage.definition, node, scope) && instrument !== undefined) {
         for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {})) {
           if (!stages.some((id) => stationOf(id) === stage.definition.id)) continue;
@@ -1612,7 +1573,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
       const advisory = nodes.length > 0 && !studioAuthorityDecides(standing);
       agents.push({
         role: STUDIO_AGENT_ROLES[stage.definition.readers[0]!].label,
-        read: unarmed ? UNCONFIRMED_CHECK : advisory ? `${text} ${UNCONFIRMED_CHECK}` : text,
+        read: unarmed ? STUDIO_HELD_CHECK : advisory ? `${text} ${UNCONFIRMED_CHECK}` : text,
         status: advisory ? "pending" : "held", answered: null,
         detail: {
           watched: stage.definition.label, source: null, executor: "connected", model: null, client: connected?.clientName ?? null,

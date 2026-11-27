@@ -29,13 +29,32 @@ export function measurementReason(reason: string, values: Readonly<Record<string
   overlap: "Two lines overlap.", digest_mismatch: "A file does not match its recorded digest.",
   handle_deficit: "A clip needs more footage than its take has.", off_cue: "A caption is off its line.",
   sound_missing: "The take has no sound, but the plan requires it.", measurement_unavailable: "The measurement is not available.",
+  not_moving: "The picture barely moves; it reads as a still.", camera_shake: "The camera shakes.", // W2-MEASURE picture slice
+  // W2-MEASURE sound slice.
+  silent: "The sound is silent.", dropout: "The sound drops out partway through.", abrupt_cut: "The sound is cut off suddenly while it is loud.",
+  truncation: "A line runs past the end of the program.", crowding: "Two lines are too close together.", order: "The lines are not in the order they play.",
+  masked_line: "A planned line cannot be heard.", unplanned_sound: "Speech is heard where none is planned.", bed_dropout: "The music bed drops out.",
+  seam_step: "The level jumps at a cut.", abrupt_ending: "The program ends loud instead of settling.", short_audio: "The audio is shorter than the program.",
+  talk_over: "Two voices talk over each other.", peak_exceeded: "A peak is louder than the loudness standard allows.", range_exceeded: "The loudness swings more than the standard allows.",
+  // W2-MEASURE delivery slice.
+  request_mismatch: "The archive does not hold exactly the files that were asked for.", manifest_invalid: "The delivery manifest cannot be read as a manifest.",
+  manifest_mismatch: "The delivery manifest does not match the current documents.", file_missing: "A file the manifest names is not in the package.",
+  handoff_invalid: "The handoff does not hold the timeline and the one master it should.", archive_invalid: "The archive does not open as a timeline archive.",
  };
  if (words[reason] !== undefined) return words[reason];
  if (reason === "wrong_size" && values.w !== undefined && values.h !== undefined && values.W !== undefined && values.H !== undefined) return `It is ${values.w} by ${values.h}; the plan asks for ${values.W} by ${values.H}.`;
  if (reason === "wrong_rate" && values.f !== undefined && values.F !== undefined) return `It runs at ${values.f} frames a second; the plan asks for ${values.F}.`;
  if (reason === "too_few_frames" && values.n !== undefined && values.N !== undefined) return `It has ${values.n} frames; the shot needs ${values.N}.`;
+ // W2-MEASURE picture slice.
+ if (reason === "jump_cut") return values.peakAtFrame !== undefined ? `The picture jumps at frame ${values.peakAtFrame}.` : "The picture jumps partway through.";
+ if (reason === "start_moved" && values.ssim !== undefined && values.min !== undefined) return `The take does not start on its still: they match at ${values.ssim}, below ${values.min}.`;
+ if (reason === "wrong_state" && values.subject !== undefined && values.found !== undefined && values.expected !== undefined) return `The still shows ${values.subject} as ${values.found}, not ${values.expected}.`;
  if (reason === "words_missing" && values.words !== undefined) return `Speech recognition did not hear: ${values.words}.`;
  if ((reason === "too_loud" || reason === "too_quiet") && values.x !== undefined && values.t !== undefined) return `It plays at ${values.x} LUFS; the target is ${values.t}.`;
+ if (reason === "too_short") return values.seconds !== undefined && values.minSeconds !== undefined ? `It runs ${values.seconds} seconds; it should run at least ${values.minSeconds}.` : "It is shorter than it should be.";
+ if (reason === "too_long") return values.seconds !== undefined && values.maxSeconds !== undefined ? `It runs ${values.seconds} seconds; it should run at most ${values.maxSeconds}.` : "It is longer than it should be.";
+ if (reason === "size_mismatch") return values.expected !== undefined && values.actual !== undefined ? `A file holds ${values.actual} bytes; the manifest says ${values.expected}.` : "A file is not the size the manifest says.";
+ if (reason === "spec_mismatch") return values.first !== undefined ? `A master does not meet its specification: ${values.first}.` : "A master does not meet its specification.";
  return null;
 }
 

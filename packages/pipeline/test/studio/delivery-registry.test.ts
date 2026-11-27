@@ -44,4 +44,36 @@ describe("delivery registry bindings", () => {
     expect(studioGateBinding(stateFor(remastered), DELIVER_UNIT, "package")).not.toEqual(gate);
     expect(studioDecisionBinding(stateFor(remastered), "package", { kind: "production" })).not.toEqual(decision);
   }, 300_000);
+
+  test("the package gate binds the master specification, the deliverables and the locked edit, so changing one alone moves its binding", async () => {
+    const fixture = await f3ProduceFixture();
+    const stateFor = (artifacts: readonly StudioArtifactSnapshot[]) => withQualified(buildStudioBindingState({
+      productionId: fixture.productionId, artifacts, policy: fixture.policy, release: fixture.release,
+    }), fixture.produce);
+    const base = studioGateBinding(stateFor(fixture.artifacts), DELIVER_UNIT, "package");
+    expect(base.ok).toBe(true);
+    for (const artifactId of ["master-spec/picture", "deliverables"]) {
+      expect(fixture.artifacts.some((artifact) => artifact.artifactId === artifactId)).toBe(true);
+      const moved = fixture.artifacts.map((artifact) => artifact.artifactId === artifactId ? { ...artifact, digest: studioDigest({ changed: artifactId }) } : artifact);
+      expect(studioGateBinding(stateFor(moved), DELIVER_UNIT, "package"), artifactId).not.toEqual(base);
+    }
+  }, 300_000);
+
+  test("the package gate binds the revision of the master specification and of the locked edit besides their content: a revision-only write moves its binding", async () => {
+    const fixture = await f3ProduceFixture();
+    const stateFor = (artifacts: readonly StudioArtifactSnapshot[]) => withQualified(buildStudioBindingState({
+      productionId: fixture.productionId, artifacts, policy: fixture.policy, release: fixture.release,
+    }), fixture.produce);
+    const base = stateFor(fixture.artifacts);
+    const locked = base.qualified?.get("locked")?.get("cut");
+    if (locked === undefined || "unavailable" in locked) throw new Error("the fixture has no locked edit decision");
+    const gate = studioGateBinding(base, DELIVER_UNIT, "package");
+    expect(gate.ok).toBe(true);
+    for (const artifactId of ["master-spec/picture", locked.artifactId]) {
+      expect(fixture.artifacts.some((artifact) => artifact.artifactId === artifactId), artifactId).toBe(true);
+      // The same content under the next revision: the digest, the type and the inputs are as they were.
+      const written = fixture.artifacts.map((artifact) => artifact.artifactId === artifactId ? { ...artifact, revision: artifact.revision + 1 } : artifact);
+      expect(studioGateBinding(stateFor(written), DELIVER_UNIT, "package"), artifactId).not.toEqual(gate);
+    }
+  }, 300_000);
 });

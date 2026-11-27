@@ -14,7 +14,8 @@ import { StudioReelUnavailable, studioReelPlan, studioReelReviewSource } from ".
 import { studioCurrentVersion, type StudioReviewState } from "./review.ts";
 import { studioMediaRef } from "./media-store.ts";
 import { noteStates, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, type StageId } from "./stage-calls.ts";
-import { CHECK_WORDS, measurementReason, type StudioMadeBy, type StudioMediaRef } from "./stage-view.ts";
+import { CHECK_WORDS, measurementReason } from "./check-words.ts";
+import type { StudioMadeBy, StudioMediaRef } from "./stage-view.ts";
 import type { StudioStageContext } from "./stages/generic.ts";
 
 export const UNKNOWN_MAKER: StudioMadeBy = { maker: { kind: "unknown", label: "Maker not recorded" }, at: null };
