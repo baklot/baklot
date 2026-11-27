@@ -83,18 +83,20 @@ describe("what the printed price does not cover", () => {
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "held", reason: "spend_refused" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);
   expect(studioStartLine({ ...input, budgetMicros: null, ceilings: [{ kind: "connected" }] })?.line).not.toContain(STUDIO_PRICE_COVERS);
  });
- test("a call that also starts reviews of something the owner wrote names them outside the price, in their own sentence", () => {
-  expect(STUDIO_UNCAPPED_REVIEWS).toBe("Reviews of work you wrote are not included: they are covered only by your production's spending limits.");
+ test("a call that also starts reviews of something the owner wrote names them outside the price in their own sentence, without saying who wrote the work", () => {
+  // True for both kinds of review it covers (the owner's own work, and work an earlier call's price covers): it names no author.
+  expect(`${STUDIO_UNCAPPED_REVIEWS} ${STUDIO_UNCAPPED_ONLY_ACCEPT} ${STUDIO_UNCAPPED_ONLY_SEND_BACK}`).not.toMatch(/you wrote|wrote|your own|author/i);
+  expect(STUDIO_UNCAPPED_REVIEWS).toBe("Other reviews this action starts are not included in this price: they draw on your production's spending limits or on a price already set earlier.");
   const priced = studioStartLine({ ...input, uncapped: true, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line ?? "";
   expect(priced).toBe(`Accepting starts Takes: at most $0.10 on the production owner's keys. ${STUDIO_PRICE_SCOPE} ${STUDIO_UNCAPPED_REVIEWS}`);
   expect(studioStartLine({ ...input, call: "send_back", uncapped: true, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line).toEndWith(STUDIO_UNCAPPED_REVIEWS);
   // Only such reviews start: no price, and no headline that names a station the price does not cover.
-  expect(STUDIO_UNCAPPED_ONLY_ACCEPT).toBe("Accepting starts reviews of work you wrote. They are covered only by your production's spending limits.");
+  expect(STUDIO_UNCAPPED_ONLY_ACCEPT).toBe("Accepting starts reviews that no price here covers. They draw on your production's spending limits or on a price already set earlier.");
   expect(studioStartLine({ ...input, uncapped: true, ceilings: [] })).toEqual({ line: STUDIO_UNCAPPED_ONLY_ACCEPT, links: [] });
   expect(studioStartLine({ ...input, call: "send_back", uncapped: true, ceilings: [] })).toEqual({ line: STUDIO_UNCAPPED_ONLY_SEND_BACK, links: [] });
   expect(studioStartLine({ ...input, uncapped: true, ceilings: [] })?.line).not.toContain("Takes");
-  expect(studioStartLine({ ...input, uncapped: true, budgetMicros: null, ceilings: [] })?.line).toBe("Accepting starts reviews of work you wrote. Nothing can be spent until you set a spending limit.");
+  expect(studioStartLine({ ...input, uncapped: true, budgetMicros: null, ceilings: [] })?.line).toBe("Accepting starts reviews that no price here covers. Nothing can be spent until you set a spending limit.");
   // No such reviews: no sentence.
-  expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line).not.toContain("Reviews of work you wrote");
+  expect(studioStartLine({ ...input, ceilings: [{ kind: "priced", maximumMicros: 100_000, withinLimits: true }] })?.line).not.toContain("Other reviews this action starts");
  });
 });
