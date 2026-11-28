@@ -9,7 +9,7 @@ import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
-import { StateConflict, type StateDatabase } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { readStudioCommission } from "./commission-store.ts";
@@ -19,7 +19,9 @@ import { withStudioSpendRead } from "./spend.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioMoney } from "./stage-view.ts";
 import { readStudioTitle, StudioViewRefused, studioProductionOf } from "./views.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { readStudioListedProductions } from "./production-listing.ts";
+import type { StudioIndexEntry } from "./production-index.ts";
 
 /** The limits form, in micro-USD. Null and omitted amounts leave that target unchanged. */
 export interface LimitsForm {
@@ -79,17 +81,29 @@ function budgetRow(label: string, budget: Budget | null, zeroIsUnset = false): S
  };
 }
 
+/**
+ * The account's listed productions that have limits. An imported production is listed in the account like any other and has none (it
+ * never reaches admission, so nothing of it is spent or capped here): it is neither offered on this page nor chosen when none is asked
+ * for, and asking for it by name is a production this page has not got. Asking each listed production for what only a studio production
+ * has would answer for the whole account with the first import in it.
+ */
+async function listedProductionsWithLimits(reader: Pick<StateTransaction, "get">, accountId: string): Promise<readonly StudioIndexEntry[]> {
+ const listed = await readStudioListedProductions(reader, accountId);
+ const stored = await Promise.all(listed.map(({ productionId }) => reader.get<Production>(hostedProductionPath(accountId, productionId))));
+ return listed.filter((_, index) => !(stored[index] !== null && isImportedState(stored[index]!.state)));
+}
+
 /** The limits table and form are read from one consistent snapshot. Caps appear only for classes the catalog serves. */
 export async function readStudioLimitsView(db: StateDatabase, accountId: string, productionId: string | null = null): Promise<StudioLimitsView> {
  if (productionId !== null && !PRODUCTION_ID.test(productionId)) throw new StudioViewRefused("not_found", "production not found");
  for (let attempt = 0; attempt < 3; attempt++) {
-  const preparedProduction = productionId ?? (await readStudioListedProductions(db, accountId))[0]?.productionId ?? null;
+  const preparedProduction = productionId ?? (await listedProductionsWithLimits(db, accountId))[0]?.productionId ?? null;
   const preparedBrief = preparedProduction === null ? null : await readStudioArtifact(db, { accountId, productionId: preparedProduction, artifactId: "brief" });
   try {
    return await withStudioSpendRead(db, async (snapshot, verify) => {
     const registry = loadStudioStageRegistry();
     const catalog = loadProviderCatalog();
-    const index = await readStudioListedProductions(snapshot, accountId);
+    const index = await listedProductionsWithLimits(snapshot, accountId);
     const productions = await Promise.all(index.map(async ({ productionId: id }) => {
      const address = { accountId, productionId: id };
      await studioProductionOf(snapshot, address);

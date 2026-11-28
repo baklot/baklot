@@ -684,7 +684,7 @@ describe("studio media route", () => {
     const ref = (digit: string): StudioMediaRef => ({ artifactId: "fixture", revision: 1, digest: `sha256:${digit.repeat(64)}`, url: `/media/${digit}`, kind: "image" });
     const sketch = ref("1"), mark = ref("2"), boardRef = ref("3"), timeline = ref("4"), video = ref("5");
     const still = ref("6"), stillSketch = ref("7"), earlier = ref("8"), detail = ref("9");
-    const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, clauses: [], line: "", sketch: boardRef }] };
+    const board = { cards: [{ shotId: "one", label: "One", frames: 1, textOnly: false, exclusion: null, clauses: [], line: "", sketch: boardRef }] };
     const blocks: StudioBlock[] = [
       { type: "sketch", shotId: "one", media: sketch, caption: "" },
       { type: "mark", media: mark, background: "", caption: "" },
@@ -697,8 +697,8 @@ describe("studio media route", () => {
       { type: "uploads", items: [{ id: "recording", label: "Recording", line: "", action: "add", path: "/recordings", accept: ["audio/wav"] }] },
       {
         type: "stills", round: null, line: "", cards: [
-          { shotId: "two", says: "", still, sketch: stillSketch, contract: [], source: "", stamp: "passed", word: "", line: "", tries: "", earlier: [{ still: earlier, reason: "", date: "" }] },
-          { shotId: "three", says: "", still: null, sketch: null, contract: [], source: "", stamp: "pending", word: "", line: "", tries: "", earlier: [] },
+          { shotId: "two", says: "", still, sketch: stillSketch, contract: [], source: "", stamp: "passed", word: "", line: "", tries: "", earlier: [{ still: earlier, reason: "", date: "" }], retry: null },
+          { shotId: "three", says: "", still: null, sketch: null, contract: [], source: "", stamp: "pending", word: "", line: "", tries: "", earlier: [], retry: null },
         ]
       },
       {

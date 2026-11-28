@@ -18,7 +18,8 @@ console.log(`selected tests: ${files.length}`);
 for (const file of files) console.log(`  ${file}`);
 // bun test treats a bare argument as a filter on the path; ./ makes it a path.
 const run = Bun.spawn({
-  cmd: [process.execPath, "run", resolve(repositoryRoot, "scripts/run-deterministic-tests.ts"), "--timeout", "75000", "--parallel=1", ...files.map((file) => `./${file}`)],
+  // Flags given to this script (the workflow passes --shard=1/1, so the run prints the evidence line the shard proofs read) come before the files.
+  cmd: [process.execPath, "run", resolve(repositoryRoot, "scripts/run-deterministic-tests.ts"), "--timeout", "75000", "--parallel=1", ...process.argv.slice(2), ...files.map((file) => `./${file}`)],
   cwd: process.cwd(),
   stdin: "inherit",
   stdout: "inherit",

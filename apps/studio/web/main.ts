@@ -1,4 +1,4 @@
-import { api, ApiError, archivedFrameOf, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
+import { api, ApiError, archivedFrameOf, checksApi, useSession, type SessionView, type StudioArchivedFrame, type StudioCommissionCreateBody, type StudioProductionFrameView, type StudioResumePage } from "./api.ts";
 import { h, replaceChildren } from "./dom.ts";
 import { openAbout } from "./frame/dialogs.ts";
 import { bindPhasesToggle, frameShell as frameWithPause } from "./frame/rail.ts";
@@ -10,11 +10,19 @@ import { historyScreen } from "./review/history.ts";
 import { inviteScreen } from "./review/invite.ts";
 import { notesCallsScreen, workspaceHead } from "./review/notes-calls.ts";
 import { MAKING_POLL, pollProgress, pollUntilChanged, type PollProgress } from "./poll.ts";
+import { holdLive } from "./live-page.ts";
+import { RenderOrder } from "./render-order.ts";
+import { browserLiveEnv, readLiveBaseline } from "./live.ts";
 import { Router, type RouteContext, type RouteHandler } from "./router.ts";
 import { renderChrome, type ChromePlace } from "./screens/chrome.ts";
 import { activityScreen } from "./screens/activity.ts";
 /** The archived screens are the owner's and rarely opened, so they load on demand from their own file, not with every page. */
 const archivedScreens = () => import("./screens/archived.ts");
+/** Checks are one confirmer's pages (L-G 11.2), so they load on demand from their own files too. */
+const checksScreens = () => import("./screens/checks.ts");
+const checkSetScreens = () => import("./screens/check-set.ts");
+import type { ChecksNotice } from "./screens/checks.ts";
+import type { CheckSetFocus } from "./screens/check-set.ts";
 import { agentsScreen } from "./screens/agents.ts";
 import { consentScreen, consentUnavailable } from "./screens/consent.ts";
 import { limitsScreen } from "./screens/limits.ts";
@@ -36,10 +44,18 @@ import { toolsScreen } from "./screens/tools.ts";
 import { toolScreen } from "./screens/tool.ts";
 import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
+import { loadChecksStyles } from "./checks-styles.ts";
+import { loadWorkspaceStyles } from "./workspace-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
+import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import { signWithPasskey } from "./webauthn.ts";
+import { workspaceApi, type StudioCheckpointId } from "./api-workspace.ts";
+import { checkpointScreen } from "./screens/checkpoint.ts";
+import { settingsScreen } from "./screens/settings.ts";
+import { teamScreen } from "./screens/team.ts";
+import { holdWorkspaceLive } from "./workspace-live.ts";
 
 const topbar = requireElement("topbar");
 const main = requireElement("main");
@@ -84,6 +100,8 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/account/providers/:provider/models/:model": (context) => guarded(context, renderModel),
   "/account/limits": (context) => guarded(context, (_context, signedIn) => renderLimits(context, signedIn)),
   "/account/agents": (context) => guarded(context, (_context, signedIn) => renderAgents(signedIn)),
+  "/account/checks": (context) => guarded(context, (_context, signedIn) => renderChecks(context, signedIn)),
+  "/account/checks/:instrument/:medium": (context) => guarded(context, (_context, signedIn) => renderCheckSet(context, signedIn)),
   "/connect-agent": (context) => guarded(context, renderConsent),
   "/tools": (context) => guarded(context, renderTools),
   "/tools/:tool": (context) => guarded(context, renderTool),
@@ -103,6 +121,9 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/operations": (context) => guarded(context, renderActivity),
   "/studio/:productionId/shared": (context) => guarded(context, renderProductionShared),
   "/studio/:productionId/library": (context) => guarded(context, renderProductionLibrary),
+  "/studio/:productionId/team": (context) => guarded(context, (_context, signedIn) => renderTeam(context, signedIn)),
+  "/studio/:productionId/settings": (context) => guarded(context, (_context, signedIn) => renderSettings(context, signedIn)),
+  "/studio/:productionId/checkpoints/:checkpoint": (context) => guarded(context, (_context, signedIn) => renderCheckpoint(context, signedIn)),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
   "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
@@ -213,6 +234,7 @@ function drawChrome(options: { place: ChromePlace; frame?: StudioProductionFrame
   const frame = options.frame;
   renderChrome(topbar, {
     email: session?.email ?? null,
+    canCheck: session?.canCheck === true,
     standing: session?.standing ?? null,
     place: options.place,
     ...(frame === undefined ? {} : { production: { title: frame.title, scope: frame.scope, spend: "spend" in frame ? frame.spend : null } }),
@@ -333,6 +355,61 @@ async function renderAgents(signedIn: SessionView, notice = ""): Promise<void> {
   const view = await api.agents();
   drawChrome({ place: "agents" });
   show("agents", "Connected agents", [agentsScreen(view, signedIn, (message) => void renderAgents(signedIn, message).catch(failed), notice)]);
+}
+
+/**
+ * Checks, for a confirmer only. Anyone else is answered 404, and reads the not-found page as for a page that does not exist.
+ * After a send the page is read again with what was sent, and focus goes back to Add example files; after the budget is set
+ * it goes back to the budget's button.
+ */
+async function renderChecks(context: RouteContext, signedIn: SessionView, notice: ChecksNotice | null = null): Promise<void> {
+  const view = await accountView(signedIn, () => checksApi.list(context.signal));
+  if (view === null || context.signal.aborted) return;
+  const [{ checksScreen }] = await Promise.all([checksScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "checks" });
+  show("checks", "Checks", [checksScreen(view, {
+    putFile: (sha256, mediaType, bytes) => checksApi.putFile(signedIn.csrfToken, sha256, mediaType, bytes),
+    setBudget: async (checksBudgetMicros) => {
+      const started = await checksApi.budgetOptions(signedIn.csrfToken, { checksBudgetMicros });
+      const response = await signWithPasskey(started.webAuthnChallenge);
+      return checksApi.budgetRecord(signedIn.csrfToken, started.challengeId, response);
+    },
+    reload: (next) => renderChecks(context, signedIn, next).catch((error: unknown) => failed(error, context.signal)),
+  }, notice)], { keepScroll: notice !== null });
+  if (notice !== null) document.querySelector<HTMLElement>(notice.place === "budget" ? 'main [data-action="set-checks-budget"]' : 'main [data-action="add-example-files"]')?.focus();
+}
+
+/** The poll of the check set the page shows while its run is in progress. A new draw of the set ends the one before. */
+let checkSetPoll: AbortController | null = null;
+
+/**
+ * One check's examples. A run, a call or a changed view reads it again in place, with the sentence the call left and focus
+ * on the call. While a run is in progress the page asks again until the set changes.
+ */
+async function renderCheckSet(context: RouteContext, signedIn: SessionView, notice: string | null = null, focus: CheckSetFocus = null, carried: PollProgress | null = null): Promise<void> {
+  checkSetPoll?.abort();
+  const instrument = context.params.instrument ?? "";
+  const medium = context.params.medium ?? "";
+  const view = await accountView(signedIn, () => checksApi.set(instrument, medium, context.signal));
+  if (view === null || context.signal.aborted) return;
+  const [{ checkSetScreen }] = await Promise.all([checkSetScreens(), loadSharedStyles().catch(() => undefined), loadChecksStyles().catch(() => undefined)]);
+  if (context.signal.aborted) return;
+  drawChrome({ place: "checks" });
+  const again = (next: string | null, nextFocus: CheckSetFocus, progress: PollProgress | null = null): Promise<void> =>
+    renderCheckSet(context, signedIn, next, nextFocus, progress).catch((error: unknown) => failed(error, context.signal));
+  show("check-set", `${view.name} · Checks`, [checkSetScreen(view, signedIn, { reload: (next, nextFocus) => again(next, nextFocus) }, notice, focus)], {
+    keepScroll: notice !== null || focus !== null || carried !== null,
+  });
+  if (view.word !== "In progress") return;
+  const poll = new AbortController();
+  checkSetPoll = poll;
+  context.signal.addEventListener("abort", () => poll.abort(), { once: true });
+  const progress = pollProgress(MAKING_POLL, `checks/${instrument}/${medium}`, carried);
+  pollUntilChanged(MAKING_POLL, poll.signal, progress, (signal) => checksApi.set(instrument, medium, signal).then((next) => next.viewDigest === view.viewDigest), {
+    changed: (next) => void again(null, null, next),
+    timedOut: () => undefined,
+  });
 }
 
 async function renderTools(): Promise<void> {
@@ -599,17 +676,32 @@ async function openProduction(context: RouteContext): Promise<void> {
   router.navigate(`${productionPath(productionId)}/${encodeURIComponent(frame.waiting)}`, { replace: true });
 }
 
+/** Which stage render of the route may draw: the one that began last, and none once the route is left. */
+const stageRenders = new RenderOrder();
+
 /**
  * A stage inside its production's frame: the top bar with the production, the rail, and the stage page in the work column.
  * A stage id the production does not have is the frame's not-found page, which lists every stage.
  */
 async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+  // A reload or a redraw that was waiting on a request when the person left the page arrives with the signal of a route that is gone: it does nothing,
+  // and takes no turn from the route they are on.
+  const turn = stageRenders.begin(context.signal);
+  if (turn === null) return;
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
+  // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
+  // made between those reads and the stream opening reaches the page instead of being absorbed into the stream's first position.
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
-  if (!known) return showStageNotFound(frame);
+  if (!known) return turn.current() ? showStageNotFound(frame) : undefined;
   const view = await api.stage(productionId, stageId);
+  // The storyboard viewer's sheet is lazy: it is in before the board is drawn, so the board never shows unstyled.
+  if (view.stage.id === "storyboard") await loadBoardStyles();
+  // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
+  // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.
+  if (!turn.current()) return;
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),
@@ -617,6 +709,11 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const content = notice === "" ? stage : h("div", { class: "frame-content" }, h("p", { class: "frame-notice glass-pane", role: "status" }, notice), stage);
   drawChrome({ place: null, frame });
   show(stageId, `${view.stage.label} · ${frame.title}`, [frameShell(frame, stageId, content)], { keepScroll });
+  holdLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, stageId, view, frame, baseline,
+    readFrame: () => api.productionFrame(productionId), readView: () => api.stage(productionId, stageId),
+    redraw: () => renderStage(context, signedIn, "", true).catch((error: unknown) => failed(error, context.signal)),
+  });
 }
 
 function showStageNotFound(frame: StudioProductionFrameView): void {
@@ -758,6 +855,48 @@ async function renderHistory(context: RouteContext): Promise<void> {
   show("history", `History · ${frame.title}`, [frameShell(frame, null, historyScreen(frame, view))]);
 }
 
+/**
+ * Bumped when a workspace page handles a confirmed refusal. A redraw that began before it (its reads, its retries) carries the
+ * earlier number and is dropped where it would draw, so it cannot put the roster back or start a subscription after the refusal.
+ */
+let workspaceEpoch = 0;
+
+/** A workspace page's confirmed refusal: later arrivals of earlier redraws are invalidated, then the refusal is shown as any other. */
+function refuseWorkspace(context: RouteContext, error: unknown): void {
+  workspaceEpoch += 1;
+  void failed(error, context.signal);
+}
+
+/** Draws a workspace page again, as of `epoch`: a refusal handled meanwhile drops it, and its failure is not shown over the refusal. */
+function redrawWorkspace(context: RouteContext, epoch: number, render: () => Promise<void>): void {
+  void renderStable(context, epoch, render).catch((error: unknown) => {
+    if (epoch === workspaceEpoch) return failed(error, context.signal);
+  });
+}
+
+/** A read that is refused stays an error: a redraw asks again before it believes the refusal. */
+function rethrown(error: unknown): never {
+  throw error;
+}
+
+/**
+ * Draws a workspace page again. A membership change elsewhere moves the policy under a valid person's read and refuses it once, so
+ * a refused redraw (403 or 404) is asked again twice, a moment apart, before the refusal is the page's to show.
+ */
+async function renderStable(context: RouteContext, epoch: number, render: () => Promise<void>): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await render();
+    } catch (error) {
+      if (attempt >= 2 || context.signal.aborted || epoch !== workspaceEpoch || !(error instanceof ApiError && (error.status === 403 || error.status === 404))) throw error;
+      const { promise, resolve } = Promise.withResolvers<void>();
+      window.setTimeout(resolve, 300);
+      await promise;
+      if (context.signal.aborted || epoch !== workspaceEpoch) return;
+    }
+  }
+}
+
 /** A production page's view, or null when the server answers 404: the owner's pages are not found for anyone else. */
 function unlessNotFound(error: unknown): null {
   if (error instanceof ApiError && error.status === 404) return null;
@@ -837,6 +976,74 @@ async function renderProductionLibrary(context: RouteContext): Promise<void> {
   show("library", `Library · ${frame.title}`, [frameShell(frame, null, screens.productionLibraryScreen(frame, view, {
     chooseKind: (kind) => router.navigate(screens.productionLibraryPath(productionId, kind)),
   }))]);
+}
+
+/**
+ * Team: the owner and a delegate read it, the owner alone removes someone. Anyone else gets the frame's not-found page. The page
+ * is read again when the studio says the team changed, and after a removal it says who was removed.
+ */
+async function renderTeam(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false, epoch = workspaceEpoch): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  // A redraw lets a refused read throw, so it is asked again (renderStable) before the person is told the page is not theirs.
+  const view = await workspaceApi.team(productionId).catch(keepScroll ? rethrown : unlessNotFound);
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
+  if (view === null) return showStageNotFound(frame);
+  const again = (said: string): void => redrawWorkspace(context, epoch, () => renderTeam(context, signedIn, said, true, epoch));
+  drawChrome({ place: null, frame });
+  show("team", `Team · ${frame.title}`, [frameShell(frame, null, teamScreen(frame, view, notice, {
+    remove: async (invitationId) => { await sent(workspaceApi.removePerson(signedIn.csrfToken, productionId, invitationId)); },
+    reload: again,
+  }))], { keepScroll });
+  holdWorkspaceLive({
+    refused: (error) => refuseWorkspace(context, error),
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: async (signal) => ({ view: await workspaceApi.team(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame }, redraw: () => again(notice),
+  });
+}
+
+/** Production settings: the owner and a delegate read it; a delegate sees no spend. Anyone else gets the frame's not-found page. */
+async function renderSettings(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  const view = await workspaceApi.settings(productionId).catch(keepScroll ? rethrown : unlessNotFound);
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("settings", `Production settings · ${frame.title}`, [frameShell(frame, null, settingsScreen(frame, view))], { keepScroll });
+  holdWorkspaceLive({
+    refused: (error) => refuseWorkspace(context, error),
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: async (signal) => ({ view: await workspaceApi.settings(productionId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
+    redraw: () => redrawWorkspace(context, epoch, () => renderSettings(context, signedIn, true, epoch)),
+  });
+}
+
+/** A checkpoint: intent, produce or deliver, for the owner and a delegate. An unknown checkpoint, and anyone else, get the frame's not-found page. */
+async function renderCheckpoint(context: RouteContext, signedIn: SessionView, keepScroll = false, epoch = workspaceEpoch): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  // The pages' own stylesheet loads before they are drawn, so none appears unstyled; a sheet that fails leaves the page plain, not absent.
+  await loadWorkspaceStyles().catch(() => undefined);
+  const checkpoint = context.params.checkpoint ?? "";
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
+  const frame = await api.productionFrame(productionId);
+  const view = await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId).catch(keepScroll ? rethrown : unlessNotFound);
+  if (context.signal.aborted || epoch !== workspaceEpoch) return;
+  if (view === null) return showStageNotFound(frame);
+  drawChrome({ place: null, frame });
+  show("checkpoint", `${view.heading} · ${frame.title}`, [frameShell(frame, null, checkpointScreen(frame, view))], { keepScroll });
+  holdWorkspaceLive({
+    refused: (error) => refuseWorkspace(context, error),
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline,
+    read: async (signal) => ({ view: await workspaceApi.checkpoint(productionId, checkpoint as StudioCheckpointId, signal), frame: await api.productionFrame(productionId, signal) }), shown: { view, frame },
+    redraw: () => redrawWorkspace(context, epoch, () => renderCheckpoint(context, signedIn, true, epoch)),
+  });
 }
 
 /** An address the studio has no page for. The bar is drawn for the session the person has, signed in or not. */

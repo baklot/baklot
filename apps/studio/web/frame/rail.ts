@@ -2,6 +2,7 @@ import type { StudioProductionFrameView } from "../api.ts";
 import { h } from "../dom.ts";
 import { STUDIO_AUX_LINKS, type StudioAuxLink } from "./aux.ts";
 import { openAllStages } from "./dialogs.ts";
+import { dayWords } from "../stage/records.ts";
 import { followOnLine, type StudioPauseHooks } from "./pause.ts";
 
 /**
@@ -11,7 +12,14 @@ import { followOnLine, type StudioPauseHooks } from "./pause.ts";
  * whose approved work set more going says how much waits, over every page of it, with its owner's Pause and review.
  */
 export function frameShell(frame: StudioProductionFrameView, stageId: string | null, content: HTMLElement, showPaused: boolean, pause: StudioPauseHooks): HTMLElement {
-  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, frame.paused && showPaused ? pausedLine(frame) : null, followOnLine(frame, pause), content));
+  return h("div", { class: "shell" }, rail(frame, stageId), h("div", { class: "work", id: "work" }, importedLine(frame), frame.paused && showPaused ? pausedLine(frame) : null, followOnLine(frame, pause), content));
+}
+
+/** What every page of an imported production says first: where it came from, and that nothing on it can change or spend. */
+export function importedLine(frame: StudioProductionFrameView): HTMLElement | null {
+  const imported = "imported" in frame ? frame.imported : undefined;
+  if (imported === undefined) return null;
+  return h("p", { class: "import-banner glass-pane", "data-imported": true }, `Imported from ${imported.sourceWords} on ${dayWords(imported.importedAt)}. Nothing here can change or spend. A call you make here records your review and starts nothing.`);
 }
 
 /**

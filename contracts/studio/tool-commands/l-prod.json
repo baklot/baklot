@@ -83,6 +83,30 @@
       },
       "does": "Measures an audio envelope for speech alignment.",
       "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "still-hold",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-loop", "1", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^hold\\.mp4$", "min": null, "max": null }
+      },
+      "does": "Holds an approved still for a shot's length.",
+      "timeoutMs": 600000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "source-conform",
+      "argv": ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-i", { "param": "input" }, "-filter_complex", { "param": "graph" }, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", { "param": "output" }],
+      "params": {
+        "input": { "kind": "input", "pattern": null, "min": null, "max": null },
+        "graph": { "kind": "filter", "pattern": "^[A-Za-z0-9_:=,.;()/\\[\\]-]+$", "min": null, "max": null },
+        "output": { "kind": "output", "pattern": "^conformed\\.mp4$", "min": null, "max": null }
+      },
+      "does": "Cuts licensed footage to a shot's length and the plan's picture.",
+      "timeoutMs": 600000
     }
   ]
 }

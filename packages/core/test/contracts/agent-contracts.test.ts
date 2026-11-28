@@ -29,6 +29,18 @@ runMirrorAgreement("contracts/studio/agent-candidate.schema.json", zodMirror(val
 runMirrorAgreement("contracts/studio/agent-read.schema.json", zodMirror(validateStudioAgentRead, studioAgentReadDefValidators), AGENT_READ_SCHEMA_SHA256);
 
 describe("agent contract context", () => {
+  test("work may carry the budget it draws on, and that budget is not empty", () => {
+    const validate = validatorFor("https://backlot.local/contracts/studio/agent-work.schema.json");
+    const budgeted = readJson("contracts/studio/agent-work/valid-budgeted.json") as Record<string, unknown>;
+    expect(typeof budgeted.budgetId).toBe("string");
+    expect(validate(budgeted)).toBe(true);
+    expect(validateStudioAgentWorkRecord(budgeted).valid).toBe(true);
+    for (const value of [{ ...budgeted, budgetId: "" }, { ...budgeted, budgetId: 3 }]) {
+      expect(validate(value)).toBe(false);
+      expect(validateStudioAgentWorkRecord(value).valid).toBe(false);
+    }
+  });
+
   test("approval work requires a person and a matching released hold", () => {
     const validate = validatorFor("https://backlot.local/contracts/studio/agent-work.schema.json");
     const legacy = readJson("contracts/studio/agent-work/valid-queued.json") as Record<string, unknown>;

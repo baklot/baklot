@@ -1,3 +1,4 @@
+import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -154,8 +155,10 @@ async function heldAndResumed(w: World): Promise<string> {
 
 /** The owner's shot-plan accept with the study path off, as owner-direct-hold writes it. The storyboard study needs this plan. */
 async function acceptShotPlan(w: World): Promise<void> {
-  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-  await studioStageCall({ ...w.rt, media: undefined } as unknown as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
+  // Read with the runtime that makes the call: the stage's price depends on whether it has media to make a study with.
+  const withoutMedia = { ...w.rt, media: undefined } as unknown as StudioRuntime;
+  const shotPlan = await readStudioStageCallView(withoutMedia, address, person, "shot-plan", options);
+  await studioStageCall(withoutMedia, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options);
 }
 
 /**
@@ -179,8 +182,11 @@ async function rejectStoryboard(w: World, actor: StudioPerson): Promise<string> 
   const prepared = await prepareStudioDecision(w.db, address, { actor, version: version.version, decision: { value: "reject", reason: "Change the board." } }, { clock: w.clock });
   const policy = await readStudioPolicy(w.db, address);
   const live = { artifactFence: await studioLiveFence(w.db, address, policy.version), bindings: { [studioSubjectKey("board", board)]: binding } };
+  // The front door records the price the decision was confirmed at with the decision; its study waits for one.
+  const budget = newStudioCallBudget(address, studioCallBudgetId("decision", prepared.challengeId), null);
   const decisions = await recordStudioDecision(w.db, address, { actor, challengeId: prepared.challengeId, response: {} }, {
     clock: w.clock, live, verifier: { verify: async () => ({ credentialId: `credential-${isOwner ? "owner" : "approver"}` }) },
+    prepareWrites: async () => [{ path: budget.path, value: { ...budget.value }, create: true }],
   });
   expect(decisions).toHaveLength(1);
   return decisions[0]!.id;

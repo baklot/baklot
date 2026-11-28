@@ -309,6 +309,10 @@ export function stageRefusal(error: unknown): string {
         return "That choice is not open for this shot any more. Reload and choose again.";
       case "model_not_eligible":
         return "That model cannot make this shot on your keys.";
+      case "price_unconfirmed":
+        return "This decision starts paid work with no price shown. The owner must confirm the price.";
+      case "price_changed":
+        return "The price changed since you opened this stage. Reload to see the new amount, then make the call again.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":
@@ -319,6 +323,8 @@ export function stageRefusal(error: unknown): string {
         return NOTE_REQUIRED;
       case "not_waiting":
         return "There is nothing to make a call on yet.";
+      case "not_open":
+        return "That step is not held now. Reload to see where it stands.";
       case "passkey_required":
         return "This call needs your passkey. Reload and make the call again.";
       case "not_a_decision":
@@ -477,4 +483,71 @@ export function feeRefusal(error: unknown): string {
     }
   }
   return passkeyRefusal(error);
+}
+
+/** What a Checks page says when the examples moved on after it was read (409 `view_changed`); the page is read again under it. */
+export const CHECKS_CHANGED = "These examples changed after this page was read. Here they are as they are now.";
+
+/** What the Checks budget form says of an amount it cannot read; nothing is sent. */
+export const CHECKS_BUDGET_AMOUNT = "Enter the budget in dollars, with up to six decimal places.";
+
+/** What the Checks page says once the budget was set and the page read again under it. */
+export const CHECKS_BUDGET_SET = "Checks budget set.";
+
+/** A line the server put in a refusal's body (`line`, else `message`), or null. */
+function serverLine(error: ApiError): string | null {
+  for (const field of ["line", "message"]) {
+    const value = error.body[field];
+    if (typeof value === "string" && value.trim() !== "") return value.trim();
+  }
+  return null;
+}
+
+/**
+ * What a refused Checks run or call says (L-G 10, routes/checks.ts). A spend refusal of a judged read prints the line the
+ * admission sent with it; anything not the route's own is the passkey step's refusal.
+ */
+export function checksRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "view_changed": return CHECKS_CHANGED;
+      case "files_missing": return "Some example files are not stored yet. Add them, then run the check.";
+      case "run_not_met": return "Every example must come out as expected before you accept. Run the check again once they do.";
+      case "note_required": return NOTE_REQUIRED;
+      case "passkey_required": return "This call needs your passkey. Add one, then make the call.";
+      case "challenge_expired": return "That took too long. Make the call again.";
+      case "challenge_consumed": return "That call was already recorded.";
+      case "invalid_assertion": return "The passkey could not be verified. Try again.";
+      case "not_found": return "This check is not open to you.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+    // A refused spend (the Checks budget unset or spent, or the read's admission: a key, a cap, a route) carries its own words in `line`.
+    const line = serverLine(error);
+    if (line !== null) return line;
+    switch (error.code) {
+      case "key_missing": return "No key is saved for this provider. Save one on Providers, then run the read.";
+      case "spend_refused":
+      case "budget_exceeded":
+      case "cap_missing": return "Your spending limits do not allow this read. Change them on Spending limits, then run it.";
+      case "rate_limited": return "Too many runs at once. Wait a moment and run it again.";
+      case "route_unavailable": return "The model for this read cannot be reached on your keys right now. Try again later.";
+    }
+  }
+  return passkeyRefusal(error);
+}
+
+/** What a refused example file says, after its name (PUT /api/studio/checks/files/sha256/:hex). */
+export function checkFileRefusal(error: unknown): string {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "not_named": return "No check names this file, so it was not stored.";
+      case "digest_mismatch": return "The file changed on the way. Pick the folder again.";
+      case "too_large":
+      case "payload_too_large": return "A file can be at most 256 MB.";
+      case "csrf_refused":
+      case "origin_refused": return REQUEST_REFUSED;
+    }
+  }
+  return UNREACHABLE;
 }

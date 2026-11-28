@@ -11,6 +11,12 @@
       ],
       "dropped": []
     },
+    "valid-budgeted.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-work.schema.json"],
+      "assumptions": ["Record and identifiers are synthetic; the budget id names a call the way the engine writes it."],
+      "dropped": []
+    },
     "valid-done.json": {
       "class": "synthetic",
       "sources": [

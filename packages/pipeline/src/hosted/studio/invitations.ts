@@ -10,13 +10,14 @@ import {
 } from "./access.ts";
 import { studioPolicyPath, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { amendStudioMemberships } from "./production.ts";
 
 export type { StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 export type StudioInvitationRefusalCode = "not_found" | "invalid_email" | "own_address" | "invalid_role"
-  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy" | "reserved_address";
+  | "too_many_invitations" | "already_member" | "screener_conflict" | "policy_busy" | "reserved_address" | "read_only";
 
 export class StudioInvitationRefused extends Error {
   constructor(readonly code: StudioInvitationRefusalCode) {
@@ -193,6 +194,8 @@ interface InvitationSnapshot {
   readonly accountId: string | null;
   /** True when the invitee's account holds a proof marker: that identity is reserved for the operator proof and takes no grant (SR1-PROOF-MEMBERSHIP). */
   readonly reserved: boolean;
+  /** True for an imported production: its owner reads it alone, so it takes no new grant. Grants it already holds can still be withdrawn. */
+  readonly imported: boolean;
   readonly values: InvitationValues;
 }
 
@@ -215,8 +218,7 @@ function requiredMembers(value: Json | null): readonly StudioMemberEntry[] {
 function invitationSnapshot(values: InvitationValues, address: StudioAddress, email: string, accountId: string | null): InvitationSnapshot {
   const production = values.get(hostedProductionPath(address.accountId, address.productionId)) as Production | null | undefined;
   const state = production?.state;
-  const imported = state !== null && typeof state === "object" && !Array.isArray(state)
-    && state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
+  const imported = isImportedState(state);
   if (production === null || production === undefined || production.id !== address.productionId
     || (!isStudioState(production.state) && !imported) || state === null || typeof state !== "object" || Array.isArray(state)
     || !Number.isSafeInteger(state.policyVersion) || (state.policyVersion as number) < 1) throw new StudioInvitationRefused("not_found");
@@ -239,7 +241,7 @@ function invitationSnapshot(values: InvitationValues, address: StudioAddress, em
   const members = accountId === null ? [] : requiredMembers(values.get(studioMemberIndexPath(accountId)) ?? null);
   const invitee = accountId === null ? null : values.get(`studioAccounts/${accountId}`);
   const reserved = invitee !== null && invitee !== undefined && typeof invitee === "object" && !Array.isArray(invitee) && invitee.proof !== undefined;
-  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, reserved, values };
+  return { policy: parsedPolicy.value, ownerEmail: owner.email as string, invitations, invitees, members, accountId, reserved, imported, values };
 }
 
 /** Collect all dynamic paths before the membership primitive enters its write transaction. */
@@ -291,6 +293,8 @@ function assertSnapshotUnchanged(before: InvitationValues, current: InvitationVa
 
 function checkSnapshot(snapshot: InvitationSnapshot, address: StudioAddress, owner: StudioPerson,
   email: string, role: StudioInvitedRole): void {
+  // An import is read by its owner alone (access.ts): a grant on it would open nothing, so none is made and no mail is sent.
+  if (snapshot.imported) throw new StudioInvitationRefused("read_only");
   if (snapshot.reserved) throw new StudioInvitationRefused("reserved_address");
   checkInvitation({
     address, owner, ownerEmail: snapshot.ownerEmail, email, role, policy: snapshot.policy,
@@ -412,22 +416,40 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
   }
 }
 
+/** A listed invitation with who withdrew it and when, or null while it stands. */
+export type StudioInvitationRecord = StudioListedInvitation & { readonly withdrawal: { readonly by: StudioPerson; readonly at: string } | null };
+
+function withdrawalOf(value: unknown): { readonly by: StudioPerson; readonly at: string } | null {
+  if (value === null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw new StudioInvitationRefused("not_found");
+  const record = value as Record<string, unknown>;
+  const by = record["by"];
+  if (typeof record["at"] !== "string" || !Number.isFinite(Date.parse(record["at"])) || by === null || typeof by !== "object" || Array.isArray(by)
+    || (by as Record<string, unknown>)["kind"] !== "person" || !opaqueAccountIdSchema.safeParse((by as Record<string, unknown>)["accountId"]).success) {
+    throw new StudioInvitationRefused("not_found");
+  }
+  return { by: { kind: "person", accountId: (by as Record<string, unknown>)["accountId"] as string }, at: record["at"] };
+}
+
+/** Reads the bounded production index with every invitation and its withdrawal through one reader, so a snapshot sees all of them together. */
+export async function readStudioInvitationRecords(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<readonly StudioInvitationRecord[]> {
+  const ids = invitationIds(await reader.get<unknown>(studioInvitationIndexPath(address)));
+  const records: StudioInvitationRecord[] = [];
+  for (const id of ids) {
+    const [raw, withdrawal] = await Promise.all([
+      reader.get<unknown>(studioInvitationPath(address, id)), reader.get<unknown>(studioInvitationWithdrawalPath(address, id)),
+    ]);
+    const parsed = invitationSchema.safeParse(raw);
+    if (!parsed.success || parsed.data.id !== id || parsed.data.productionId !== address.productionId
+      || parsed.data.invitedBy.accountId !== address.accountId) throw new StudioInvitationRefused("not_found");
+    records.push({ ...parsed.data, withdrawn: withdrawal !== null, withdrawal: withdrawalOf(withdrawal) });
+  }
+  return records;
+}
+
 /** Reads the bounded production index and every withdrawal in one snapshot. */
 export async function listStudioInvitations(db: StateDatabase, address: StudioAddress): Promise<readonly StudioListedInvitation[]> {
-  return db.transaction(async (tx) => {
-    const ids = invitationIds(await tx.get<unknown>(studioInvitationIndexPath(address)));
-    const records: StudioListedInvitation[] = [];
-    for (const id of ids) {
-      const [raw, withdrawal] = await Promise.all([
-        tx.get<unknown>(studioInvitationPath(address, id)), tx.get<unknown>(studioInvitationWithdrawalPath(address, id)),
-      ]);
-      const parsed = invitationSchema.safeParse(raw);
-      if (!parsed.success || parsed.data.id !== id || parsed.data.productionId !== address.productionId
-        || parsed.data.invitedBy.accountId !== address.accountId) throw new StudioInvitationRefused("not_found");
-      records.push({ ...parsed.data, withdrawn: withdrawal !== null });
-    }
-    return records;
-  });
+  return db.transaction(async (tx) => (await readStudioInvitationRecords(tx, address)).map(({ withdrawal: _withdrawal, ...listed }) => listed));
 }
 
 /** Resolve admission using the same transaction that issues or verifies a sign-in code. */

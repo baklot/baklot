@@ -23,8 +23,9 @@ import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provide
 import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
+import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
-import { shotUnit, studioReviewHeadPath, type StudioAdmissionHoldReason, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
+import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioAdmissionHoldReason, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { readStudioArtifact, studioArtifactFence } from "./artifact-store.ts";
 import { authorizeStudioQuoteRead, studioQuoteDigest, verifyStudioQuoteInTransaction, type StudioQuoteBinding, type StudioQuoteSourceKind, type StudioQuotedSettlementRate } from "./quotes.ts";
@@ -34,6 +35,7 @@ import type { StudioReviewState } from "./review.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioRequestShape, type StudioRequestShapeResult } from "./request-shape.ts";
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { StudioCallBudgetExceeded, studioCallBudgetRoom } from "./call-budget.ts";
 import { readStudioAssetRightsHold, readStudioRightsHold, studioClassExercisesRights } from "./production-rights.ts";
 import { readStudioAssetGenerationRequest } from "./asset-generation-request.ts";
 import { StudioRightsHeld, studioRightsHoldDetail } from "./rights-ledger.ts";
@@ -92,6 +94,25 @@ export async function studioReadmissionRemaining(reader: Pick<StateTransaction, 
  return Math.max(0, bound.ceilingMicros - spent);
 }
 
+/**
+ * What is left of the ceiling a person's passkey allowed for the new tries of one shot and context after a model was pinned. Every
+ * operation admitted for those tries counts what it holds and what it spent, so a request still in flight costs the ceiling its
+ * reservation, and one that was never sent costs it nothing.
+ */
+export async function studioSignedCeilingRemaining(reader: Pick<StateTransaction, "get">, address: StudioAddress, bound: { readonly ceilingMicros: number; readonly operationIds: readonly string[] }): Promise<number> {
+ if (!Number.isSafeInteger(bound.ceilingMicros) || bound.ceilingMicros < 1 || new Set(bound.operationIds).size !== bound.operationIds.length) throw new StateConflict("invalid signed ceiling");
+ let held = 0;
+ for (const id of bound.operationIds) {
+  const reservation = await reader.get<Reservation>(reservationPath(address.accountId, id));
+  if (!reservation || reservation.productionId !== address.productionId) throw new StateConflict("request accounting unavailable");
+  validateReservationBudgetKind(reservation);
+  const amounts = ledgerAmounts(reservation);
+  held += amounts.reservedMicros + amounts.spentMicros;
+  if (!Number.isSafeInteger(held)) throw new StateConflict("request accounting overflow");
+ }
+ return Math.max(0, bound.ceilingMicros - held);
+}
+
 /** The studio fields a quote carries beyond the outbox's (L42, L44): its endpoint, its source and the record that bounds it, the catalog it ran under, and its transport. */
 export interface StudioOperationExtras {
  readonly operationClass: OperationClass;
@@ -124,6 +145,8 @@ export interface StudioAdmissionFacts {
  /** Credential metadata for each provider of the class that holds a valid record. A provider without one is absent. */
  readonly credentials: ReadonlyMap<string, { readonly revision: number; readonly state: string }>;
  readonly budgets: { readonly production: BudgetView; readonly station?: BudgetView };
+ /** Whether the production has a budget row. The Checks address reads its row; an unset Checks budget is refused as unset, not as spent. */
+ readonly productionBudgetSet?: boolean;
 }
 
 function budgetView(budget: Budget | null): BudgetView {
@@ -174,7 +197,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
  }
  const budgets = new BudgetRepository(db, address.accountId);
  const stationId = library || checks ? null : owningStation(operationClass, requestingStation ?? undefined);
- const productionBudget = library || checks ? null : await budgets.getProductionBudget(address.productionId);
+const productionBudget = library ? null : await budgets.getProductionBudget(address.productionId);
  const stationBudget = stationId === null ? null : await budgets.getStationBudget(address.productionId, stationId);
  return {
   accountId: address.accountId,
@@ -185,6 +208,7 @@ export async function loadStudioAdmissionFacts(db: StateDatabase, address: Studi
   nowDate: new Date(clock()).toISOString().slice(0, 10),
   cap: await capIn(db, address.accountId, operationClass),
   credentials,
+  productionBudgetSet: productionBudget !== null,
   budgets: {
    production: budgetView(productionBudget),
    ...(stationBudget === null ? {} : { station: budgetView(stationBudget) }),
@@ -239,6 +263,8 @@ export interface StudioGenerationRequestInput {
  readonly model: ModelRef;
  readonly startFrame: StudioStartFrame | null;
  readonly steering: readonly string[];
+ /** The transitions lane supplies this only after its bridge continuity check is armed. */
+ readonly endFrame?: StudioStartFrame;
 }
 
 /**
@@ -249,10 +275,19 @@ export function studioGenerationRequest(input: StudioGenerationRequestInput): St
  const plan = planOf(input.state);
  const shot = shotOf(plan, input.shotId);
  const video = input.operationClass === "shot-video";
- if (video && shot.requirements.startFrame === "required" && input.startFrame === null) {
-  throw new StudioControllerRefused("a generated take requires its approved still", [`${input.shotId} has no start frame`]);
+ if (video) {
+  const approved = approvedStartFrame(input.state, input.shotId);
+  const frame = input.startFrame;
+  const still = frame === null ? undefined : input.state.artifacts.get(frame.artifactId);
+  if (shot.stillSource !== "generated" || shot.requirements.startFrame !== "required" || frame === null
+   || "unavailable" in approved || approved.artifactId !== frame.artifactId || approved.digest !== frame.digest
+   || (frame.revision !== undefined && (still === undefined || still.type !== "shot-still" || still.revision !== frame.revision || still.digest !== frame.digest))) {
+   throw new StudioControllerRefused("a generated take requires its approved still", [`${input.shotId} has no current approved start frame`]);
+  }
+ } else if (input.operationClass !== "shot-still" || input.startFrame !== null) {
+  throw new StudioControllerRefused("a still takes no start frame", [input.shotId]);
  }
- if (!video && input.startFrame !== null) throw new StudioControllerRefused("a still takes no start frame", [input.shotId]);
+ if (input.endFrame !== undefined) throw new StudioControllerRefused("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
  return {
   schemaVersion: 1,
   operationClass: input.operationClass,
@@ -355,6 +390,19 @@ export function selectionDraftOver(input: {
  return { status: "ready", draft: { input: draft, quoteCandidates } };
 }
 
+/**
+ * The selection of a shared address, the library or the checks address: every catalog model of the class is permitted and
+ * no routing record is read. A pin narrows it to that model. A model call and a quote select this way, so a quote prices
+ * exactly the models a call may send.
+ */
+export function sharedAddressDraftOver(input: { readonly accountId: string; readonly operationClass: OperationClass; readonly facts: StudioAdmissionFacts; readonly requirements: UnitRequirements; readonly pin: ModelRef | { readonly identity: string } | null; readonly maxOperationMicroUsd: number }): StudioSelectionPlan {
+ const { facts, operationClass } = input;
+ const entries = facts.catalog.forClass(operationClass);
+ const candidates = entries.map(({ provider, model }) => ({ provider, model }));
+ const rule: SelectionInput["rule"] = { mode: input.pin === null ? "cheapest_eligible" : "pinned", permitted: candidates, fallback: false, estimates: false, ...(input.pin === null ? {} : { pin: input.pin }) };
+ return { status: "ready", draft: { quoteCandidates: candidates, input: { accountId: input.accountId, candidates, rule, requirements: { ...input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...input.requirements.capabilities])] }, catalog: { kind: "consulted", revision: facts.catalog.revision, entries, nowDate: facts.nowDate }, credentials: [...facts.credentials].map(([provider, value]) => ({ provider, state: value.state === "active" || value.state === "revoked" || value.state === "failing" ? value.state : "missing" })), maxOperationMicroUsd: input.maxOperationMicroUsd, budgets: { kind: "consulted", production: facts.budgets.production, ...(facts.budgets.station ? { station: facts.budgets.station } : {}) } } } };
+}
+
 function heldDetail(considered: readonly CandidateResult[], facts: StudioAdmissionFacts): string {
  const excluded = considered.flatMap((item) => (item.excluded === undefined ? [] : [`${item.provider}/${item.model} ${item.excluded.code}`]));
  return `${facts.operationClass} at station ${facts.stationId}: ${excluded.slice(0, 3).join("; ") || "no candidate is eligible"}`;
@@ -368,20 +416,62 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, accountId: string,
 }
 
 /**
- * The start frame and the reject steering of one step, read from the state the step is admitted against (L28, L21). A
- * resumed operation rebuilds its request from the same reads, so the request is the one the preparation made.
+ * The start frame and the steering of one step, read from the state the step is admitted against (L28, L21). A resumed
+ * operation rebuilds its request from the same reads, so the request is the one the preparation made. A take binds the
+ * exact still it was queued with: it is refused unless that still is the approved one now, so a take never starts from a
+ * still no person approved. A repair carries the steering it was queued with (the measured words of what failed). An
+ * action stored before the binding existed has none, and keeps the shape it was queued with.
  */
 export function studioStepInputs(context: StudioAdmissionContext, payload: StudioGenerateActionPayload): { readonly startFrame: StudioStartFrame | null; readonly steering: readonly string[] } {
+ if (payload.unitId !== shotUnit(payload.shotId).id
+  || (payload.artifact === "take" ? payload.operationClass !== "shot-video" : payload.artifact !== "shot-still" || payload.operationClass !== "shot-still")) {
+  throw new StudioControllerRefused("the action's artifact and class disagree", [payload.shotId]);
+ }
+ if (payload.endFrame != null) throw new StudioControllerRefused("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
+ const steering = payload.steering ?? [];
+ if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)
+  || (payload.technique != null && (typeof payload.technique !== "string" || payload.technique.trim().length === 0))) {
+  throw new StudioControllerRefused("invalid generation steering", [payload.shotId]);
+ }
  const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
- const shot = shotOf(planOf(context.state), payload.shotId);
  let startFrame: StudioStartFrame | null = null;
- if (payload.operationClass === "shot-video" && shot.requirements.startFrame === "required") {
+ if (payload.operationClass === "shot-video") {
+  const shot = shotOf(planOf(context.state), payload.shotId);
   const approved = approvedStartFrame(context.state, payload.shotId);
-  if ("unavailable" in approved) throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, [approved.unavailable]);
-  startFrame = approved;
+  if (shot.stillSource !== "generated" || shot.requirements.startFrame !== "required" || "unavailable" in approved) {
+   throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, ["unavailable" in approved ? approved.unavailable : "the shot does not require an approved start frame"]);
+  }
+  if (payload.startFrame === null) throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, ["the bound still is missing"]);
+  if (payload.startFrame !== undefined) {
+   const bound = payload.startFrame;
+   const still = context.state.artifacts.get(bound.artifactId);
+   if (!bound.artifactId.startsWith(`shot-still/${payload.shotId}/`) || approved.artifactId !== bound.artifactId || approved.digest !== bound.digest
+    || still === undefined || still.type !== "shot-still" || still.digest !== bound.digest || still.revision !== bound.revision) {
+    throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, ["the bound still is no longer approved and current"]);
+   }
+   startFrame = bound;
+  } else {
+   if (payload.steering !== undefined || payload.technique !== undefined || payload.contextDigest !== undefined || payload.endFrame !== undefined) {
+    throw new StudioControllerRefused(`a take of ${payload.shotId} needs its approved still`, ["the bound still is missing"]);
+   }
+   startFrame = approved;
+  }
+ } else if (payload.startFrame != null) {
+  throw new StudioControllerRefused("a still takes no start frame", [payload.shotId]);
  }
- return { startFrame, steering: payload.artifact === "shot-still" ? counted.rejects.map((reject) => reject.reason) : [] };
+ return { startFrame, steering: payload.artifact === "shot-still" ? [...counted.rejects.map((reject) => reject.reason), ...steering] : [...steering] };
+}
+
+/** Checks the bound pointer in the same transaction that reserves or dispatches the operation. */
+async function verifyBoundStartFrame(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, payload: StudioGenerateActionPayload): Promise<void> {
+ if (payload.operationClass !== "shot-video" || payload.startFrame === undefined) return;
+ const frame = payload.startFrame;
+ if (frame === null || !frame.artifactId.startsWith(`shot-still/${payload.shotId}/`)) throw new StateConflict("the take has no bound approved still");
+ const current = await reader.get<{ artifactId: string; type: string; revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, frame.artifactId));
+ if (current === null || current.artifactId !== frame.artifactId || current.type !== "shot-still" || current.revision !== frame.revision || current.digest !== frame.digest) {
+  throw new StateConflict("the bound approved still moved");
+ }
 }
 
 export interface StudioAdmissionInput {
@@ -441,6 +531,8 @@ export interface StudioAdmitInput<Request, Payload> {
  readonly logicalStepId: string;
  readonly expectedOrdinal: number;
  readonly readmissionBound?: StudioReadmissionBound | undefined;
+ /** What is left of the ceiling the person allowed for a pinned model's tries. Absent when no ceiling binds this request. */
+ readonly signedRemaining?: number | null | undefined;
  /** Null keeps language-model reader and judge eligibility with their existing gates. */
  readonly requestShape: ((entry: CatalogEntry, request: Request) => StudioRequestShapeResult) | null;
  readonly requestFor: (model: ModelRef) => Request;
@@ -483,7 +575,13 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
  if (rights !== null) throw new StudioAdmissionHeld(rights.reason, rights.detail);
  const remaining = input.readmissionBound === undefined ? null : await studioReadmissionRemaining(db, input.address, actionId, input.readmissionBound);
  if (remaining === 0) throw new StudioAdmissionHeld("spend_refused", "the original request ceiling has no room remaining");
- const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(remaining === null ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, remaining) }) };
+ // The price the person confirmed for the call that started this work: what is left of it caps the request, and none left holds it.
+ const callRoom = await studioCallBudgetRoom(db, input.address, actionId);
+ if (callRoom !== null && callRoom.remainingMicros === 0) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, 0, null).message);
+ const signed = input.signedRemaining ?? null;
+ if (signed === 0) throw new StudioAdmissionHeld("spend_refused", "the ceiling you allowed for this shot's new tries has no room remaining");
+ const room = [remaining, signed, callRoom?.remainingMicros].filter((value): value is number => value !== null && value !== undefined);
+ const baseSelection = { ...plan.draft.input, requirements: { ...plan.draft.input.requirements, capabilities: [...new Set([...OPERATION_CLASSES[operationClass].requiredCapabilities, ...plan.draft.input.requirements.capabilities])] }, ...(room.length === 0 ? {} : { maxOperationMicroUsd: Math.min(plan.draft.input.maxOperationMicroUsd, ...room) }) };
  const keyOf = (model: ModelRef) => JSON.stringify([model.provider, model.model]);
  const permitted = new Set(baseSelection.rule.permitted.map(keyOf));
  const entries = new Map(baseSelection.catalog.kind === "consulted" ? baseSelection.catalog.entries.map((entry) => [keyOf(entry), entry] as const) : []);
@@ -561,6 +659,8 @@ export async function admitStudioRequest<Request, Payload>(input: StudioAdmitInp
    const [provider, model] = JSON.parse(key) as [string, string];
    return `${provider}/${model}: ${reason}`;
   });
+  // A request that no model's quote fits under what is left of the confirmed price is held for that, in words.
+  if (callRoom !== null && callRoom.remainingMicros < plan.draft.input.maxOperationMicroUsd) throw new StudioAdmissionHeld("spend_refused", new StudioCallBudgetExceeded(callRoom.ceilingMicros, callRoom.remainingMicros, plan.draft.input.maxOperationMicroUsd).message);
   throw new StudioAdmissionHeld(selection.reason, [heldDetail(considered, facts), ...holds].join("; "));
  }
  if (selection.status === "refused") throw new StudioControllerRefused(selection.detail, [selection.reason]);
@@ -619,11 +719,36 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
  const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
  if (counted.inputDigest === null) throw new StudioControllerRefused(`the ${payload.artifact} input digest is unavailable`, counted.reasons);
- if (counted.inputDigest !== payload.inputDigest) throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
+ if (counted.inputDigest !== (payload.contextDigest ?? payload.inputDigest)
+  || studioGenerationInputDigest(counted.inputDigest, payload.steering ?? [], payload.technique ?? null) !== payload.inputDigest) {
+  throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
+ }
  if (counted.exhausted) throw new StudioControllerRefused(`the ${payload.artifact} attempt budget is used`, [`${counted.used} of ${counted.budget} used`]);
 
  const { startFrame, steering } = studioStepInputs(context, payload);
+ const assertCurrent = async (): Promise<void> => {
+  if (operationClass !== "shot-video") return;
+  const current = await fenceOf(db, accountId, productionId);
+  if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after the admission it was prepared");
+  await verifyBoundStartFrame(db, { accountId, productionId }, payload);
+ };
+ await assertCurrent();
 
+ // A step that ended held or unsent is spent on again only under an act whose call, decision or Try again covers this shot and this kind of spend,
+ // and only by the one action that tried the step under it: the use record the queue wrote names that action, so a second action under the
+ // same act, one the queue did not write, is held. A Try again names one step and covers no other, held or not: an action that carries one
+ // for another shot or another kind of step, one the queue did not write, is held too.
+ const priorKind = payload.artifact === "shot-still" ? "still" : "take";
+ const prior = (context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === priorKind).at(-1);
+ const priorHeld = prior !== undefined && (prior.outcome === "held" || prior.outcome === "not_submitted");
+ if (payload.authority !== undefined && (priorHeld || payload.authority.kind === "retry")) {
+  const covered = await studioActCoverage(db, { accountId, productionId }, context.review, payload.authority);
+  if (!covered.has(coverageKey(payload.shotId, priorKind))) throw new StudioAdmissionHeld("spend_refused", priorHeld ? "no call, decision or Try again of yours covers trying this step again" : "no Try again of yours names this step");
+ }
+ if (payload.authority !== undefined && priorHeld) {
+  const spent = studioActUseOf(await db.get<unknown>(studioActPaths.use({ accountId, productionId }, payload.authority, payload.shotId, priorKind)), { accountId, productionId }, payload.authority, payload.shotId, priorKind);
+  if (spent === null || spent.actionId !== actionId) throw new StudioAdmissionHeld("spend_refused", "that call, decision or Try again has already tried this step");
+ }
  const facts = await loadStudioAdmissionFacts(db, { accountId, productionId }, operationClass, clock, input.catalog?.());
  const plan = studioSelectionInput({ state: context.state, shotId: payload.shotId, operationClass, accountId, facts });
  const currentId = await currentHostedOperationId(db, accountId, productionId, payload.logicalStepId);
@@ -638,14 +763,25 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
   readmissionBound = { ceilingMicros: first.maximumMicros, operationIds: membership.operationIds };
   expectedOrdinal = (current.admissionOrdinal ?? 0) + 1;
  }
+ // A model the person chose was allowed one ceiling for its new tries together. Each is priced under the lesser of the live class cap and what is left of it.
+ let signedRemaining: number | null = null;
+ const marker = counted.applied === null ? undefined : context.applied?.find((item) => item.decisionId === counted.applied!.decisionId);
+ if (marker?.ceilingMicros !== undefined) {
+  const kind = payload.artifact === "shot-still" ? "still" : "take";
+  const operationIds = [...new Set((context.run.attempts ?? []).filter((item) => item.unitId === shotUnit(payload.shotId).id && item.kind === kind && item.n > marker.afterAttempt && item.operationId !== null).map((item) => item.operationId!))];
+  signedRemaining = await studioSignedCeilingRemaining(db, { accountId, productionId }, { ceilingMicros: marker.ceilingMicros, operationIds });
+ }
  return admitStudioRequest({
   db, address: { accountId, productionId }, actionId, operationClass, payload, facts, plan, fence,
-  logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, clock,
+  logicalStepId: payload.logicalStepId, expectedOrdinal, readmissionBound, signedRemaining, clock,
   lease: input.lease, maxClockSkewMs: input.maxClockSkewMs,
   requestShape: studioRequestShape,
   requestFor: (candidate) => studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass, model: candidate, startFrame, steering }),
-  prepare: (request, operationId) => input.transport.prepare(request, { operationId, async publishInput() { throw new StateConflict("shot preparation cannot publish a media input"); } }),
-  quote: ({ candidate, request, prepared, authorize }) => input.quotes.quote({ accountId, productionId, actionId, candidate, operationClass, request, prepared, authorize }),
+  prepare: async (request, operationId) => { await assertCurrent(); return input.transport.prepare(request, { operationId, async publishInput() { throw new StateConflict("shot preparation cannot publish a media input"); } }); },
+  quote: async ({ candidate, request, prepared, authorize }) => {
+   await assertCurrent();
+   return input.quotes.quote({ accountId, productionId, actionId, candidate, operationClass, request, prepared, authorize });
+  },
  });
 }
 
@@ -748,6 +884,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    }
    await verifyCurrent(tx, prepared.operationClass, prepared.quote.provider, prepared.quote.credentialRevision, prepared.quote.maximumMicros);
    await verifyFence(tx, context.action.productionId, prepared.fence, "it was prepared");
+   await verifyBoundStartFrame(tx, { accountId, productionId: context.action.productionId }, prepared.payload);
    await verifyRights(tx, context.action.productionId, prepared.operationClass, prepared.quote.stationId, context.action.payload);
    verifyCatalog(prepared.quote.catalogRevision);
    if (prepared.quote.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: context.action.productionId }, context.action.id, prepared.quote.readmissionBound) < prepared.quote.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
@@ -769,9 +906,10 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    await verifyRights(tx, operation.productionId, operationClass, operation.stationId, context.action.payload);
    verifyCatalog(operation.catalogRevision);
    if (operation.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: operation.productionId }, operation.parentActionId, operation.readmissionBound) < operation.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
-   if (operation.state !== "reserved") return; // consume keeps the earlier artifact fence, but still checks catalog and spend
+   if (operation.state !== "reserved" && (operation.state !== "dispatching" || operationClass !== "shot-video")) return; // consume keeps the earlier artifact fence, but a take rechecks its approved still
    if (operation.studioFence === undefined) throw new StateConflict("studio operation carries no state fence");
    await verifyFence(tx, operation.productionId, operation.studioFence, "it was reserved");
+   await verifyBoundStartFrame(tx, { accountId, productionId: operation.productionId }, payload!);
    await verifyStudioQuoteInTransaction(tx, accountId, bindingOf(operation, operation.productionId, operation.parentActionId), pricing, "dispatch", clock);
   },
   cost: async (tx, operation, evidenceDigest, kind) => {

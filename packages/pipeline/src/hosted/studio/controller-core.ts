@@ -118,11 +118,21 @@ export async function studioSerializingActions(db: StateDatabase, address: Studi
  const actions = await outstandingStudioActions(db, address);
  if (!actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND && action.status === "pending")) return actions;
  const fence = await readStudioWorkFence(db, address);
- if (fence.state !== "active" || fence.epoch === null) return actions;
+ if (fence.state !== "active") return actions;
+ return studioSerializingAmong(db, address, actions, fence.epoch);
+}
+
+/**
+ * Which of the actions it is given must serialize other work, judged under the epoch it is given: the rule of studioSerializingActions
+ * applied to a list the caller already read. It reads no second list of outstanding actions, so an action that finished after the caller's
+ * read is classified with the rest of that list, never as one that is not there.
+ */
+export async function studioSerializingAmong(reader: StudioReader, address: StudioAddress, actions: readonly Action[], epoch: string | null): Promise<Action[]> {
+ if (epoch === null || !actions.some((action) => action.kind === STUDIO_GATE_ACTION_KIND && action.status === "pending")) return [...actions];
  let release: StudioReviewedResumeAct | null;
- try { release = await readStudioReviewedRelease(db, address, fence.epoch); }
- catch (error) { if (error instanceof StateConflict) return actions; throw error; }
- return actions.filter((action) => !studioHeldInertGate(action, fence.epoch, release));
+ try { release = await readStudioReviewedRelease(reader, address, epoch); }
+ catch (error) { if (error instanceof StateConflict) return [...actions]; throw error; }
+ return actions.filter((action) => !studioHeldInertGate(action, epoch, release));
 }
 
 /** The lease rules of production-state.ts currentLease: the action is running under exactly this claim and not expiring. */

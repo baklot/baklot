@@ -81,12 +81,13 @@ const GATE_DIGESTS = {
  implementationDigest: studioDigest("implementation"),
 };
 
-function roundItem(shotId: string, revision = "1"): StudioRoundItem {
+type StillItem = Extract<StudioRoundItem, { readonly canonRefsDigest: string }>;
+function roundItem(shotId: string, revision = "1"): StillItem {
  const binding = { artifactDigest: studioDigest({ still: shotId, revision }), inputDigest: studioDigest({ input: shotId, revision }), ...GATE_DIGESTS };
  return { shotId, stillDigest: binding.artifactDigest, contractDigest: studioDigest({ contract: shotId }), canonRefsDigest: studioDigest({ canon: shotId }), binding };
 }
 
-function roundBinding(items: readonly StudioRoundItem[]) {
+function roundBinding(items: readonly StillItem[]) {
  const sorted = [...items].sort((a, b) => (a.shotId < b.shotId ? -1 : a.shotId > b.shotId ? 1 : 0));
  return {
   artifactDigest: studioDigest(sorted.map(({ shotId, stillDigest, contractDigest, canonRefsDigest }) => ({ shotId, stillDigest, contractDigest, canonRefsDigest }))),
@@ -143,7 +144,7 @@ async function productionOf(db: StateDatabase): Promise<Production> {
  return production;
 }
 
-async function openRound(db: StateDatabase, items: readonly StudioRoundItem[]): Promise<void> {
+async function openRound(db: StateDatabase, items: readonly StillItem[]): Promise<void> {
  await openStudioReviewVersion(
   db,
   ADDRESS,
@@ -349,14 +350,23 @@ describe("review decisions: one assertion, currency and refusals (S1, L25 to L27
   expect(studioEligibility(reviewPolicy(), SCREENER, "take", ACCOUNT)).toBeNull();
  });
 
- test("the existing decision API refuses a model-bearing substitution until the production writer is installed", async () => {
+ test("a model substitution names its model: without one it is refused, with one the escalation is prepared and the passkey signs the model", async () => {
   const db = await commissioned();
+  await openStudioReviewVersion(db, ADDRESS, {
+   stage: "escalation", subject: { kind: "shot", shotId: "SH01" }, binding: singleBinding("escalation SH01"), eligibleReviewersByRole: REVIEWERS,
+   viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: (await productionOf(db)).revision,
+  }, { clock });
   const before = await snapshot(db);
-  expect(await refusalOf(prepareStudioDecision(db, ADDRESS, {
-   actor: OWNER, version: 1, outcome: { kind: "execute_substitution", substitution: "alternate_model", model: { provider: "kie", model: "example" } },
-  }, { clock }))).toBe("invalid_payload");
+  for (const substitution of ["alternate_model", "same_family"] as const) {
+   expect(await refusalOf(prepareStudioDecision(db, ADDRESS, { actor: OWNER, version: 1, outcome: { kind: "execute_substitution", substitution } }, { clock }))).toBe("invalid_payload");
+  }
   expect(await snapshot(db)).toBe(before);
-  expect((await loadStudioReviewState(db, ADDRESS)).head).toBeNull();
+  const model = { provider: "kie", model: "example" };
+  const prepared = await prepareStudioDecision(db, ADDRESS, { actor: OWNER, version: 1, outcome: { kind: "execute_substitution", substitution: "alternate_model", model } }, { clock });
+  expect(prepared.challenge.outcome).toEqual({ kind: "execute_substitution", substitution: "alternate_model", model });
+  // Another model is another challenge: the signed outcome is part of its id.
+  const other = await prepareStudioDecision(db, ADDRESS, { actor: OWNER, version: 1, outcome: { kind: "execute_substitution", substitution: "alternate_model", model: { provider: "kie", model: "other" } } }, { clock });
+  expect(other.challengeId).not.toBe(prepared.challengeId);
  });
 
  test("one assertion approves two shots and rejects one with a reason: three records, one challengeId, one consumed marker; human evidence passes on two units and fails on the third", async () => {

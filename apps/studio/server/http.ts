@@ -26,6 +26,8 @@ export interface StudioRoute {
   readonly artifactScope?: "self";
   /** The status a bearer token gets here before anything else runs. Browser routes answer 403; the studio routes answer 401 (SR-1 N7). */
   readonly bearerRefusalStatus?: 401 | 403;
+  /** An optional authorization that runs before a request body is read. It must not read the body. */
+  readonly authorizeBody?: (ctx: StudioContext) => void | Promise<void>;
   readonly handle: (ctx: StudioContext) => void | Promise<void>;
 }
 
@@ -52,6 +54,21 @@ export interface SetCookieOptions {
   readonly maxAgeSeconds?: number;
 }
 
+/**
+ * A response with no end: a server-sent stream. `closed` settles when the client goes away, `end` has finished, or `destroy`
+ * was called. `write` says false once the bytes it is holding are more than the socket takes at once; `buffered` is how many
+ * are being held, so a client that stopped reading can be told from one that is slow, and let go.
+ */
+export interface StudioStream {
+  write(chunk: string): boolean;
+  end(): void;
+  /** Closes the connection now, dropping what is queued. A client that comes back resumes from the last position it received. */
+  destroy(): void;
+  /** Bytes written to the stream that have not left the server. */
+  readonly buffered: number;
+  readonly closed: Promise<void>;
+}
+
 export interface StudioContext {
   readonly method: string;
   readonly url: URL;
@@ -70,6 +87,11 @@ export interface StudioContext {
   setCookie(name: string, value: string, options: SetCookieOptions): void;
   /** The session cookie: HttpOnly, Path=/, and __Host- and Secure exactly when the public origin is https (L101). */
   setSessionCookie(base: string, value: string, options?: { readonly maxAgeSeconds?: number; readonly sameSite?: "Lax" | "Strict" }): void;
+  /**
+   * Sends the headers of a response that stays open and returns what writes to it. It sets nothing the dispatcher did not
+   * (the security headers are already on the response), sends no content-length, and flushes the headers at once.
+   */
+  stream(status: 200, headers: Readonly<Record<string, string>>): StudioStream;
 }
 
 const JSON_HEADERS: Readonly<Record<string, string>> = {
@@ -298,6 +320,23 @@ export function createContext(input: ContextInput): StudioContext {
       };
       cookies.push(serializeCookie(studioCookieName(base, https), value, cookieOptions));
     },
+    stream(status, headers) {
+      const res = input.res;
+      if (res.headersSent) throw new Error("response already sent");
+      assertHttpOnly(cookies);
+      res.writeHead(status, cookies.length === 0 ? { ...headers } : { ...headers, "set-cookie": [...cookies] });
+      res.flushHeaders();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      if (res.destroyed || res.writableEnded) resolve();
+      else res.once("close", () => resolve());
+      return {
+        write: (chunk) => !res.destroyed && !res.writableEnded && res.write(chunk),
+        end: () => { if (!res.destroyed && !res.writableEnded) res.end(); },
+        destroy: () => { if (!res.destroyed) res.destroy(); },
+        get buffered() { return res.destroyed ? 0 : res.writableLength; },
+        closed: promise,
+      };
+    },
   };
 }
 
@@ -409,6 +448,21 @@ export async function dispatchRequest(req: IncomingMessage, res: ServerResponse,
   if (req.headers.authorization !== undefined && match.route.allowAuthorization !== true && !agentBearerAllowed(url.pathname)) {
     sendJson(res, match.route.bearerRefusalStatus ?? 403, { error: "bearer_refused" });
     return;
+  }
+  if (match.route.authorizeBody !== undefined) {
+    const preflight = createContext({ req, res, url, params: match.params, body: EMPTY_BODY, deps });
+    try {
+      await match.route.authorizeBody(preflight);
+      if (res.headersSent || preflight.signal.aborted) return;
+    } catch (error) {
+      if (preflight.signal.aborted || res.headersSent) return;
+      if (!(error instanceof HttpError)) logRequestFailure(method, match.route.path, error);
+      // Do not drain an unauthorized upload: send the refusal and close without reading its body.
+      res.shouldKeepAlive = false;
+      res.writeHead(error instanceof HttpError ? error.status : 500, { ...JSON_HEADERS, connection: "close" });
+      res.end(JSON.stringify({ error: error instanceof HttpError ? error.code : "internal_error" }));
+      return;
+    }
   }
   let body: Buffer = EMPTY_BODY;
   if (BODY_METHODS[method] === true) {

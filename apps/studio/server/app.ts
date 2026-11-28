@@ -9,6 +9,7 @@ import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/stu
 import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
+import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
@@ -23,8 +24,10 @@ import { stageRoutes } from "./routes/stages.ts";
 import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
+import { checksRoutes } from "./routes/checks.ts";
 import { editorialRoutes } from "./routes/editorial.ts";
 import { studioInvitationRoutes } from "./routes/invitations.ts";
+import { studioWorkspaceRoutes } from "./routes/workspace.ts";
 import { studioSharedRoutes } from "./routes/shared.ts";
 import { oauthRoutes } from "./routes/oauth.ts";
 import { mcpRoutes } from "./mcp.ts";
@@ -39,6 +42,8 @@ import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/stud
 import { providersAgentReadiness } from "../../../packages/pipeline/src/hosted/studio/agent-readiness.ts";
 import { agentWorkRoutes } from "./routes/agent-work.ts";
 import { toolsRoutes } from "./routes/tools.ts";
+import { studioLiveRoutes } from "./routes/live.ts";
+import { createStudioProductionPort } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { assemblyEditJudge } from "../../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
 import type { StudioShellRoute } from "./static.ts";
@@ -77,7 +82,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   };
   return {
     db: deps.db,
-    ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
+    ...(studioLiveInner(deps.db) instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     ...(deps.databaseIdentity === undefined ? {} : {
       identity: {
@@ -103,6 +108,7 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
     agentReadiness: providersAgentReadiness,
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     ...(tools === undefined ? {} : { tools }),
+    production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
   };
 }
@@ -116,14 +122,20 @@ function withoutReplaced(modules: readonly StudioRouteModule[], replacements: re
   return modules.map((module) => module.filter((route) => !replaced.has(`${route.method} ${route.path}`)));
 }
 
-export type StudioRequestListener = (req: IncomingMessage, res: ServerResponse) => void;
+export type StudioRequestListener = ((req: IncomingMessage, res: ServerResponse) => void) & {
+  /** Resolves when every change the live feed scheduled has been written. A test reads the feed after this. */
+  flushLive(): Promise<void>;
+};
 
 /**
  * Builds the request listener. The production table is health, sign-in, passkeys and the studio routes; each reads the
  * session through browserSessionOf, so an account comes from the session and never from the request.
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
-  const runtime = studioRuntimeOf(deps);
+  // Every write the server makes to a production leaves an entry in its live feed (L-K 4.2).
+  const live = withStudioLiveFeed(deps.db, { clock: () => deps.clock.now() });
+  const served: StudioServerDeps = { ...deps, db: live };
+  const runtime = studioRuntimeOf(served);
   const agentWork = createStudioAgentWorkAdapter({
     rt: runtime,
     taskFor: (stageId) => loadStudioAgentTasks()[stageId],
@@ -140,24 +152,27 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     archiveRoutes(runtime),
     studioReviewRoutes(runtime),
     studioMediaRoutes(runtime),
+    checksRoutes(),
     editorialRoutes(runtime),
     studioInvitationRoutes(runtime),
+    studioWorkspaceRoutes(runtime),
     studioSharedRoutes(runtime),
     oauthRoutes,
     mcpRoutes(agentWork, runtime),
     operatorProofRoutes(deps.proof),
-    studioWorkRoutes(studioWorkMountOf(deps, runtime)),
-    providerRoutes(deps),
+    studioWorkRoutes(studioWorkMountOf(served, runtime)),
+    providerRoutes(served),
     [studioLimitsViewRoute],
-    operatorTariffRoutes(deps),
+    operatorTariffRoutes(served),
     agentWorkRoutes(runtime),
     toolsRoutes(runtime.release ?? STUDIO_GATE_RELEASE),
+    studioLiveRoutes(runtime),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);
   const shells = compileRoutes(shellModules);
   const shell = shellModules.flat().find((route): route is StudioShellRoute =>
     route.method === "GET" && route.path === "/" && "notFound" in route && typeof route.notFound === "function");
-  return (req, res) => {
+  const listener = (req: IncomingMessage, res: ServerResponse): void => {
     res.setHeader("content-security-policy", CONTENT_SECURITY_POLICY);
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("referrer-policy", "no-referrer");
@@ -167,9 +182,9 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     Promise.resolve().then(() => {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (shell !== undefined && isMissingShellNavigation(req, url.pathname, compiled, shells)) {
-        return shell.notFound(createContext({ req, res, url, params: {}, body: Buffer.alloc(0), deps }));
+        return shell.notFound(createContext({ req, res, url, params: {}, body: Buffer.alloc(0), deps: served }));
       }
-      return dispatchRequest(req, res, deps, isShellNavigation(req, shells) ? shells : compiled);
+      return dispatchRequest(req, res, served, isShellNavigation(req, shells) ? shells : compiled);
     }).catch((error: unknown) => {
       logRequestFailure(req.method ?? "GET", "(outside a route)", error);
       if (res.headersSent) {
@@ -179,6 +194,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
       sendJson(res, 500, { error: "internal_error" });
     });
   };
+  return Object.assign(listener, { flushLive: () => live.flushLive() });
 }
 
 /** A page load (text/html) of a screen path a shell answers. Every other request, API reads included, keeps the production table. */

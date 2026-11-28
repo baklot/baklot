@@ -3,7 +3,7 @@ import { studioRuntimeOf } from "../../../../apps/studio/server/app.ts";
 import type { StudioServerDeps } from "../../../../apps/studio/server/deps.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioRenderJob, StudioRenderOutcome, StudioToolOutputOwner, StudioToolPort } from "../../src/hosted/studio/agent-ports.ts";
-import { studioAudioSegmentGraph, studioLoopPalindromeGraph } from "../../src/hosted/studio/l-prod-graphs.ts";
+import { studioAudioSegmentGraph, studioLoopPalindromeGraph, studioSourceConformGraph, studioStillHoldGraph } from "../../src/hosted/studio/l-prod-graphs.ts";
 import { runStudioRenderJob } from "../../src/hosted/studio/render-receipt.ts";
 import { loadStudioToolRegistry } from "../../src/hosted/studio/tools.ts";
 
@@ -133,5 +133,32 @@ describe("studio render receipts", () => {
     expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result) }, address, loop, owner, null)).toEqual(result);
     const unprofiled: StudioRenderJob = { ...loop, command: "whisper/transcribe", params: { input: "take.mp4", output: "transcript" } };
     await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(result) }, address, unprofiled, owner, null)).rejects.toThrow("no media profile");
+  });
+
+  test("accepts the still hold and the licensed footage cut, and refuses one's graph on the other, before any dispatch", async () => {
+    const holdGraph = studioStillHoldGraph({ width: 320, height: 180, fps: 24, frames: 48 });
+    const conformGraph = studioSourceConformGraph({ width: 320, height: 180, fps: 24, start: 0, frames: 48 });
+    const still = { name: "still.png", digest, bytes: 10, mediaType: "image/png" } as const;
+    const source = { name: "source.mp4", digest, bytes: 10, mediaType: "video/mp4" } as const;
+    const hold: StudioRenderJob = { schemaVersion: 1, jobId: "job_hold", command: "ffmpeg/still-hold", deadlineMs: 600000, params: { input: still.name, graph: holdGraph, output: "hold.mp4" }, inputs: [still] };
+    const conform: StudioRenderJob = { schemaVersion: 1, jobId: "job_conform", command: "ffmpeg/source-conform", deadlineMs: 600000, params: { input: source.name, graph: conformGraph, output: "conformed.mp4" }, inputs: [source] };
+    const tail = (graphText: string, output: string) => ["-filter_complex", graphText, "-map", "[out]", "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-y", `/workspace/${output}`];
+    const base = { ...receipt(), outputs: [{ name: "x.mp4", digest, bytes: 100, mediaType: "video/mp4" }] };
+    const held: StudioRenderOutcome = { ...base, jobId: hold.jobId, outputs: [{ name: "hold.mp4", digest, bytes: 100, mediaType: "video/mp4" }],
+      argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-loop", "1", "-format_whitelist", "image2", "-codec_whitelist", "png", "-f", "image2", "-pattern_type", "none", "-c:v", "png", "-i", "/workspace/still.png", ...tail(holdGraph, "hold.mp4")] };
+    const cut: StudioRenderOutcome = { ...base, jobId: conform.jobId, outputs: [{ name: "conformed.mp4", digest, bytes: 100, mediaType: "video/mp4" }],
+      argv: ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe", "-format_whitelist", "mov", "-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0", "-i", "/workspace/source.mp4", ...tail(conformGraph, "conformed.mp4")] };
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(held) }, address, hold, owner, null)).toEqual(held);
+    expect(await runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(cut) }, address, conform, owner, null)).toEqual(cut);
+    const calls: { address: unknown; job: unknown; owner: unknown }[] = [];
+    for (const refused of [
+      { ...hold, params: { ...hold.params, graph: conformGraph } },
+      { ...conform, params: { ...conform.params, graph: holdGraph } },
+      { ...hold, params: { ...hold.params, graph: `${holdGraph},movie=x` } },
+      { ...hold, params: { ...hold.params, output: "other.mp4" } },
+      { ...hold, inputs: [source] },
+      { ...conform, inputs: [still] },
+    ]) await expect(runStudioRenderJob({ db: new MemoryStateDatabase(), tools: port(held, calls) }, address, refused as StudioRenderJob, owner, null)).rejects.toThrow();
+    expect(calls).toEqual([]);
   });
 });

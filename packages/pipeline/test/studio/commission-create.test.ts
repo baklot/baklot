@@ -87,7 +87,7 @@ describe("commission creation", () => {
    expect(await store.db.listActions(hostedAccountKey(ACCOUNT), productionId)).toEqual([]);
    const policy = await readStudioPolicy(store.db, address);
    const starter = studioStarterPolicy(productionId, OWNER, new Date(CLOCK).toISOString());
-   const intent = value.medium === "audio" ? STUDIO_AUDIO_INTENT_GATE_RECORDS : starter.gates;
+   const intent = value.medium === "audio" ? STUDIO_AUDIO_INTENT_GATE_RECORDS : starter.gates.filter((gate) => gate.station === "intent");
    expect(policy.gates).toEqual([...intent, ...studioProducePolicyGates({ medium: value.medium, release: STUDIO_GATE_RELEASE, confirmed: {} })]);
    expect(policy.stillAttemptBudget).toBe(STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET);
    expect(policy.animaticSound).toEqual({ music: null, effects: [], ambientBeds: [] });
@@ -279,9 +279,11 @@ describe("commission creation", () => {
   const invoked: string[] = [];
   const rt: StudioRuntime = {
    ...runtime(store.db),
-   interpreter: { id: "not-used", contextLimitBytes: 1000,
+   interpreter: {
+    id: "not-used", contextLimitBytes: 1000,
     quote: async () => { invoked.push("quote"); throw new Error("unexpected quote"); },
-    interpret: async () => { invoked.push("interpret"); throw new Error("unexpected interpretation"); } },
+    interpret: async () => { invoked.push("interpret"); throw new Error("unexpected interpretation"); }
+   },
    agentExecutor: { run: async () => { invoked.push("agent"); throw new Error("unexpected agent execution"); } },
   };
   const { productionId } = await createStudioProduction(rt, input);
@@ -440,7 +442,8 @@ describe("commission creation", () => {
  test("take-review authority follows verified stored confirmations, not release references alone", async () => {
   const db = new MemoryStateDatabase();
   const fixture = confirmedProduceRelease(gateReleaseFor("commission-authority"));
-  const produceCalls = fixture.calls.filter((call) => call.path.includes("produce-assessment~"));
+  // The fixture also carries each confirmation's run, run head and call head; the confirmation itself is the call record.
+  const produceCalls = fixture.calls.filter((call) => call.path.includes("produce-assessment~") && typeof call.value === "object" && call.value !== null && "format" in call.value && call.value.format === "studio-check-call-v1");
   expect(produceCalls).toHaveLength(2);
   const create = async (token: string) => {
    const input = { ...requestFor(cases[0], token), accountId: ACCOUNT, person: OWNER };

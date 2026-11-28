@@ -8,6 +8,8 @@ export const STUDIO_CLIENT_PATHS = [
   "/account/providers/:provider/models/:model",
   "/account/limits",
   "/account/agents",
+  "/account/checks",
+  "/account/checks/:instrument/:medium",
   "/connect-agent",
   "/tools",
   "/tools/:tool",
@@ -27,6 +29,9 @@ export const STUDIO_CLIENT_PATHS = [
   "/studio/:productionId/resume",
   "/studio/:productionId/shared",
   "/studio/:productionId/library",
+  "/studio/:productionId/team",
+  "/studio/:productionId/settings",
+  "/studio/:productionId/checkpoints/:checkpoint",
   "/studio/:productionId/:stageId",
   "/studio/:productionId/:stageId/requests/:requestId",
   "/studio/:productionId/:stageId/proposals/:proposalId",
@@ -39,6 +44,8 @@ const REQUEST_ROUTE: StudioClientPath = "/studio/:productionId/:stageId/requests
 const PROPOSAL_ROUTE: StudioClientPath = "/studio/:productionId/:stageId/proposals/:proposalId";
 /** A provider's page, the one place a provider's name links to. */
 const PROVIDER_ROUTE: StudioClientPath = "/account/providers/:provider";
+/** A check's set of examples, the one place a row of Checks links to. */
+const CHECK_SET_ROUTE: StudioClientPath = "/account/checks/:instrument/:medium";
 
 /** A route under a stage, with its production and stage segments filled. */
 function underStage(route: StudioClientPath, productionId: string, stageId: string): string {
@@ -58,4 +65,9 @@ export function proposalPath(productionId: string, stageId: string, proposalId: 
 /** The client address of a provider's page. */
 export function providerPath(provider: string): string {
   return PROVIDER_ROUTE.replace(":provider", encodeURIComponent(provider));
+}
+
+/** The client address of a check's set of examples. */
+export function checkSetPath(instrument: string, medium: string): string {
+  return CHECK_SET_ROUTE.replace(":instrument", encodeURIComponent(instrument)).replace(":medium", encodeURIComponent(medium));
 }

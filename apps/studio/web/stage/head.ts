@@ -143,6 +143,8 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
   type Action = { readonly call: "accept" | "send_back"; readonly passkey: boolean } | { readonly call: "choose"; readonly choice: string; readonly passkey: true };
   const preview = view.viewer.kind === "owner" && "candidate" in view ? view.candidate ?? null : null;
   const candidate = preview === null ? undefined : { candidateId: preview.candidateId, viewDigest: preview.viewDigest };
+  // The price the page showed travels with the call, so a price that changed since is refused as such.
+  const shown = view.call.kind === "decide" && view.call.startsDigest !== undefined && candidate === undefined ? { startsDigest: view.call.startsDigest } : {};
   const run = async (action: Action): Promise<void> => {
     const disabled = buttons.map((button) => button.disabled);
     for (const button of buttons) button.disabled = true;
@@ -151,7 +153,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
       if (action.passkey) {
         const input = action.call === "choose"
           ? { viewDigest: view.viewDigest, call: action.call, choice: action.choice, ...(candidate === undefined ? {} : { candidate }) }
-          : { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) };
+          : { viewDigest: view.viewDigest, ...shown, call: action.call, ...(candidate === undefined ? {} : { candidate }) };
         const prepared = await api.prepareStageDecision(view.productionId, view.stage.id, input);
         if (candidate !== undefined && prepared.candidate === undefined) throw new Error("the prepared decision did not name the candidate");
         const response = await signWithPasskey(prepared.webAuthnChallenge);
@@ -159,7 +161,7 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
           challengeId: prepared.challengeId, response, ...(prepared.candidate === undefined ? {} : { candidate: prepared.candidate }),
         });
       } else {
-        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, call: action.call, ...(candidate === undefined ? {} : { candidate }) });
+        await api.stageCall(view.productionId, view.stage.id, { viewDigest: view.viewDigest, ...shown, call: action.call, ...(candidate === undefined ? {} : { candidate }) });
       }
       await actions.reload();
     } catch (error) {
@@ -190,6 +192,9 @@ function decideRegion(view: StudioStageView, call: DecideCall, actions: StageScr
     call.heading == null ? null : h("h3", { class: "call-heading" }, call.heading),
     call.question === null ? null : h("p", { class: "call-question" }, call.question),
     call.note == null ? null : h("p", { class: "call-note" }, call.note),
+    // What each call starts and the most it can cost, as the server printed it from the ceiling admission enforces.
+    call.starts?.accept == null ? null : h("p", { class: "call-then", "data-starts": "accept" }, linkedLine(call.starts.accept.line, call.starts.accept.links)),
+    call.starts?.sendBack == null ? null : h("p", { class: "call-then", "data-starts": "send-back" }, linkedLine(call.starts.sendBack.line, call.starts.sendBack.links)),
     controls,
     call.accept.why === null ? null : h("p", { class: "call-then" }, linkedLine(call.accept.why, call.accept.whyLinks)),
     // The person who makes this call may not be on the production yet: the server says whom to invite.
