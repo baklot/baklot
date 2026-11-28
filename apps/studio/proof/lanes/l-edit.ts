@@ -6,10 +6,16 @@ import { join } from "node:path";
 import type { Page } from "playwright";
 import { withArtifactScope } from "../../../../packages/core/src/gcs-store.ts";
 import type { SoundEdit } from "../../../../packages/core/src/studio/documents/sound-edit.ts";
+import { validateScript } from "../../../../packages/core/src/studio/documents/script.ts";
 import type { Timeline } from "../../../../packages/core/src/studio/documents/timeline.ts";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
+import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { validateCaptions } from "../../../../packages/core/src/studio/documents/captions.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
+import { advanceFinalLock } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-advance.ts";
+import { canMakeFinal, finishingLock, finishingStatusPath } from "../../../../packages/pipeline/src/hosted/studio/editorial/finishing-candidates.ts";
+import { readStageBinding, readStageCalls, stageCallState } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { loadStudioStageRegistry } from "../../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { readMediaFacts } from "../../../../packages/pipeline/src/hosted/studio/editorial/facts.ts";
 import { readStudioActJournal } from "../../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
@@ -21,7 +27,7 @@ import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/s
 import { studioRuntimeOf } from "../../server/app.ts";
 import { connectProofAgent, listProductionWork, openProofMcp, revokeProofAgent } from "../agent.ts";
 import { consentInBrowser } from "../consent.ts";
-import { makeEditorialFixture } from "../fixtures/editorial.ts";
+import { EDITORIAL_TONE_HZ, makeEditorialFixture } from "../fixtures/editorial.ts";
 import { seedEditorialProduction, type SeededEditorialProduction } from "../fixtures/editorial-seed.ts";
 import type { LaneStack, StudioLaneResult } from "../lanes.ts";
 import { addVirtualPasskey, compareReviewVersions, stepAndRead, waitForPlayer } from "../review-helpers.ts";
@@ -109,7 +115,7 @@ function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound:
   const placements: SoundEdit["placements"] = {
     L1: { kind: "voice", artifact: seed.voices.L1, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
     L2: { kind: "voice", artifact: seed.voices.L2, anchor: { shotId: "SH002", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
-    L3: { kind: "voice", artifact: seed.voices.L3, anchor: { shotId: "SH003", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 0 },
+    L3: { kind: "voice", artifact: seed.voices.L3, anchor: { shotId: "SH003", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 45, volume: 1, duckTo: 0.3, fadeInFrames: 0, fadeOutFrames: 15 },
     MUSIC: { kind: "score", artifact: seed.score, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 135, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0 },
     BED: { kind: "bed", artifact: seed.bed, anchor: { shotId: "SH001", offsetFrames: 0 }, sourceInFrame: 0, durationInFrames: 90, volume: 0.4, fadeInFrames: 0, fadeOutFrames: 0, loop: false },
   };
@@ -163,6 +169,24 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
     const work = await readWork(client, seed.productionId, "cut", "make");
     const cut = firstCut(seed);
+    const script = validateScript((await readStudioArtifact(stack.local.deps.db, { ...address, artifactId: "script" }))?.content);
+    requireThat(script.valid, "the editorial script is unavailable");
+    const shotStarts = new Map<string, number>();
+    let startFrame = 0;
+    for (const [index, item] of cut.timeline.items.entries()) {
+      requireThat(item.kind === "take", "the tone fixture requires picture takes");
+      shotStarts.set(item.shotId, startFrame);
+      const transition = cut.timeline.transitions[index];
+      startFrame += item.outFrame - item.inFrame - (transition?.method === "dissolve" ? transition.frames : 0);
+    }
+    stack.speech.setToneCues(seed.lineIds.map((id) => {
+      const placement = cut.sound.placements[id], line = script.value.lines.find((item) => item.id === id);
+      requireThat(placement?.kind === "voice" && line, `the fixture has no voice placement or script line ${id}`);
+      const start = shotStarts.get(placement.anchor.shotId);
+      requireThat(start !== undefined, `the fixture has no shot for ${id}`);
+      const fromMs = Math.round((start + placement.anchor.offsetFrames) * 1000 / cut.timeline.fps);
+      return { frequency: EDITORIAL_TONE_HZ[id], fromMs, toMs: fromMs + Math.round(placement.durationInFrames * 1000 / cut.timeline.fps), text: line.text };
+    }));
     const submitted = await submitDocuments(client, work, [{ artifactId: "timeline", value: cut.timeline }, { artifactId: "sound-edit", value: cut.sound }]);
     requireThat(submitted.result === "candidate", `First cut was refused: ${JSON.stringify(submitted)}`);
     const ready = await waitStage(page, root, "cut", (view) => view.candidate !== null && view.candidate !== undefined && view.call.kind === "decide" && view.call.accept.enabled);
@@ -258,7 +282,7 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
     };
     const mix = { schemaVersion: 2, standard: standard.id,
       program: { targetLufs: standard.targetLufs, toleranceLu: standard.toleranceLu, maxTruePeakDbfs: standard.maxTruePeakDbfs, maxLoudnessRangeLu: standard.maxLoudnessRangeLu },
-      rule: "normalize", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
+      rule: "linear", stems: { voice: { gainDb: 0 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } };
     const pictureWork = await readWork(client, seed.productionId, "picture", "make");
     const pictureResult = await submitDocuments(client, pictureWork, [{ artifactId: "picture-treatment", value: grade }]);
     requireThat(pictureResult.result === "candidate", `grade was refused: ${JSON.stringify(pictureResult)}`);
@@ -312,16 +336,39 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
       lines.push("network: 0 non-loopback requests");
       return { partial: true, lines };
     }
-    const captions = await stageJson<StudioStageView>(page, `${root}/stages/titles-captions`);
+    const captions = await waitStage(page, root, "titles-captions", (view) => view.tools.some((row) => row.lead === "Captions" && /^\d+ captions/.test(row.value)));
     const captionLine = captions.tools.find((row) => row.lead === "Captions")?.value ?? "";
     const captionCount = /^(\d+) captions/.exec(captionLine);
     requireThat(captionCount, `captions were not measured: ${captionLine}`);
     lines.push(`titles and captions: ${captionCount[1]} captions timed at pauses; 2 title cards`);
-    for (const stageId of ["titles-captions", "qc"] as const) await callStage(page, stack.local.origin, seed.productionId, root, stageId, "accept");
-    const final = await stageJson<StudioStageView>(page, `${root}/stages/qc`);
-    requireThat(final.status.stamp === "passed", "Final checks did not accept");
-    const head = await readStudioHead(stack.local.deps.db, address);
-    requireThat(head !== null && (await loadStudioRun(stack.local.deps.db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked"), "the produce station did not lock");
+    await callStage(page, stack.local.origin, seed.productionId, root, "titles-captions", "accept");
+    const assemblyDeadline = Date.now() + WAIT_MS;
+    let assembly: { status: string; reason: string } | undefined;
+    while (Date.now() < assemblyDeadline) {
+      const current = await readStudioProductionView(stack.local.deps.db, address, seed.release);
+      assembly = current.evaluation?.graph.stations.flatMap((station) => station.units)
+        .find((unit) => unit.id === "cut")?.gates.find((gate) => gate.id === "assembly");
+      if (assembly?.status === "passed" || assembly?.status === "failed") break;
+      await Bun.sleep(300);
+    }
+    requireThat(assembly?.status === "passed", `Final checks did not settle passing: ${JSON.stringify(assembly)}`);
+    const qcReady = await waitStage(page, root, "qc", (view) => view.call.kind === "decide" && view.call.accept.enabled);
+    const instruments = ["conformance-to-locked-edit", "archive-matches-request", "loudness-measured", "audio-cohesion-rendered-mix", "caption-timing-vs-narration-cues", "text-integrity-titled-windows"];
+    const missing = instruments.filter((instrument) => !qcReady.tools.some((row) => row.detail.record.instrument === instrument));
+    requireThat(missing.length === 0, `Final checks omitted assembly rows: ${missing.join(", ")}`);
+    requireThat(qcReady.tools.some((row) => row.detail.record.instrument === "text-integrity-titled-windows" && row.detail.decides === false),
+      "the unarmed text-integrity check was not shown as advisory");
+    await callStage(page, stack.local.origin, seed.productionId, root, "qc", "accept");
+    await waitStage(page, root, "qc", (view) => view.status.stamp === "passed");
+    const lockDeadline = Date.now() + WAIT_MS;
+    let produceLocked = false;
+    while (Date.now() < lockDeadline) {
+      const head = await readStudioHead(stack.local.deps.db, address);
+      produceLocked = head !== null && (await loadStudioRun(stack.local.deps.db, address, head)).run.stations.some((station) => station.slug === "produce" && station.status === "locked");
+      if (produceLocked) break;
+      await Bun.sleep(300);
+    }
+    requireThat(produceLocked, "the produce station did not lock");
     lines.push("final checks: accepted; produce locked");
     await visit(page, stack.local.origin, seed.productionId, "sound-edit");
     await waitForPlayer(page, "sound-edit");
@@ -333,7 +380,7 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
     await page.locator('.player-note-form [data-player="pin"]').click();
     const soundPinResult = await soundPin;
     const soundNote = await soundPinResult.json() as { noteId?: string };
-    requireThat(soundPinResult.status() === 200 && typeof soundNote.noteId === "string", "sound note was refused");
+    requireThat(soundPinResult.status() === 200 && typeof soundNote.noteId === "string", `sound note was refused: ${soundPinResult.status()} ${JSON.stringify(soundNote)}`);
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "send-back");
     const soundWork = await readWork(client, seed.productionId, "sound-edit", "revise");
     const revisedSound = structuredClone(cut.sound);
@@ -342,8 +389,15 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
     requireThat(soundResult.result === "candidate", `sound revision was refused: ${JSON.stringify(soundResult)}`);
     await waitStage(page, root, "sound-edit", (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
-    const voidMix = await stageJson<StudioStageView>(page, `${root}/stages/mix`);
-    requireThat(JSON.stringify(voidMix).includes("Made from version 2. Runs again when picture is locked."), `Mix did not report the void: ${JSON.stringify(voidMix.status)}`);
+    const voidLine = "Made from version 2. Runs again when picture is locked.";
+    await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes(voidLine));
+    await visit(page, stack.local.origin, seed.productionId, "mix");
+    await page.getByText(voidLine, { exact: false }).first().waitFor({ timeout: WAIT_MS });
+    const voidView = await readStudioProductionView(stack.local.deps.db, address, seed.release);
+    const currentEdit = voidView.state.artifacts.get("edit-decision");
+    const currentLock = voidView.state.qualified?.get("locked")?.get("cut");
+    requireThat(currentEdit?.revision === 3 && (currentLock === undefined || "unavailable" in currentLock || currentLock.digest !== currentEdit.digest),
+      "the sound revision did not void the current picture lock");
     lines.push("void: sound edit version 3 accepted; Mix: Made from version 2. Runs again when picture is locked.");
     const external = stack.session.nonLoopbackRequests().length + stack.local.vendor.refused();
     requireThat(external === 0, `the lane made ${external} non-loopback requests`);
@@ -358,13 +412,35 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
         readStudioArtifact(db, { ...address, artifactId: "cut-proxy" }),
         editorialRenderFor(db, address, "cut", 1), readStudioProductionView(db, address, diagnostic.release),
       ]);
+      const assemblyActions = await Promise.all((view.run?.evidence ?? [])
+        .filter((evidence) => evidence.unitId === "cut" && evidence.gate === "assembly" && evidence.authority === "instrument")
+        .map(async (evidence) => {
+          const action = await db.get<Action>(hostedActionPath(address.accountId, evidence.evidenceId));
+          return { id: evidence.evidenceId, status: action?.status ?? "missing", result: action?.result ?? null };
+        }));
+      let finalLockDebug: unknown = null;
+      if (error instanceof Error && error.message === "the produce station did not lock") {
+        const runtime = studioRuntimeOf(stack.local.deps);
+        const calls = await Promise.all((["picture", "mix", "titles-captions", "qc"] as const).map(async (stageId) => {
+          const binding = await readStageBinding(db, address, loadStudioStageRegistry().byId[stageId], diagnostic.release);
+          return { stageId, current: stageCallState(await readStageCalls(db, address, stageId), binding.binding.digest) };
+        }));
+        const before = { canMake: await canMakeFinal(runtime, address), lock: !!(await finishingLock(runtime, address)).decision,
+          status: await db.get(finishingStatusPath(address)), calls };
+        let retryError: string | null = null;
+        try { await advanceFinalLock(runtime, address); } catch (retry) { retryError = retry instanceof Error ? retry.message : String(retry); }
+        const after = await readStudioProductionView(db, address, diagnostic.release);
+        finalLockDebug = { before, retryError, afterStatus: await db.get(finishingStatusPath(address)),
+          produce: after.run?.run.stations.find((station) => station.slug === "produce") };
+      }
       const editorialWork = await Promise.all(work.open.filter((item) => ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"].includes(item.stageId)).map((item) => readAgentWork(db, address, item.workId)));
-      console.error("l-edit diagnostic", JSON.stringify({ address, journal, work, editorialWork, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, completed: lines }));
+      console.error("l-edit diagnostic", JSON.stringify({ address, journal, work, editorialWork, proxy: proxy?.revision, render: render && { state: render.state, kind: render.kind, failure: render.failure }, gates: view.evaluation?.graph, assemblyActions, finalLockDebug, completed: lines }));
     }
     throw error;
   } finally {
     await client?.close();
     if (agent) await revokeProofAgent(agent);
+    stack.speech.setToneCues(null);
     restore?.();
     await rm(dir, { recursive: true, force: true });
   }

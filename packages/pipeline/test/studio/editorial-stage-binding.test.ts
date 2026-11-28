@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "../../src/hosted/studio/dependency-graph.ts";
+import { studioCheckOnStage } from "../../src/hosted/studio/instruments/index.ts";
 import { deriveEditDecision } from "../../src/hosted/studio/edit-decision.ts";
 import { loadStageBindingSource, stageBindingFrom } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -45,5 +47,15 @@ describe("stage primary binding", () => {
       compared++;
     }
     expect(compared).toBeGreaterThan(0);
+  });
+  test("Final checks selects assembly rows without ignoring instrument or gate filters", () => {
+    const qc = loadStudioStageRegistry().byId.qc;
+    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === "cut" && node.gate === "assembly") as unknown as readonly StudioEvidenceNode[];
+    expect(studioCheckOnStage(qc, nodes, "assembly", "loudness-measured", "integrated")).toBe(true);
+    expect(studioCheckOnStage(qc, nodes, "assembly", "caption-timing-vs-narration-cues", "timing")).toBe(true);
+    const one = { ...qc, evidence: { selectors: [{ gate: "assembly" as const, authority: "instrument" as const, instrument: "loudness-measured" }] } };
+    expect(studioCheckOnStage(one, nodes, "assembly", "loudness-measured", "integrated")).toBe(true);
+    expect(studioCheckOnStage(one, nodes, "assembly", "caption-timing-vs-narration-cues", "timing")).toBe(false);
+    expect(studioCheckOnStage(one, nodes, "cut_lock", "loudness-measured", "integrated")).toBe(false);
   });
 });

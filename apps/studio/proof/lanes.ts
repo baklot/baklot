@@ -6,7 +6,7 @@ import { openBrowserSession } from "./browser.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { seedLocalStarterProduction } from "./local-starter.ts";
 import { createProviderLaneFakes, type ProviderLaneFakes } from "./lanes/l-prov.ts";
-import { fakeSpeech } from "../test/fake-speech.ts";
+import { fakeSpeech, type FakeSpeech } from "../test/fake-speech.ts";
 
 const PERSON = "reader@example.com";
 
@@ -17,6 +17,7 @@ export interface LaneStack {
   readonly accountId: string;
   readonly productionId: string;
   readonly providers: ProviderLaneFakes;
+  readonly speech: FakeSpeech;
 }
 
 export type StudioLaneResult = readonly string[] | { readonly partial: true; readonly lines: readonly string[] };
@@ -76,7 +77,7 @@ async function main(): Promise<void> {
     await page.goto(`${local.origin}/studio/${encodeURIComponent(productionId)}/brief`, { waitUntil: "load" });
     await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
     providers.setAddress({ accountId, productionId });
-    const stack: LaneStack = { local, session, accountId, productionId, providers };
+    const stack: LaneStack = { local, session, accountId, productionId, providers, speech };
     // Lane modules are discovered at runtime so future lanes need no central registry.
     let signedInAt = Date.now();
     for (const file of files) {

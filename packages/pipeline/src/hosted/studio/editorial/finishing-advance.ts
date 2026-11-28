@@ -16,7 +16,7 @@ import { readStudioProductionView } from "../controller.ts";
 import { StudioControllerRefused, type StudioAddress } from "../controller-core.ts";
 import { graphStateOf } from "../evaluation.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../graph.ts";
-import { lockStudioProduce } from "../lock.ts";
+import { lockStudioProduce, resolveStudioUnits } from "../lock.ts";
 import type { StudioMediaLaunch } from "../media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
@@ -80,7 +80,9 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
   if (!(await canMakeFinal(rt, address)).ok) return;
   const source = await readStageSourceFence(rt.db, address);
   try {
-    await lockStudioProduce(rt.db, address, { release: rt.release ?? STUDIO_GATE_RELEASE, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) });
+    const lockOptions = { release: rt.release ?? STUDIO_GATE_RELEASE, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) };
+    await resolveStudioUnits(rt.db, address, lockOptions);
+    await lockStudioProduce(rt.db, address, lockOptions);
     await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const existing = await tx.get(finishingStatusPath(address));

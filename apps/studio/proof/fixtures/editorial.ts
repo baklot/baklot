@@ -8,6 +8,7 @@ const exec = promisify(execFile);
 
 export const EDITORIAL_SHOT_IDS = ["SH001", "SH002", "SH003"] as const;
 export const EDITORIAL_LINE_IDS = ["L1", "L2", "L3"] as const;
+export const EDITORIAL_TONE_HZ = { L1: 440, L2: 554, L3: 659 } as const;
 export type EditorialShotId = (typeof EDITORIAL_SHOT_IDS)[number];
 export type EditorialLineId = (typeof EDITORIAL_LINE_IDS)[number];
 
@@ -54,9 +55,9 @@ export async function makeEditorialFixture(dir: string): Promise<EditorialFixtur
   };
   const alternateSH002 = await take(dir, "SH002-magenta.mp4", 200, 200);
   const narration = {
-    L1: await audio(dir, "L1.wav", "sine=frequency=440:sample_rate=48000:duration=1.5"),
-    L2: await audio(dir, "L2.wav", "aevalsrc='if(between(t\\,0.6\\,0.9)\\,0\\,0.125*sin(2*PI*554*t))':s=48000:d=1.5"),
-    L3: await audio(dir, "L3.wav", "sine=frequency=659:sample_rate=48000:duration=1.5"),
+    L1: await audio(dir, "L1.wav", `sine=frequency=${EDITORIAL_TONE_HZ.L1}:sample_rate=48000:duration=1.5`),
+    L2: await audio(dir, "L2.wav", `aevalsrc='if(between(t\\,0.6\\,0.9)\\,0\\,0.125*sin(2*PI*${EDITORIAL_TONE_HZ.L2}*t))':s=48000:d=1.5`),
+    L3: await audio(dir, "L3.wav", `sine=frequency=${EDITORIAL_TONE_HZ.L3}:sample_rate=48000:duration=1.5`),
   };
   const score = await audio(dir, "score.wav", "sine=frequency=220:sample_rate=48000:duration=8");
   const bed = await audio(dir, "bed.wav", "anoisesrc=color=pink:sample_rate=48000:amplitude=0.03162277660168379:duration=3:seed=17");

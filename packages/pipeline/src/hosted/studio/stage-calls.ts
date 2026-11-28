@@ -388,6 +388,8 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
+   // Final checks runs assembly after these calls. Its later evidence is displayed on both stages, but cannot invalidate the calls that made it possible.
+   if ((stage.id === "mix" || stage.id === "titles-captions") && item.unitId === "cut" && item.gate === "assembly" && item.authority === "instrument") return selectedEvidence;
    const unit = view.evaluation?.units.find((candidate) => candidate.unit.id === item.unitId);
    const groups = unit?.instrumentBindings[item.gate];
    const live = item.authority === "human" ? unit?.bindings[item.gate] : item.authority === "instrument"
