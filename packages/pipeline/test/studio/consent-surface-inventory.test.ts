@@ -3,6 +3,9 @@ import { readFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { importedProductionStateSchema, importedRecordSchema } from "../../../core/src/studio/imported-production.ts";
+import { studioLiveChangesSchema, studioLiveEventSchema, studioLiveWireEventSchema } from "../../../core/src/studio/live.ts";
+import { z } from "zod";
 import { STUDIO_AUDIO_STAGE_DOCUMENT_INPUTS, STUDIO_STAGE_DOCUMENT_INPUTS } from "../../src/hosted/studio/stages/modules.ts";
 import { STUDIO_AUDIO_COMPILED_CONTRACT_TYPES } from "../../src/hosted/studio/contract.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
@@ -420,7 +423,7 @@ reviewed(["route GET /api/studio/productions/:id/proposals/:proposalId"], "Propo
   guard("packages/pipeline/src/hosted/studio/views.ts", "assertStudioProposalConsent", "studioAudioReviewConsent"),
 ]);
 reviewed(["route GET /api/studio/home", "route GET /api/studio/productions/:id"], "Home and production overview expose stage summaries and navigation, not recording bytes or transcript text.");
-reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Every stage projection checks bound and declared document lineage; Pages also rechecks guarded transcript text before responding.", [
+reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Studio stage projections check document lineage and transcript text; imported stage records are external mirrors with no source production artifact reference or consent lineage.", [
   routeGuard("apps/studio/server/routes/stages.ts", "GET /api/studio/productions/:id/stages/:stageId", "readScopedStudioStageView"),
   guard("packages/pipeline/src/hosted/studio/stage-view.ts", "readStudioStageView", "holdStudioStageDocuments"),
   guard("packages/pipeline/src/hosted/studio/scope.ts", "memberStage", "prepareStudioStageDocumentHold"),
@@ -432,6 +435,30 @@ reviewed(["route GET /api/studio/productions/:id/stages/:stageId"], "Every stage
   guard("packages/pipeline/src/hosted/studio/audio/stages/pages.ts", "made", "readStudioTranscripts"),
   guard(TRANSCRIPTS, "readStudioTranscripts", "studioAudioReviewConsent"),
   ...digestGuards,
+]);
+reviewed(["route GET /api/studio/productions/:id/stages/:stageId/imported/:recordId"], "Imported records are external mirrors without a source production or recording/transcript artifact reference; imported audio has no consent lineage.", [
+  routeGuard("apps/studio/server/routes/stages.ts", "GET /api/studio/productions/:id/stages/:stageId/imported/:recordId", "readImportedRecordText"),
+]);
+reviewed(["route GET /api/studio/productions/:id/events"], "The stream sends sealed cursors, timestamps, stage and kind enums, and presence names; strict stored events do not include artifact contents.", [
+  routeGuard("apps/studio/server/routes/live.ts", "GET /api/studio/productions/:id/events", "studioLiveRead"),
+  guard("apps/studio/server/routes/live.ts", "serve", "studioLiveRead"),
+  guard("packages/pipeline/src/hosted/studio/live-feed.ts", "readStudioLiveHead", "validateStudioLiveHead"),
+]);
+reviewed(["route GET /api/studio/productions/:id/changes"], "The poll sends sealed cursors, timestamps, stage and kind enums, and presence names; strict stored events do not include artifact contents.", [
+  routeGuard("apps/studio/server/routes/live.ts", "GET /api/studio/productions/:id/changes", "studioLiveRead"),
+  guard("packages/pipeline/src/hosted/studio/live-feed.ts", "readStudioLiveHead", "validateStudioLiveHead"),
+]);
+reviewed(["route POST /api/studio/productions/:id/presence"], "Presence writes a stage identifier and answers only the operation result, not artifact contents.", [
+  routeGuard("apps/studio/server/routes/live.ts", "POST /api/studio/productions/:id/presence", "writeStudioPresence"),
+]);
+reviewed(["route GET /api/studio/productions/:id/team"], "Team returns the independently stored production title, invitations, account addresses and registry roles, not artifact content.", [
+  routeGuard("apps/studio/server/routes/workspace.ts", "GET /api/studio/productions/:id/team", "readStudioTeam"),
+]);
+reviewed(["route GET /api/studio/productions/:id/settings"], "Settings returns the independent production title, scope enums, placement and spending or imported source metadata, not imported records or transcript content.", [
+  routeGuard("apps/studio/server/routes/workspace.ts", "GET /api/studio/productions/:id/settings", "readStudioProductionSettings"),
+]);
+reviewed(["route GET /api/studio/productions/:id/checkpoints/:checkpoint"], "Checkpoints return the independent production title and registry stage labels and status words, not stage documents or imported records.", [
+  routeGuard("apps/studio/server/routes/workspace.ts", "GET /api/studio/productions/:id/checkpoints/:checkpoint", "readStudioCheckpoint"),
 ]);
 reviewed(["route POST /api/studio/productions/:id/stages/:stageId/notes", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/withdraw", "route POST /api/studio/productions/:id/stages/:stageId/calls", "route POST /api/studio/productions/:id/stages/:stageId/retry", "route POST /api/studio/productions/:id/stages/:stageId/calls/prepare", "route POST /api/studio/productions/:id/stages/:stageId/calls/record", "route POST /api/studio/productions/:id/stages/:stageId/notes/:noteId/answer"], "Note, call and retry actions return their own decision or status, not recording bytes or transcript revisions.");
 reviewed(["route GET /api/studio/archived", "route POST /api/studio/productions/:id/archive", "route POST /api/studio/productions/:id/restore", "route POST /api/studio/productions/:id/pause", "route GET /api/studio/productions/:id/resume", "route POST /api/studio/productions/:id/resume"], "Archive, pause and resume expose production state and work summaries, not recording material.");
@@ -539,6 +566,7 @@ const expectedMounts = [
   "operatorProofRoutes@apps/studio/server/operator-proof.ts", "studioWorkRoutes@apps/studio/server/routes/work.ts",
   "providerRoutes@apps/studio/server/routes/providers.ts", "operatorTariffRoutes@apps/studio/server/operator-tariffs.ts",
   "agentWorkRoutes@apps/studio/server/routes/agent-work.ts", "toolsRoutes@apps/studio/server/routes/tools.ts",
+  "studioLiveRoutes@apps/studio/server/routes/live.ts", "studioWorkspaceRoutes@apps/studio/server/routes/workspace.ts",
 ];
 
 const pictureStages = "animatic archive audience beat-map bridges brief claims constitution constraints continuity cut cut-review deliverable-intent destinations dialogue-voice direction-book directions episode-arc master-spec mix package pages people picture premise proof-of-concept qc references release score screening script-review series-memory shot-plan shot-review sound sound-edit sources storyboard synopsis takes titles-captions treatment voice".split(" ");
@@ -624,6 +652,75 @@ describe("recording consent surface inventory", () => {
     const routes = routeFiles.flatMap((file) => routesOf(file, source(file)).map((route) => route.key));
     const actual = [...routes, ...registeredTools(source), ...registeredWork(source)];
     expect(inventoryProblems(actual, reviews, source)).toEqual([]);
+  });
+
+  test("live event schemas and imported mirror schemas retain their reviewed fields", () => {
+    expect(Object.keys(studioLiveEventSchema.shape).sort()).toEqual(["at", "kinds", "seq", "stages"]);
+    expect(Object.keys(studioLiveWireEventSchema.shape).sort()).toEqual(["at", "kinds", "seq", "stages"]);
+    expect(Object.keys(studioLiveChangesSchema.shape).sort()).toEqual(["events", "presence", "reset", "seq"]);
+    for (const schema of [studioLiveEventSchema, studioLiveWireEventSchema, studioLiveChangesSchema]) expect(schema._def.unknownKeys).toBe("strict");
+
+    // The mirror can contain arbitrary external content, but it has no source studio production or artifact reference.
+    // Pin every nested object shape, so adding such lineage requires a new review rather than inheriting this exemption.
+    const shape = (schema: z.ZodTypeAny) => {
+      const paths: string[] = [];
+      function visit(current: z.ZodTypeAny, path: string): void {
+        if (current instanceof z.ZodEffects) return visit(current.innerType(), path);
+        if (current instanceof z.ZodOptional || current instanceof z.ZodNullable) return visit(current.unwrap(), path);
+        if (current instanceof z.ZodArray) return visit(current.element, `${path}[]`);
+        if (current instanceof z.ZodTuple) return current.items.forEach((item: z.ZodTypeAny, index: number) => visit(item, `${path}[${index}]`));
+        if (current instanceof z.ZodDiscriminatedUnion) return current.options.forEach((option: z.ZodTypeAny, index: number) => visit(option, `${path}<${index}>`));
+        if (current instanceof z.ZodUnion) return current.options.forEach((option: z.ZodTypeAny, index: number) => visit(option, `${path}<${index}>`));
+        if (current instanceof z.ZodRecord) return visit(current.valueSchema, `${path}{}`);
+        if (current instanceof z.ZodString || current instanceof z.ZodNumber || current instanceof z.ZodBoolean
+          || current instanceof z.ZodLiteral || current instanceof z.ZodEnum) return;
+        if (!(current instanceof z.ZodObject)) throw new Error(`unreviewed imported schema at ${path}: ${current._def.typeName}`);
+        expect(current._def.unknownKeys).toBe("strict");
+        const keys = Object.keys(current.shape).sort();
+        paths.push(`${path}:${keys.join(",")}`);
+        for (const key of keys) visit(current.shape[key], `${path}.${key}`);
+      }
+      visit(schema, "$");
+      return paths;
+    };
+    expect(shape(importedRecordSchema)).toEqual([
+      "$:acceptance,bytes,checks,content,costMicros,durationSeconds,format,held,kind,mediaType,name,recordId,recordedAt,schemaVersion,sha256,source,stages,summary,views",
+      "$.acceptance:at,by,what",
+      "$.checks[]:detail,label,status",
+      "$.content:bytes,digest,format,kind,pageCount",
+      "$.views[]:blocks,stageId",
+      "$.views[].blocks[]<0>:rows,type",
+      "$.views[].blocks[]<1>:text,type",
+      "$.views[].blocks[]<2>:text,type",
+      "$.views[].blocks[]<3>:items,type",
+      "$.views[].blocks[]<4>:text,type",
+      "$.views[].blocks[]<5>:items,type",
+      "$.views[].blocks[]<6>:head,rows,type",
+      "$.views[].blocks[]<7>:note,scenes,type",
+      "$.views[].blocks[]<7>.scenes[]:heading,id,lines,purpose",
+      "$.views[].blocks[]<7>.scenes[].lines[]:beatId,hold,id,text",
+      "$.views[].blocks[]<7>.scenes[].lines[].hold:frames,intent",
+      "$.views[].blocks[]<8>:rows,type",
+      "$.views[].blocks[]<8>.rows[]:line,scene,seconds,shot,shows",
+      "$.views[].blocks[]<9>:beats,type",
+      "$.views[].blocks[]<9>.beats[]:id,line,order,purpose",
+      "$.views[].blocks[]<10>:caption,media,shotId,type",
+      "$.views[].blocks[]<10>.media:digest,mediaType",
+      "$.views[].blocks[]<11>:entries,type",
+      "$.views[].blocks[]<11>.entries[]:claim,id,published,supportingPassage,useLimit",
+      "$.views[].blocks[]<12>:rows,type",
+      "$.views[].blocks[]<12>.rows[]:date,digest,record,version,what",
+      "$.views[].blocks[]<13>:gates,type",
+      "$.views[].blocks[]<13>.gates[]:id,label,stamp,word",
+    ]);
+    expect(shape(importedProductionStateSchema)).toEqual([
+      "$:form,hostedAdmission,import,medium,policyVersion,recordedAs,stateFormat,story",
+      "$.import:costMicros,costs,importId,importedAt,importedBy,source,sourceDigest",
+      "$.import.costs[]:micros,where",
+      "$.import.importedBy:component,kind",
+      "$.import.source<0>:kind,path,revision",
+      "$.import.source<1>:accountEmail,exportId,kind,sourceId,sourceKind",
+    ]);
   });
 
   test("every registered stage declares its document inputs and uses the final recording hold", () => {
