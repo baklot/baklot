@@ -1,3 +1,4 @@
+import { newStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -122,7 +123,10 @@ async function world(): Promise<World> {
 async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId["shot-plan"])).binding;
   const call = { schemaVersion: 1, id: TRIGGER_CALL_ID, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
+  // The commit also records the price the call was confirmed at; its studies wait for one.
+  const budget = newStudioCallBudget(address, studioCallBudgetId("stage_call", TRIGGER_CALL_ID), null);
   await db.transaction(async (tx) => {
+    tx.create(budget.path, budget.value);
     tx.set(studioStageCallPath(address, "shot-plan", TRIGGER_CALL_ID), call);
     tx.set(studioStageCallsHeadPath(address, "shot-plan"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: "shot-plan", callIds: [TRIGGER_CALL_ID] });
   });
@@ -161,8 +165,10 @@ async function heldWorldAfterAccept(): Promise<{ readonly w: World; readonly epo
   await restoreStudioProduction(w.rt, address, person);
   const view = await readStudioResumeView(w.rt, address, person, async () => true);
   await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
-  const shotPlan = await readStudioStageCallView(w.rt, address, person, "shot-plan", options);
-  const { callId } = await studioStageCall({ ...w.rt, media: undefined } as unknown as StudioRuntime, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
+  // Read with the runtime that makes the call: the stage's price depends on whether it has media to make a study with.
+  const withoutMedia = { ...w.rt, media: undefined } as unknown as StudioRuntime;
+  const shotPlan = await readStudioStageCallView(withoutMedia, address, person, "shot-plan", options);
+  const { callId } = await studioStageCall(withoutMedia, address, { person, stageId: "shot-plan", call: "accept", viewDigest: shotPlan.viewDigest }, options) as { callId: string };
   const planDb = wrapSimulatedMemoryDatabase(w.db, { listActions: async () => [] } as unknown as Parameters<typeof wrapSimulatedMemoryDatabase>[1]);
   const plan = await planStudioStudies({ ...w.rt, db: planDb } as StudioRuntime, address, "storyboard");
   if (plan.kind !== "jobs" || plan.jobs.length === 0) throw new Error(`no study job to plan: ${plan.kind}`);

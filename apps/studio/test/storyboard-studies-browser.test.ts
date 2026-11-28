@@ -49,20 +49,20 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
     await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');
     for (const viewport of STUDIO_VIEWPORTS) {
       await page.setViewportSize(viewport);
-      const images = page.locator(".card-sketch");
+      const images = page.locator("ol.board.viewer .frame img");
       await expect(images.count()).resolves.toBe(2);
       expect(await images.evaluateAll((nodes) => nodes.every((node) => node instanceof HTMLImageElement && node.complete && node.naturalWidth === 320))).toBe(true);
-      const excluded = page.locator(".text-card[data-text-only]");
+      const excluded = page.locator("ol.board.viewer li.board-exclusions");
       expect(await excluded.count()).toBe(1);
       expect(await excluded.locator("img").count()).toBe(0);
       expect(await excluded.innerText()).toContain("SH03");
-      const button = page.locator(".text-card .region-pick button").first();
+      const button = page.locator("ol.board.viewer .region-pick button").first();
       await button.focus();
       await page.keyboard.press("Tab");
       await page.keyboard.press("Shift+Tab");
       const contrast = await button.evaluate((element) => {
         const style = getComputedStyle(element);
-        const card = element.closest(".text-card");
+        const card = element.closest(".frame");
         if (!card) throw new Error("button is outside a card");
         const background = getComputedStyle(card).backgroundColor;
         const luminance = (color: string) => {
@@ -84,7 +84,7 @@ test("storyboard cards load their image media and keep prohibited shots text-onl
       expect(contrast.focused).toBe(true);
       if (process.env.WS5_SCREENSHOT_DIR && (viewport.width === 1440 || viewport.width === 390)) await page.screenshot({ path: join(process.env.WS5_SCREENSHOT_DIR, `storyboard-${viewport.width}.png`), fullPage: true });
     }
-    await page.locator(".text-card .region-pick button[data-action=\"region-start\"]").first().click();
+    await page.locator("ol.board.viewer .region-pick button[data-action=\"region-start\"]").first().click();
     await page.locator(".region-surface").press("Enter");
     const shotChoice = page.locator('select[name="pin"] option[value="still board-study/SH01"]');
     expect(await shotChoice.count()).toBe(1);
