@@ -138,18 +138,27 @@ describe("what the voice check reads of a plan", () => {
 
  test("narration first, then each shot's dialogue, each with its words, and only narration marked as narration", () => {
   expect(studioProductionVoiceReads(plan)).toEqual([
-   { id: "n1", narrated: true, text: "The room is quiet." },
-   { id: "d1", narrated: false, text: "Hello there." },
+   { id: "n1", narrated: true, text: "The room is quiet.", speakerId: "narrator" },
+   { id: "d1", narrated: false, text: "Hello there.", speakerId: "c1" },
   ]);
  });
 
- test("nothing else of the plan is in it: a shot's frame count, a speaker or a language does not change what is read", () => {
+ test("nothing else of the plan is in it: a shot's frame count, a language or a placement does not change what is read", () => {
   const changed = {
    ...plan,
-   shots: [shot("one", { mode: "none" }), { ...shot("two", { mode: "dialogue", dialogue: [{ id: "d1", speakerId: "c2", text: "Hello there.", language: "fr" }] }), targetFrames: 240 }],
-   narration: [{ id: "n1", speakerId: "other", text: "The room is quiet.", placement: { shotId: "one", offsetFrames: 30 } }],
+   shots: [shot("one", { mode: "none" }), { ...shot("two", { mode: "dialogue", dialogue: [{ id: "d1", speakerId: "c1", text: "Hello there.", language: "fr" }] }), targetFrames: 240 }],
+   narration: [{ id: "n1", speakerId: "narrator", text: "The room is quiet.", placement: { shotId: "one", offsetFrames: 30 } }],
   } as unknown as ProductionPlanV3;
   expect(studioProductionVoiceReads(changed)).toEqual(studioProductionVoiceReads(plan));
+ });
+
+ test("who says a line is in it: the voice check compares each take with its speaker's voice, so a changed speaker moves what is read", () => {
+  const reassigned = {
+   ...plan,
+   shots: [shot("one", { mode: "none" }), shot("two", { mode: "dialogue", dialogue: [{ id: "d1", speakerId: "c2", text: "Hello there.", language: "en" }] })],
+  } as unknown as ProductionPlanV3;
+  expect(studioProductionVoiceReads(reassigned)).not.toEqual(studioProductionVoiceReads(plan));
+  expect(studioProductionVoiceReads(reassigned).map((read) => read.speakerId)).toEqual(["narrator", "c2"]);
  });
 });
 

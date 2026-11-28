@@ -246,12 +246,16 @@ async function walkStageCalls(world: World): Promise<string[]> {
       for (const item of work.operations) groups.set(`${item.stageId}/${item.operationClass}`, [...(groups.get(`${item.stageId}/${item.operationClass}`) ?? []), item]);
       let total = 0;
       let priced = 0;
+      let held = 0;
       for (const items of groups.values()) {
         const ceiling = await studioClassCeiling(rt, address, items);
-        if (ceiling.kind === "priced") { total += ceiling.maximumMicros; priced += 1; }
+        if (ceiling.kind === "priced") { total += ceiling.maximumMicros; priced += 1; } else held += 1;
       }
       if (work.withheld.length > 0) expect(printed?.line, `${stage.id} ${call}`).not.toContain("at most");
-      else if (priced > 0) expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
+      // A group that cannot start (Narration, Music or Sound effects with no cap of its own set here) is said to be held after the amount of the rest.
+      else if (priced > 0 && held > 0) {
+        expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys. Some work cannot start yet:`);
+      } else if (priced > 0) expect(printed?.line, `${stage.id} ${call}`).toContain(`at most ${studioExactMoney(Math.min(total, room))} on the production owner's keys. ${STUDIO_PRICE_SCOPE}`);
       else expect(printed?.line, `${stage.id} ${call}`).toContain("It cannot start yet");
       spends.push(`${stage.id}:${call}`);
     }
@@ -265,8 +269,9 @@ test("for every stage call, what is printed is admission's ceiling for what the 
   await chooseDirection(world);
   await acceptStage(world, "shot-plan");
   await acceptStage(world, "directions");
-  // The calls that start paid study work, every one of them: the three ordinary calls and the storyboard's rejection.
-  expect(await walkStageCalls(world)).toEqual(["directions:accept", "shot-plan:accept", "storyboard:send_back"]);
+  // The calls that start paid work, every one of them: the three ordinary calls, the storyboard's rejection, and the screening, whose
+  // decision prices the music cues it unlocks (the audio is made under the price that decision confirms).
+  expect(await walkStageCalls(world)).toEqual(["directions:accept", "screening:accept", "shot-plan:accept", "storyboard:send_back"]);
 });
 
 test("with the studio running the agent work and an animatic to buy for, every stage call still prints exactly the ceiling of what it starts", async () => {

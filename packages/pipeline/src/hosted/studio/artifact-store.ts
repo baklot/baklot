@@ -18,7 +18,9 @@ import { studioProjectChain, validateStudioProjects } from "../../../../core/src
 import { sharedAssetDefinitionOf } from "../../../../core/src/studio/shared-assets.ts";
 import { hasArtifactProductionGrant, hostedArtifactPath } from "../artifact-grants.ts";
 import type { OwnedArtifact } from "../artifact-registry-v2.ts";
-import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedOperationPath } from "../operation-paths.ts";
+import type { ProviderOperation } from "../operation-state.ts";
 import {
   assertStateMutationBudget,
   loadJsonValueByDigest,
@@ -42,7 +44,7 @@ import {
 } from "./contract.ts";
 import { readStudioBoardIndex } from "./board-index-record.ts";
 import { readStudioAnimaticEvidence, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
-import { STUDIO_ARTIFACT_INDEX_FORMAT, isStudioState } from "./kind.ts";
+import { STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND, isStudioState } from "./kind.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, readStudioLayerArtifact, sharedLayerTypes, studioLayerArtifactIndexPath, studioLayerArtifactPointerPath, studioLayerArtifactRevisionPath, studioLayerStateScope } from "./scope-store.ts";
 import { studioProjectsPath } from "./projects.ts";
@@ -72,6 +74,31 @@ async function heldAnimaticEvidence(reader: Pick<StateTransaction, "get">, addre
   const entries = Object.entries(record.media);
   const held = await Promise.all(entries.map(([, file]) => productionHoldsFile(reader, address, file)));
   return { ...record, media: Object.fromEntries(entries.filter((_entry, index) => held[index])) };
+}
+
+/** A kept take inherits only its exact scratch revision's speech operation. Unknown lineage is not voice evidence. */
+async function voiceFacts(reader: Pick<StateTransaction, "get">, address: { readonly accountId: string; readonly productionId: string }, revision: StudioRevision): Promise<StudioArtifactSnapshot["voice"] | undefined> {
+  let source = revision;
+  if (revision.origin === "transform") {
+    const input = revision.inputs?.[0];
+    const line = /^voice-take\/([^/]+)\/[1-9][0-9]*$/.exec(revision.artifactId)?.[1];
+    if (input === undefined || line === undefined || input.artifactId !== `scratch-narration/${line}` || input.digest !== revision.digest) return undefined;
+    const stored = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, input.artifactId, input.revision));
+    if (stored === null || !validateStudioRevision(stored).valid || stored.type !== "scratch-narration" || stored.artifactId !== input.artifactId || stored.revision !== input.revision || stored.digest !== input.digest) return undefined;
+    source = stored;
+  }
+  if (source.origin !== "generation" || source.operationId === undefined) return undefined;
+  const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, source.operationId));
+  if (operation === null || operation.id !== source.operationId || operation.productionId !== address.productionId || operation.resultDigest !== source.digest || typeof operation.parentActionId !== "string" || operation.parentActionId.length === 0 || Buffer.byteLength(operation.parentActionId, "utf8") > 500) return undefined;
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  if (action === null || action.id !== operation.parentActionId || action.productionId !== address.productionId || action.kind !== STUDIO_MEDIA_ACTION_KIND) return undefined;
+  const payload = action.payload;
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload) || payload.format !== STUDIO_MEDIA_ACTION_FORMAT) return undefined;
+  const draft = payload.draft;
+  if (draft === null || typeof draft !== "object" || Array.isArray(draft) || draft.kind !== "speech" || !Object.hasOwn(draft, "settings") || draft.settings === undefined) return undefined;
+  const voice = draft.voice;
+  if (voice === null || typeof voice !== "object" || Array.isArray(voice) || typeof voice.provider !== "string" || voice.provider.trim() === "" || typeof voice.id !== "string" || voice.id.trim() === "") return undefined;
+  return { provider: voice.provider, voiceId: voice.id, settings: draft.settings };
 }
 
 /** The write was refused by a mirror or a store rule. Nothing was written. */
@@ -534,7 +561,9 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
         throw new StateValueIntegrityError("animatic evidence sidecar is missing");
       }
       const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }) };
+      const voice = type === "voice-take" ? await voiceFacts(db, address, record) : undefined;
+      const joined = type === "take" && record.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true ? record.inputs.map((input) => ({ artifactId: input.artifactId, revision: input.revision, digest: input.digest })) : undefined;
+      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }) };
     }));
     return artifacts.map((result) => valueOf(result));
   }));
