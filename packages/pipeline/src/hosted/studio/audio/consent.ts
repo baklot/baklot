@@ -19,13 +19,15 @@ export type StudioRecordingConsent = { readonly covered: true } | {
 };
 const MISSING: StudioRecordingConsent = { covered: false, reason: "rights_missing", withdrawnAt: null };
 
-/** Every speaker in the current plan needs the exact use recorded for this file. */
+/** A take needs both its recorded intake uses and every speaker in the current plan. */
 export function studioRecordingConsent(records: readonly RightsRecord[], recordingId: string, file: ArtifactRef, at: string, plan: ProductionPlanAudioV1 | null): StudioRecordingConsent {
  const prefix = `recording/${recordingId}/`;
  const ordinal = file.artifactId.startsWith(prefix) ? file.artifactId.slice(prefix.length) : "";
  const recording = plan?.recordings.find((item) => item.id === recordingId);
  if (!/^[1-9][0-9]*$/.test(ordinal) || !plan || !recording || recording.speakerIds.length === 0) return MISSING;
- const originals: RightsRecord[] = [];
+ const usePrefix = `consent-${recordingId}-${ordinal}-`;
+ const originals = records.filter((use) => use.useId.startsWith(usePrefix) && use.useId.length > usePrefix.length && use.kind === "consent" && use.cites !== null && use.scope === "cue" && use.scopeId === recordingId && !use.replaces);
+ if (originals.length === 0) return MISSING;
  let missing: StudioRecordingConsent | null = null;
  for (const speakerId of recording.speakerIds) {
   const speaker = plan.cast.find((member) => member.id === speakerId);
@@ -33,7 +35,7 @@ export function studioRecordingConsent(records: readonly RightsRecord[], recordi
   const id = `consent-${recordingId}-${ordinal}-${speakerId}`;
   const uses = records.filter((record) => record.useId === id && record.kind === "consent" && record.subject === speaker.personId && record.cites !== null && record.scope === "cue" && record.scopeId === recordingId);
   if (uses.length !== 1) { missing = MISSING; continue; }
-  originals.push(uses[0]!);
+  if (!originals.includes(uses[0]!)) originals.push(uses[0]!);
  }
  return studioRecordingUsesConsent(records, recordingId, originals, at, missing);
 }
@@ -122,22 +124,17 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
  }
  if (recordings.size === 0) return { covered: true };
  const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "recording-set"));
- let current: readonly ArtifactRef[] = [];
  if (pointer !== null) {
   if (!validateStudioPointer(pointer).valid || pointer.artifactId !== "recording-set" || pointer.type !== "recording-set") return MISSING;
   const set = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, "recording-set", pointer.revision));
   if (set === null || !validateStudioRevision(set).valid || set.artifactId !== "recording-set" || set.type !== "recording-set" || set.revision !== pointer.revision || set.digest !== pointer.digest || set.inputs === undefined) return MISSING;
-  current = set.inputs;
  }
  const records = await ledgerRights(reader, address);
  for (const file of recordings.values()) {
   const match = /^recording\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(file.artifactId);
   if (!match) return MISSING;
   const recordingId = match[1]!;
-  const isCurrent = current.some((ref) => ref.artifactId === file.artifactId && ref.revision === file.revision && ref.digest === file.digest);
-  const prefix = `consent-${recordingId}-${match[2]}-`;
-  const originals = records.filter((use) => use.useId.startsWith(prefix) && use.useId.length > prefix.length && use.kind === "consent" && use.cites !== null && use.scope === "cue" && use.scopeId === recordingId && !use.replaces);
-  const coverage = isCurrent ? studioRecordingConsent(records, recordingId, file, at, plan) : studioRecordingUsesConsent(records, recordingId, originals, at);
+  const coverage = studioRecordingConsent(records, recordingId, file, at, plan);
   if (!coverage.covered) return coverage;
  }
  return { covered: true };

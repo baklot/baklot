@@ -22,6 +22,7 @@ import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/stud
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { readStudioPlacement } from "../../../packages/pipeline/src/hosted/studio/projects.ts";
+import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { requestStudioReviewMedia, studioViewMediaDigests, type StudioReviewRuntime } from "../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
@@ -494,6 +495,54 @@ describe("studio media route", () => {
           const result = await request(port, url, owner, { range: "bytes=0-5" });
           expectError(result, 404, "not_found");
           expect(result.body.includes(audio.input.bytes.subarray(0, 6))).toBe(false);
+        });
+      } finally { await audio.close(); }
+    });
+  });
+
+  test("removing a speaker cannot expose playback or review copies after withdrawal", async () => {
+    await withWorld(async (w) => {
+      const audio = await audioRecordingFixture({ accountId: "acct_audio_media_owner", db: w.db, twoSpeakers: true });
+      try {
+        const owner = await signIn(w.deps, audio.address.accountId);
+        await audio.grant("person-a"); await audio.grant("person-b");
+        const added = await addStudioRecording(audio.rt, audio.address, audio.input);
+        const file = await readStudioArtifact(w.db, { ...audio.address, artifactId: added.artifactId });
+        const set = await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" });
+        const plan = await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-plan" });
+        if (!file || !set || !plan) throw new Error("recording or plan missing");
+        const source = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(audio.rt, audio.address, added.setRevision, "voice");
+        if (!source) throw new Error("recording review source missing");
+        const rt: StudioReviewRuntime = { ...audio.rt, media: audio.media };
+        const requested = await requestStudioReviewMedia(rt, audio.address, source, null);
+        const copyOwner = { ...audio.address, unitId: "audio", operation: "finished-removed-speaker" };
+        const timeline = await audio.store.put(copyOwner, Buffer.from("timeline"), "application/json");
+        const proxy = await audio.store.put(copyOwner, Buffer.from("private review proxy"), "audio/mp4");
+        await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(audio.address.accountId, audio.address.productionId)}/reviewMedia/${requested.id}/state/current`, {
+          ...requested.state, state: "finished", outputs: {
+            rate: 25, frames: 50, timeline: { digest: timeline.digest, bytes: timeline.bytes },
+            proxies: [{ key: "DEFAULT_MEDIA", digest: proxy.digest, mediaType: "audio/mp4", bytes: proxy.bytes, frames: 50, width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
+            windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null,
+          },
+        }));
+        const ref = studioMediaRef({ productionId: audio.address.productionId, stageId: "brief", artifactId: added.artifactId, revision: added.revision, digest: file.revision.digest, kind: "audio" });
+        w.show("brief", [ref], audio.address.productionId);
+        await writeStudioArtifact(w.db, { ...audio.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
+          content: { schemaVersion: 1, recordings: [{ id: "interview", order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 }] },
+          author: audio.person, origin: "human_edit", summary: "Removed a speaker from the plan." }, { clock: () => AUDIO_NOW });
+        expect((await readStudioArtifact(w.db, { ...audio.address, artifactId: "recording-set" }))?.pointer).toEqual(set.pointer);
+        await detachFixtureEngine(w.db, audio.address);
+        await withServer(w.deps, [studioMediaRoutes(rt), studioReviewRoutes(rt)], async (port) => {
+          const raw = w.path("brief", file.revision.digest, audio.address.productionId);
+          const review = `/api/studio/productions/${audio.address.productionId}/stages/voice/review-media/${requested.id}`;
+          const reviewAudio = w.path("voice", proxy.digest, audio.address.productionId);
+          expect((await request(port, raw, owner, { range: "bytes=0-5" })).status).toBe(206);
+          expect((await request(port, review, owner)).status).toBe(200);
+          expect((await request(port, reviewAudio, owner, { range: "bytes=0-4" })).status).toBe(206);
+          await audio.withdraw("person-b");
+          expectError(await request(port, raw, owner, { range: "bytes=0-5" }), 404, "not_found");
+          expectError(await request(port, review, owner), 404, "not_found");
+          expectError(await request(port, reviewAudio, owner, { range: "bytes=0-4" }), 404, "not_found");
         });
       } finally { await audio.close(); }
     });

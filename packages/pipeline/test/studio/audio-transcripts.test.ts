@@ -93,6 +93,34 @@ describe("recording transcripts", () => {
    await expect(transcribeStudioRecording(w.rt, w.address, "interview")).rejects.toThrow("recording consent unavailable");
   } finally { await w.close(); }
  });
+ test("removing a speaker from the plan cannot expose a withdrawn take's transcript", async () => {
+  const w = await audioRecordingFixture({ twoSpeakers: true });
+  try {
+   await w.grant("person-a"); await w.grant("person-b");
+   const added = await addStudioRecording(w.rt, w.address, w.input);
+   const file = { artifactId: added.artifactId, revision: added.revision, digest: `sha256:${w.input.hex}` };
+   const content = { schemaVersion: 1 as const, recordingId: "interview", recording: file, words: [{ text: "Private", startMs: 0, endMs: 20 }], text: "Private" };
+   await writeStudioArtifact(w.db, { ...w.address, artifactId: "transcript/interview/1", type: "transcript", baseRevision: null, content, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: file.digest });
+   const set = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" });
+   const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
+   if (!set || !plan) throw new Error("recording or plan missing");
+   await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: plan.pointer.revision,
+    content: { schemaVersion: 1, recordings: [{ id: "interview", order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 }] },
+    author: w.person, origin: "human_edit", summary: "Removed a speaker from the plan." });
+   const cast = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+   if (!cast) throw new Error("cast missing");
+   await writeStudioArtifact(w.db, { ...w.address, artifactId: "cast", type: "cast", baseRevision: cast.pointer.revision,
+    content: { schemaVersion: 1, members: [
+     { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice-1" },
+     { role: "known_person", id: "guest-a", name: "Ana Ruiz", personId: "person-a", rightsRequired: { likeness: false, voice: true } },
+    ] }, author: w.person, origin: "human_edit", summary: "Removed a speaker from the cast." });
+   expect((await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" }))?.pointer).toEqual(set.pointer);
+   expect(await readStudioTranscripts(w.db, w.address)).toEqual([content]);
+   await w.withdraw("person-b");
+   expect(await readStudioTranscripts(w.db, w.address)).toEqual([{ recordingId: "interview", withheld: "rights_withdrawn" }]);
+   await expect(transcribeStudioRecording(w.rt, w.address, "interview")).rejects.toThrow("recording consent unavailable");
+  } finally { await w.close(); }
+ });
  test("adding a speaker to the current plan withholds an existing transcript until that speaker has a recorded use", async () => {
   const w = await audioRecordingFixture({ twoSpeakers: true });
   try {
