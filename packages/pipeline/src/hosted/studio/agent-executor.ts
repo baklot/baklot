@@ -69,6 +69,10 @@ export async function listAgentWorkForExecutor(rt: StudioRuntime, accountId: str
 export async function reholdUnconfirmedEditorialWork(rt: StudioRuntime, address: StudioAddress): Promise<void> {
   const initialFence = await readStudioWorkFence(rt.db, address);
   if (initialFence.state !== "active") return;
+  // Most productions have no editorial make in flight: a plain read of the index says so, and nothing then opens a
+  // transaction. A make that appears after this read is checked at claim and reservation, which also enforce its confirmation.
+  const outline = await readAgentWorkIndex(rt.db, address);
+  if (!outline.open.some((entry) => entry.kind === "make" && isStudioEditorialStage(entry.stageId) && (entry.state === "queued" || entry.state === "running"))) return;
   for (;;) {
     const changed = await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, initialFence.epoch);
