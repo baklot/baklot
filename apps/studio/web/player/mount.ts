@@ -69,10 +69,24 @@ export interface StagePlayer {
 interface Kept {
   readonly frame: number;
   readonly draft: { readonly body: string; readonly anchor: PlayerAnchor | null } | null;
+  /** When it was left: words nobody has put back for this long are not waited for. */
+  readonly at: number;
 }
+
+/** How long a page waits for the player drawn after a refused pin to put the kept words back before a live redraw may draw over it. */
+const KEPT_WAIT_MS = 30_000;
 
 const mounts = new WeakMap<StudioStageView, StagePlayer>();
 const kept = new Map<string, Kept>();
+
+/**
+ * Whether words a refused pin kept are still waiting for the player of the reread to put them back. Until it has, the page has no text field
+ * to show they exist, so a live redraw that took the page for empty would draw a player without them over the one about to receive them.
+ */
+export function keptWordsWaiting(productionId: string, stageId: string, now = Date.now()): boolean {
+  const waiting = kept.get(`${productionId}\n${stageId}`);
+  return waiting !== undefined && waiting.draft !== null && now - waiting.at < KEPT_WAIT_MS;
+}
 
 /** The player the made region of this stage view drew, or null when it drew none. */
 export function stagePlayerOf(view: StudioStageView): StagePlayer | null {
@@ -345,7 +359,7 @@ export function mountStagePlayer(view: StudioStageView, actions: StageScreenActi
       // The stage changed: it is read again, and the player drawn for it opens the note form with what was typed.
       draft = { body: detail.body, anchor: detail.anchor };
     }
-    kept.set(key, { frame: player.state().frame, draft });
+    kept.set(key, { frame: player.state().frame, draft, at: Date.now() });
     await actions.reload();
     player.destroy();
   };
