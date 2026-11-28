@@ -9,6 +9,7 @@ import { readStudioLiveHead, readStudioPresence, studioLiveRead, writeStudioPres
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioFrame } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import type { StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { loadStudioStageRegistry } from "../../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import type { StudioServerDeps } from "../deps.ts";
 import { HttpError, logRequestFailure, type StudioContext, type StudioRoute, type StudioRouteModule, type StudioStream } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
@@ -79,9 +80,13 @@ async function accessOf(rt: StudioRuntime, ctx: StudioContext, who: Who): Promis
 /**
  * The stages a person's own reads show: what the production's frame lists for them. A feed that cut an event to this set
  * tells them nothing the frame would not, and a stage outside it is never named to them, in an event or in who is on it.
+ * The owner is `"all"`: every stage, and the entries that are the owner's alone. A delegate sees every stage but is not the
+ * owner, so they are given the set of every stage: an entry for the owner alone (a price fence, a call budget, an invitation)
+ * is not told to them, and it never moves their cursor.
  */
 async function visibleOf(rt: StudioRuntime, access: StudioAccess, scoped: <T>(read: () => Promise<T>) => Promise<T>): Promise<StudioLiveVisible> {
-  if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return "all";
+  if (access.viewer.kind === "owner") return "all";
+  if (access.viewer.role === "delegate") return new Set<StageId>(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id));
   const grants = (accountId: string) => listAgentGrants({ db: rt.db }, accountId);
   const options = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: await grants(access.address.accountId) }, hasPasskey: true, timeZone: "" };
   const frame = await scoped(() => readScopedStudioFrame(rt, access, options, grants));

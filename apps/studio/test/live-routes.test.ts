@@ -375,6 +375,41 @@ describe("what a person is told is what they may see", () => {
     expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
   });
 
+  test("a price fence or a call budget is the owner's alone: a delegate is told of neither, and neither moves their cursor, on the poll or the stream", async () => {
+    const live = withStudioLiveFeed(db, { clock: () => Date.now() });
+    const invited = await call("POST", `/api/studio/productions/${productionId}/invitations`, owner, { email: "pricing-delegate@example.com", role: "delegate" });
+    expect(invited.status).toBe(200);
+    const delegate = await login("pricing-delegate@example.com");
+    await listener.flushLive();
+    const baseline = await poll(delegate);
+    const ownerBaseline = await poll(owner);
+    const ownerStream = await open(events(), owner);
+    const delegateStream = await open(events(), delegate);
+    await ownerStream.waitFor((frame) => frame.event === "ready");
+    expect(seqOf(await delegateStream.waitFor((frame) => frame.event === "ready"))).toBe(baseline.seq);
+    // What pricing a call writes (price-fence.ts, call-budget.ts): a family of records no page but the owner's shows.
+    const production = hostedProductionPath(owner.accountId, productionId);
+    for (const family of ["priceFences", "callBudgets"]) {
+      await live.transaction(async (tx) => { tx.set(`${production}/${family}/${Buffer.from(`${family}-1`, "utf8").toString("base64url")}`, { priced: true }); });
+      await live.flushLive();
+    }
+    // The owner is told, in a change of their own; the owner's cursor moved.
+    await ownerStream.waitFor((frame) => frame.event === "change");
+    expect((await poll(owner)).seq).not.toBe(ownerBaseline.seq);
+    // The delegate is told nothing and stands where they stood.
+    expect(await poll(delegate, baseline.seq)).toEqual({ seq: baseline.seq, events: [], reset: false, presence: [] });
+    expect(await poll(delegate)).toEqual(baseline);
+    // The next thing a delegate may see arrives as the next entry, with nothing between.
+    await bump(["storyboard"], ["artifact"]);
+    const seen = await delegateStream.waitFor((frame) => frame.event === "change");
+    expect(eventOf(seen).stages).toEqual(["storyboard"]);
+    expect(delegateStream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
+    // A delegate still sees every stage: a change on the brief reaches them.
+    await bump(["brief"], ["note"]);
+    const onBrief = await delegateStream.waitFor((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"]));
+    expect(eventOf(onBrief).kinds).toEqual(["note"]);
+  });
+
   test("a stage the member cannot see is never named to them, in a change or in a poll, and the owner is told of it", async () => {
     const baseline = await poll(approver);
     const ownerBefore = await poll(owner);
