@@ -3,6 +3,7 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { hasArtifactProductionGrant } from "../../../../packages/pipeline/src/hosted/artifact-grants.ts";
 import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, assertStudioAccessCurrent, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { studioHasVisibleUnretiredMedia } from "../../../../packages/pipeline/src/hosted/studio/board-retirement-access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
@@ -140,6 +141,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
             }));
             const token = sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config));
             if (token === undefined) throw new HttpError(401, "unauthenticated");
+            const consentSnapshot = await captureStudioAudioConsent(rt.db, access.address);
             await rt.db.transaction(async function mediaResponseFence(tx: StateTransaction) {
               const db: StateDatabase = {
                 get: tx.get.bind(tx), transaction: (body) => body(tx),
@@ -148,6 +150,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
               const currentSession = await loadSession({ ...ctx.deps, db }, token, ctx.deps.clock.now());
               if (currentSession === null || currentSession.accountId !== session.accountId || currentSession.email !== session.email) throw new HttpError(401, "unauthenticated");
               await assertStudioAccessCurrent(tx, access);
+              if (!(await studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot)).covered) return notFound();
               const [source, notes, calls, projects, grants, passkey, stored] = await Promise.all([
                 readStageSourceFence(tx, access.address, after.fence.source.series?.id ?? null),
                 readStageNotesHead(tx, access.address, stageId), readStageCallsHead(tx, access.address, stageId),

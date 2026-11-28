@@ -16,6 +16,7 @@ import { encodeFirestoreDocument } from "../firestore-codec.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { prepareStudioActJournal } from "./act-journal-store.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, type StudioAudioConsentSnapshot } from "./audio/consent.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { armStudioSendPermit } from "./send-permit.ts";
 import { parseStudioReviewSourceStagingName, parseStudioReviewStagingName, readStudioReviewSourceRecord, StudioMediaRefused, studioGrantedMediaFrom, studioMediaRef, studioReviewSourceFencePath, studioReviewSourcePath, studioReviewSourceStagingObjectName } from "./media-store.ts";
@@ -80,6 +81,11 @@ export class StudioReviewMediaRefused extends Error {
     super(message);
     this.name = "StudioReviewMediaRefused";
   }
+}
+
+async function assertAudioReviewConsent(tx: Pick<StateTransaction, "get">, address: StudioAddress, at: number, snapshot: StudioAudioConsentSnapshot): Promise<void> {
+  const consent = await studioAudioReviewConsent(tx, address, new Date(at).toISOString(), snapshot);
+  if (!consent.covered) throw new StudioReviewMediaRefused("invalid_source", "Recording consent is unavailable");
 }
 
 const LEASE_MS = 10 * 60 * 1000;
@@ -890,6 +896,7 @@ export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: Studi
 export function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson, authorize: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult>;
 export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address: StudioAddress, source: StudioReviewSource, by: StudioPerson | null, authorize?: StudioReviewRequestAuthorization, expectedEpoch?: string | null): Promise<StudioReviewMediaRequestResult> {
   if (by !== null && typeof authorize !== "function") throw new StudioReviewMediaRefused("not_found", "Production not found");
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   const epoch = await rt.db.transaction(async (tx) => {
     if (authorize !== undefined) {
       const readOnly: StateTransaction = {
@@ -900,6 +907,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       };
       await authorize(readOnly);
     }
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
     return (await assertStudioWorkActive(tx, address, expectedEpoch)).epoch;
   });
   const checked = validateReviewSource(source);
@@ -918,6 +926,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
     ]);
     requireWritableProduction(production, address);
     if (authorize !== undefined) await authorize(tx);
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
     const fence = await assertStudioWorkActive(tx, address, epoch);
     let state: StudioReviewMediaState;
     let start = false;
@@ -987,6 +996,7 @@ export async function requestStudioReviewMedia(rt: StudioReviewRuntime, address:
       tx.get<unknown>(stateDoc), tx.get<unknown>(claimDoc), tx.get<unknown>(attemptDoc),
       assertStudioWorkActive(tx, address, result.epoch),
     ]);
+    await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot);
     if (!unchanged(checkedState(rawState), rawClaim, rawAttempt)) throw new StateConflict("review source attempt lost");
   };
   try {
@@ -1105,10 +1115,11 @@ async function updateClaim(rt: StudioReviewJobRuntime, address: StudioAddress, i
 
 async function reviewDecoderSend(rt: StudioReviewJobRuntime, address: StudioAddress, id: string, claim: Claim, subject: unknown, timeoutMs: number, lost: AbortSignal): Promise<StudioReviewSend> {
   const skew = rt.maxClockSkewMs ?? 1_000;
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   const permit = await armStudioSendPermit({ db: rt.db, ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: skew }, address, {
     kind: "decoder", subject: { recordId: id, ...claim, subject }, expectedEpoch: claim.epoch,
     ttlMs: timeoutMs + 60_000 + 2 * skew,
-    guard: async (tx) => { if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost"); },
+    guard: async (tx) => { if (!(await readClaim(tx, rt, address, id, claim)).held) throw new StateConflict("review media lease lost"); await assertAudioReviewConsent(tx, address, clock(rt), consentSnapshot); },
   });
   return {
     recordId: id, ...claim,
@@ -2088,6 +2099,13 @@ export async function reclaimStudioReviewStaging(rt: StudioReviewReclaimRuntime,
 
 export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioAddress, input: StudioPlayerMadeInput): Promise<{ readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly [] }> {
   if (input.versions.length < 1 || input.versions.length > 5 || new Set(input.versions).size !== input.versions.length) throw new StudioReviewMediaRefused("invalid_source", "A player needs one to five distinct versions");
+  const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
+  const held = () => ({ kind: "player" as const, madeBy: input.madeBy, player: {
+    stageId: input.stageId, title: input.title, focus: input.focus, emphasize: input.emphasize ?? [], shotDetails: input.shotDetails ?? false,
+    range: input.range ?? null, current: input.versions[input.versions.length - 1]!, timelines: [], pins: [], state: "failed" as const,
+    line: "The recording cannot be played because consent is unavailable.", records: [],
+  }, blocks: [] as [] });
+  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date(clock(rt)).toISOString(), consentSnapshot))).covered) return held();
   const reads = await Promise.all(input.versions.map((version) => studioReviewMediaFor(rt.db, address, input.stageId, version)));
   const timelines: StudioPlayerTimeline[] = [];
   const records: string[] = [];
@@ -2103,6 +2121,7 @@ export async function studioPlayerMade(rt: StudioReviewRuntime, address: StudioA
     if (windowMedia) for (const window of read.state.outputs.windows) media[studioReviewTargetUrl(window.digest, windowMedia)] = ref(window.digest, windowMedia === "audio/mp4" ? "audio" : "video");
     timelines.push({ version: read.record.version, label: source.label, otio: ref(read.state.outputs.timeline.digest, "timeline"), media });
   }
+  if (!(await rt.db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date(clock(rt)).toISOString(), consentSnapshot))).covered) return held();
   const current = input.versions[input.versions.length - 1]!;
   const currentRead = reads[reads.length - 1];
   const state: StudioPlayerSource["state"] = currentRead === null || currentRead === undefined ? "missing" : currentRead.state.state === "finished" ? "ready" : currentRead.state.state === "failed" ? "failed" : "preparing";

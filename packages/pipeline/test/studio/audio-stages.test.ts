@@ -12,14 +12,17 @@ import { studioDecisionBinding, studioGateBinding } from "../../src/hosted/studi
 import { STUDIO_AUDIO_INTENT_GATE_RECORDS } from "../../src/hosted/studio/audio/policy.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import type { StudioBlock, StudioStageMade } from "../../src/hosted/studio/stage-view.ts";
 import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
+import { requestStudioReviewMedia, studioPlayerMade, type StudioReviewRuntime } from "../../src/hosted/studio/review-media.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_AUDIO_STAGE_MODULES } from "../../src/hosted/studio/audio/stages/index.ts";
 import { audioRelationHow } from "../../src/hosted/studio/audio/stages/bridges.ts";
-import { STUDIO_RECORDING_MEDIA_TYPES } from "../../src/hosted/studio/audio/recordings.ts";
+import { addStudioRecording, STUDIO_RECORDING_MEDIA_TYPES } from "../../src/hosted/studio/audio/recordings.ts";
+import { readStudioTranscripts } from "../../src/hosted/studio/audio/transcripts.ts";
 import type { StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 import { STUDIO_STAGE_MODULES } from "../../src/hosted/studio/stages/index.ts";
 import { studioStageModuleFor } from "../../src/hosted/studio/stages/modules.ts";
@@ -44,6 +47,13 @@ const digest = (value: string) => studioDigest(value);
 async function world() {
   const w = await audioRecordingFixture({ twoSpeakers: true });
   cleanup.push(w.close);
+  const previous = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan" });
+  if (!previous) throw new Error("recording plan missing");
+  await writeStudioArtifact(w.db, { ...w.address, artifactId: "recording-plan", type: "recording-plan", baseRevision: previous.pointer.revision,
+    content: { schemaVersion: 1, recordings: [
+      { id: AUDIO_ID, order: 1, segmentId: STUDIO_STARTER.sceneId, where: "Studio", speakerIds: ["guest-a", "guest-b"], lineIds: [STUDIO_STARTER.beatId], targetSeconds: 30 },
+      { id: "outro", order: 2, segmentId: STUDIO_STARTER.sceneId, where: "Remote", speakerIds: ["guest-b"], lineIds: [], targetSeconds: 90 },
+    ] }, author: w.person, origin: "human_edit", summary: "Two recording fixture." }, { clock: AUDIO_CLOCK });
   return w;
 }
 
@@ -259,6 +269,113 @@ describe("sound-only studio stage modules", () => {
     expect(uploads(member[1]).items.every((item) => item.action === null)).toBe(true);
   });
 
+  test("Recording immediately shows why transcription is held when speech is unavailable", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    await addStudioRecording(w.rt, w.address, w.input);
+    const made = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
+    expect(table(madeBlocks(made)[0]).rows[0]![4]).toBe("The speech tool is unavailable. The words cannot be written down yet.");
+  });
+
+  test("a saved two-speaker recording is held when one speaker has no recorded use", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "two voices");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).toBeNull();
+    expect(table(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")))[0]).rows[0]![3]).toBe("Missing");
+    expect(await readStudioTranscripts(w.db, w.address, AUDIO_CLOCK)).toEqual([{ recordingId: AUDIO_ID, withheld: "rights_missing" }]);
+  });
+  test("withdrawal while resolving a recording prevents its attachment to a review source", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "private recording");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    const source = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice", async (address, digest) => {
+      const stored = await w.store.stat(address, digest);
+      await w.withdraw("person-a");
+      return stored;
+    });
+    expect(source).toBeNull();
+  });
+
+  test("withdrawal while reading a review copy prevents attaching its record", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "private review audio");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    const source = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice");
+    if (source === null || !w.rt.media) throw new Error("recording review source missing");
+    const rt: StudioReviewRuntime = { ...w.rt, media: w.rt.media };
+    await requestStudioReviewMedia(rt, w.address, source, null);
+    let withdrawn = false;
+    const db: StateDatabase = {
+      get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+      async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        let readReview = false;
+        const result = await w.db.transaction((tx) => body({
+          ...tx,
+          async get<V>(path: string): Promise<V | null> {
+            if (path.includes("/reviewMediaIndex/")) readReview = true;
+            return tx.get<V>(path);
+          },
+        }));
+        if (readReview && !withdrawn) {
+          withdrawn = true;
+          await w.withdraw("person-a");
+        }
+        return result;
+      },
+    };
+    const held = await studioPlayerMade({ ...rt, db }, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [1] });
+    expect(withdrawn).toBe(true);
+    expect(held.player.records).toEqual([]);
+    expect(held.player.timelines).toEqual([]);
+  });
+
+
+  test("withdrawn consent withholds recorded words and review media on every read", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "private recording");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    const transcript = { schemaVersion: 1 as const, recordingId: AUDIO_ID, recording: file, words: [{ text: "Private", startMs: 0, endMs: 300 }], text: "Private words" };
+    await writeStudioArtifact(w.db, { ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [file], inputDigest: studioDigest([file]) }, { clock: AUDIO_CLOCK });
+    expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).not.toBeNull();
+    expect(await readStudioTranscripts(w.db, w.address)).toEqual([transcript]);
+    await w.withdraw("person-a");
+    expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice")).toBeNull();
+    const made = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
+    expect(made.kind).toBe("document");
+    expect(table(madeBlocks(made)[0]).rows[0]![3]).toBe("Withdrawn on 16 November");
+    expect(await readStudioTranscripts(w.db, w.address)).toEqual([{ recordingId: AUDIO_ID, withheld: "rights_withdrawn" }]);
+    const pages = madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.pages!.made(await context(w, "pages")));
+    expect(JSON.stringify(pages)).not.toContain("Private words");
+    expect(JSON.stringify(pages)).toContain("Words withheld");
+  });
+
+  test("withdrawal prevents review copies and removes previously queued player records", async () => {
+    const w = await world();
+    await w.grant("person-a"); await w.grant("person-b");
+    const file = await addFile(w, AUDIO_ID, 1, "private review audio");
+    await cite(w, AUDIO_ID, 1, "guest-a", "person-a"); await cite(w, AUDIO_ID, 1, "guest-b", "person-b");
+    await setRecordings(w, [{ recordingId: AUDIO_ID, file }]);
+    const source = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice");
+    if (source === null || !w.rt.media) throw new Error("recording review source missing");
+    const rt: StudioReviewRuntime = { ...w.rt, media: w.rt.media };
+    const requested = await requestStudioReviewMedia(rt, w.address, source, null);
+    expect((await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [1] })).player.records).toContain(requested.id);
+    await w.withdraw("person-a");
+    const held = await studioPlayerMade(rt, w.address, { stageId: "voice", madeBy: maker, title: "The recordings", focus: "sound", versions: [1] });
+    expect(held.player.records).toEqual([]);
+    expect(held.player.timelines).toEqual([]);
+    await expect(requestStudioReviewMedia(rt, w.address, source, null)).rejects.toMatchObject({ code: "invalid_source" });
+  });
+
   test("Recording versions are sets; transcripts and cited consent follow the selected files", async () => {
     const w = await world();
     await w.grant("person-a"); await w.grant("person-b");
@@ -267,7 +384,7 @@ describe("sound-only studio stage modules", () => {
     await setRecordings(w, [{ recordingId: AUDIO_ID, file: first }, { recordingId: "outro", file: null }]);
     const set1 = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" });
     if (set1 === null) throw new Error("recording set missing");
-    const transcript = { schemaVersion: 1, recordingId: AUDIO_ID, recording: first, words: [{ text: "Hello", startMs: 0, endMs: 300 }], text: "Hello" };
+    const transcript = { schemaVersion: 1 as const, recordingId: AUDIO_ID, recording: first, words: [{ text: "Hello", startMs: 0, endMs: 300 }], text: "Hello" };
     await writeStudioArtifact(w.db, { ...w.address, artifactId: `transcript/${AUDIO_ID}/1`, type: "transcript", baseRevision: null, content: transcript, author: { kind: "system", component: "studio.transcribe" }, origin: "transform", summary: "Transcribed.", inputs: [first], inputDigest: studioDigest([first]) }, { clock: AUDIO_CLOCK });
     const made = await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice"));
     expect(made.kind).toBe("player");
@@ -282,6 +399,7 @@ describe("sound-only studio stage modules", () => {
     expect(validateReviewSource(one).valid).toBe(true);
     expect(await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 1, "voice", async () => null)).toBeNull();
     const second = await addFile(w, "outro", 1, "recording two");
+    await cite(w, "outro", 1, "guest-b", "person-b");
     await setRecordings(w, [{ recordingId: AUDIO_ID, file: first }, { recordingId: "outro", file: second }]);
     const two = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(w.rt, w.address, 2, "voice");
     expect(two?.programs).toEqual([{ key: "DEFAULT_MEDIA", mediaType: "audio/mp4", parts: [
@@ -302,7 +420,7 @@ describe("sound-only studio stage modules", () => {
     expect(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.pages!.made(await context(w, "pages"))).some((block) => block.type === "heading" && block.text.startsWith("As it was spoken:"))).toBe(false);
     expect(table(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")))[0]).rows[0]![4]).toBe("Writing down the words.");
     await w.withdraw("person-a");
-    expect(table(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")))[0]).rows[0]![3]).toBe("Missing");
+    expect(table(madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.voice!.made(await context(w, "voice")))[0]).rows[0]![3]).toBe("Withdrawn on 16 November");
     const sourceFile = await w.store.put({ ...w.address, unitId: "audio", operation: "source-fixture" }, Buffer.from("source file"), "audio/wav");
     await writeStudioArtifact(w.db, { ...w.address, artifactId: "source/interview", type: "source", baseRevision: null, content: null, digest: sourceFile.digest, author: w.person, origin: "human_edit", summary: "Source." }, { clock: AUDIO_CLOCK });
     const sources = madeBlocks(await STUDIO_AUDIO_STAGE_MODULES.sources!.made(await context(w, "sources")));

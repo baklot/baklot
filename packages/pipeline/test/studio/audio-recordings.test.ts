@@ -1,11 +1,14 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { hostedArtifactPath } from "../../src/hosted/artifact-grants.ts";
-import type { StateDatabase } from "../../src/hosted/production-state.ts";
+import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
-import { studioDigest } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
+import { readStudioRightsHold } from "../../src/hosted/studio/production-rights.ts";
 import { loadStudioArtifacts, readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { addStudioRecording, STUDIO_RECORDING_MAX_BYTES } from "../../src/hosted/studio/audio/recordings.ts";
+import { readStudioTranscriptionJobs, studioTranscriptionJobsPath } from "../../src/hosted/studio/audio/transcription-work.ts";
 import { listStudioRights, recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { AUDIO_HEX, AUDIO_NOW, audioRecordingFixture } from "./fixtures/audio-recording.ts";
@@ -14,6 +17,7 @@ import { countingWrites } from "./fixtures/change-harness.ts";
 async function unchanged(w: { db: StateDatabase; address: StudioAddress }) {
  expect(await loadStudioArtifacts(w.db, w.address, ["recording", "recording-set"])).toEqual([]);
  expect(await listStudioRights(w.db, w.address.accountId, [{ kind: "production", productionId: w.address.productionId }])).toEqual([]);
+ expect(await readStudioTranscriptionJobs(w.db, w.address)).toBeNull();
 }
 
 describe("recording intake", () => {
@@ -135,6 +139,42 @@ describe("recording intake", () => {
     return saved;
    } };
    await expect(addStudioRecording({ ...w.rt, media: { ...w.media, store } }, w.address, w.input)).rejects.toThrow("production_paused");
+   await unchanged(w);
+  } finally { await w.close(); }
+ });
+ test("noncommercial consent records its terms and holds a later commercial use", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const policy = await readStudioPolicy(w.db, w.address);
+   const policyPath = studioPolicyPath(w.address.accountId, w.address.productionId, policy.version);
+   await w.db.transaction(async (tx) => tx.set(policyPath, { ...policy, nonCommercial: true }));
+   const grant = await w.grant("person-a", undefined, "prohibited");
+   const result = await addStudioRecording(w.rt, w.address, w.input);
+   expect(result.artifactId).toBe("recording/interview/1");
+   const uses = await listStudioRights(w.db, w.address.accountId, [{ kind: "production", productionId: w.address.productionId }]);
+   expect(uses[0]).toMatchObject({ cites: grant.useId, terms: grant.terms });
+   expect(await readStudioRightsHold(w.db, w.address, new Date(AUDIO_NOW).toISOString())).toBeNull();
+   await w.db.transaction(async (tx) => tx.set(policyPath, policy));
+   expect(await readStudioRightsHold(w.db, w.address, new Date(AUDIO_NOW).toISOString())).toMatchObject({ reason: "rights_missing", use: { useId: uses[0]!.useId } });
+  } finally { await w.close(); }
+ });
+ test("a failed transcription job write rolls back the recording, set and consent uses", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   await w.grant();
+   const db: StateDatabase = {
+    get: w.db.get.bind(w.db), listActions: w.db.listActions.bind(w.db),
+    transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+     return w.db.transaction((tx) => body({
+      ...tx,
+      create(path, value) {
+       if (path === studioTranscriptionJobsPath(w.address)) throw new Error("transcription write failed");
+       tx.create(path, value);
+      },
+     }));
+    },
+   };
+   await expect(addStudioRecording({ ...w.rt, db }, w.address, w.input)).rejects.toThrow("transcription write failed");
    await unchanged(w);
   } finally { await w.close(); }
  });

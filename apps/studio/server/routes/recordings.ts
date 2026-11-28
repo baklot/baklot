@@ -1,7 +1,6 @@
 import { localIdSchema } from "../../../../packages/core/src/studio/common.ts";
 import { studioAccessOf, StudioAccessRefused } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { addStudioRecording, STUDIO_RECORDING_MAX_BYTES, StudioRecordingRefused, type StudioRecordingRefusalCode } from "../../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
-import { transcribeStudioRecording } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { browserSessionOf } from "../session.ts";
@@ -39,9 +38,6 @@ export function recordingsRoutes(rt: StudioRuntime): StudioRouteModule {
    const mediaType = typeof header === "string" ? header.split(";", 1)[0]!.trim().toLowerCase() : "";
    try {
     const result = await addStudioRecording(rt, address, { person, recordingId, bytes: ctx.body, mediaType, hex });
-    void transcribeStudioRecording(rt, address, recordingId).catch((error: unknown) => {
-     console.error("recording transcription failed", error instanceof Error ? error.message : "unknown error");
-    });
     ctx.json(200, result);
    } catch (error) {
     if (!(error instanceof StudioRecordingRefused)) throw error;

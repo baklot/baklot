@@ -32,6 +32,7 @@ const SKIPPED_DIRECTORIES: ReadonlySet<string> = new Set(["node_modules", "test"
 const WORK_STARTERS = [
   "enqueueStudioGeneration", "enqueueStudioGateAction", "claimAgentWork", "claimAgentRunner", "startStudioIntent", "writeStudioArtifact", "recordStageCall",
   "requestAgentWorkDispatch", "requestStudioReviewMedia", "runProductionWork", "armStudioSendPermit", "startStudioCloudRunJob", "sendStudioChange",
+  "prepareStudioTranscription", "resumeStudioTranscriptions",
 ] as const;
 const ATTESTATION_READER = "packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 const ATTESTATION_OPERATOR = "scripts/studio-migrations/hold-readiness.ts";
@@ -281,6 +282,10 @@ describe("the inventory analyzer", () => {
     const starting = repo({ "scripts/ledger.ts": `${OPENS}await enqueueStudioGeneration(db, address, input);\nawait rt.claimAgentWork(x);\n` });
     expect(inventoryProblems(starting, [quiet(reasonable)], [])).toEqual([
       "ledger: says it touches no work state but calls enqueueStudioGeneration", "ledger: says it touches no work state but calls claimAgentWork",
+    ]);
+    const transcription = repo({ "scripts/ledger.ts": `${OPENS}await prepareStudioTranscription(tx, address);\nawait resumeStudioTranscriptions(rt, address);\n` });
+    expect(inventoryProblems(transcription, [quiet(reasonable)], [])).toEqual([
+      "ledger: says it touches no work state but calls prepareStudioTranscription", "ledger: says it touches no work state but calls resumeStudioTranscriptions",
     ]);
   });
 

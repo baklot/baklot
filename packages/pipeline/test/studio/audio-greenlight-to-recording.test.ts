@@ -7,6 +7,10 @@ import { localInspectionRunner } from "../../../bridge/src/local-inspection.ts";
 import { isolatedReviewMediaTool } from "../../../../apps/studio/server/media-tool.ts";
 import { fakeSpeech } from "../../../../apps/studio/test/fake-speech.ts";
 import { seedAudioDocuments } from "../../../../apps/studio/proof/fixtures/l-ij-audio.ts";
+import { studioSharedRoutes } from "../../../../apps/studio/server/routes/shared.ts";
+import { signIn, withServer } from "../../../../apps/studio/test/agent-support.ts";
+import { recordAudioConsent } from "../../../../apps/studio/test/audio-consent-support.ts";
+import { testDeps } from "../../../../apps/studio/test/support.ts";
 import { ProductionRepository, hostedProductionPath, type Json, type Production } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioCommissionPolicy } from "../../src/hosted/studio/commission.ts";
@@ -131,7 +135,9 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       const bytes = tone(440), hex = createHash("sha256").update(bytes).digest("hex");
       await expect(addStudioRecording(rt, w.address, { person: w.person, recordingId: "R01", bytes, hex, mediaType: "audio/wav" }))
         .rejects.toMatchObject({ code: "consent_missing", line: "Ana Ruiz has no consent on record for this recording. Add their consent in the shared library first." });
-      const grant = await w.grant("ana-ruiz");
+      const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+      const session = await signIn(deps, w.address.accountId);
+      const grant = await withServer(deps, [studioSharedRoutes(w.rt)], (port) => recordAudioConsent(port, session, deps, w.address.productionId, "ana-ruiz"));
       const added = await addStudioRecording(rt, w.address, { person: w.person, recordingId: "R01", bytes, hex, mediaType: "audio/wav" });
       expect(added).toMatchObject({ artifactId: "recording/R01/1", revision: 1, setRevision: 1 });
       const transcript = await transcribeStudioRecording(rt, w.address, "R01");

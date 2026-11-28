@@ -462,6 +462,18 @@ export interface StudioStudyAuthorization {
     readonly series: { readonly id: string; readonly index: string } | null;
   };
 }
+/** The exact approvals and artifact bindings authorizing a sound-only listening rough source. */
+export interface StudioListeningRoughAuthorization {
+  readonly greenlightDecisionId: string;
+  readonly stages: readonly {
+    readonly id: "pages" | "bridges";
+    readonly callId: string;
+    readonly bindingDigest: string;
+    readonly headDigest: string;
+    readonly artifacts: readonly ArtifactRef[];
+  }[];
+}
+
 
 /** The reviewed release's named study: the request, and the job identity it authorizes. */
 export interface StudioStudySource {
@@ -495,6 +507,7 @@ export interface StudioMediaActionPayload {
   readonly studyAuthorization?: StudioStudyAuthorization;
   /** A paid animatic source: admission holds it unless the board's greenlight stands. Not part of the action's identity. */
   readonly requiresGreenlight?: true;
+  readonly listeningAuthorization?: StudioListeningRoughAuthorization;
 }
 
 /** Why a paid request was held: a spending reason, or a right the production relies on that no longer covers it (R7). */

@@ -9,8 +9,10 @@ import { studioPlayerMade, type StudioReviewRuntime } from "../../review-media.t
 import { studioRightsCover } from "../../rights-ledger.ts";
 import { studioNothingMade, type StudioBlock } from "../../stage-view.ts";
 import type { StudioStageModule } from "../../stages/generic.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent, studioRecordingConsent } from "../consent.ts";
 import { studioAudioPlanOf, studioAudioRecordingsInOrder, studioAudioSpeakersOf } from "../plan.ts";
 import { STUDIO_RECORDING_MEDIA_TYPES } from "../recordings.ts";
+import { readStudioTranscriptionJobs } from "../transcription-work.ts";
 import { readStudioTranscripts } from "../transcripts.ts";
 
 const timeOf = (seconds: number): string => {
@@ -38,12 +40,23 @@ export const stage: StudioStageModule = {
     if (stageId !== "voice") return null;
     const set = await readStudioArtifact(rt.db, { ...address, artifactId: "recording-set", revision: version });
     if (set === null) return null;
-    const files = recordingSetOf(set.content).items.flatMap((item) => item.file === null ? [] : [item.file]);
-    if (files.length === 0) return null;
+    const items = recordingSetOf(set.content).items.filter((item) => item.file !== null);
+    if (items.length === 0) return null;
+    const snapshot = await captureStudioAudioConsent(rt.db, address);
+    if (snapshot.medium !== "audio") return null;
+    const covered = () => rt.db.transaction(async (tx) => {
+      const at = new Date((rt.clock ?? Date.now)()).toISOString();
+      if (!(await studioAudioReviewConsent(tx, address, at, snapshot)).covered) return false;
+      const rights = await ledgerRights(tx, address);
+      return items.every((item) => studioRecordingConsent(rights, item.recordingId, item.file!, at, snapshot.plan).covered);
+    });
+    if (!(await covered())) return null;
+    const files = items.map((item) => item.file!);
     const get = stat ?? (rt.media === undefined ? null : (target: StudioAddress, digest: string) => rt.media!.store.stat(target, digest));
     if (get === null) return null;
     const stored = await Promise.all(files.map((file) => get(address, file.digest)));
     if (stored.some((file, index) => file === null || file.digest !== files[index]!.digest || !(STUDIO_RECORDING_MEDIA_TYPES as readonly string[]).includes(file.mediaType))) return null;
+    if (!(await covered())) return null;
     const parts = stored.map((file) => ({ digest: file!.digest, mediaType: file!.mediaType as typeof STUDIO_RECORDING_MEDIA_TYPES[number] }));
     const program: StudioReviewSource["programs"][number] = parts.length === 1
       ? { key: "DEFAULT_MEDIA", digest: parts[0]!.digest, mediaType: parts[0]!.mediaType }
@@ -61,8 +74,8 @@ export const stage: StudioStageModule = {
     if (plan === null) return studioNothingMade();
     const set = ctx.binding.artifacts.get("recording-set");
     const items = set === undefined ? [] : recordingSetOf(set.content).items;
-    const [rights, transcripts] = await Promise.all([
-      ledgerRights(ctx.rt.db, ctx.address), readStudioTranscripts(ctx.rt.db, ctx.address),
+    const [rights, transcripts, work] = await Promise.all([
+      ledgerRights(ctx.rt.db, ctx.address), readStudioTranscripts(ctx.rt.db, ctx.address, ctx.rt.clock), readStudioTranscriptionJobs(ctx.rt.db, ctx.address),
     ]);
     const at = new Date((ctx.rt.clock ?? Date.now)()).toISOString();
     const recordings = studioAudioRecordingsInOrder(plan);
@@ -75,22 +88,30 @@ export const stage: StudioStageModule = {
         throw new StateValueIntegrityError("the recording set names a missing recording");
       }
       const media = file === null || !ctx.rt.media ? null : await ctx.rt.media.store.stat(ctx.address, file.digest);
+      const hold = file === null ? null : studioRecordingConsent(rights, recording.id, file, at, plan);
       const grants = speakers.map((speaker) => {
         if (speaker.role !== "known_person") return null;
         const use = file === null ? null : rights.find((entry) => entry.kind === "consent" && entry.subject === speaker.personId
           && entry.cites !== null && entry.scope === "cue" && entry.scopeId === recording.id && entry.useId === `consent-${recording.id}-${ordinal}-${speaker.id}`);
         if (file !== null && use === undefined) return null;
         const result = studioRightsCover(rights, { kind: "consent", subject: speaker.personId, at, scope: "cue", scopeId: recording.id,
-          ...(use ? { cites: use.cites, terms: use.terms } : {}) });
+          ...(use ? { cites: use.cites, terms: use.terms } : { terms: { commercialUse: ctx.binding.policy?.nonCommercial === true ? "prohibited" : "allowed" } }) });
         return result.covered ? result.grant : null;
       });
-      const consent = grants.every((grant) => grant !== null)
-        ? `On record: ${grants.map((grant) => grant!.terms.commercialUse === "allowed" ? "Commercial use allowed" : "No commercial use").join(", ")}` : "Missing";
-      const transcript = file !== null && transcripts.some((entry) => entry.recordingId === recording.id && entry.recording.artifactId === file.artifactId
+      const consent = hold !== null && !hold.covered
+        ? hold.reason === "rights_withdrawn" && hold.withdrawnAt !== null ? `Withdrawn on ${dayMonthOf(hold.withdrawnAt)}` : "Missing"
+        : grants.every((grant) => grant !== null)
+          ? `On record: ${grants.map((grant) => grant!.terms.commercialUse === "allowed" ? "Commercial use allowed" : "No commercial use").join(", ")}` : file === null ? "Missing" : "On record";
+      const transcript = file !== null && transcripts.some((entry) => !("withheld" in entry) && entry.recordingId === recording.id && entry.recording.artifactId === file.artifactId
         && entry.recording.revision === file.revision && entry.recording.digest === file.digest);
+      const job = work?.jobs[recording.id];
+      const currentJob = file !== null && job?.file.artifactId === file.artifactId && job.file.revision === file.revision && job.file.digest === file.digest ? job : null;
+      const words = hold !== null && !hold.covered ? "Words withheld." : transcript ? "Written down"
+        : currentJob?.state === "held" && currentJob.reason === "speech_unavailable" ? "The speech tool is unavailable. The words cannot be written down yet."
+          : currentJob?.state === "held" ? "The words could not be written down." : "Writing down the words.";
       return {
-        row: [recording.id, speakers.map((speaker) => speaker.name).join(", "), file === null ? "Not recorded" : media?.durationSeconds == null ? "Not measured" : timeOf(media.durationSeconds), consent,
-          transcript ? "Written down" : "Writing down the words."],
+        held: hold !== null && !hold.covered,
+        row: [recording.id, speakers.map((speaker) => speaker.name).join(", "), file === null ? "Not recorded" : media?.durationSeconds == null ? "Not measured" : timeOf(media.durationSeconds), consent, words],
         upload: {
           id: recording.id, label: `${recording.id}: ${speakers.map((speaker) => speaker.name).join(", ")}`,
           line: artifact === null ? "Waiting for the file." : `Version ${ordinal}, added ${dayMonthOf(artifact.revision.createdAt)}.`,
@@ -104,7 +125,7 @@ export const stage: StudioStageModule = {
       { type: "table", head: ["Recording", "Who is heard", "Length", "Consent", "Words"], rows: details.map((detail) => detail.row) },
       { type: "uploads", items: details.map((detail) => detail.upload) },
     ];
-    if (set === undefined || !items.some((item) => item.file !== null) || !ctx.rt.media) {
+    if (set === undefined || !items.some((item) => item.file !== null) || details.some((item) => item.held) || !ctx.rt.media) {
       return { kind: "document", madeBy: ctx.madeBy, blocks };
     }
     const count = Math.min(set.revision, 5);

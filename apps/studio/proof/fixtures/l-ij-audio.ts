@@ -5,15 +5,11 @@ import { join } from "node:path";
 import type { ArtifactType } from "../../../../packages/core/src/studio/common.ts";
 import type { Json, StateDatabase } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { readStudioPlacement } from "../../../../packages/pipeline/src/hosted/studio/projects.ts";
-import { recordStudioRights } from "../../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
 import { toneWav } from "../../../../packages/assembly/test/program-fixtures.ts";
 
 export const AUDIO_TITLE = "A Closer Listen";
 export const GUEST_ID = "ana-ruiz";
-export const GRANT_ID = "consent-ana-ruiz-proof";
 
 interface AudioDocument { readonly artifactId: string; readonly type: ArtifactType; readonly content: Json }
 
@@ -58,18 +54,6 @@ export async function seedAudioDocuments(db: StateDatabase, address: StudioAddre
   }
 }
 
-/** The project chain's client is the authority for the guest's consent. */
-export async function grantAudioConsent(db: StateDatabase, address: StudioAddress): Promise<void> {
-  const placement = await readStudioPlacement(db, address);
-  const client = placement?.chain[0];
-  if (!client) throw new Error("the audio proof has no client placement");
-  await recordStudioRights(db, address.accountId, { kind: "project", projectId: client.projectId }, {
-    schemaVersion: 1, useId: GRANT_ID, kind: "consent", subject: GUEST_ID, scope: "project", scopeId: client.projectId,
-    evidenceDigest: studioDigest("local audio consent proof"), terms: { commercialUse: "allowed", territory: "worldwide" },
-    recordedBy: { kind: "person", accountId: address.accountId }, recordedAt: new Date().toISOString(),
-    status: "active", withdrawnAt: null, withdrawnBy: null, cites: null,
-  });
-}
 
 /** An actual local WAV, not an invented recording or a request to a voice provider. */
 export async function proofWav(): Promise<{ readonly bytes: Uint8Array; readonly hex: string }> {

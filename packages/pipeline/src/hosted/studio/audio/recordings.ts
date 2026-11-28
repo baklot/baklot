@@ -10,9 +10,12 @@ import { studioDigest, type StudioPerson, type StudioRuntime } from "../contract
 import { loadStudioBindingState } from "../controller.ts";
 import { fenceStudioWorkDatabase, loadStudioRun, readStudioHead, type StudioAddress } from "../controller-core.ts";
 import { isStudioState } from "../kind.ts";
+import { studioConsentUseTerms } from "../production-rights.ts";
 import { readStudioPlacement } from "../projects.ts";
 import { prepareStudioRightsInTransaction, readStudioRightsByLayer, studioLiveRightsUses, studioRightsCover, studioRightsIndexPath } from "../rights-ledger.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
+import { prepareStudioOpenWork } from "../open-work-index.ts";
+import { prepareStudioTranscription } from "./transcription-work.ts";
 import { recordingOf, studioAudioPlanOf, studioAudioSpeakersOf } from "./plan.ts";
 
 export const STUDIO_RECORDING_MAX_BYTES = 256 * 1024 * 1024;
@@ -45,10 +48,10 @@ async function consentRecords(reader: Pick<StateTransaction, "get">, address: St
  return records.filter(({ layer, record }) => layer.kind === "project" || record.cites !== null).map(({ record }) => record);
 }
 
-function covers(records: readonly RightsRecord[], speakers: readonly { readonly id: string; readonly name: string; readonly role: string; readonly personId?: string }[], recordingId: string, at: string, cited?: readonly string[]): RightsRecord[] {
+function covers(records: readonly RightsRecord[], speakers: readonly { readonly id: string; readonly name: string; readonly role: string; readonly personId?: string }[], recordingId: string, at: string, terms: RightsRecord["terms"], cited?: readonly string[]): RightsRecord[] {
  return speakers.map((speaker, index) => {
   if (speaker.role !== "known_person" || !speaker.personId) throw new StudioRecordingRefused("consent_missing", consentLine(speaker.name, records, speaker.personId ?? "", false));
-  const result = studioRightsCover(records, { kind: "consent", subject: speaker.personId, at, scope: "cue", scopeId: recordingId, ...(cited === undefined ? {} : { cites: cited[index]! }) });
+  const result = studioRightsCover(records, { kind: "consent", subject: speaker.personId, at, scope: "cue", scopeId: recordingId, terms, ...(cited === undefined ? {} : { cites: cited[index]! }) });
   if (!result.covered) throw new StudioRecordingRefused(result.reason === "rights_withdrawn" ? "consent_withdrawn" : "consent_missing", consentLine(speaker.name, records, speaker.personId, result.reason === "rights_withdrawn", cited?.[index]));
   return result.grant;
  });
@@ -95,7 +98,7 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
  if (!STUDIO_RECORDING_MEDIA_TYPES.some((type) => type === input.mediaType)) throw new StudioRecordingRefused("not_audio_file");
  const speakers = studioAudioSpeakersOf(plan, recording);
  const at = new Date((rt.clock ?? Date.now)()).toISOString();
- const grants = covers(await consentRecords(rt.db, address), speakers, recording.id, at);
+ const grants = covers(await consentRecords(rt.db, address), speakers, recording.id, at, await studioConsentUseTerms(rt.db, address));
  const epoch = (await assertStudioWorkActive(rt.db, address)).epoch;
  if (!rt.media) throw new StateConflict("recording media store unavailable");
  const digest = `sha256:${input.hex}`;
@@ -107,10 +110,10 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
    await assertStudioWorkActive(tx, address, epoch);
    if (canonicalStateJson(await readStudioHead(tx, address)) !== canonicalStateJson(head)) throw new StateConflict("recording intent changed");
    if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("recording artifacts changed");
-   const records = await consentRecords(tx, address);
+   const [records, terms] = await Promise.all([consentRecords(tx, address), studioConsentUseTerms(tx, address)]);
    const checkedAt = new Date((rt.clock ?? Date.now)()).toISOString();
-   covers(records, speakers, recording.id, checkedAt);
-   covers(records, speakers, recording.id, checkedAt, grants.map((grant) => grant.useId));
+   covers(records, speakers, recording.id, checkedAt, terms);
+   covers(records, speakers, recording.id, checkedAt, terms, grants.map((grant) => grant.useId));
   };
   const artifacts = await loadStudioArtifacts(rt.db, address, ["recording", "recording-set"]);
   const recordings = artifacts.filter((item) => item.type === "recording" && item.artifactId.startsWith(`recording/${recording.id}/`));
@@ -147,7 +150,10 @@ export async function addStudioRecording(rt: StudioRuntime, address: StudioAddre
     const recordingRevision = await prepareStudioArtifactRevision(pending.tx, recordWrite, at, epoch);
     const setRevision = await prepareStudioArtifactRevision(pending.tx, setWrite, at, epoch);
     const rightsIndex = await pending.tx.get(studioRightsIndexPath(address.accountId, { kind: "production", productionId: address.productionId }));
-    writePreparedStudioArtifactRevisions(pending.tx, [recordingRevision, setRevision], [], [...uses, rightsIndex]);
+    const job = await prepareStudioTranscription(pending.tx, address, recording.id, file, epoch, plan.recordings.map((item) => item.id), rt.media?.tool != null);
+    const discovery = await prepareStudioOpenWork(pending.tx, address, (rt.clock ?? Date.now)());
+    job(); discovery();
+    writePreparedStudioArtifactRevisions(pending.tx, [recordingRevision, setRevision], [], [...uses, rightsIndex, ...job.documents, ...discovery.documents]);
     pending.flush();
     return { artifactId, revision: recordingRevision.record.revision, setRevision: setRevision.record.revision };
    });

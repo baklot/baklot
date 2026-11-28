@@ -1,4 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { request as httpRequest } from "node:http";
 import { loadStudioArtifacts } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { STUDIO_RECORDING_MAX_BYTES } from "../../../packages/pipeline/src/hosted/studio/audio/recordings.ts";
 import { listStudioRights } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
@@ -11,6 +12,25 @@ const path = (id: string, recording = "interview", hex = AUDIO_HEX) => `/api/stu
 const headers = (session: SignedIn) => ({ cookie: session.cookie, origin: "http://localhost:4317", "x-csrf-token": session.csrf, "content-type": "audio/wav" });
 const result = (response: { status: number; body: string }, status: number, code: string) => { expect(response.status).toBe(status); expect(JSON.parse(response.body).error).toBe(code); };
 
+/** Send the headers without ending the declared upload until the server has answered. */
+function headerExchange(port: number, url: string, requestHeaders: Record<string, string>): Promise<{ status: number; body: string }> {
+ const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
+ let settled = false;
+ const request = httpRequest({ host: "127.0.0.1", port, method: "PUT", path: url, agent: false, headers: requestHeaders }, (response) => {
+  const chunks: Buffer[] = [];
+  response.on("data", (chunk: Buffer) => chunks.push(chunk));
+  response.on("error", reject);
+  response.on("end", () => {
+   settled = true;
+   resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") });
+   request.destroy();
+  });
+ });
+ request.on("error", (error) => { if (!settled) reject(error); });
+ request.flushHeaders();
+ return promise;
+}
+
 describe("recording upload route", () => {
  test("session, bearer, origin, CSRF and ownership are checked before reading the upload", async () => {
   const w = await audioRecordingFixture();
@@ -20,7 +40,7 @@ describe("recording upload route", () => {
    const put = spyOn(w.store, "put");
    await withServer(deps, [recordingsRoutes(w.rt)], async (port) => {
     const url = path(w.address.productionId);
-    const send = (extra: Record<string, string>) => loopbackRequest(port, { method: "PUT", path: url, headers: { "content-length": String(STUDIO_RECORDING_MAX_BYTES + 1), ...extra } });
+    const send = (extra: Record<string, string>) => headerExchange(port, url, { "content-length": String(STUDIO_RECORDING_MAX_BYTES + 1), ...extra });
     result(await send({ origin: deps.config.publicOrigin }), 401, "unauthenticated");
     result(await send({ ...headers(owner), authorization: "Bearer fake" }), 401, "bearer_refused");
     result(await send({ ...headers(owner), origin: "https://elsewhere.test" }), 403, "origin_refused");

@@ -23,7 +23,7 @@ import { studioWorkRuntime } from "../../server/runtime.ts";
 import { assertPasskey } from "../browser.ts";
 import { connectProofAgent, openProofMcp, readBoundPlan, submitPlanVerdict } from "../agent.ts";
 import { consentInBrowser } from "../consent.ts";
-import { AUDIO_TITLE, grantAudioConsent, GRANT_ID, proofWav, seedAudioDocuments } from "../fixtures/l-ij-audio.ts";
+import { AUDIO_TITLE, GUEST_ID, proofWav, seedAudioDocuments } from "../fixtures/l-ij-audio.ts";
 import type { LaneStack } from "../lanes.ts";
 import { addVirtualPasskey, inviteAndSignIn } from "../review-helpers.ts";
 import { stageJson } from "../stages.ts";
@@ -132,13 +132,27 @@ async function screenshotStages(stack: LaneStack, productionId: string, lines: s
   const { page } = stack.session;
   const directory = "/tmp/w4-audio-shots";
   await mkdir(directory, { recursive: true });
-  for (const id of ["shot-plan", "screening", "voice"] as const) {
+  for (const id of ["people", "shot-plan", "screening", "voice"] as const) {
     for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
       await page.setViewportSize(size);
       await page.goto(`${stack.local.origin}/studio/${encodeURIComponent(productionId)}/${id}`, { waitUntil: "load" });
       await page.waitForSelector('main[data-ready="true"]');
       const screen = await page.locator("main").getAttribute("data-screen");
       if (screen !== id) lines.push(`not proven: ${id} rendered as ${screen ?? "unknown"}`);
+      if (id === "people" && screen === "people") {
+        const visible = await page.locator("#consent-guest").waitFor({ state: "visible", timeout: 5_000 }).then(() => true, () => false);
+        if (!visible) lines.push(`not proven: guest consent form at ${size.width}px`);
+        else {
+          const measurements = await page.locator("#consent-guest").evaluate((field) => {
+            const form = field.closest("form");
+            if (form === null) return null;
+            const bounds = form.getBoundingClientRect();
+            return { width: bounds.width, scroll: form.scrollWidth, client: form.clientWidth };
+          });
+          if (measurements === null || measurements.scroll > measurements.client + 1) lines.push(`not proven: guest consent form overflow at ${size.width}px: ${JSON.stringify(measurements)}`);
+          else lines.push(`guest consent form visible without horizontal overflow at ${size.width}px`);
+        }
+      }
       await page.screenshot({ path: `${directory}/${id}-${size.width}.png`, fullPage: true });
     }
   }
@@ -282,12 +296,25 @@ async function runAudio(stack: LaneStack): Promise<readonly string[]> {
     const refused = await put();
     if (refused.status === 409 && refused.body.error === "consent_missing" && refused.body.line?.includes("Ana Ruiz has no consent on record for this recording")) lines.push("recording refused: Ana Ruiz has no consent on record for this recording");
     else lines.push(`not proven: missing consent refusal: ${JSON.stringify(refused)}`);
-    await grantAudioConsent(db, address);
+    const choicesResponse = await page.evaluate(async (target) => {
+      const response = await fetch(target, { credentials: "same-origin" });
+      return { status: response.status, body: await response.json() as { places?: { projectId: string; kind: string }[] } };
+    }, `${root}/consent`);
+    const place = choicesResponse.body.places?.find((item) => item.kind === "client") ?? choicesResponse.body.places?.[0];
+    requireThat(choicesResponse.status === 200 && place, "consent project choices are unavailable");
+    const prepared = await post(page, `${root}/consent/options`, { kind: "consent", projectId: place.projectId, subject: GUEST_ID, evidence: "Ana Ruiz gave recorded consent for the local proof.", commercialUse: "allowed" });
+    const challenge = prepared.body as { challengeId?: unknown; webAuthnChallenge?: unknown };
+    requireThat(prepared.status === 200 && typeof challenge.challengeId === "string" && typeof challenge.webAuthnChallenge === "string", `consent options refused: ${JSON.stringify(prepared)}`);
+    const assertion = await assertPasskey(page, challenge.webAuthnChallenge);
+    const consent = await post(page, `${root}/consent`, { challengeId: challenge.challengeId, response: assertion });
+    const consentBody = consent.body as { grant?: { useId?: unknown } };
+    requireThat(consent.status === 200 && typeof consentBody.grant?.useId === "string", `consent grant refused: ${JSON.stringify(consent)}`);
+    const grantId = consentBody.grant.useId;
     const added = await put();
     const uses = await ledgerRights(db, address);
-    if (added.status === 200 && uses.some((use) => use.kind === "consent" && use.scopeId === "R01" && use.cites === GRANT_ID)) {
+    if (added.status === 200 && uses.some((use) => use.kind === "consent" && use.scopeId === "R01" && use.cites === grantId)) {
       await page.waitForFunction(() => Array.from(document.querySelectorAll(".stage-made [role=status]")).some((item) => item.textContent === "Added as version 1."));
-      lines.push(`recording R01 added with consent; use cites grant ${GRANT_ID}`);
+      lines.push(`recording R01 added with passkey-confirmed consent; use cites grant ${grantId}`);
     } else lines.push(`not proven: recording with cited consent: ${JSON.stringify(added)}`);
     let transcripts = await readStudioTranscripts(db, address);
     for (let i = 0; i < 100 && !transcripts.some((item) => item.recordingId === "R01"); i++) {

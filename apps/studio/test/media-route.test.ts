@@ -9,7 +9,10 @@ import { hostedArtifactLayerGrantPath, hostedArtifactProductionGrantPath } from 
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
-import { studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioCommissionPath } from "../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { STUDIO_COMMISSION_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../../packages/pipeline/src/hosted/studio/rights-ledger.ts";
+import { studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
@@ -445,6 +448,44 @@ describe("studio media route", () => {
         const revoked = await request(port, w.path("screening", media.digest), member.session, { range: "bytes=0-5" });
         expectError(revoked, 404, "not_found");
         expect(revoked.body.includes(Buffer.from("member"))).toBe(false);
+      });
+    });
+  });
+
+  test("withdrawal during a playback range read prevents every response byte", async () => {
+    await withWorld(async (w) => {
+      const production = await w.db.get<Production>(hostedProductionPath(OWNER, w.productionId));
+      if (!production || !production.state || typeof production.state !== "object" || Array.isArray(production.state)) throw new Error("fixture production missing");
+      await w.db.transaction(async (tx) => {
+        tx.set(hostedProductionPath(OWNER, w.productionId), { ...production, state: { ...production.state as Record<string, unknown>, engine: null } });
+        tx.delete(studioHeadPath(OWNER, w.productionId));
+        tx.set(studioCommissionPath(w.address), { format: STUDIO_COMMISSION_FORMAT, commission: {
+          schemaVersion: 1, productionId: w.productionId, title: "Audio", form: "podcast", medium: "audio", story: "factual essay",
+          container: "episode", ask: "Record a conversation.", createdAt: new Date(NOW).toISOString(), createdBy: PERSON,
+        } });
+      });
+      const layer = { kind: "project" as const, projectId: "own" };
+      const grant = { schemaVersion: 1 as const, useId: "guest-grant", kind: "consent" as const, subject: "guest",
+        scope: "project" as const, scopeId: "own", evidenceDigest: `sha256:${"a".repeat(64)}`,
+        terms: { commercialUse: "allowed" as const, territory: "worldwide" }, recordedBy: PERSON,
+        recordedAt: new Date(NOW - 60_000).toISOString(), status: "active" as const, withdrawnAt: null, withdrawnBy: null, cites: null };
+      await recordStudioRights(w.db, OWNER, layer, grant);
+      await recordStudioRights(w.db, OWNER, { kind: "production", productionId: w.productionId }, {
+        ...grant, useId: "consent-interview-1-guest", scope: "cue", scopeId: "interview", cites: grant.useId,
+      });
+      const media = await w.store.put(w.ownerOf("audio-playback"), Buffer.from("private audio"), "audio/mp4");
+      w.show("brief", [w.ref("brief", media.digest, "audio")]);
+      await withServer(w.deps, [studioMediaRoutes(w.rt)], async (port) => {
+        expect((await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-5" })).status).toBe(206);
+        w.afterRead(async () => w.beforeFence(async () => {
+          await w.db.transaction(async (tx) => {
+            tx.create(studioRightsHistoryPath(OWNER, layer, grant.useId, 1), grant);
+            tx.set(studioRightsPath(OWNER, layer, grant.useId), { ...grant, status: "withdrawn", withdrawnAt: new Date(NOW).toISOString(), withdrawnBy: PERSON });
+          });
+        }));
+        const result = await request(port, w.path("brief", media.digest), w.owner, { range: "bytes=0-5" });
+        expectError(result, 404, "not_found");
+        expect(result.body.includes(Buffer.from("private"))).toBe(false);
       });
     });
   });

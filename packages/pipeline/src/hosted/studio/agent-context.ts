@@ -146,7 +146,12 @@ async function candidateOf(rt: StudioRuntime, address: StudioAddress, work: Stud
   const candidate = studioAgentCandidateSchema.safeParse(raw);
   const head = studioAgentCandidateHeadSchema.safeParse(rawHead);
   if (!candidate.success || !head.success || candidate.data.candidateId !== id || candidate.data.productionId !== address.productionId || candidate.data.stageId !== work.stageId || candidate.data.state !== state || head.data.candidateId !== id) fail("candidate is not current for this production and stage");
-  const patterns = loadStudioStageRegistry().byId[work.stageId].artifacts.patterns;
+  const registry = loadStudioStageRegistry();
+  const commission = await readStudioCommission(rt.db, address);
+  const stage = commission?.medium === "audio"
+    ? effectiveStageDefinition(registry, work.stageId, { medium: "audio", form: commission.form, story: commission.story }).definition
+    : registry.byId[work.stageId];
+  const patterns = stage.artifacts.patterns;
   const ids = candidate.data.documents.map((document) => document.artifactId);
   if (new Set(ids).size !== ids.length || ids.some((artifactId) => !patterns.some((pattern) => matches(artifactId, pattern)))) fail("candidate contains an artifact outside its stage");
   return candidate.data;
@@ -190,7 +195,13 @@ export function studioAgentGateNodes(
 /** The same production-scoped content is used for the prompt and for the authoring checks. */
 export async function loadAgentBaseDocuments(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord, binding?: StudioStageBindingSource): Promise<readonly StudioAgentBaseDocument[]> {
   const source = binding ?? await loadStageBindingSource(rt.db, address, rt.release);
-  if (binding !== undefined && work.bases.length > 0) await stageBindingFrom(rt.db, address, source, loadStudioStageRegistry().byId[work.stageId]);
+  if (binding !== undefined && work.bases.length > 0) {
+    const registry = loadStudioStageRegistry();
+    const commission = await readStudioCommission(rt.db, address);
+    const scope = commission?.medium === "audio" ? { medium: "audio" as const, form: commission.form, story: commission.story } : undefined;
+    const stage = scope === undefined ? registry.byId[work.stageId] : effectiveStageDefinition(registry, work.stageId, scope).definition;
+    await stageBindingFrom(rt.db, address, source, stage, scope);
+  }
   const documents: StudioAgentBaseDocument[] = [];
   const seen = new Set<string>();
   for (const base of work.bases) {

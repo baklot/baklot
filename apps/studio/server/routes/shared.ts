@@ -21,6 +21,7 @@ import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipe
 import { prepareOwnerAct, recordOwnerAct, StudioOwnerActRefused, type OwnerActChallengeRecord } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload, StudioAssetNewRefused, STUDIO_ASSET_MAKE_KIND, STUDIO_LIBRARY_UPLOAD_MAX_BYTES, studioLibraryFilePath, type StudioLibraryFileRecord, type StudioLibraryRightsDeclaration } from "../../../../packages/pipeline/src/hosted/studio/asset-new.ts";
+import { consentGrantChoicesCurrent, readConsentGrantChoices } from "../../../../packages/pipeline/src/hosted/studio/consent-grant.ts";
 import { recoverStudioMadeAsset } from "../../../../packages/pipeline/src/hosted/studio/asset-result.ts";
 import type { AssetScreenView, SharedProject } from "../../web/api-shared.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
@@ -389,6 +390,53 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
       "content-type": media.mediaType, "content-length": String(bytes.byteLength), "accept-ranges": "bytes", "cache-control": "private, no-store",
       ...(range === null ? {} : { "content-range": `bytes ${selected.start}-${selected.end}/${media.bytes}` }),
      }, bytes);
+    });
+   },
+  },
+  {
+   method: "GET", path: "/api/studio/productions/:id/consent",
+   handle: async (ctx) => {
+    const session = await requireBrowserSession(ctx);
+    const address = await guarded(() => addressOf(rt, ctx, session.accountId));
+    const choices = await readConsentGrantChoices(rt.db, address);
+    const current = await rt.db.transaction(async (tx) => { await assertResponseSession(ctx, session, tx); return consentGrantChoicesCurrent(tx, choices); });
+    if (!current) throw new HttpError(409, "moved");
+    ctx.json(200, { guests: choices.guests, places: choices.places, active: choices.active });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/productions/:id/consent/options",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx);
+    const address = await guarded(() => addressOf(rt, ctx, session.accountId));
+    const body = bodyOf(ctx, ["kind", "projectId", "subject", "evidence", "commercialUse", "expires"]);
+    if (body.kind !== "consent" || typeof body.projectId !== "string" || typeof body.subject !== "string"
+      || typeof body.evidence !== "string" || (body.commercialUse !== "allowed" && body.commercialUse !== "prohibited")
+      || (body.expires !== undefined && typeof body.expires !== "string")) throw new HttpError(400, "invalid_body");
+    await guarded(async () => {
+     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act: {
+      kind: "grant_consent", productionId: address.productionId, projectId: body.projectId, subject: body.subject,
+      evidence: body.evidence, commercialUse: body.commercialUse, ...(body.expires === undefined ? {} : { expires: body.expires }),
+     } }, studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
+    });
+   },
+  },
+  {
+   method: "POST", path: "/api/studio/productions/:id/consent",
+   handle: async (ctx) => {
+    const session = await requireSignedInWrite(ctx), address = await guarded(() => addressOf(rt, ctx, session.accountId));
+    const body = bodyOf(ctx, ["challengeId", "response"]);
+    if (typeof body.challengeId !== "string" || !CHALLENGE_ID.test(body.challengeId) || body.response === undefined) throw new HttpError(400, "invalid_body");
+    await guarded(async () => {
+     const challenge = await rt.db.get<OwnerActChallengeRecord>(ownerActChallengePath(session.accountId, body.challengeId as string));
+     if (challenge === null || challenge.act.kind !== "grant_consent" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
+     const actor = owner(session.accountId);
+     const record = await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, {
+      ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))),
+      verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }),
+     });
+     ctx.json(200, { ok: true, grant: record.after });
     });
    },
   },

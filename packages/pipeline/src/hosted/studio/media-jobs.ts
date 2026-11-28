@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import { defaultClassRoutingRecords } from "../../../../core/src/default-class-routing.ts";
-import { OPERATION_CLASSES, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
+import { OPERATION_CLASSES, owningStation, type OperationClass, type ServiceCapability } from "../../../../core/src/operation-classes.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { studioRequestShape } from "./request-shape.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
@@ -27,12 +27,14 @@ import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.t
 import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
 import { animaticGreenlightBudgetId, assertAnimaticSpendStillAuthorized, STUDIO_GREENLIGHT_HELD_DETAIL, StudioGreenlightGone } from "./animatic-greenlight.ts";
+import { assertStudioListeningAuthorization, assertStudioListeningCallsCurrent, STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL, StudioListeningAcceptanceGone } from "./audio/authorization.ts";
+import { productionMedium } from "./commission-store.ts";
 import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
 import { isRecordedMadeAssetRefusal, proposeStudioMadeAsset } from "./asset-result.ts";
 import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
 import { prepareStudioAssetFeeQuoteInTransaction, verifyStudioAssetFeeHistoryInTransaction } from "./asset-fees.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
-import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult, type StudioStudyAuthorization } from "./contract.ts";
+import { studioDigest, type StudioCredentials, type StudioInputRef, type StudioListeningRoughAuthorization, type StudioMediaActionPayload, type StudioMediaJobView, type StudioMediaOutcome, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaResultTarget, type StudioMediaTransport, type StudioPrepareContext, type StudioPricing, type StudioQuoteSource, type StudioSendContext, type StudioSendResult, type StudioStudyAuthorization } from "./contract.ts";
 import type { StudioStudySource } from "./contract.ts";
 import { assertStudioLease, asJson, outstandingStudioActions, sameStudioCommitFence, studioCommitFence, studioCommitFenceReviewLast, StudioControllerRefused, type StudioAddress, type StudioCommitFence } from "./controller-core.ts";
 import { loadStudioGenerationContext } from "./generation.ts";
@@ -68,10 +70,12 @@ export interface StudioMediaJobInput {
  readonly plannedInputDigest?: string | undefined;
  /** A paid animatic source: queued, and admitted, only while the board's greenlight stands. Not part of the job's identity. */
  readonly requiresGreenlight?: true;
+ readonly listeningAuthorization?: StudioListeningRoughAuthorization;
 }
 
 export interface StudioMediaEnqueueOptions {
  readonly clock?: () => number;
+ readonly release?: StudioGateRelease | null;
  /** The epoch the caller began in; the enqueue writes nothing if the production has moved to another epoch. */
  readonly expectedWorkEpoch?: string | null;
  /** A study released by a Resume carries its release identity and its named source, and neither appears otherwise. */
@@ -119,6 +123,13 @@ export interface StudioMediaRuntime {
  readonly resultStore?: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, guard: (tx: StateTransaction) => Promise<void>) => ArtifactStore;
 }
 export interface StudioMediaStep { readonly kind: "sent" | "polled" | "finished" | "held" | "nothing"; readonly nextAtMs: number | null }
+export class StudioMediaSlotBusy extends StateConflict {
+ constructor() { super("an action is outstanding for this production"); this.name = "StudioMediaSlotBusy"; }
+}
+export class StudioListeningAttemptsExhausted extends StateConflict {
+ constructor() { super("The listening source reached its retry limit. Nothing was sent, and nothing stays reserved."); this.name = "StudioListeningAttemptsExhausted"; }
+}
+export const STUDIO_LISTENING_MAX_ATTEMPTS = 32;
 
 const SYSTEM = { kind: "system", component: "studio.media" } as const;
 const EDIT_DETAIL = "an edit runs only as a step of changing a still or a shot by a note, or of staging a real product";
@@ -156,6 +167,10 @@ const studyAuthorizationSchema = z.object({
   series: z.object({ id: nonempty(200), index: digestSchema }).strict().nullable(),
  }).strict(),
 }).strict();
+const listeningAuthorizationSchema = z.object({
+ greenlightDecisionId: nonempty(200),
+ stages: z.array(z.object({ id: z.enum(["pages", "bridges"]), callId: z.string().regex(/^call_[A-Za-z0-9_-]{1,123}$/), bindingDigest: digestSchema, headDigest: digestSchema, artifacts: z.array(artifactRefSchema) }).strict()).length(2),
+}).strict();
 const jobSchema = z.object({
  operationClass: operationClassSchema,
  unit: z.object({ kind: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/), id: stepComponent }).strict(),
@@ -171,6 +186,7 @@ const jobSchema = z.object({
  studyAuthorization: studyAuthorizationSchema.optional(),
  plannedInputDigest: digestSchema.optional(),
  requiresGreenlight: z.literal(true).optional(),
+ listeningAuthorization: listeningAuthorizationSchema.optional(),
 }).strict();
 
 /** Library results live under their layer; production results keep their requested artifact id. */
@@ -295,23 +311,39 @@ function mediaStep(address: StudioAddress, value: Pick<StudioMediaJobInput, "uni
  return { logicalStepId, actionId: hostedActionId(address.productionId, logicalStepId, studioDigest(logicalStepId)) };
 }
 
-/** A paid animatic source held only because the greenlight did not stand: nothing was sent, and nothing stays reserved. */
-function isGreenlightHold(action: Action): boolean {
+/** A held listening source is retried only when every recorded operation is known not to have been sent. */
+async function isUnsentListeningHold(db: StateDatabase, address: StudioAddress, action: Action): Promise<boolean> {
  const outcome = action.status === "succeeded" ? action.result as unknown as StudioMediaOutcome | null : null;
- return outcome !== null && outcome.outcome === "held" && outcome.reason === "prohibition" && outcome.detail === STUDIO_GREENLIGHT_HELD_DETAIL;
+ const payload = action.payload as unknown as StudioMediaActionPayload;
+ if (payload.listeningAuthorization === undefined || outcome?.outcome !== "held" || outcome.reason !== "route_unavailable") return false;
+ const index = await db.get<ActionOperationIndex>(hostedActionOperationIndexPath(address.accountId, action.id));
+ if (index === null) {
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId)));
+  return operation === null;
+ }
+ const membership = await prepareActionOperationMembership(db, address.accountId, address.productionId, action.id);
+ if (membership.operationIds.length === 0) {
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, await currentHostedOperationId(db, address.accountId, address.productionId, payload.logicalStepId)));
+  if (operation !== null) return false;
+ }
+ for (const id of membership.operationIds) {
+  const operation = await db.get<ProviderOperation>(hostedOperationPath(address.accountId, id));
+  if (!operation || operation.parentActionId !== action.id || operation.state !== "not_submitted" || operation.dispatchConsumed === true) return false;
+ }
+ return true;
 }
 
-/**
- * The job at the first attempt of its step that is not a greenlight hold. A source held that way ended its action, and the same
- * step names the same action, so asking for the source again under a standing greenlight would find the hold and queue nothing.
- * Each such hold is left as it is and the next attempt is the retry. A source that was sent, or held for any other reason, is not
- * walked past: it is the step's action.
- */
+/** Keep old attempts immutable, advancing only past holds proven unsent. */
 async function afterGreenlightHolds(db: StateDatabase, address: StudioAddress, value: StudioMediaJobInput): Promise<StudioMediaJobInput> {
- for (let attempt = value.attempt; Number.isSafeInteger(attempt); attempt++) {
+ const maxScannedAttempts = value.listeningAuthorization === undefined ? Number.MAX_SAFE_INTEGER : STUDIO_LISTENING_MAX_ATTEMPTS;
+ for (let offset = 0; offset < maxScannedAttempts && Number.isSafeInteger(value.attempt + offset); offset++) {
+  const attempt = value.attempt + offset;
   const held = await db.get<Action>(hostedActionPath(address.accountId, mediaStep(address, { ...value, attempt }).actionId));
-  if (held === null || !isGreenlightHold(held)) return attempt === value.attempt ? value : { ...value, attempt };
+  const outcome = held?.status === "succeeded" ? held.result as unknown as StudioMediaOutcome | null : null;
+  const approvalHold = outcome?.outcome === "held" && outcome.reason === "prohibition" && (outcome.detail === STUDIO_GREENLIGHT_HELD_DETAIL || (value.listeningAuthorization !== undefined && outcome.detail === STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL));
+  if (held === null || (!approvalHold && !await isUnsentListeningHold(db, address, held))) return attempt === value.attempt ? value : { ...value, attempt };
  }
+ if (value.listeningAuthorization !== undefined) throw new StudioListeningAttemptsExhausted();
  throw new StateConflict("media step attempts are exhausted");
 }
 
@@ -330,7 +362,7 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
  if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
  const { plannedInputDigest: _planned, ...unplanned } = value;
  const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
- const { priorOutcome: _priorOutcome, studyAuthorization, requiresGreenlight: _requiresGreenlight, ...bindingInput } = normalized;
+ const { priorOutcome: _priorOutcome, studyAuthorization, requiresGreenlight: _requiresGreenlight, listeningAuthorization: _listeningAuthorization, ...bindingInput } = normalized;
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
  const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });
  const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
@@ -392,10 +424,15 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  if (production === null || (!library && !isStudioState(production.state)) || production.status !== "active") throw new StateConflict("media job address is not an active studio production or library");
  if (library) throw new StateConflict("library media job is not permitted without a verified asset generation request");
  if (value.stationId === null || value.scope !== null) throw new StateConflict("media job is not permitted at this address");
- if (definition.owningStation.kind === "fixed" && value.stationId !== definition.owningStation.station) throw new StateConflict("media job station does not own its class");
+ const medium = await productionMedium(db, address);
+ const listeningSource = medium === "audio" && isAnimaticSource(value.operationClass, value.result);
+ if (value.stationId !== owningStation(value.operationClass, value.stationId, medium)) throw new StateConflict("media job station does not own its class");
+ if (listeningSource && (value.requiresGreenlight !== true || value.listeningAuthorization === undefined)) throw new StateConflict("a listening source requires its recorded approvals");
+ if (!listeningSource && value.listeningAuthorization !== undefined) throw new StateConflict("listening authorization does not match this job");
  // The fence is read before anything it fences: the greenlight and the plan are read after it, so a decision or an artifact committed after this read moves the fence the transaction compares, and one committed before it is seen by them.
  const fence = await studioCommitFence(db, address);
- if (value.requiresGreenlight === true) await assertAnimaticSpendStillAuthorized(db, address, null);
+ if (value.requiresGreenlight === true) await assertAnimaticSpendStillAuthorized(db, address, options.release ?? null);
+ if (value.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, options.release, value.listeningAuthorization);
  // A source held only because the greenlight did not stand ended its action: its retry is the next attempt of its step.
  const planned = await planStudioMediaJob(db, address, value.requiresGreenlight === true ? await afterGreenlightHolds(db, address, value) : value);
  const { logicalStepId, boardBinding, normalized, result, inputDigest, actionId } = planned;
@@ -425,13 +462,13 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
   return { actionId, payload: stored };
  }
  const blocking = await blockingStudioActions(db, address, outstanding, options.expectedWorkEpoch);
- if (blocking.length > 0) throw new StateConflict("an action is outstanding for this production");
+ if (blocking.length > 0) throw listeningSource ? new StudioMediaSlotBusy() : new StateConflict("an action is outstanding for this production");
  const expectedOrdinal = await nextStudioAdmissionOrdinal(db, address.accountId, { productionId: address.productionId, logicalStepId, inputBindingDigest: inputDigest });
  const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) };
  const clock = options.clock ?? Date.now;
  // The confirmed price this job counts against: its call's, or for a paid animatic source the board's standing greenlight's.
  const spendBudgetId = options.spendBudgetId ?? (value.studyAuthorization !== undefined ? studioCallBudgetId("stage_call", value.studyAuthorization.callId)
-  : value.requiresGreenlight === true ? await animaticGreenlightBudgetId(db, address, null) : undefined);
+  : value.requiresGreenlight === true ? await animaticGreenlightBudgetId(db, address, options.release ?? null) : undefined);
  const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
  try {
   await repository.enqueue({
@@ -447,6 +484,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
     const current = await studioCommitFence(tx, address);
     if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before enqueue");
     if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
+    if (value.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, value.listeningAuthorization);
     const writeRequest = options.guard === undefined ? undefined : await options.guard(tx, actionId);
     const markOpen = await prepareStudioOpenWork(tx, address, clock());
     markOpen();
@@ -455,7 +493,10 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
   });
  } catch (error) {
   const concurrent = await db.get<Action>(hostedActionPath(address.accountId, actionId));
-  if (concurrent === null) throw error;
+  if (concurrent === null) {
+   if (listeningSource && error instanceof StateConflict && (await blockingStudioActions(db, address, await outstandingStudioActions(db, address), options.expectedWorkEpoch)).length > 0) throw new StudioMediaSlotBusy();
+   throw error;
+  }
   const stored = payloadOf(concurrent, address);
   if (stored.logicalStepId !== logicalStepId || stored.inputDigest !== inputDigest) throw error;
   return { actionId, payload: stored };
@@ -601,8 +642,20 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   }
  }
  const fence = await studioCommitFence(db, address);
+ if (isAnimaticSource(payload.operationClass, payload.result) && await productionMedium(db, address) === "audio"
+  && (payload.requiresGreenlight !== true || payload.stationId !== "screening" || !listeningAuthorizationSchema.safeParse(payload.listeningAuthorization).success)) {
+  throw new StudioAdmissionHeld("prohibition", STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL);
+ }
  // A paid animatic source is bought only while the board's greenlight stands. Decided after the fence above is read: a decision committed after that read moves the fence the reservation compares, and one committed before it is seen here.
  if (payload.requiresGreenlight === true) {
+  if (payload.listeningAuthorization !== undefined) {
+   try { await assertStudioListeningAuthorization(db, address, runtime.release, payload.listeningAuthorization); }
+   catch (error) {
+    if (error instanceof StudioListeningAcceptanceGone) throw new StudioAdmissionHeld("prohibition", STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL);
+    if (error instanceof StudioGreenlightGone) throw new StudioAdmissionHeld("prohibition", STUDIO_GREENLIGHT_HELD_DETAIL);
+    throw error;
+   }
+  }
   try { await assertAnimaticSpendStillAuthorized(db, address, runtime.release); }
   catch (error) {
    if (error instanceof StudioGreenlightGone) throw new StudioAdmissionHeld("prohibition", STUDIO_GREENLIGHT_HELD_DETAIL);
@@ -686,14 +739,22 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
    const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
    if ((action?.payload as unknown as StudioMediaActionPayload | undefined)?.requiresGreenlight !== true) return null;
    const greenlightFence = await studioCommitFence(db, address);
-   await assertAnimaticSpendStillAuthorized(db, address, runtime.release);
+   const payload = action!.payload as unknown as StudioMediaActionPayload;
+   if (payload.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, runtime.release, payload.listeningAuthorization);
+   else await assertAnimaticSpendStillAuthorized(db, address, runtime.release);
    return { greenlightFence };
+  },
+  quote: async (tx, context) => {
+   const payload = context.action.payload as unknown as StudioMediaActionPayload;
+   if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
+   return base.quote!(tx, context);
   },
   dispatch: async (tx, context) => {
    await base.dispatch(tx, context);
    const payload = context.action.payload as unknown as StudioMediaActionPayload;
    if (context.phase !== "dispatch") return;
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, studyAuthorizationSchema.parse(payload.studyAuthorization), false);
+   if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
    if (payload.requiresGreenlight === true) {
     const asked = (context.preparedAuthority as { readonly greenlightFence?: StudioCommitFence } | null | undefined)?.greenlightFence;
     const now = await studioCommitFence(tx, address);
@@ -971,10 +1032,12 @@ type MediaDispatchable = Pick<PreparedStudioAdmission<StudioMediaRequest, Studio
  * the second fence read the artifacts, moves the head or the digest and refuses the request. Only a commit after the head's read, or
  * an artifact committed after its own index was read in the second fence, lands in the window: a request already in flight.
  */
-async function assertGreenlightAtWire(db: StateDatabase, address: StudioAddress, release: StudioGateRelease): Promise<void> {
+async function assertGreenlightAtWire(db: StateDatabase, address: StudioAddress, release: StudioGateRelease, payload: StudioMediaActionPayload): Promise<void> {
  const before = await studioCommitFence(db, address);
- await assertAnimaticSpendStillAuthorized(db, address, release);
+ if (payload.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, release, payload.listeningAuthorization);
+ else await assertAnimaticSpendStillAuthorized(db, address, release);
  if (!sameStudioCommitFence(before, await studioCommitFenceReviewLast(db, address))) throw new StudioGreenlightGone();
+ if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(db, address, payload.listeningAuthorization);
 }
 
 /**
@@ -982,11 +1045,19 @@ async function assertGreenlightAtWire(db: StateDatabase, address: StudioAddress,
  * generic fence conflict (a rejection landing between the check that precedes the permit and the transaction that issues it) while
  * the greenlight does not stand now. Anything else, including a conflict with the greenlight standing, keeps its own ending.
  */
-async function greenlightGone(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, runtime: StudioMediaRuntime, error: unknown): Promise<boolean> {
- if (error instanceof StudioGreenlightGone) return true;
- if (payload.requiresGreenlight !== true || !(error instanceof StateConflict) || error instanceof StudioCatalogChanged) return false;
- try { await assertAnimaticSpendStillAuthorized(db, address, runtime.release); return false; }
- catch (again) { return again instanceof StudioGreenlightGone; }
+async function approvalGone(db: StateDatabase, address: StudioAddress, payload: StudioMediaActionPayload, runtime: StudioMediaRuntime, error: unknown): Promise<"greenlight_gone" | "listening_acceptance_gone" | null> {
+ if (error instanceof StudioListeningAcceptanceGone) return "listening_acceptance_gone";
+ if (error instanceof StudioGreenlightGone) return "greenlight_gone";
+ if (payload.requiresGreenlight !== true || !(error instanceof StateConflict) || error instanceof StudioCatalogChanged) return null;
+ try {
+  if (payload.listeningAuthorization !== undefined) await assertStudioListeningAuthorization(db, address, runtime.release, payload.listeningAuthorization);
+  else await assertAnimaticSpendStillAuthorized(db, address, runtime.release);
+  return null;
+ } catch (again) {
+  if (again instanceof StudioListeningAcceptanceGone) return "listening_acceptance_gone";
+  if (again instanceof StudioGreenlightGone) return "greenlight_gone";
+  throw again;
+ }
 }
 
 async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation, prepared: MediaDispatchable, permit?: DispatchPermit): Promise<StudioMediaStep> {
@@ -1008,11 +1079,11 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
   const current = await operations.getOperation(operation.id);
   if (current === null || !(current.state === "reserved" || (current.state === "dispatching" && current.dispatchConsumed === false))) throw error;
   // The greenlight can go between the check that precedes the permit and the transaction that issues or consumes it, which then reports the reservation's fence: a generic conflict.
-  const gone = await greenlightGone(db, address, payload, runtime, error);
-  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : gone ? { reason: "greenlight_gone" as const } : {}) });
+  const gone = await approvalGone(db, address, payload, runtime, error);
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : gone ? { reason: gone } : {}) });
   if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
   // The greenlight was gone before the permit was consumed: the reservation is released above, nothing was sent, and the source is held as it is at admission.
-  if (gone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  if (gone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: gone === "listening_acceptance_gone" ? STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL : STUDIO_GREENLIGHT_HELD_DETAIL });
   const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
   if (declined) await armDeclinedAssetCompletion(db, address, lease, revision, runtime);
   // The reservation was released unsent. A grant withdrawn since it was made is a hold with the sentence, not a bare not-submitted.
@@ -1022,22 +1093,26 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
  }
  const fetchState = { refusal: null } as StudioMediaFetchState;
  let sent: StudioSendResult;
- let refusedAtWire = false;
+ let refusedAtWire: "greenlight_gone" | "listening_acceptance_gone" | null = null;
  try {
   sent = await withHostedExecution(() => withHostedSpendAuthority(async (transport) => {
    if (operationTransportDigest(transport) !== prepared.transportDigest) throw new StateConflict("media submit differs from its authorized transport");
    await assertClaim(db, address, lease, revision, runtime);
    // A paid animatic source is sent only while the board's greenlight stands, asked last: in the continuation that makes the request.
    if (payload.requiresGreenlight === true) {
-    try { await assertGreenlightAtWire(db, address, runtime.release); }
-    catch (error) { if (error instanceof StudioGreenlightGone) refusedAtWire = true; throw error; }
+    try { await assertGreenlightAtWire(db, address, runtime.release, payload); }
+    catch (error) {
+     if (error instanceof StudioGreenlightGone) refusedAtWire = "greenlight_gone";
+     if (error instanceof StudioListeningAcceptanceGone) refusedAtWire = "listening_acceptance_gone";
+     throw error;
+    }
    }
   }, () => runtime.transport.send({ operationClass: payload.operationClass, transport: prepared.transport, handle: prepared.handle }, sendContext(address, operation, payload, key, runtime, lease, fetchState))));
  } catch (error) { sent = { providerJobId: null, failed: error instanceof Error ? error.message : String(error) }; }
  // The authority threw ahead of the scope's one request, so none was made: the consumed permit is released, and the source is held as it is at admission.
  if (refusedAtWire) {
-  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), refusedBeforeWire: sendPermit, reason: "greenlight_gone" });
-  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+  await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), refusedBeforeWire: sendPermit, reason: refusedAtWire });
+  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: refusedAtWire === "listening_acceptance_gone" ? STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL : STUDIO_GREENLIGHT_HELD_DETAIL });
  }
  try {
   if (sent.providerJobId !== null) await operations.recordAcknowledgement(sendPermit, sent.providerJobId, operationInputDigest({ providerJobId: sent.providerJobId, transportDigest: prepared.transportDigest }), { guard: guardClaim(address, lease, revision, runtime) });
@@ -1248,6 +1323,7 @@ async function admitAndDispatch(db: StateDatabase, address: StudioAddress, lease
   if (error instanceof StudioCallBudgetExceeded) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "spend_refused", detail: error.message });
   // A withdrawal that lands before the reservation stops it inside the transaction: nothing was reserved, so the work is held with the sentence.
   if (error instanceof StudioRightsHeld) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
+  if (error instanceof StudioListeningAcceptanceGone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL });
   throw error;
  }
  if (result.disposition !== "send") throw new StateConflict("media operation is already in flight");
@@ -1308,6 +1384,7 @@ export async function advanceStudioMediaJob(db: StateDatabase, address: StudioAd
     if (operation.notSubmittedReason === "catalog_changed") return await admitAndDispatch(db, address, lease, production.revision, runtime, payload);
     // A permit released because the greenlight was gone, by a worker that died before it ended the action, ends as the same hold.
     if (operation.notSubmittedReason === "greenlight_gone") return await finish(db, address, lease, production.revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_GREENLIGHT_HELD_DETAIL });
+    if (operation.notSubmittedReason === "listening_acceptance_gone") return await finish(db, address, lease, production.revision, runtime, { outcome: "held", reason: "prohibition", detail: STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL });
     return await finish(db, address, lease, production.revision, runtime, { outcome: "not_submitted", operationId: operation.id });
    }
    if (operation.state === "unknown" || (operation.state === "dispatching" && operation.dispatchConsumed === true)) {

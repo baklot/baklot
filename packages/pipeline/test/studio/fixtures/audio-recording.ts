@@ -59,8 +59,8 @@ export async function audioRecordingFixture(options: { readonly accountId?: stri
  const media = { store, tool: null, jobs: { async start() { return false; } }, async notify() {} };
  const rt: StudioRuntime = { ...runtimeWithFixedReadiness({ db, clock: AUDIO_CLOCK, leaseMs: 60_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null }), media };
  const layer = { kind: "project" as const, projectId: "own" };
- async function grant(subject = "person-a", expires?: string): Promise<RightsRecord> {
-  const record: RightsRecord = { schemaVersion: 1, useId: `grant-${subject}`, kind: "consent", subject, scope: "project", scopeId: "own", evidenceDigest: studioDigest(`release-${subject}`), terms: { commercialUse: "allowed", territory: "worldwide", ...(expires === undefined ? {} : { expires }) }, recordedBy: person, recordedAt: new Date(AUDIO_NOW - 60_000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null };
+ async function grant(subject = "person-a", expires?: string, commercialUse: "allowed" | "prohibited" = "allowed"): Promise<RightsRecord> {
+  const record: RightsRecord = { schemaVersion: 1, useId: `grant-${subject}`, kind: "consent", subject, scope: "project", scopeId: "own", evidenceDigest: studioDigest(`release-${subject}`), terms: { commercialUse, territory: "worldwide", ...(expires === undefined ? {} : { expires }) }, recordedBy: person, recordedAt: new Date(AUDIO_NOW - 60_000).toISOString(), status: "active", withdrawnAt: null, withdrawnBy: null, cites: null };
   await recordStudioRights(db, accountId, layer, record);
   return record;
  }

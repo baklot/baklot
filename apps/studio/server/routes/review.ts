@@ -2,6 +2,7 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { validateReviewMediaRecord, type ReviewMediaFailure } from "../../../../packages/core/src/studio/review-media.ts";
 import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
@@ -229,7 +230,12 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
             || checked.value.version > currentVersion) throw new HttpError(404, "not_found");
           const read = await studioReviewMediaFor(rt.db, access.address, stageId, checked.value.version);
           if (read === null || read.record.id !== id) throw new HttpError(404, "not_found");
-          await rt.db.transaction(async (tx) => { await assertStudioNoteStageAccess(tx, access, stageId); await assertStudioReviewFence(tx, access, call); });
+          const consentSnapshot = await captureStudioAudioConsent(rt.db, access.address);
+          await rt.db.transaction(async (tx) => {
+            await assertStudioNoteStageAccess(tx, access, stageId);
+            await assertStudioReviewFence(tx, access, call);
+            if (!(await studioAudioReviewConsent(tx, access.address, new Date((rt.clock ?? Date.now)()).toISOString(), consentSnapshot)).covered) throw new HttpError(404, "not_found");
+          });
           const state = read.state.state;
           const line = state === "finished" ? "" : state === "failed" && read.state.failure !== null
             ? `The review copy could not be made. ${FAILURE_LINES[read.state.failure.code]}` : "Preparing this for review.";

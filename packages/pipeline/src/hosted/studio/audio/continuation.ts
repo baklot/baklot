@@ -1,11 +1,16 @@
 import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent-work.ts";
+import { hostedActionPath, type Action } from "../../production-state.ts";
 import type { StudioAct } from "../act.ts";
 import { animaticSpendStillAuthorized } from "../animatic-greenlight.ts";
-import { INTENT_UNIT, studioDigest, studioReviewHeadPath, type StudioRuntime } from "../contract.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../call-budget.ts";
+import { INTENT_UNIT, studioDigest, studioReviewHeadPath, type StudioMediaActionPayload, type StudioRuntime } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "../controller-core.ts";
 import { studioArtifactCurrency, studioGateBinding } from "../graph.ts";
+import { StudioProductionWaiting } from "../held-gates.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "../library.ts";
+import { STUDIO_MEDIA_ACTION_KIND } from "../kind.ts";
+import { StudioListeningAttemptsExhausted, StudioMediaSlotBusy } from "../media-jobs.ts";
 import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from "../review.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { makeStudioListeningRough, readStudioListeningRoughAcceptance, StudioListeningRoughRefused, type StudioListeningRoughProgress } from "./listening-rough.ts";
@@ -36,15 +41,30 @@ export async function studioListeningRoughDue(rt: StudioRuntime, address: Studio
 }
 
 /** An act wakes at most the next source or render under that act's work epoch. */
-export async function advanceStudioListeningRoughAfterAct(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null): Promise<StudioListeningRoughProgress | null> {
+export async function advanceStudioListeningRoughAfterAct(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null): Promise<StudioListeningRoughProgress | null> {
   if (rt.media?.tool?.listeningRough === undefined) return null;
   const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   const runtime = { ...rt, db: fenced.db };
   const startedBy = await dueApproval(runtime, address);
   if (startedBy === null) return null;
+  const accepted = await readStudioListeningRoughAcceptance(runtime, address);
+  let spendBudgetId: string | undefined;
+  if (act.kind === "stage_call" && accepted?.some((stage) => stage.id === act.stageId && stage.callId === act.callId)) {
+    const id = studioCallBudgetId("stage_call", act.callId);
+    if (await readStudioCallBudget(runtime.db, address, id) !== null) spendBudgetId = id;
+  } else if (act.kind === "action_finished") {
+    const action = await runtime.db.get<Action>(hostedActionPath(address.accountId, act.actionId));
+    const payload = action?.payload as unknown as StudioMediaActionPayload | undefined;
+    if (action?.kind === STUDIO_MEDIA_ACTION_KIND && action.spendBudgetId !== undefined && payload?.listeningAuthorization?.greenlightDecisionId === startedBy.id
+      && studioDigest(payload.listeningAuthorization.stages) === studioDigest(accepted) && await readStudioCallBudget(runtime.db, address, action.spendBudgetId) !== null) {
+      spendBudgetId = action.spendBudgetId;
+    }
+  }
   try {
-    return await makeStudioListeningRough(runtime, address, { startedBy, expectedEpoch: fenced.epoch });
+    return await makeStudioListeningRough(runtime, address, { startedBy, expectedEpoch: fenced.epoch, ...(spendBudgetId === undefined ? {} : { spendBudgetId }) });
   } catch (error) {
+    if (error instanceof StudioMediaSlotBusy) throw new StudioProductionWaiting();
+    if (error instanceof StudioListeningAttemptsExhausted) return { kind: "held", detail: error.message };
     if (error instanceof StudioListeningRoughRefused) return { kind: "held", detail: error.message };
     throw error;
   }

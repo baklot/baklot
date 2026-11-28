@@ -9,6 +9,7 @@ import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
 import { stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
+import { guestConsent } from "../stage/guest-consent.ts";
 import { type ComposerState, stageNotes } from "../stage/notes.ts";
 import { shareOffer } from "../stage/share.ts";
 import { STUDIO_CLIENT_STAGE_MODULES } from "../stages/index.ts";
@@ -145,7 +146,8 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
 
   // Sharing posts the state the page shows, so a stage that changed since it was read is refused, not shared.
   const share = shareOffer(view, () => api.shareStage(session.csrfToken, view.productionId, { stageId: view.stage.id, viewDigest: view.viewDigest }), (path) => actions.go(path));
-  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), share, notesNode, stageEvidence(view));
+  const consent = view.stage.id === "people" && view.viewer.kind === "owner" ? guestConsent(view.productionId, session.csrfToken) : null;
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), consent, share, notesNode, stageEvidence(view));
   drawNotes();
   attachRegionPickers(canvas, (pending) => showComposer(null, pending), () => {
     if (composer.pending === null) return;
