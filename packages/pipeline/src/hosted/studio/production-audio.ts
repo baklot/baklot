@@ -105,6 +105,8 @@ export interface StudioProductionVoiceRead {
  readonly id: string;
  readonly narrated: boolean;
  readonly text: string;
+ /** Who says it: the voice check compares each take with this speaker's cast voice, so a change of speaker moves the binding. */
+ readonly speakerId: string;
 }
 
 /**
@@ -114,7 +116,7 @@ export interface StudioProductionVoiceRead {
  */
 export function studioProductionVoiceReads(plan: ProductionPlanV3): readonly StudioProductionVoiceRead[] {
  const narration = new Set(plan.narration.map((cue) => cue.id));
- return studioProductionVoiceLines(plan).map((line) => ({ id: line.id, narrated: narration.has(line.id), text: line.text }));
+ return studioProductionVoiceLines(plan).map((line) => ({ id: line.id, narrated: narration.has(line.id), text: line.text, speakerId: line.speakerId }));
 }
 
 /** A cast voice must explicitly name both its provider and voice id; this function makes no rights decision. */
