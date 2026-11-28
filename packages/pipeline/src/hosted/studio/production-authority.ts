@@ -34,10 +34,10 @@ const RETRY_ID = /^retry_[a-f0-9]{32}$/;
 export const studioActPaths = {
   call: (address: StudioAddress, stageId: string, callId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageCalls/${stageId}/records/${callId}`,
   note: (address: StudioAddress, stageId: string, noteId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/stageNotes/${stageId}/records/${noteId}`,
-  retry: (address: StudioAddress, retryId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/retries/${retryId}`,
+  retry: (address: StudioAddress, retryId: string): string => `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/retry-${retryId}`,
   /** The use of one act on one step: the same act on the same shot and kind is the same key. */
   use: (address: StudioAddress, act: StudioGenerationAuthority, shotId: string, kind: "still" | "take"): string =>
-    `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/uses/${studioDigest({ act: studioDigest(act), shotId, kind }).slice("sha256:".length)}`,
+    `${hostedProductionPath(address.accountId, address.productionId)}/studioWork/use-${studioDigest({ act: studioDigest(act), shotId, kind }).slice("sha256:".length)}`,
 } as const;
 
 /** The shot a note is pinned to (anchors.ts: studioAnchorShot). */

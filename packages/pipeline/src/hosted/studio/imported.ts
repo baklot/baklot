@@ -53,6 +53,8 @@ const IMPORT_SYSTEM: Extract<Principal, { readonly kind: "system" }> = { kind: "
 const RECORD_TEXT_LIMIT = 1024 * 1024;
 const WRITE_BATCH = 32;
 const IMPORTED_BASE = "imported";
+const IMPORTED_STAGES = "importedStages";
+const IMPORTED_RECORDS = "importedRecords";
 
 export const IMPORTED_NOTHING = "The import has nothing for this stage.";
 export const IMPORTED_BANNER_NOTE = "Nothing here can change or spend. A call you make here records your review and starts nothing.";
@@ -103,15 +105,16 @@ export function importedRecordIdOf(source: string, sha256: string): string {
   return `r-${createHash("sha256").update(`${source}\n${sha256}`, "utf8").digest("hex").slice(0, 24)}`;
 }
 
+/** Every path below is one document: the production document's four segments and one collection and document pair, so six. Firestore refuses any other count. */
 export function importedIndexPath(address: StudioAddress): string {
   return `${hostedProductionPath(address.accountId, address.productionId)}/${IMPORTED_BASE}/index`;
 }
 export function importedStageHeadPath(address: StudioAddress, stageId: StageId): string {
-  return `${hostedProductionPath(address.accountId, address.productionId)}/${IMPORTED_BASE}/stages/${stageId}`;
+  return `${hostedProductionPath(address.accountId, address.productionId)}/${IMPORTED_STAGES}/${stageId}`;
 }
 export function importedRecordPath(address: StudioAddress, recordId: string): string {
   if (!/^r-[0-9a-f]{24}$/.test(recordId)) throw new StudioViewRefused("not_found", "record not found");
-  return `${hostedProductionPath(address.accountId, address.productionId)}/${IMPORTED_BASE}/records/${recordId}`;
+  return `${hostedProductionPath(address.accountId, address.productionId)}/${IMPORTED_RECORDS}/${recordId}`;
 }
 
 /** The words that name where an import came from. */

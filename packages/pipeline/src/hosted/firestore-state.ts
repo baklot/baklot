@@ -2,18 +2,20 @@ import type { Firestore, Transaction } from "@google-cloud/firestore";
 import type { Action, StateDatabase, StateTransaction } from "./production-state.ts";
 import { encodeFirestoreDocument, decodeFirestoreDocument } from "./firestore-codec.ts";
 import { assertOutsideStateTransaction, runStateTransactionBody } from "./state-transaction-guard.ts";
+import { assertFirestoreDocumentPath } from "./firestore-path.ts";
 
 /** Wrap an existing Firestore transaction so direct services use the same
  * versioned encoding as the state repository. */
 export function adaptFirestoreTransaction(firestore: Firestore, transaction: Transaction): StateTransaction {
  return {
   get: async <V>(path: string): Promise<V | null> => {
+   assertFirestoreDocumentPath(path);
    const snapshot = await transaction.get(firestore.doc(path));
    return snapshot.exists ? decodeFirestoreDocument(snapshot.data()) as V : null;
   },
-  create: <V>(path: string, value: V): void => { transaction.create(firestore.doc(path), encodeFirestoreDocument(value)); },
-  set: <V>(path: string, value: V): void => { transaction.set(firestore.doc(path), encodeFirestoreDocument(value)); },
-  delete: (path: string): void => { transaction.delete(firestore.doc(path)); },
+  create: <V>(path: string, value: V): void => { assertFirestoreDocumentPath(path); transaction.create(firestore.doc(path), encodeFirestoreDocument(value)); },
+  set: <V>(path: string, value: V): void => { assertFirestoreDocumentPath(path); transaction.set(firestore.doc(path), encodeFirestoreDocument(value)); },
+  delete: (path: string): void => { assertFirestoreDocumentPath(path); transaction.delete(firestore.doc(path)); },
  };
 }
 
@@ -27,6 +29,7 @@ export class FirestoreStateDatabase implements StateDatabase {
  }
  async get<T>(path: string): Promise<T | null> {
   assertOutsideStateTransaction();
+  assertFirestoreDocumentPath(path);
   const snapshot = await this.firestore.doc(path).get();
   return snapshot.exists ? decodeFirestoreDocument(snapshot.data()) as T : null;
  }
