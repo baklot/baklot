@@ -44,6 +44,7 @@ import { techniqueScreen } from "./screens/technique.ts";
 import { sharedRefusal } from "./shared-refusals.ts";
 import { loadChecksStyles } from "./checks-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
+import { loadBoardStyles } from "./board-styles.ts";
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import { signWithPasskey } from "./webauthn.ts";
@@ -677,6 +678,8 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const view = await api.stage(productionId, stageId);
   // A stage with its own lazy sheet has it in before it is drawn, so it never shows unstyled; a sheet that failed draws plain.
   await STUDIO_CLIENT_STAGE_MODULES[view.stage.id].styles?.().catch(() => undefined);
+  // The storyboard viewer's sheet is lazy: it is in before the board is drawn, so the board never shows unstyled.
+  if (view.stage.id === "storyboard") await loadBoardStyles();
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { StudioCallBudgetExceeded, studioCallBudgetId } from "./call-budget.ts";
 import { z } from "zod";
 import type { ArtifactDigest } from "../../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../../core/src/ports.ts";
@@ -25,7 +26,7 @@ import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConf
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { admitStudioRequest, capIn, createStudioOperationAuthority, loadStudioAdmissionFacts, selectionDraftOver, storedRoutingOf, StudioAdmissionHeld, StudioCatalogChanged, type PreparedStudioAdmission, type StudioAdmissionContext, type StudioReadmissionBound } from "./admission.ts";
-import { assertAnimaticSpendStillAuthorized, STUDIO_GREENLIGHT_HELD_DETAIL, StudioGreenlightGone } from "./animatic-greenlight.ts";
+import { animaticGreenlightBudgetId, assertAnimaticSpendStillAuthorized, STUDIO_GREENLIGHT_HELD_DETAIL, StudioGreenlightGone } from "./animatic-greenlight.ts";
 import { assertStudioAssetGenerationRequestCurrent, prepareStudioAssetGenerationRequestInTransaction, readStudioAssetGenerationRequest, recoverDeclinedStudioAssetGeneration, type StudioAssetGenerationOwnerFence, type StudioAssetGenerationRequest, type StudioAssetGenerationRequestInput } from "./asset-generation-request.ts";
 import { isRecordedMadeAssetRefusal, proposeStudioMadeAsset } from "./asset-result.ts";
 import { readStudioAssetFee, verifyStudioAssetFeeDeclineInTransaction, type StudioAssetFeeQuote } from "./asset-fee-record.ts";
@@ -76,6 +77,8 @@ export interface StudioMediaEnqueueOptions {
  /** A study released by a Resume carries its release identity and its named source, and neither appears otherwise. */
  readonly releaseHoldId?: string;
  readonly studioStudySource?: StudioStudySource;
+ /** The confirmed price the job's operations count against. Absent, a study takes its call's, and a paid animatic source the standing greenlight's. */
+ readonly spendBudgetId?: string;
  /** Runs inside the enqueue transaction after the media fence and before the action is written; a throw writes nothing. */
  readonly guard?: (tx: StateTransaction, actionId: string) => Promise<(() => void) | void>;
 }
@@ -424,6 +427,9 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
  const expectedOrdinal = await nextStudioAdmissionOrdinal(db, address.accountId, { productionId: address.productionId, logicalStepId, inputBindingDigest: inputDigest });
  const payload: StudioMediaActionPayload = { format: STUDIO_MEDIA_ACTION_FORMAT, ...normalized, result, logicalStepId, expectedOrdinal, inputDigest, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) };
  const clock = options.clock ?? Date.now;
+ // The confirmed price this job counts against: its call's, or for a paid animatic source the board's standing greenlight's.
+ const spendBudgetId = options.spendBudgetId ?? (value.studyAuthorization !== undefined ? studioCallBudgetId("stage_call", value.studyAuthorization.callId)
+  : value.requiresGreenlight === true ? await animaticGreenlightBudgetId(db, address, null) : undefined);
  const repository = new ProductionRepository(db, address.accountId, { clock, maxClockSkewMs: 0 });
  try {
   await repository.enqueue({
@@ -433,6 +439,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
     id: actionId, kind: STUDIO_MEDIA_ACTION_KIND, paid: false, payload: asJson(payload),
     ...(options.releaseHoldId === undefined ? {} : { releaseHoldId: options.releaseHoldId }),
     ...(options.studioStudySource === undefined ? {} : { studioStudySource: options.studioStudySource }),
+    ...(spendBudgetId === undefined ? {} : { spendBudgetId }),
    },
    guard: async (tx) => {
     const current = await studioCommitFence(tx, address);
@@ -1232,9 +1239,11 @@ async function admitAndDispatch(db: StateDatabase, address: StudioAddress, lease
   const path = hostedActionOperationIndexPath(address.accountId, lease.actionId);
   if ((await tx.get(path)) === null) tx.create(path, emptyActionOperationIndex(address.productionId, lease.actionId));
  });
- let result;
+ let result: Awaited<ReturnType<OperationRepository["beginOperation"]>>;
  try { result = await operationsOf(db, address, runtime, prepared).beginOperation({ productionId: address.productionId, expectedRevision: revision, lease, logicalStepId: payload.logicalStepId, inputBindingDigest: prepared.requestDigest }); }
  catch (error) {
+  // The price confirmed for the call that started this job has no room left for it: nothing was reserved or sent.
+  if (error instanceof StudioCallBudgetExceeded) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "spend_refused", detail: error.message });
   // A withdrawal that lands before the reservation stops it inside the transaction: nothing was reserved, so the work is held with the sentence.
   if (error instanceof StudioRightsHeld) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: error.reason, detail: error.detail });
   throw error;

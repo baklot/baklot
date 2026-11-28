@@ -1,0 +1,154 @@
+import { hostedOperationPath } from "../operation-paths.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
+import { readAgentWork } from "./agent-records.ts";
+import { studioReviewDecisionPath } from "./contract.ts";
+import type { StudioAddress, StudioReader } from "./controller-core.ts";
+
+/**
+ * The price a person confirmed for a stage call or a decision, carried into the work it starts.
+ *
+ * The starts line prints the most a call can cost. That number is a prediction of everything the call starts, and a prediction
+ * can miss a path. This record makes it a cap: it is written in the transaction that records the call (or the decision) with the
+ * amount the person was shown, and every provider operation admitted for work the call started (a study, hosted agent work, a
+ * read, a gate read, an animatic source) counts its reservation against it in the transaction that reserves it. An operation
+ * that would take the total past the confirmed amount is refused there, and the work is held with a plain sentence.
+ *
+ * Work that names no budget (the owner's own requests, a call whose price could not be bounded and said so) is not limited here.
+ */
+export const STUDIO_CALL_BUDGET_FORMAT = "studio-call-budget-v1";
+
+export interface StudioCallBudget {
+  readonly format: typeof STUDIO_CALL_BUDGET_FORMAT;
+  readonly budgetId: string;
+  /** Null: the person confirmed a call whose most could not be known, so nothing here limits it. */
+  readonly ceilingMicros: number | null;
+  /** The sum of the maximums of every operation admitted under the budget, whatever each went on to cost. */
+  readonly committedMicros: number;
+}
+
+export type StudioCallBudgetKind = "stage_call" | "decision";
+
+/** Recorded on a read of a study made by an action that drew on no budget: the read draws on none either, and is not charged to another call. */
+export const STUDIO_UNPRICED_BUDGET = "unpriced";
+
+export function studioCallBudgetId(kind: StudioCallBudgetKind, id: string): string {
+  return `${kind}:${id}`;
+}
+
+export function studioCallBudgetPath(address: StudioAddress, budgetId: string): string {
+  return `${hostedProductionPath(address.accountId, address.productionId)}/callBudgets/${budgetId.replace(":", "-")}`;
+}
+
+/** The work held because the confirmed price has no room for it. */
+export class StudioCallBudgetExceeded extends StateConflict {
+  constructor(readonly ceilingMicros: number, readonly remainingMicros: number, readonly neededMicros: number | null) {
+    super(`The price confirmed for this call has no room for this work: ${neededMicros === null ? "" : `up to ${money(neededMicros)} needed, `}${money(remainingMicros)} left of ${money(ceilingMicros)}. Confirm a new price to continue.`);
+    this.name = "StudioCallBudgetExceeded";
+  }
+}
+
+function money(micros: number): string {
+  const dollars = Math.floor(micros / 1_000_000);
+  const fraction = String(micros % 1_000_000).padStart(6, "0").replace(/0+$/, "").padEnd(2, "0");
+  return `$${dollars}.${fraction}`;
+}
+
+function valid(value: unknown, budgetId: string): value is StudioCallBudget {
+  const budget = value as Partial<StudioCallBudget> | null;
+  return budget !== null && typeof budget === "object" && budget.format === STUDIO_CALL_BUDGET_FORMAT && budget.budgetId === budgetId
+    && (budget.ceilingMicros === null || (Number.isSafeInteger(budget.ceilingMicros) && (budget.ceilingMicros as number) >= 0))
+    && Number.isSafeInteger(budget.committedMicros) && (budget.committedMicros as number) >= 0;
+}
+
+export async function readStudioCallBudget(reader: StudioReader, address: StudioAddress, budgetId: string): Promise<StudioCallBudget | null> {
+  const raw = await reader.get<unknown>(studioCallBudgetPath(address, budgetId));
+  if (raw === null) return null;
+  if (!valid(raw, budgetId)) throw new StateConflict("invalid call budget");
+  return raw;
+}
+
+/** The record a call or decision writes, in its own transaction, for the amount the person was shown. */
+export function newStudioCallBudget(address: StudioAddress, budgetId: string, ceilingMicros: number | null): { readonly path: string; readonly value: StudioCallBudget } {
+  if (ceilingMicros !== null && (!Number.isSafeInteger(ceilingMicros) || ceilingMicros < 0)) throw new StateConflict("invalid call budget ceiling");
+  return { path: studioCallBudgetPath(address, budgetId), value: { format: STUDIO_CALL_BUDGET_FORMAT, budgetId, ceilingMicros, committedMicros: 0 } };
+}
+
+/**
+ * The budget of a decision: the one its challenge was recorded with. One challenge can record several decisions (one per
+ * subject), and the person confirmed one price for it, so they share a budget named by the challenge. Null for a decision that
+ * cannot be read.
+ */
+export async function studioDecisionBudgetId(reader: StudioReader, address: StudioAddress, decisionId: string): Promise<string | null> {
+  const decision = await reader.get<{ readonly challengeId?: unknown } | null>(studioReviewDecisionPath(address.accountId, address.productionId, decisionId));
+  return decision !== null && typeof decision.challengeId === "string" ? studioCallBudgetId("decision", decision.challengeId) : null;
+}
+
+/**
+ * Which budget a piece of work draws on, as a rule on the record alone: its own `budgetId` (a retry's, a generated study's
+ * review), else the call or decision that started it. Work a version, a commission or an approval started draws on none. The
+ * price preview and admission both use this rule, so the work the price counts is the work the cap debits.
+ */
+export function studioWorkBudgetSource(work: { readonly startedBy: { readonly kind: string }; readonly budgetId?: string | undefined }): "explicit" | "stage_call" | "decision" | null {
+  if (work.budgetId !== undefined) return work.budgetId === STUDIO_UNPRICED_BUDGET ? null : "explicit";
+  return work.startedBy.kind === "stage_call" ? "stage_call" : work.startedBy.kind === "decision" ? "decision" : null;
+}
+
+/**
+ * Whether a piece of work draws on exactly this call's budget, as opposed to some other call's (work that was queued earlier and is
+ * found again) or none. The price a call shows counts only the work it bills: a candidate review that inherited an earlier call's
+ * budget is paid work, but it is that call's, not part of this price.
+ */
+export function studioWorkBilledTo(work: { readonly startedBy: { readonly kind: string; readonly id: string }; readonly budgetId?: string | undefined }, budgetId: string): boolean {
+  const source = studioWorkBudgetSource(work);
+  if (source === "explicit") return work.budgetId === budgetId;
+  return source === "stage_call" && studioCallBudgetId("stage_call", work.startedBy.id) === budgetId;
+}
+
+/**
+ * The budget an action draws on: the one it was enqueued under, or the call or decision that started its agent work. Null when
+ * it draws on none.
+ */
+export async function studioActionBudgetId(reader: StudioReader, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">): Promise<string | null> {
+  if (action.spendBudgetId !== undefined) return action.spendBudgetId;
+  if (action.studioWorkId === undefined) return null;
+  const work = await readAgentWork(reader, address, action.studioWorkId);
+  if (work === null) return null;
+  const source = studioWorkBudgetSource(work);
+  if (source === "explicit") return work.budgetId ?? null;
+  const { kind, id } = work.startedBy;
+  if (source === "stage_call") return studioCallBudgetId("stage_call", id);
+  return source === "decision" && kind === "decision" ? studioDecisionBudgetId(reader, address, id) : null;
+}
+
+/** The budget of the action that admitted an operation: what a study's revision, which records its operation, was made under. Null when none. */
+export async function studioOperationBudgetId(reader: StudioReader, address: StudioAddress, operationId: string): Promise<string | null> {
+  const operation = await reader.get<{ readonly parentActionId?: unknown; readonly productionId?: unknown } | null>(hostedOperationPath(address.accountId, operationId));
+  if (operation === null || operation.productionId !== address.productionId || typeof operation.parentActionId !== "string") return null;
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  return action === null ? null : studioActionBudgetId(reader, address, action);
+}
+
+/** The room left under the budget an action draws on, or null when it draws on none (or the record was never written). */
+export async function studioCallBudgetRoom(reader: StudioReader, address: StudioAddress, actionId: string): Promise<{ readonly budgetId: string; readonly ceilingMicros: number; readonly remainingMicros: number } | null> {
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, actionId));
+  if (action === null) return null;
+  const budgetId = await studioActionBudgetId(reader, address, action);
+  if (budgetId === null) return null;
+  const budget = await readStudioCallBudget(reader, address, budgetId);
+  return budget === null || budget.ceilingMicros === null ? null : { budgetId, ceilingMicros: budget.ceilingMicros, remainingMicros: Math.max(0, budget.ceilingMicros - budget.committedMicros) };
+}
+
+/**
+ * Counts an admitted operation against its budget. The read and the refusal happen where the caller reads (the transaction
+ * takes every read before its first write); the returned function writes the new total and is called with the other writes.
+ * Refuses when the confirmed price has no room.
+ */
+export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(path: string, value: unknown): void }, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">, micros: number): Promise<() => void> {
+  const budgetId = await studioActionBudgetId(tx, address, action);
+  if (budgetId === null) return () => {};
+  const budget = await readStudioCallBudget(tx, address, budgetId);
+  if (budget === null || budget.ceilingMicros === null) return () => {};
+  const remaining = budget.ceilingMicros - budget.committedMicros;
+  if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
+  return () => { tx.set(studioCallBudgetPath(address, budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };
+}
