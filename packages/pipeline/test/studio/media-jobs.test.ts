@@ -44,6 +44,7 @@ import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/stud
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
+import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
 
 import { publishStudioProviderInput, type StudioArtifactSigner } from "../../src/hosted/studio/provider-asset.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
@@ -905,6 +906,27 @@ describe("studio media jobs", () => {
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
   }
+ });
+
+ test("picture lip-sync accepts a voice input whose artifact id uses the voice namespace", async () => {
+  const w = await world("lip-sync", ["kie"]);
+  const input = await inputFor(w, "lip-sync");
+  if (input.draft.kind !== "lip_sync") throw new Error("wrong fixture");
+  const audio = { ...input.draft.audio, artifactId: "voice/provider-proof-voice/1" };
+  await writeStudioArtifact(w.db, {
+   ...ADDRESS, artifactId: audio.artifactId, type: "voice-take", baseRevision: null, content: null, digest: audio.digest,
+   author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local voice input",
+   inputs: [], inputDigest: studioDigest({ input: audio.artifactId }),
+  }, { clock: () => NOW });
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft: { ...input.draft, audio } }, { clock: () => NOW });
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+  expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome?.outcome).toBe("result");
+  expect(w.sent).toHaveLength(1);
+  const revision = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: audio.artifactId });
+  if (!revision) throw new Error("picture voice missing");
+  const ref = { artifactId: audio.artifactId, revision: audio.revision, digest: audio.digest };
+  await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, ref.artifactId, ref.revision), { ...revision.revision, inputs: [ref] }));
+  expect(await studioProviderInputHasRecording(w.db, ADDRESS, { refs: [ref], digests: [] })).toBe(false);
  });
 
  test("a board study records the graph input digest, not its action idempotency digest", async () => {
