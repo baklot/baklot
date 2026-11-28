@@ -14,10 +14,10 @@ import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provi
 import { createHostedAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-hosted.ts";
 import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { setAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
+import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentState } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
-import { advanceAgentWork, claimAgentRunner, claimAgentWork, confirmStudioEditorialHeldMake, finishAgentWork, holdAgentWork, releaseAgentRunner } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
+import { advanceAgentWork, claimAgentRunner, claimAgentWork, confirmStudioEditorialHeldMake, finishAgentWork, holdAgentWork, releaseAgentRunner, releaseAgentWorkClaim } from "../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { newStudioCallBudget, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId, studioEditorialMakeConfirmationPath } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "../../../packages/pipeline/src/hosted/studio/agent-answers.ts";
 import { studioClassCeiling } from "../../../packages/pipeline/src/hosted/studio/spend.ts";
@@ -33,12 +33,17 @@ import { makeEditorialFixture } from "../proof/fixtures/editorial.ts";
 import { seedEditorialProduction } from "../proof/fixtures/editorial-seed.ts";
 import type { LaneStack } from "../proof/lanes.ts";
 import { studioRuntimeOf } from "../server/app.ts";
+import { createStudioAgentWorkAdapter } from "../server/agent-work-adapter.ts";
+import { studioAgentReviewSource } from "../server/agent-review-source.ts";
+import { mcpRoutes } from "../server/mcp.ts";
 import { localStudioMediaRuntime } from "../server/media-runtime.ts";
 import { studioModelPortOf } from "../server/model-port.ts";
 import { runProductionWork } from "../server/work-main.ts";
 import { archiveRoutes } from "../server/routes/archive.ts";
 import { agentWorkRoutes } from "../server/routes/agent-work.ts";
-import { signIn, withServer } from "./agent-support.ts";
+import { studioRoutes } from "../server/routes/studio.ts";
+import { studioVault } from "../server/vault.ts";
+import { connectAgent, fieldOf, json, member, parse, registeredClient, signIn, verifierOf, withServer } from "./agent-support.ts";
 import { loopbackRequest, testDeps } from "./support.ts";
 
 const ACCOUNT = "acct_deferred_price";
@@ -52,6 +57,9 @@ describe("deferred editorial maker price", () => {
     { inheritedPrice: true, scenario: "studio claim" },
     { inheritedPrice: true, scenario: "existing budget without confirmation" },
     { inheritedPrice: true, scenario: "retry requires confirmation" },
+    { inheritedPrice: true, scenario: "stale executor guards" },
+    { inheritedPrice: true, scenario: "running confirmed executor switch" },
+    { inheritedPrice: true, scenario: "confirmed executor switch" },
     { inheritedPrice: true, scenario: "pause and resume" },
   ])("a deferred maker needs its own confirmation: $scenario", async ({ inheritedPrice, scenario }) => {
     const dir = await mkdtemp(join(tmpdir(), "editorial-price-"));
@@ -78,10 +86,11 @@ describe("deferred editorial maker price", () => {
         tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: {
           "agent-authoring": { maxOperationMicroUsd: 120_000 }, "model-review": { maxOperationMicroUsd: 30_000 },
         } });
-        for (const provider of ["gemini", "openai"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, state: "active", revision: 1 });
         tx.set(path, { ...budget, limitMicros: 20_000_000, reservedMicros: 0 });
         tx.set(studioChangeSendReadinessPath(seed), TEST_READINESS);
+        for (const provider of ["fal", "atlasCloud", "kie", "oxen"]) tx.delete(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`);
       });
+      for (const provider of ["gemini", "openai", "fal", "atlasCloud", "kie", "oxen"] as const) await studioVault(deps).save({ accountId: ACCOUNT }, provider, "fixture-key");
       // This earlier call has a finite price for its own work, not the still-deferred First cut.
       const inherited = newStudioCallBudget(seed, studioCallBudgetId("stage_call", "call_voice"), 1);
       if (inheritedPrice) await db.transaction(async (tx) => { tx.create(inherited.path, inherited.value); });
@@ -130,7 +139,8 @@ describe("deferred editorial maker price", () => {
         const prior = newStudioCallBudget(seed, `editorial_make:${work.workId}`, ceiling);
         await db.transaction(async (tx) => { tx.create(prior.path, { ...prior.value, committedMicros: priorCommitted }); });
       }
-      await withServer(deps, [agentWorkRoutes(rt), archiveRoutes(rt)], async (port) => {
+      const adapter = createStudioAgentWorkAdapter({ rt, taskFor: (id) => tasks[id], reviewSource: studioAgentReviewSource });
+      await withServer(deps, [agentWorkRoutes(rt), archiveRoutes(rt), studioRoutes(rt), mcpRoutes(adapter, rt)], async (port) => {
         const productionRoot = `/api/studio/productions/${seed.productionId}`;
         const root = `${productionRoot}/stages/cut`;
         const route = async (method: "GET" | "POST", path: string, body?: unknown, extra: Record<string, string> = {}) => {
@@ -143,6 +153,21 @@ describe("deferred editorial maker price", () => {
         };
         const call = (method: "GET" | "POST", suffix: string, body?: unknown, extra: Record<string, string> = {}) =>
           route(method, `${root}${suffix}`, body, extra);
+        const connected = async () => {
+          const clientId = await registeredClient(port);
+          const token = await connectAgent(port, deps, session, clientId, verifierOf());
+          return async (name: string, args: unknown) => {
+            const response = await loopbackRequest(port, { method: "POST", path: "/mcp", headers: {
+              authorization: `Bearer ${token.access}`, "content-type": "application/json",
+              accept: "application/json, text/event-stream", "mcp-protocol-version": "2025-11-25",
+            }, body: json({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }) });
+            expect(response.status).toBe(200);
+            const result = member(parse(response), "result");
+            const content = member(result, "content");
+            if (!Array.isArray(content)) throw new Error("MCP response has no content");
+            return { error: member(result, "isError"), value: JSON.parse(fieldOf(content[0], "text")) };
+          };
+        };
         if (scenario === "pause and resume") {
           // The seed's fake provider reservations and synthetic continuations are not live work.
           await db.transaction(async (tx) => {
@@ -215,7 +240,7 @@ describe("deferred editorial maker price", () => {
         if (scenario === "pause and resume") {
           const freshDetail = await studioEditorialHeldMakeStartsDetailed(rt, seed, work);
           if (freshDetail === null) throw new Error("the current price is unavailable");
-          const startsDigest = studioDigest({ starts: freshDetail.starts, workId: work.workId });
+          const startsDigest = studioDigest({ starts: freshDetail.starts, workId: work.workId, executor: freshDetail.quoteExecutor });
           await expect(confirmStudioEditorialHeldMake(rt, seed, { person, stageId: "cut", startsDigest, expectedEpoch: null })).rejects.toThrow("work_epoch_changed");
           expect(await db.get(studioEditorialMakeConfirmationPath(seed, work.workId))).toBeNull();
         }
@@ -252,11 +277,115 @@ describe("deferred editorial maker price", () => {
         expect(budget?.committedMicros).toBe(priorCommitted);
         const epoch = (await readStudioWorkFence(db, seed)).epoch;
         expect(queued?.authorizedEpoch).toBe(epoch);
+        const selectedExecutor = await readAgentExecutor(db, ACCOUNT);
         expect(await db.get(studioEditorialMakeConfirmationPath(seed, work.workId))).toMatchObject({
           format: "studio-editorial-make-confirmation-v1", workId: work.workId, inputBindingDigest: work.inputBindingDigest,
-          budgetId: queued!.budgetId, ceilingMicros: ceiling, priorCommittedMicros: priorCommitted, authorizedEpoch: epoch, person,
+          budgetId: queued!.budgetId, ceilingMicros: ceiling, priorCommittedMicros: priorCommitted, authorizedEpoch: epoch,
+          executor: selectedExecutor.choice, executorRevision: selectedExecutor.revision, person,
         });
         expect((await call("POST", "/work/confirm", { viewDigest: view.viewDigest })).status).not.toBe(200);
+        if (scenario === "stale executor guards") {
+          expect(await route("POST", "/account/agents/executor", { executor: "assistant", expectedRevision: 1 })).toMatchObject({ status: 200 });
+          const count = async () => {
+            const value = (await route("GET", "/api/studio/account/agents")).body.openWork;
+            if (value === null || typeof value !== "object" || !("count" in value) || typeof value.count !== "number") throw new Error("open work count missing");
+            return value.count;
+          };
+          const baseline = await count();
+          // Model a switch which committed but has not yet completed its bounded re-hold sweep.
+          const restoreStaleQueue = async () => db.transaction(async (tx) => {
+            const [index, open] = await Promise.all([readAgentWorkIndex(tx, seed), readAgentWorkOpen(tx, ACCOUNT)]);
+            tx.set(agentWorkPath(seed, work.workId), queued);
+            tx.set(agentWorkIndexPath(seed), { ...index, open: index.open.map((entry) => entry.workId === work.workId ? { ...entry, state: "queued", executor: null } : entry) });
+            tx.set(agentWorkOpenPath(ACCOUNT), { ...open, items: [...open.items.filter((entry) => entry.productionId !== seed.productionId || entry.workId !== work.workId), { productionId: seed.productionId, workId: work.workId }] });
+          });
+          await restoreStaleQueue();
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "assistant")).map((item) => item.workId)).not.toContain(work.workId);
+          expect(await count()).toBe(baseline);
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:fixture", taskFor: (id) => tasks[id] })).toBeNull();
+          expect((await readAgentWork(db, seed, work.workId))?.state).toBe("held");
+          await restoreStaleQueue();
+          expect(await route("POST", "/account/agents/executor", { executor: "studio", expectedRevision: 2 })).toMatchObject({ status: 200 });
+          expect((await readAgentWork(db, seed, work.workId))?.state).toBe("held");
+          const freshPrice = (await call("GET", "")).body as unknown as StudioStageView;
+          expect(freshPrice.viewDigest).not.toBe(view.viewDigest);
+          expect(await call("POST", "/work/confirm", { viewDigest: view.viewDigest })).toMatchObject({ status: 409, body: { error: "view_changed" } });
+          // Even after switching back, the old executor and old price do not revive the old confirmation.
+          await restoreStaleQueue();
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((item) => item.workId)).not.toContain(work.workId);
+          const runner = await claimAgentRunner(rt, seed);
+          if (!runner) throw new Error("the studio runner was not claimed");
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "studio-work", runner, taskFor: (id) => tasks[id] })).toBeNull();
+          await releaseAgentRunner(rt, seed, runner);
+          expect((await readAgentWork(db, seed, work.workId))?.state).toBe("held");
+          const fresh = (await call("GET", "")).body as unknown as StudioStageView;
+          expect(await call("POST", "/work/confirm", { viewDigest: fresh.viewDigest })).toMatchObject({ status: 200, body: { workId: work.workId } });
+          return;
+        }
+        if (scenario === "running confirmed executor switch") {
+          const runner = await claimAgentRunner(rt, seed);
+          if (!runner) throw new Error("the studio runner was not claimed");
+          const claim = await claimAgentWork(rt, seed, { workId: work.workId, owner: "studio-work", runner, taskFor: (id) => tasks[id] });
+          if (!claim?.lease) throw new Error("the confirmed studio work was not claimed");
+          expect(await route("POST", "/account/agents/executor", { executor: "assistant", expectedRevision: 1 })).toMatchObject({ status: 200 });
+          expect(await readAgentWork(db, seed, work.workId)).toMatchObject({ state: "held", lease: null, hold: { detail: STUDIO_EDITORIAL_PRICE_LINE } });
+          await expect(finishAgentWork(rt, seed, { workId: work.workId, lease: claim.lease, runner, resultId: "stale-result" })).rejects.toThrow();
+          await releaseAgentRunner(rt, seed, runner);
+          const price = (await call("GET", "")).body as unknown as StudioStageView;
+          expect(price.call).toMatchObject({ kind: "waiting", confirmMake: true });
+          expect(await call("POST", "/work/confirm", { viewDigest: price.viewDigest })).toMatchObject({ status: 200, body: { workId: work.workId } });
+          const assistant = await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:fixture", taskFor: (id) => tasks[id] });
+          expect(assistant?.executor).toBe("assistant");
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:other", taskFor: (id) => tasks[id] })).toBeNull();
+          return;
+        }
+        if (scenario === "confirmed executor switch") {
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((item) => item.workId)).toContain(work.workId);
+          expect(await route("POST", "/account/agents/executor", { executor: "studio", expectedRevision: 1 })).toMatchObject({ status: 200, body: { revision: 1 } });
+          expect((await readAgentWork(db, seed, work.workId))?.state).toBe("queued");
+          const mcp = await connected();
+          expect(await route("POST", "/account/agents/executor", { executor: "assistant", expectedRevision: 1 })).toMatchObject({ status: 200 });
+          expect(await readAgentWork(db, seed, work.workId)).toMatchObject({ state: "held", hold: { detail: STUDIO_EDITORIAL_PRICE_LINE } });
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "assistant")).map((item) => item.workId)).not.toContain(work.workId);
+          const hidden = await mcp("studio_work_list", { productionId: seed.productionId });
+          const hiddenItems = member(hidden.value, "items");
+          if (!Array.isArray(hiddenItems)) throw new Error("assistant work list missing");
+          expect(hiddenItems.map((item) => member(item, "workId"))).not.toContain(work.workId);
+          expect(await mcp("studio_work_read", { workId: work.workId })).toMatchObject({ error: true, value: { error: "not_found" } });
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:fixture", taskFor: (id) => tasks[id] })).toBeNull();
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "studio-work", taskFor: (id) => tasks[id] })).toBeNull();
+          const assistantPrice = (await call("GET", "")).body as unknown as StudioStageView;
+          expect(assistantPrice.call).toMatchObject({ kind: "waiting", confirmMake: true });
+          if (assistantPrice.call.kind !== "waiting") throw new Error("assistant price is not waiting");
+          expect(assistantPrice.call.line).toContain("connected assistant");
+          expect(assistantPrice.call.line).toContain("charges nothing");
+          expect(await call("POST", "/work/confirm", { viewDigest: assistantPrice.viewDigest })).toMatchObject({ status: 200, body: { workId: work.workId } });
+          expect(await db.get(studioEditorialMakeConfirmationPath(seed, work.workId))).toMatchObject({ executor: "assistant", ceilingMicros: 0 });
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "assistant")).map((item) => item.workId)).toContain(work.workId);
+          const listed = await mcp("studio_work_list", { productionId: seed.productionId });
+          const listedItems = member(listed.value, "items");
+          if (!Array.isArray(listedItems)) throw new Error("assistant work list missing");
+          expect(listedItems.map((item) => member(item, "workId"))).toContain(work.workId);
+          const served = await mcp("studio_work_read", { workId: work.workId });
+          expect(served.error).toBeUndefined();
+          const assistantClaim = await readAgentWork(db, seed, work.workId);
+          if (!assistantClaim?.lease || assistantClaim.executor !== "assistant") throw new Error("the confirmed assistant did not claim the work");
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:other", taskFor: (id) => tasks[id] })).toBeNull();
+          await releaseAgentWorkClaim(rt, seed, { workId: work.workId, lease: assistantClaim.lease });
+          expect(await route("POST", "/account/agents/executor", { executor: "studio", expectedRevision: 2 })).toMatchObject({ status: 200 });
+          expect(await readAgentWork(db, seed, work.workId)).toMatchObject({ state: "held", hold: { detail: STUDIO_EDITORIAL_PRICE_LINE } });
+          expect((await listAgentWorkForExecutor(rt, ACCOUNT, "studio")).map((item) => item.workId)).not.toContain(work.workId);
+          const studioPrice = (await call("GET", "")).body as unknown as StudioStageView;
+          expect(studioPrice.call).toMatchObject({ kind: "waiting", confirmMake: true });
+          expect(await call("POST", "/work/confirm", { viewDigest: studioPrice.viewDigest })).toMatchObject({ status: 200, body: { workId: work.workId } });
+          expect(await db.get(studioEditorialMakeConfirmationPath(seed, work.workId))).toMatchObject({ executor: "studio", ceilingMicros: ceiling });
+          const runner = await claimAgentRunner(rt, seed);
+          if (!runner) throw new Error("the studio runner was not claimed");
+          const studioClaim = await claimAgentWork(rt, seed, { workId: work.workId, owner: "studio-work", runner, taskFor: (id) => tasks[id] });
+          expect(studioClaim?.executor).toBe("studio");
+          expect(await claimAgentWork(rt, seed, { workId: work.workId, owner: "assistant:fixture", taskFor: (id) => tasks[id] })).toBeNull();
+          return;
+        }
         let runnableId = work.workId;
         let runnableBudget = queued!.budgetId!;
         if (scenario === "retry requires confirmation") {

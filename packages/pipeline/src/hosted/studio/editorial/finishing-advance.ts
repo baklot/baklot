@@ -68,6 +68,10 @@ async function candidateContent(rt: StudioRuntime, address: StudioAddress, stage
   return { id: candidate.candidateId, content: await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), doc.content),
     ref: { artifactId, revision: (doc.base?.revision ?? 0) + 1, digest: doc.content.digest } };
 }
+function noteSupersededFinalAcceptance(callId: string, reason: "newer_call" | "finished_cut" | "edit_decision"): void {
+  try { console.info(JSON.stringify({ event: "studio_final_checks_acceptance_superseded", callId, reason })); } catch { /* Logging must not prevent replay. */ }
+}
+
 
 /** A current Final checks acceptance attempts the real produce lock even without a render worker. */
 export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null | undefined; readonly expectedCallId?: string } = {}): Promise<void> {
@@ -82,6 +86,27 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
     const original = recorded.find((call) => call.id === options.expectedCallId);
     if (!original) throw new StateConflict("the reviewed final checks call is missing");
     if (original.call !== "accept") return;
+    if (stageCallState(recorded, original.binding.digest)?.id !== original.id) {
+      noteSupersededFinalAcceptance(original.id, "newer_call");
+      return;
+    }
+    // The accepted render and its edit input are immutable; a newer revision proves supersession even when @locked is unavailable.
+    const finished = original.binding.artifacts.find((item) => item.artifactId === "finished-cut");
+    if (!finished) throw new StudioProductionWaiting();
+    const reviewed = await readStudioArtifact(rt.db, { ...address, artifactId: finished.artifactId, revision: finished.revision });
+    if (!reviewed || reviewed.revision.digest !== finished.digest) throw new StateConflict("the reviewed finished cut is unavailable");
+    if (reviewed.pointer.revision !== finished.revision || reviewed.pointer.digest !== finished.digest) {
+      noteSupersededFinalAcceptance(original.id, "finished_cut");
+      return;
+    }
+    const edit = reviewed.revision.inputs?.find((item) => item.artifactId === "edit-decision");
+    if (!edit) throw new StudioProductionWaiting();
+    const currentEdit = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" });
+    if (!currentEdit) throw new StudioProductionWaiting();
+    if (currentEdit.revision.revision !== edit.revision || currentEdit.revision.digest !== edit.digest) {
+      noteSupersededFinalAcceptance(original.id, "edit_decision");
+      return;
+    }
   }
   const { view, decision } = await finishingLock(rt, address);
   if (!decision) {

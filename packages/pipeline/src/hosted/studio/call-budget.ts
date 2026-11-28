@@ -1,6 +1,8 @@
+import type { StudioAgentExecutorChoice } from "../../../../core/src/studio/agent-executor.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { hostedOperationPath } from "../operation-paths.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
+import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
 import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
@@ -150,6 +152,8 @@ interface StudioEditorialMakeConfirmation {
   readonly ceilingMicros: number;
   readonly priorCommittedMicros: number;
   readonly authorizedEpoch: string | null;
+  readonly executor: StudioAgentExecutorChoice;
+  readonly executorRevision: number;
   readonly person: StudioPerson;
   readonly at: string;
 }
@@ -169,29 +173,31 @@ export function studioEditorialMakeConfirmationPath(address: StudioAddress, work
   return `${hostedProductionPath(address.accountId, address.productionId)}/callBudgets/editorial-confirmation-${workId}`;
 }
 
-export function newStudioEditorialMakeConfirmation(address: StudioAddress, work: EditorialMakeWork, person: StudioPerson, epoch: string | null, ceilingMicros: number, at: string, priorCommittedMicros = 0): { readonly path: string; readonly value: StudioEditorialMakeConfirmation } {
+export function newStudioEditorialMakeConfirmation(address: StudioAddress, work: EditorialMakeWork, person: StudioPerson, epoch: string | null, executor: AgentExecutorChoice, ceilingMicros: number, at: string, priorCommittedMicros = 0): { readonly path: string; readonly value: StudioEditorialMakeConfirmation } {
   return {
     path: studioEditorialMakeConfirmationPath(address, work.workId),
     value: {
       format: EDITORIAL_MAKE_CONFIRMATION_FORMAT, workId: work.workId, inputBindingDigest: work.inputBindingDigest,
-      budgetId: studioEditorialMakeBudgetId(work.workId), ceilingMicros, priorCommittedMicros, authorizedEpoch: epoch, person, at,
+      budgetId: studioEditorialMakeBudgetId(work.workId), ceilingMicros, priorCommittedMicros, authorizedEpoch: epoch, executor: executor.choice, executorRevision: executor.revision, person, at,
     },
   };
 }
 
 /** Only the owner's confirmation for this work and its exact finite budget authorizes a price-held make. */
-export async function hasStudioEditorialMakeConfirmation(reader: StudioReader, address: StudioAddress, work: EditorialMakeWork): Promise<boolean> {
+export async function hasStudioEditorialMakeConfirmation(reader: StudioReader, address: StudioAddress, work: EditorialMakeWork, executor: StudioAgentExecutorChoice): Promise<boolean> {
   if (!studioEditorialMakeNeedsConfirmation(work)) return true;
   const budgetId = studioEditorialMakeBudgetId(work.workId);
   if (work.budgetId !== budgetId) return false;
-  const [confirmation, budget] = await Promise.all([
+  const [confirmation, budget, choice] = await Promise.all([
     reader.get<StudioEditorialMakeConfirmation>(studioEditorialMakeConfirmationPath(address, work.workId)),
     readStudioCallBudget(reader, address, budgetId),
+    readAgentExecutor(reader, address.accountId),
   ]);
   return confirmation !== null && confirmation.format === EDITORIAL_MAKE_CONFIRMATION_FORMAT
     && confirmation.workId === work.workId && confirmation.inputBindingDigest === work.inputBindingDigest
     && confirmation.budgetId === budgetId && confirmation.authorizedEpoch === (work.authorizedEpoch ?? null)
     && confirmation.person?.kind === "person" && confirmation.person.accountId === address.accountId
+    && confirmation.executor === executor && choice.choice === executor && confirmation.executorRevision === choice.revision
     && typeof confirmation.at === "string" && Number.isFinite(Date.parse(confirmation.at))
     && Number.isSafeInteger(confirmation.ceilingMicros) && confirmation.ceilingMicros >= 0
     && Number.isSafeInteger(confirmation.priorCommittedMicros) && confirmation.priorCommittedMicros >= 0
@@ -226,8 +232,8 @@ export async function studioCallBudgetRoom(reader: StudioReader, address: Studio
 export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(path: string, value: unknown): void }, address: StudioAddress, action: Pick<Action, "spendBudgetId" | "studioWorkId">, micros: number): Promise<() => void> {
   const work = action.studioWorkId === undefined ? null : await readAgentWork(tx, address, action.studioWorkId);
   const budgetId = action.spendBudgetId ?? (work === null ? null : await studioWorkBudgetId(tx, address, work));
-  if (work !== null && (!await hasStudioEditorialMakeConfirmation(tx, address, work)
-    || (studioEditorialMakeNeedsConfirmation(work) && budgetId !== studioEditorialMakeBudgetId(work.workId)))) throw new StudioEditorialBudgetUnconfirmed();
+  if (work !== null && (!await hasStudioEditorialMakeConfirmation(tx, address, work, "studio")
+    || (studioEditorialMakeNeedsConfirmation(work) && (work.executor !== "studio" || budgetId !== studioEditorialMakeBudgetId(work.workId))))) throw new StudioEditorialBudgetUnconfirmed();
   const budget = budgetId === null ? null : await readStudioCallBudget(tx, address, budgetId);
   if (budget === null || budget.ceilingMicros === null) {
     if (work !== null && isStudioEditorialStage(work.stageId)) throw new StudioEditorialBudgetUnconfirmed();

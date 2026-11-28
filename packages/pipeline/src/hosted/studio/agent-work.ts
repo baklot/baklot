@@ -1,5 +1,5 @@
 import { confirmStudioStudyPrice } from "./study-price.ts";
-import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
+import { hasFiniteStudioWorkBudget, hasStudioEditorialMakeConfirmation, isStudioEditorialStage, newStudioCallBudget, newStudioEditorialMakeConfirmation, readStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, STUDIO_UNPRICED_BUDGET, StudioEditorialBudgetUnconfirmed, studioActionBudgetId, studioCallBudgetId, studioEditorialMakeBudgetId, studioEditorialMakeConfirmationPath, studioEditorialMakeNeedsConfirmation, studioOperationBudgetId, studioWorkBilledTo } from "./call-budget.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 import { randomBytes } from "node:crypto";
 import { studioAgentItemPatterns, studioAgentTaskSchema, type StudioAgentTask } from "../../../../core/src/studio/agent-task.ts";
@@ -387,6 +387,7 @@ export async function assertAgentWorkFenceInTransaction(tx: StateTransaction, rt
   if (work === null) throw new StateConflict("work not found");
   const now = nowOf(rt);
   assertLease(work, lease, now, rt.maxClockSkewMs);
+  if (work.executor !== null && !await hasStudioEditorialMakeConfirmation(tx, address, work, work.executor)) throw new StudioEditorialBudgetUnconfirmed();
   if (work.executor === "studio") assertRunner(index, runner, now, rt.maxClockSkewMs);
   if (studioDigest(source) !== studioDigest(fence.source) || heads.some((head, i) => studioDigest(head) !== fence.heads[i]!.digest) || studioDigest(notes) !== fence.notesHeadDigest || (commission === null ? null : studioDigest(commission)) !== fence.commissionDigest || (fence.candidate !== null && (studioDigest(candidateHead) !== fence.candidate.headDigest || studioDigest(candidateRecord) !== fence.candidate.recordDigest))) throw new StateConflict("binding_moved");
   if (provenance.some((value, index) => studioDigest(value) !== fence.provenance[index]!.digest)) throw new StateConflict("binding_moved");
@@ -1411,7 +1412,7 @@ export async function hasClaimableStudioWorkInTransaction(
     }
     if (!workTaskEnabled(taskFor, work)) continue;
     if (agentWorkAuthority(work, fence.epoch, "studio", release) === null) continue;
-    if (!await hasStudioEditorialMakeConfirmation(tx, address, work)) continue;
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work, "studio")) continue;
     if (work.state !== "queued" && !(work.state === "running" && work.lease !== null && work.lease.expiresAtMs + skew <= now)) continue;
     if (work.kind === "read" && work.subject?.kind === "candidate") {
       const state = await readStageAgentState(tx, address, work.stageId);
@@ -2225,7 +2226,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     const release = fence.epoch === null ? null : await readStudioReviewedRelease(tx, address, fence.epoch);
     const authority = agentWorkAuthority(work, fence.epoch, requested, release);
     if (authority === null) return null;
-    if (!await hasStudioEditorialMakeConfirmation(tx, address, work)
+    if (!await hasStudioEditorialMakeConfirmation(tx, address, work, requested)
       || (!assistant && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work))) {
       const held = checkedWork({ ...work, ...(work.kind === "make" ? { budgetId: studioEditorialMakeBudgetId(work.workId) } : {}), state: "held", executor: null, lease: null, hold: { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE }, updatedAt: new Date(now).toISOString() });
       const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(held) : item) });
@@ -2321,6 +2322,7 @@ export async function agentWorkFinishedOrigin(reader: StudioReader, rt: StudioRu
   assertLease(work, input.lease, now, rt.maxClockSkewMs);
   if (work.executor === "studio") assertRunner(await readAgentWorkIndex(reader, address), input.runner, now, rt.maxClockSkewMs);
   if (work.executor === null) throw new StateConflict("work has no executor");
+  if (!await hasStudioEditorialMakeConfirmation(reader, address, work, work.executor)) throw new StudioEditorialBudgetUnconfirmed();
   const retained = studioReleaseScope(work, fence.epoch) !== null;
   const release = fence.epoch === null ? null : await readStudioReviewedRelease(reader, address, fence.epoch);
   if (agentWorkAuthority(work, fence.epoch, work.executor, release) === null) throw new StateConflict("reviewed agent work unavailable");
@@ -2476,7 +2478,7 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
       }
     }
     const ownConfirmation = studioEditorialMakeNeedsConfirmation(previous);
-    if (ownConfirmation && !await hasStudioEditorialMakeConfirmation(tx, address, previous)) throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
+    if (ownConfirmation && !await hasStudioEditorialMakeConfirmation(tx, address, previous, choice.choice)) throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
     if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
       && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
       throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
@@ -2537,8 +2539,9 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
   const priceFence = await studioPriceFence(rt.db, address);
   const detail = await studioEditorialHeldMakeStartsDetailed(rt, address, held);
   const ceiling = detail?.ceilings.accept;
-  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || detail?.quoteWorkId !== held.workId
-    || input.startsDigest !== studioDigest({ starts: detail.starts, workId: held.workId })) throw new StateConflict("view_changed");
+  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || detail?.quoteWorkId !== held.workId || detail.quoteExecutor === undefined
+    || input.startsDigest !== studioDigest({ starts: detail.starts, workId: held.workId, executor: detail.quoteExecutor })) throw new StateConflict("view_changed");
+  const quoteExecutor = detail.quoteExecutor;
   const [env, commission] = await Promise.all([prepareEnvironment(rt, address), commissionOf(rt, address)]);
   if (inputDigest(held.stageId, env, commission, address.productionId)?.digest !== held.inputBindingDigest
     || held.bases.some((base) => !env.source.snapshots.some((item) => item.artifactId === base.artifactId && item.revision === base.revision && item.digest === base.digest)))
@@ -2556,22 +2559,21 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
       readAgentWork(tx, address, held.workId), tx.get(studioCommissionPath(address)), readStudioCallBudget(tx, address, budgetId), tx.get(confirmationPath),
       activeProduction(tx, address), assertEnvironment(tx, address, env),
     ]);
-    if (choice.choice !== "studio" || current === null || studioDigest(current) !== studioDigest(held)
-      || (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)
-      || existingConfirmation !== null) throw new StateConflict("view_changed");
+    if (choice.choice !== quoteExecutor.choice || choice.revision !== quoteExecutor.revision || current === null || studioDigest(current) !== studioDigest(held)
+      || (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
     const priorCommitted = existingBudget?.committedMicros ?? 0;
     const totalCeiling = ceiling + priorCommitted;
     if (!Number.isSafeInteger(totalCeiling)) throw new StateConflict("view_changed");
     const originalBudget = newStudioCallBudget(address, budgetId, totalCeiling);
     const budget = { ...originalBudget, value: { ...originalBudget.value, committedMicros: priorCommitted } };
-    const confirmation = newStudioEditorialMakeConfirmation(address, held, input.person, input.expectedEpoch, ceiling, new Date(now).toISOString(), priorCommitted);
+    const confirmation = newStudioEditorialMakeConfirmation(address, held, input.person, input.expectedEpoch, choice, ceiling, new Date(now).toISOString(), priorCommitted);
     const entry = index.open.find((item) => item.workId === held.workId);
     if (!entry || entry.stageId !== held.stageId || entry.kind !== "make" || entry.state !== "held" || entry.executor !== held.executor
       || open.items.some((item) => item.productionId === address.productionId && item.workId === held.workId)) throw new StateConflict("view_changed");
     const release = input.expectedEpoch === null ? null : await readStudioReviewedRelease(tx, address, input.expectedEpoch);
     const { releaseHoldId: _releaseHoldId, ...confirmedWork } = held;
     const next = checkedWork({ ...confirmedWork, authorizedEpoch: input.expectedEpoch, budgetId, state: "queued", hold: null, executor: null, lease: null, updatedAt: new Date(now).toISOString() });
-    if (agentWorkAuthority(next, input.expectedEpoch, "studio", release) === null) throw new StateConflict("view_changed");
+    if (agentWorkAuthority(next, input.expectedEpoch, choice.choice, release) === null) throw new StateConflict("view_changed");
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === held.workId ? workEntry(next) : item) });
     const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: [...open.items, { productionId: address.productionId, workId: held.workId }] });
     if (!agentWorkOpenFits(nextOpen)) throw new StateConflict("view_changed");
@@ -2582,7 +2584,8 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
     tx.set(agentWorkOpenPath(address.accountId), nextOpen);
     if (existingBudget === null) tx.create(budget.path, budget.value);
     else tx.set(budget.path, budget.value);
-    tx.create(confirmation.path, confirmation.value);
+    if (existingConfirmation === null) tx.create(confirmation.path, confirmation.value);
+    else tx.set(confirmation.path, confirmation.value);
     markOpen();
     return held.workId;
   });
@@ -2643,7 +2646,8 @@ export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAd
     assertLease(work, input.lease, now, rt.maxClockSkewMs);
     if (work.executor === "studio") assertRunner(index, input.runner, now, rt.maxClockSkewMs);
     if (!index.open.some((item) => item.workId === work.workId)) throw new StateValueIntegrityError("work is not indexed");
-    const priceHeld = choice.choice === "studio" && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work);
+    const priceHeld = !await hasStudioEditorialMakeConfirmation(tx, address, work, choice.choice)
+      || (choice.choice === "studio" && isStudioEditorialStage(work.stageId) && !await hasFiniteStudioWorkBudget(tx, address, work));
     const next = checkedWork({ ...work, state: priceHeld ? "held" : "queued", executor: null, lease: null,
       hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, updatedAt: new Date(now).toISOString() });
     const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === work.workId ? workEntry(next) : item) });

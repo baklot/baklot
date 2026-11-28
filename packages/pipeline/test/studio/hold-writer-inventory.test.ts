@@ -523,6 +523,17 @@ describe("the studio's own writers", () => {
     const unsafeHold = hold.replace("await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);", "");
     expect(unsafeHold).not.toBe(hold);
     expect(unfencedWriteSites(workFile, unsafeHold).length).toBeGreaterThan(0);
+    const executorFile = "packages/pipeline/src/hosted/studio/agent-executor.ts";
+    const executorText = readFileSync(join(REPOSITORY, executorFile), "utf8");
+    const reholdStart = executorText.indexOf("export async function reholdUnconfirmedEditorialWork");
+    const reholdEnd = executorText.indexOf("/** Changes the choice", reholdStart);
+    expect(reholdStart).toBeGreaterThanOrEqual(0);
+    expect(reholdEnd).toBeGreaterThan(reholdStart);
+    const rehold = executorText.slice(reholdStart, reholdEnd);
+    expect(unfencedWriteSites(executorFile, rehold)).toEqual([]);
+    const unsafeRehold = rehold.replace("await assertStudioWorkActive(tx, address, initialFence.epoch);", "");
+    expect(unsafeRehold).not.toBe(rehold);
+    expect(unfencedWriteSites(executorFile, unsafeRehold).length).toBeGreaterThan(0);
     const mutated = text.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
     expect(mutated).not.toBe(text);
     expect(unfencedWriteSites(file, mutated).length).toBeGreaterThan(0);

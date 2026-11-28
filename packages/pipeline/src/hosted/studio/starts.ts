@@ -1,6 +1,6 @@
 import type { CreativeStation, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StudioRuntime } from "./contract.ts";
-import { readAgentExecutor } from "./agent-executor.ts";
+import { readAgentExecutor, reholdUnconfirmedEditorialWork, type AgentExecutorChoice } from "./agent-executor.ts";
 import { nowOf, type StudioAddress } from "./controller-core.ts";
 import type { StudioCeilingItem, StudioCostCeiling } from "./ceiling-types.ts";
 import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type StudioLineLink, type StudioStageStarts } from "./stage-view.ts";
@@ -145,6 +145,7 @@ export interface StudioStageStartsDetail {
   */
  readonly startsPaidWork: { readonly accept: boolean; readonly sendBack: boolean };
  readonly quoteWorkId?: string;
+ readonly quoteExecutor?: AgentExecutorChoice;
 }
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
@@ -355,6 +356,7 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
 /** The current unpriced maker, including makes deferred until media facts or a later policy choice. */
 export async function studioEditorialHeldMake(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioAgentWorkRecord | null> {
  if (!isStudioEditorialStage(stageId)) return null;
+ await reholdUnconfirmedEditorialWork(rt, address);
  const state = await readStageAgentState(rt.db, address, stageId);
  if (state.candidate?.state === "current") return null;
  const pending = state.work.filter((work) => work.kind !== "read" && (work.state === "queued" || work.state === "running" || work.state === "held" || work.state === "unusable"))
@@ -364,10 +366,15 @@ export async function studioEditorialHeldMake(rt: StudioRuntime, address: Studio
 
 /** Bound this make and each independent read of its result at the same per-attempt caps as admission. */
 export async function studioEditorialHeldMakeStartsDetailed(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioStageStartsDetail | null> {
- if ((await readAgentExecutor(rt.db, address.accountId)).choice !== "studio") return null;
+ const executor = await readAgentExecutor(rt.db, address.accountId);
  const tasks = loadStudioAgentTasks();
  const task = tasks[work.stageId];
  const valid = work.kind === "make" && task?.make?.enabled === true && task.make.role === work.role;
+ if (valid && executor.choice === "assistant") return {
+  quoteWorkId: work.workId, quoteExecutor: executor,
+  starts: { accept: { line: "Making this starts your connected assistant. The studio charges nothing.", links: [] }, sendBack: null },
+  ceilings: { accept: 0, sendBack: null }, startsPaidWork: { accept: false, sendBack: false },
+ };
  const reads = valid ? readsOf((id) => tasks[id], work.stageId, work.role) : 0;
  const operations: StudioCeilingItem[] = valid ? [
   { stageId: work.stageId, operationClass: "agent-authoring", quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
@@ -382,9 +389,9 @@ export async function studioEditorialHeldMakeStartsDetailed(rt: StudioRuntime, a
   budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros, ceilings: [ceiling] }) : null;
  if (shown === null || typeof shown.ceilingMicros !== "number") {
   return { starts: { accept: { line: "This make waits until a finite price is available. Check Spending limits and provider keys, then return to confirm it.", links: [{ text: "Spending limits", path: "/account/limits" }, { text: "Keys", path: "/account/providers" }] }, sendBack: null },
-   ceilings: { accept: null, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }, quoteWorkId: work.workId };
+   ceilings: { accept: null, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }, quoteWorkId: work.workId, quoteExecutor: executor };
  }
- return { quoteWorkId: work.workId, starts: { accept: { line: shown.line.replace(/^Accepting starts /, "Making ").replace(STUDIO_PRICE_SCOPE, "This price caps this make and its agent reads."), links: shown.links }, sendBack: null },
+ return { quoteWorkId: work.workId, quoteExecutor: executor, starts: { accept: { line: shown.line.replace(/^Accepting starts /, "Making ").replace(STUDIO_PRICE_SCOPE, "This price caps this make and its agent reads."), links: shown.links }, sendBack: null },
   ceilings: { accept: shown.ceilingMicros, sendBack: null }, startsPaidWork: { accept: true, sendBack: false } };
 }
 

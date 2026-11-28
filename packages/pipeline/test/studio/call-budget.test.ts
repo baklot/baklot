@@ -8,7 +8,7 @@ import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
 import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
-import { agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { agentExecutorPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 
 const NOW = clock();
@@ -91,10 +91,12 @@ test("a legacy queued cut continuity read cannot reserve without a finite confir
 test("a deferred maker cannot reserve an inherited or own budget without its own price confirmation", async () => {
   const w = await world(100_000, null);
   const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId: "cut", role: "editor", kind: "make",
+    state: "running", executor: "studio", lease: { owner: "studio-work", claimId: "claim", epoch: 1, expiresAtMs: NOW + 100_000 },
     budgetId: `editorial_make:${workFixture.workId}`, startedBy: { ...workFixture.startedBy, kind: "stage_call", stageId: "voice", id: "call_one" } });
   const own = newStudioCallBudget(ADDRESS, work.budgetId!, 100_000);
   await w.db.transaction(async (tx) => {
     tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.set(agentExecutorPath(ADDRESS.accountId), { schemaVersion: 1, revision: 1, executor: "studio", setAt: new Date(NOW).toISOString(), setBy: { kind: "person", accountId: ADDRESS.accountId } });
     tx.create(own.path, own.value);
   });
   for (const action of [{ studioWorkId: work.workId }, { studioWorkId: work.workId, spendBudgetId: budgetId }]) {
@@ -103,13 +105,26 @@ test("a deferred maker cannot reserve an inherited or own budget without its own
       charge();
     })).rejects.toThrow("confirmed price");
   }
-  const confirmation = newStudioEditorialMakeConfirmation(ADDRESS, work, { kind: "person", accountId: ADDRESS.accountId }, null, 100_000, new Date(NOW).toISOString());
+  const confirmation = newStudioEditorialMakeConfirmation(ADDRESS, work, { kind: "person", accountId: ADDRESS.accountId }, null, { choice: "studio", revision: 1 }, 100_000, new Date(NOW).toISOString());
   await w.db.transaction(async (tx) => { tx.create(confirmation.path, { ...confirmation.value, person: { kind: "agent", id: "editor" } }); });
   await expect(w.db.transaction(async (tx) => {
     const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
     charge();
   })).rejects.toThrow("confirmed price");
+  await w.db.transaction(async (tx) => { tx.set(confirmation.path, { ...confirmation.value, executor: "assistant" }); });
+  await expect(w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
+    charge();
+  })).rejects.toThrow("confirmed price");
   await w.db.transaction(async (tx) => { tx.set(confirmation.path, confirmation.value); });
+  await w.db.transaction(async (tx) => {
+    tx.set(agentWorkPath(ADDRESS, work.workId), { ...work, executor: "assistant", lease: { ...work.lease!, owner: "assistant:fixture" } });
+  });
+  await expect(w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 60_000);
+    charge();
+  })).rejects.toThrow("confirmed price");
+  await w.db.transaction(async (tx) => { tx.set(agentWorkPath(ADDRESS, work.workId), work); });
   await expect(w.db.transaction(async (tx) => {
     const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId, spendBudgetId: budgetId }, 60_000);
     charge();
@@ -120,6 +135,21 @@ test("a deferred maker cannot reserve an inherited or own budget without its own
   });
   expect((await readStudioCallBudget(w.db, ADDRESS, own.value.budgetId))?.committedMicros).toBe(60_000);
   expect((await readStudioCallBudget(w.db, ADDRESS, budgetId))?.committedMicros).toBe(0);
+  await w.db.transaction(async (tx) => {
+    tx.set(agentExecutorPath(ADDRESS.accountId), { schemaVersion: 1, revision: 2, executor: "assistant", setAt: new Date(NOW).toISOString(), setBy: { kind: "person", accountId: ADDRESS.accountId } });
+  });
+  const reserve = () => w.db.transaction(async (tx) => {
+    const charge = await prepareStudioCallBudgetCharge(tx, ADDRESS, { studioWorkId: work.workId }, 1);
+    charge();
+  });
+  await expect(reserve()).rejects.toThrow("confirmed price");
+  await w.db.transaction(async (tx) => {
+    tx.set(agentExecutorPath(ADDRESS.accountId), { schemaVersion: 1, revision: 3, executor: "studio", setAt: new Date(NOW).toISOString(), setBy: { kind: "person", accountId: ADDRESS.accountId } });
+  });
+  await expect(reserve()).rejects.toThrow("confirmed price");
+  const fresh = newStudioEditorialMakeConfirmation(ADDRESS, work, { kind: "person", accountId: ADDRESS.accountId }, null, { choice: "studio", revision: 3 }, 40_000, new Date(NOW).toISOString(), 60_000);
+  await w.db.transaction(async (tx) => { tx.set(fresh.path, fresh.value); });
+  await reserve();
 });
 
 test("a budget record that does not validate is refused rather than ignored", async () => {
