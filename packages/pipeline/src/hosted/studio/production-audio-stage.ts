@@ -156,6 +156,8 @@ export async function studioAudioCallItems(ctx: AudioCallContext, stageId: strin
   if (own !== undefined) return studioAudioStartItems(ctx, own, call);
   if (call !== "accept") return [];
   const registry = loadStudioStageRegistry();
+  // A decision stage (the screening) is decided with its own price, not an Accept: the make is charged to the Accept of a call-based input.
+  if (registry.byId[stageId as keyof typeof registry.byId]?.decision !== null) return [];
   const waiting = STUDIO_AUDIO_STAGES.filter((stage) => (registry.byId[stage].inputs as readonly string[]).includes(stageId));
   if (waiting.length === 0) return [];
   const state = (await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release)).state;
