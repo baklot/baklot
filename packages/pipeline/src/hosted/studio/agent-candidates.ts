@@ -15,6 +15,7 @@ import type { StudioAgentOutput } from "./agent-ports.ts";
 import { agentCandidateHeadPath, agentCandidatePath, readAgentWork, studioCandidateTargetDigest } from "./agent-records.ts";
 import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts";
 import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
+import { studioProductionRevise } from "./production-revise.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
 import { isStudioEditorialStage, newStudioCallBudget, STUDIO_EDITORIAL_PRICE_LINE, studioCallBudgetId } from "./call-budget.ts";
@@ -222,6 +223,11 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
   catch (error) { console.error("Candidate render continuation failed", error instanceof Error ? error.name : typeof error); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", error instanceof Error ? error.name : typeof error); }
+  // A request to make something again goes to the production, which checks it against what the stage makes and wakes the driver with it.
+  if (candidate.kind === "generation_request" && candidate.generation !== null) {
+    try { await studioProductionRevise(rt, address, { stageId: candidate.stageId, candidateId, generation: candidate.generation, noteIds: work.noteIds }); }
+    catch (error) { console.error("Generation request refused", error instanceof Error ? error.message : typeof error); }
+  }
   return candidate;
 }
 

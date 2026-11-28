@@ -60,7 +60,7 @@ const BOARD_MANIFEST = "manifests/studio-controls/board-index.json";
 const PICTURE = ["container-facts-ffprobe", "shot-inspection", "still-decode-dimensions", "still-forbidden-text", "still-plate-state", "technique-starts-on-still"]; // W2-MEASURE picture slice
 const SOUND_INSTRUMENTS = ["audio-cohesion-rendered-mix", "audio-duration-transcript-continuity", "loudness-measured", "narration-overlap", "score-duration-continuity", "sound-duration-continuity"];
 const DELIVERY = ["archive-matches-request", "caption-timing-vs-narration-cues", "claim-integrity", "conformance-to-locked-edit", "edit-validity-buildtimeline", "package-inspection"];
-const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
+const IMPLEMENTED = ["animatic-currency", "animatic-render-otio", "authoring-checks", "board-index", "canon-guard", "intro-conformance", "intro-cut-conformance", "plan-preflight", "plan-preflight-new-checks", "voice-continuity", ...PICTURE, "series-inheritance-digest", "shared-inheritance-digest", ...SOUND_INSTRUMENTS, ...DELIVERY];
 /** The control sets each media instrument carries: one per medium its graph nodes list that has a whole manifest. An instrument whose checks only a model reads has none. */
 const MEDIA_SETS: Readonly<Record<string, readonly string[]>> = {
  "container-facts-ffprobe": ["cel_animation", "photoreal"], "shot-inspection": ["cel_animation", "photoreal"], "still-decode-dimensions": ["image"],
@@ -238,17 +238,25 @@ describe("the one-byte change and the failing control (B5)", () => {
   }
  });
 
- test("a commercial adapter change moves only new preflight's implementation digest", () => {
-  const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
-  for (const id of Object.keys(BASE.instruments)) {
-   if (id === "plan-preflight-new-checks") {
-    expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
-    expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
-   } else {
-    expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
-   }
+test("a commercial adapter change moves the preflight closure and no other: voice continuity reads its own check, not the shared adapters", () => {
+ const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/commercial-input.ts", "Supplies commercial preflight"));
+ for (const id of Object.keys(BASE.instruments)) {
+  if (id === "plan-preflight-new-checks") {
+   expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+   expect(changed.instruments[id]!.controls).toEqual(BASE.instruments[id]!.controls);
+  } else {
+   expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
   }
- });
+ }
+});
+
+test("a byte of the voice continuity check moves its closure and no other", () => {
+ const changed = buildGateRelease(withChangedByte("packages/pipeline/src/hosted/studio/voice-continuity-check.ts", "Compares each generated line"));
+ for (const id of Object.keys(BASE.instruments)) {
+  if (id === "voice-continuity") expect(changed.instruments[id]!.implementationDigest).not.toBe(BASE.instruments[id]!.implementationDigest);
+  else expect(changed.instruments[id]).toEqual(BASE.instruments[id]);
+ }
+});
 
  test("over the starter's state, that change moves studioGateBinding for board, and not for plan or greenlight", () => {
   const moved = buildGateRelease(withChangedByte(BOARD_SOURCE, "reads no file"));
@@ -417,7 +425,7 @@ describe("registry 8 re-binding", () => {
    }
    for (const check of after.checks ?? []) observed.add(check.instrument);
   }
-  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
+  expect([...observed].sort()).toEqual(IMPLEMENTED.filter((id) => id !== "intro-cut-conformance" && id !== "voice-continuity" && STUDIO_INSTRUMENTS[id]?.kind !== "media" && !DELIVERY.includes(id) && STUDIO_INSTRUMENTS[id]?.requiredArtifacts === undefined).sort());
  });
 });
 
@@ -426,17 +434,16 @@ describe("registry 18 unimplemented instruments", () => {
   const state = starterState(STUDIO_GATE_RELEASE);
   for (const [kind, gate, instrument, holding] of [
    ["intent", "animatic", "join-sound-timing", []],
-   ["audio", "technical", "voice-continuity", []],
   ] as const) {
    const outcome = await instrumentOutcome(state, { kind, id: kind, params: {} }, gate, `unregistered-${instrument}`, STUDIO_GATE_RELEASE, BASE_INPUT.deps);
    expect(outcome.checks?.find((check) => check.instrument === instrument)).toEqual({
     instrument, check: "release", result: "held", reasons: [`unimplemented: ${instrument} has no registry entry`], decides: false,
    });
-  const count: number = holding.length;
-  expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
-  expect(outcome.result).toBe(count > 0 ? "env_blocked" : "pass");
-  expect(outcome.instrumentAvailable).toBe(count === 0);
-  expect(outcome.decides).toBe(count > 0 ? undefined : false);
+   const count: number = holding.length;
+   expect((outcome.checks ?? []).filter((check) => check.decides !== false).map((check) => check.instrument)).toEqual([...holding]);
+   expect(outcome.result).toBe(count > 0 ? "env_blocked" : "pass");
+   expect(outcome.instrumentAvailable).toBe(count === 0);
+   expect(outcome.decides).toBe(count > 0 ? undefined : false);
   }
   const audioPlan = studioEvidenceNodes(state, "audio").filter((node) => node.instrument === "audio-plan-preflight");
   expect(audioPlan.map((node) => [node.unitKind, node.gate, node.decides])).toEqual([["intent", "plan", "required"]]);
@@ -449,6 +456,14 @@ describe("registry 18 unimplemented instruments", () => {
    instrument: "audio-plan-preflight", check: "release", result: "held", reasons: ["unimplemented: audio-plan-preflight has no registry entry"],
   }]);
  });
+
+test("unarmed voice continuity reports a missing binding without deciding the audio gate", async () => {
+ const state = starterState(STUDIO_GATE_RELEASE);
+ const outcome = await instrumentOutcome(state, { kind: "audio", id: "audio", params: {} }, "technical", "voice-continuity-unavailable", STUDIO_GATE_RELEASE, BASE_INPUT.deps);
+ const check = outcome.checks?.find((item) => item.instrument === "voice-continuity");
+ expect(check).toMatchObject({ check: "voice", result: "held", decides: false });
+ expect(check?.reasons[0]).toContain("binding_unavailable:");
+});
 });
 
 describe("the media control sets and the worker in the release (W2-MEASURE)", () => {

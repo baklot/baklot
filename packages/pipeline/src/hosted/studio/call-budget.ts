@@ -243,3 +243,14 @@ export async function prepareStudioCallBudgetCharge(tx: StudioReader & { set(pat
   if (micros > remaining) throw new StudioCallBudgetExceeded(budget.ceilingMicros, Math.max(0, remaining), micros);
   return () => { tx.set(studioCallBudgetPath(address, budget.budgetId), { ...budget, committedMicros: budget.committedMicros + micros }); };
 }
+
+/**
+ * The budget id when its record exists and confirms a finite ceiling, else null. An unbounded record (a call whose most could not be
+ * known, which the person confirmed knowing that) limits nothing, so it authorizes no paid production audio.
+ */
+export async function readStudioFiniteCallBudgetId(reader: StudioReader, address: StudioAddress, budgetId: string): Promise<string | null> {
+  const budget = await readStudioCallBudget(reader, address, budgetId);
+  return budget === null || budget.ceilingMicros === null ? null : budgetId;
+}
+
+export const STUDIO_CONFIRMED_PRICE_REQUIRED = "This make needs a confirmed price with a limit, and none covers it. Nothing was sent or reserved.";

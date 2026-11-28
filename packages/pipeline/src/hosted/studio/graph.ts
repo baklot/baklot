@@ -35,7 +35,8 @@ import {
  type StudioEvidenceNode,
  type StudioProjectionNode,
 } from "./dependency-graph.ts";
-import { studioProductionVoiceReads } from "./production-audio.ts";
+import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-audio.ts";
+import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
@@ -708,13 +709,33 @@ export function studioArtifactInputDigest(
   else resolutions.push(outcome);
  }
  if (reasons.length > 0) return { ok: false, reasons };
- return { ok: true, digest: studioDigest(sortResolutions(resolutions).map(resolutionJson)) };
+ const digest = studioDigest(sortResolutions(resolutions).map(resolutionJson));
+ // A music take is bound to the measured span of its cue as well as to the plan: a replacement animatic that moves the cue moves the digest.
+ const span = studioScoreCueSpan(state, artifactId);
+ if (span === "held") return { ok: false, reasons: ["the music cue waits for the animatic's timing"] };
+ return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }) };
 }
 
 /**
  * Whether an artifact's recorded input digest still matches its current inputs. Only artifacts with graph inputs have
  * a currency: for any other type `current` is false and the reason says currency is not reported.
  */
+/**
+ * The digest a lip sync's take would be recorded under now: the graph's digest and the current revisions of the files it joined. A voice take
+ * with a newer number, or a source that is not current any more, gives a digest the take was not recorded under, so the take reads out of date.
+ */
+function studioJoinedCurrentDigest(state: StudioBindingState, graphDigest: string, joined: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[]): { readonly digest: string | null; readonly reason?: string } {
+ const now: { artifactId: string; revision: number; digest: string }[] = [];
+ for (const input of joined) {
+  const current = state.artifacts.get(input.artifactId);
+  if (current === undefined) return { digest: null, reason: "a file this take joined is gone" };
+  now.push({ artifactId: input.artifactId, revision: current.revision, digest: current.digest });
+  const voice = /^voice-take\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(input.artifactId);
+  if (voice !== null && state.artifacts.has(`voice-take/${voice[1]}/${Number(voice[2]) + 1}`)) return { digest: null, reason: "a newer voice take of this line exists" };
+ }
+ return { digest: studioLipSyncInputDigest(graphDigest, now) };
+}
+
 export function studioArtifactCurrency(
  state: StudioBindingState,
  artifactId: string,
@@ -729,12 +750,14 @@ export function studioArtifactCurrency(
   return { artifactId, current: false, recorded, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
  const computed = studioArtifactInputDigest(state, artifactId);
- const recomputed = computed.ok ? computed.digest : null;
+ // A take a lip sync made is recorded under its graph inputs and the two files it joined; read as the make reads them, from what is current now.
+ const joined = snapshot?.joined === undefined || !computed.ok ? null : studioJoinedCurrentDigest(state, computed.digest, snapshot.joined);
+ const recomputed = joined === null ? (computed.ok ? computed.digest : null) : joined.digest;
  const reasons: string[] = [];
  if (snapshot === undefined) reasons.push("no current revision");
  if (!computed.ok) reasons.push(...computed.reasons);
  else if (snapshot !== undefined && recorded === null) reasons.push("no recorded input digest");
- else if (recorded !== null && recorded !== computed.digest) reasons.push("recorded input digest differs from the current inputs");
- const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === computed.digest;
+ else if (recorded !== null && recorded !== recomputed) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
+ const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === recomputed;
  return { artifactId, current, recorded, recomputed, reasons };
 }
