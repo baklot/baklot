@@ -9,6 +9,9 @@ import type { SoundEdit } from "../../../../packages/core/src/studio/documents/s
 import { validateScript } from "../../../../packages/core/src/studio/documents/script.ts";
 import type { Timeline } from "../../../../packages/core/src/studio/documents/timeline.ts";
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../packages/core/src/studio/loudness-standards.ts";
+import { productionBudgetPath } from "../../../../packages/pipeline/src/hosted/budget-state.ts";
+import { hostedCredentialDocumentId } from "../../../../packages/pipeline/src/hosted/credential-identity.ts";
+import { operationClassSettingsPath } from "../../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { hostedActionPath, type Action } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { loadHistory } from "../../../../packages/pipeline/src/hosted/state-history.ts";
 import { studioDigest, studioPolicyPath, studioProductionScope } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -151,6 +154,18 @@ async function callStage(page: Page, origin: string, productionId: string, root:
   const result = await response;
   requireThat(result.status() === 200, `${stageId} ${call} refused: ${result.status()} ${await result.text()}`);
 }
+async function chooseExecutor(page: Page, executor: "studio" | "assistant", expectedRevision: number): Promise<void> {
+  const result = await page.evaluate(async ({ executor, expectedRevision }) => {
+    const session = await (await fetch("/auth/session")).json() as { csrfToken: string };
+    const response = await fetch("/account/agents/executor", {
+      method: "POST", headers: { "content-type": "application/json", "x-csrf-token": session.csrfToken },
+      body: JSON.stringify({ executor, expectedRevision }),
+    });
+    return { status: response.status, body: await response.text() };
+  }, { executor, expectedRevision });
+  requireThat(result.status === 200, `executor choice refused: ${result.status} ${result.body}`);
+}
+
 
 function firstCut(seed: SeededEditorialProduction): { timeline: Timeline; sound: SoundEdit } {
   const timeline: Timeline = {
@@ -297,7 +312,10 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     client = await openProofMcp(agent);
     await visit(page, stack.local.origin, seed.productionId, "cut");
     const inputs = await stageJson<StudioStageView>(page, `${root}/stages/cut`);
-    requireThat(inputs.inputs !== "every" && inputs.inputs.length === 4 && inputs.inputs.every((item) => item.stamp === "passed"), `First cut inputs are not accepted: ${JSON.stringify(inputs.inputs)}`);
+    if (inputs.inputs === "every" || inputs.inputs.length !== 4 || !inputs.inputs.every((item) => item.stamp === "passed")) {
+      const audio = await Promise.all(["voice", "score", "sound"].map(async (stage) => ({ stage, view: await stageJson<StudioStageView>(page, `${root}/stages/${stage}`) })));
+      throw new Error(`First cut inputs are not accepted: ${JSON.stringify({ inputs: inputs.inputs, audio: audio.map(({ stage, view }) => ({ stage, status: view.status, call: view.call })) })}`);
+    }
     const runtime = studioRuntimeOf(stack.local.deps);
     await withArtifactScope({ untilMs: Date.now() + WAIT_MS }, () => advanceEditorial(runtime, address));
     const work = await readWork(client, seed.productionId, "cut", "make");
@@ -438,6 +456,20 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await completeRead(client, seed.productionId, "sound-edit");
     await callStage(page, stack.local.origin, seed.productionId, root, "continuity", "accept");
     await callStage(page, stack.local.origin, seed.productionId, root, "sound-edit", "accept");
+    // Pricing data is a local fixture. No hosted runner or provider is started in this stack.
+    await stack.local.deps.db.transaction(async (tx) => {
+      const path = productionBudgetPath(address.accountId, address.productionId);
+      const budget = await tx.get<Record<string, unknown>>(path);
+      requireThat(budget, "the production budget is missing");
+      tx.set(path, { ...budget, limitMicros: 20_000_000 });
+      tx.set(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: {
+        "agent-authoring": { maxOperationMicroUsd: 120_000 }, "model-review": { maxOperationMicroUsd: 30_000 },
+      } });
+      for (const provider of ["gemini", "openai"]) tx.set(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, state: "active", revision: 1 });
+    });
+    const executor = await readAgentExecutor(stack.local.deps.db, address.accountId);
+    requireThat(executor.choice === "assistant", "the proof assistant was not the selected executor");
+    await chooseExecutor(page, "studio", executor.revision);
     await callStage(page, stack.local.origin, seed.productionId, root, "cut-review", "accept");
     await waitStage(page, root, "mix", (view) => JSON.stringify(view).includes("Choose how loud the film plays first."));
     lines.push("picture locked on version 2; Mix waits: Choose how loud the film plays first.");
@@ -449,6 +481,39 @@ async function runEditorial(stack: LaneStack): Promise<StudioLaneResult> {
     await page.getByRole("button", { name: "Use this standard" }).click();
     const chosen = await loudnessResponse;
     requireThat(chosen.status() === 200, `loudness choice refused: ${chosen.status()} ${await chosen.text()}`);
+    const heldMix = await waitStage(page, root, "mix", (view) => view.call.kind === "waiting" && view.call.confirmMake === true);
+    requireThat(heldMix.call.kind === "waiting" && heldMix.call.line.includes("at most $"), "the deferred Mix has no quoted price");
+    const heldRecords = await readAgentWorkIndex(stack.local.deps.db, address);
+    const heldEntry = heldRecords.open.find((entry) => entry.stageId === "mix" && entry.kind === "make" && entry.state === "held");
+    requireThat(heldEntry, "the deferred Mix maker was not held for its price");
+    await visit(page, stack.local.origin, seed.productionId, "mix");
+    const confirmResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/mix/work/confirm` && item.request().method() === "POST");
+    await page.getByRole("button", { name: "Confirm this make" }).click();
+    const confirmed = await confirmResponse;
+    requireThat(confirmed.status() === 200, `Mix price confirmation refused: ${confirmed.status()} ${await confirmed.text()}`);
+    const pricedMix = await readAgentWork(stack.local.deps.db, address, heldEntry.workId);
+    requireThat(pricedMix?.state === "queued" && pricedMix.budgetId, "the confirmed Mix did not queue with its own budget");
+    const mixBudget = await readStudioCallBudget(stack.local.deps.db, address, pricedMix.budgetId);
+    requireThat(mixBudget?.ceilingMicros !== null && mixBudget?.ceilingMicros !== undefined && mixBudget.ceilingMicros > 0,
+      "the confirmed Mix has no finite positive budget");
+    const heldTitles = await waitStage(page, root, "titles-captions", (view) => view.call.kind === "waiting" && view.call.confirmMake === true);
+    requireThat(heldTitles.call.kind === "waiting" && heldTitles.call.line.includes("at most $"), "the deferred Titles make has no quoted price");
+    const titleEntry = (await readAgentWorkIndex(stack.local.deps.db, address)).open
+      .find((entry) => entry.stageId === "titles-captions" && entry.kind === "make" && entry.state === "held");
+    requireThat(titleEntry, "the deferred Titles maker was not held for its price");
+    await visit(page, stack.local.origin, seed.productionId, "titles-captions");
+    const titleResponse = page.waitForResponse((item) => new URL(item.url()).pathname === `${root}/stages/titles-captions/work/confirm` && item.request().method() === "POST");
+    await page.getByRole("button", { name: "Confirm this make" }).click();
+    const titleConfirmed = await titleResponse;
+    requireThat(titleConfirmed.status() === 200, `Titles price confirmation refused: ${titleConfirmed.status()} ${await titleConfirmed.text()}`);
+    const pricedTitles = await readAgentWork(stack.local.deps.db, address, titleEntry.workId);
+    requireThat(pricedTitles?.state === "queued" && pricedTitles.budgetId, "the confirmed Titles make did not queue with its own budget");
+    const titlesBudget = await readStudioCallBudget(stack.local.deps.db, address, pricedTitles.budgetId);
+    requireThat(titlesBudget?.ceilingMicros !== null && titlesBudget?.ceilingMicros !== undefined && titlesBudget.ceilingMicros > 0,
+      "the confirmed Titles make has no finite positive budget");
+    lines.push("deferred Titles: owner saw and confirmed its finite price; the same make queued with that budget");
+    await chooseExecutor(page, "assistant", executor.revision + 1);
+    lines.push("deferred Mix: owner saw and confirmed its finite price; the same make queued with that budget");
     const standard = STUDIO_LOUDNESS_STANDARDS.standards.find((item) => item.id === "ebu-r128");
     requireThat(standard, "the EBU standard is absent");
     const grade = {

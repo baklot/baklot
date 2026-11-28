@@ -21,7 +21,7 @@ import type { StudioMediaLaunch } from "../media-ports.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
 import { assertStudioWorkActive } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
-import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "../stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, StudioStageCallRefused } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
@@ -82,7 +82,13 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
   try {
     const lockOptions = { release: rt.release ?? STUDIO_GATE_RELEASE, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) };
     await resolveStudioUnits(rt.db, address, lockOptions);
-    await lockStudioProduce(rt.db, address, lockOptions);
+    const refreshed = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, lockOptions.release).catch((error: unknown) => {
+      if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new StateConflict("the final checks binding moved");
+      throw error;
+    });
+    if (studioDigest(refreshed.binding) !== studioDigest(binding.binding)) throw new StateConflict("the final checks binding moved");
+    if (studioDigest(await readStageCallsHead(rt.db, address, "qc")) !== studioDigest(calls)) throw new StateConflict("the final checks call moved");
+    await lockStudioProduce(rt.db, address, { ...lockOptions, finalAcceptance: { binding: refreshed, callsHead: calls } });
     await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, epoch);
       const existing = await tx.get(finishingStatusPath(address));

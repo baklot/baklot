@@ -12,7 +12,7 @@ import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio
 import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
-import { localReleaseScopeOf } from "./local-release.ts";
+import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
@@ -144,6 +144,8 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   // Every write the server makes to a production leaves an entry in its live feed (L-K 4.2).
   const live = withStudioLiveFeed(deps.db, { clock: () => deps.clock.now() });
   const served: StudioServerDeps = { ...deps, db: live };
+  const releaseScope = localReleaseScopeOf(deps);
+  if (releaseScope !== undefined) attachLocalReleaseScope(served, releaseScope);
   const runtime = studioRuntimeOf(served);
   const agentWork = createStudioAgentWorkAdapter({
     rt: runtime,

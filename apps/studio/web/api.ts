@@ -222,6 +222,8 @@ export const api = {
     postJson<{ retryId: string }>(`${stagePath(productionId, stageId)}/retry`, input, sessionToken),
   makeAgentWorkAgain: (productionId: string, stageId: string, viewDigest: string) =>
     postJson<{ readonly workId: string | null; readonly line?: string }>(`${stagePath(productionId, stageId)}/work/again`, { viewDigest, tz: timeZone() }, sessionToken),
+  confirmAgentMake: (productionId: string, stageId: string, viewDigest: string) =>
+    postJson<{ readonly workId: string }>(`${stagePath(productionId, stageId)}/work/confirm`, { viewDigest, tz: timeZone() }, sessionToken),
   prepareStageDecision: (productionId: string, stageId: string, input: { viewDigest: string; startsDigest?: string; candidate?: { candidateId: string; viewDigest: string } } & ({ call: "accept" | "send_back" } | { call: "choose"; choice: string })) =>
     postJson<{ challengeId: string; webAuthnChallenge: string; candidate?: { candidateId: string; viewDigest: string } }>(`${stagePath(productionId, stageId)}/calls/prepare`, { ...input, tz: timeZone() }, sessionToken),
   recordStageDecision: (productionId: string, stageId: string, input: { challengeId: string; response: unknown; candidate?: { candidateId: string; viewDigest: string } }) =>

@@ -9,7 +9,9 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStudyForCall, studioStudyForRejection, type StudioStudyStage } from "./study-request.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
-import { isStudioEditorialStage } from "./call-budget.ts";
+import { readStageAgentState } from "./agent-records.ts";
+import { isStudioEditorialStage, STUDIO_EDITORIAL_PRICE_LINE } from "./call-budget.ts";
+import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
 export interface StudioCallStartWork {
@@ -142,6 +144,7 @@ export interface StudioStageStartsDetail {
   * price: work that is in no price still reserves production funds.
   */
  readonly startsPaidWork: { readonly accept: boolean; readonly sendBack: boolean };
+ readonly quoteWorkId?: string;
 }
 
 export async function studioStageStartsDetailed(rt: StudioRuntime, address: StudioAddress, plans: StudioCallStartPlans, budget: { readonly budgetMicros: number | null; readonly spentMicros: number }): Promise<StudioStageStartsDetail | null> {
@@ -349,6 +352,42 @@ export async function studioCallStartsDetailed(rt: StudioRuntime, address: Studi
   startsPaidWork: { accept: detail?.startsPaidWork.accept ?? false, sendBack: false },
  };
 }
+/** The current unpriced maker, including makes deferred until media facts or a later policy choice. */
+export async function studioEditorialHeldMake(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioAgentWorkRecord | null> {
+ if (!isStudioEditorialStage(stageId)) return null;
+ const state = await readStageAgentState(rt.db, address, stageId);
+ if (state.candidate?.state === "current") return null;
+ const pending = state.work.filter((work) => work.kind !== "read" && (work.state === "queued" || work.state === "running" || work.state === "held" || work.state === "unusable"))
+  .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+ return pending?.kind === "make" && pending.state === "held" && pending.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE ? pending : null;
+}
+
+/** Bound this make and each independent read of its result at the same per-attempt caps as admission. */
+export async function studioEditorialHeldMakeStartsDetailed(rt: StudioRuntime, address: StudioAddress, work: StudioAgentWorkRecord): Promise<StudioStageStartsDetail | null> {
+ if ((await readAgentExecutor(rt.db, address.accountId)).choice !== "studio") return null;
+ const tasks = loadStudioAgentTasks();
+ const task = tasks[work.stageId];
+ const valid = work.kind === "make" && task?.make?.enabled === true && task.make.role === work.role;
+ const reads = valid ? readsOf((id) => tasks[id], work.stageId, work.role) : 0;
+ const operations: StudioCeilingItem[] = valid ? [
+  { stageId: work.stageId, operationClass: "agent-authoring", quantity: 1, attempts: AGENT_WORK_ATTEMPT_LIMIT },
+  ...(reads ? [{ stageId: work.stageId, operationClass: "model-review" as const, quantity: reads, attempts: AGENT_WORK_ATTEMPT_LIMIT }] : []),
+ ] : [];
+ // spend reaches the front door through admission, so load it after this module initializes.
+ const { studioClassCeiling } = await import("./spend.ts");
+ const ceiling = operations.length > 0 ? await studioClassCeiling(rt, address, operations) : null;
+ const spend = await readStudioProductionSpend(rt.db, address);
+ const stage = loadStudioStageRegistry().byId[work.stageId];
+ const shown = valid && ceiling?.kind === "priced" ? studioStartOf({ call: "accept", labels: [stage.label],
+  budgetMicros: spend.budgetMicros, spentMicros: spend.spentMicros, ceilings: [ceiling] }) : null;
+ if (shown === null || typeof shown.ceilingMicros !== "number") {
+  return { starts: { accept: { line: "This make waits until a finite price is available. Check Spending limits and provider keys, then return to confirm it.", links: [{ text: "Spending limits", path: "/account/limits" }, { text: "Keys", path: "/account/providers" }] }, sendBack: null },
+   ceilings: { accept: null, sendBack: null }, startsPaidWork: { accept: true, sendBack: false }, quoteWorkId: work.workId };
+ }
+ return { quoteWorkId: work.workId, starts: { accept: { line: shown.line.replace(/^Accepting starts /, "Making ").replace(STUDIO_PRICE_SCOPE, "This price caps this make and its agent reads."), links: shown.links }, sendBack: null },
+  ceilings: { accept: shown.ceilingMicros, sendBack: null }, startsPaidWork: { accept: true, sendBack: false } };
+}
+
 
 /** The editorial candidate's future cut gate is not yet present in the ordinary call preview. */
 export async function studioEditorialCandidateStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation): Promise<StudioStageStartsDetail | null> {

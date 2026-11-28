@@ -58,7 +58,7 @@ import {
 import { makerAvailability } from "./stage-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
-import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
+import { studioCallStartsDetailed, studioEditorialCandidateStartsDetailed, studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed, type StudioStageStartsDetail } from "./starts.ts";
 import { EDITORIAL_PRICE_LINE, studioEditorialPriceAwaiting } from "./editorial/price.ts";
 import { studioPersistedTechnique } from "./made-technique.ts";
 import { readStudioStudyRouteHold } from "./study-request.ts";
@@ -235,7 +235,7 @@ export type StudioStageCall = (
   }
   | { readonly kind: "made"; readonly outcome: "accepted" | "sent_back"; readonly by: string; readonly at: string; readonly line: string; readonly passkey: boolean; readonly question: string | null; readonly next: StageLink | null; readonly sendBack?: { readonly enabled: boolean; readonly passkey: false }; readonly starts?: StudioStageStarts | null; readonly startsDigest?: string }
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
-  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
+  | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean; readonly confirmMake?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
 /** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
 export interface StudioLoudnessOption {
@@ -948,6 +948,11 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
   if (stage.notApplicable !== null) return null;
   const id = stage.definition.id;
+  const heldMake = await studioEditorialHeldMake(rt, address, id);
+  if (heldMake !== null) {
+    const price = await studioEditorialHeldMakeStartsDetailed(rt, address, heldMake);
+    if (price !== null) return price;
+  }
   if (id === "continuity" || id === "picture" || id === "mix" || id === "titles-captions") {
     const waiting = await studioEditorialPriceAwaiting(rt, address, id);
     if (waiting !== null) return studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
@@ -966,7 +971,7 @@ function currentCallView(stage: StageProjection, made: StudioStageMade | null = 
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
   const starts = detail === null ? null : detail.starts;
-  const startsDigest = starts === null ? null : studioDigest(starts);
+  const startsDigest = starts === null ? null : detail?.quoteWorkId === undefined ? studioDigest(starts) : studioDigest({ starts, workId: detail.quoteWorkId });
   return {
     stageId: stage.definition.id, decisionStage: stage.decisionStage,
     waiting: stage.status.stamp === "waiting_human", version: stage.version, binding: stage.binding,
@@ -1986,16 +1991,19 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       });
       const active = pending.state === "running";
       const priceHeld = pending.state === "held" && pending.hold?.detail === EDITORIAL_PRICE_LINE;
-      const line = priceHeld ? EDITORIAL_PRICE_LINE : active ? (pending.executor === "assistant"
+      const makePrice = priceHeld && pending.kind === "make" && startsDetail?.quoteWorkId === pending.workId ? startsDetail : null;
+      const confirmedPrice = typeof makePrice?.ceilings.accept === "number";
+      const line = priceHeld ? makePrice?.starts.accept?.line ?? (pending.kind === "make" ? "Make again starts this with your connected assistant." : EDITORIAL_PRICE_LINE) : active ? (pending.executor === "assistant"
         ? `Waiting for ${options.reads.agentGrants.find((grant) => pending.lease?.owner === `assistant:${grant.clientId}`)?.clientName ?? "your assistant"} to make it.`
         : "This stage is being made.")
         : availability.state === "ready" ? availability.line || "This stage is being made." : availability.line;
       const held = priceHeld || (!active && availability.state !== "ready");
-      const retry = !priceHeld && (pending.state === "held" || pending.state === "unusable" ||
-        (pending.state === "queued" && line === "This stage could not start. Make again starts it."));
-      const links = priceHeld ? [{ text: "Spending limits", path: "/account/limits" }] : availability.links;
+      const retry = (!priceHeld && (pending.state === "held" || pending.state === "unusable" ||
+        (pending.state === "queued" && line === "This stage could not start. Make again starts it.")))
+        || (priceHeld && pending.kind === "make" && makePrice === null);
+      const links = priceHeld ? makePrice?.starts.accept?.links ?? (pending.kind === "make" ? [] : [{ text: "Spending limits", path: "/account/limits" }]) : availability.links;
       status = { ...status, stamp: held ? "held" : "pending", word: held ? "Held" : "In progress", line, links };
-      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}) };
+      call = { kind: "waiting", line, question: selected.definition.question, target: null, invite: null, links, ...(retry ? { retry: true } : {}), ...(confirmedPrice ? { confirmMake: true } : {}) };
     }
   }
   // A study whose call recorded no price waits for one; Make again on this row prices it.
@@ -2006,7 +2014,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     call = { kind: "waiting", line: STUDIO_STUDY_PRICE_LINE, question: selected.definition.question, target: null, invite: null, links, retry: true };
   }
   const waitingEditorialPrice = selected.notApplicable === null ? await studioEditorialPriceAwaiting(rt, address, stageId) : null;
-  if (waitingEditorialPrice !== null) {
+  if (waitingEditorialPrice !== null && startsDetail?.quoteWorkId === undefined) {
     const priced = typeof startsDetail?.ceilings.accept === "number";
     const links = priced ? startsDetail?.starts.accept?.links ?? [] : [{ text: "Spending limits", path: "/account/limits" }];
     const line = priced ? `${startsDetail?.starts.accept?.line ?? ""} Press Make again to confirm this price.`

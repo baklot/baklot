@@ -1,6 +1,7 @@
 import { STUDIO_PRICE_COVERS, STUDIO_PRICE_SCOPE } from "../../src/hosted/studio/starts.ts";
 import { expect, test } from "bun:test";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import { isStudioEditorialStage } from "../../src/hosted/studio/call-budget.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
@@ -240,7 +241,11 @@ async function walkStageCalls(world: World): Promise<string[]> {
     const plans = await studioCallStartPlans(rt, address, stage.id);
     const starts = await studioCallStarts(rt, address, stage.id);
     for (const [call, work, printed] of [["accept", plans.accept, starts?.accept ?? null], ["send_back", plans.sendBack, starts?.sendBack ?? null]] as const) {
-      if (work.operations.length === 0 && work.withheld.length === 0) { expect({ stage: stage.id, call, printed }).toEqual({ stage: stage.id, call, printed: null }); continue; }
+      if (work.operations.length === 0 && work.withheld.length === 0 && work.uncapped.length === 0 && work.agentCeilings.length === 0) {
+        expect(printed, `${stage.id} ${call}`).toEqual(isStudioEditorialStage(stage.id) && call === "send_back"
+          ? { line: "Sending it back starts no hosted work.", links: [] } : null);
+        continue;
+      }
       expect(work.operations.every((item) => item.quantity > 0 && item.attempts >= 1), `${stage.id} ${call}`).toBe(true);
       const groups = new Map<string, (typeof work.operations)[number][]>();
       for (const item of work.operations) groups.set(`${item.stageId}/${item.operationClass}`, [...(groups.get(`${item.stageId}/${item.operationClass}`) ?? []), item]);

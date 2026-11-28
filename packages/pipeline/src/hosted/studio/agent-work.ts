@@ -53,6 +53,8 @@ import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStatio
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
+import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { studioEditorialHeldMake, studioEditorialHeldMakeStartsDetailed } from "./starts.ts";
 import { studioCommissionPath, parseStudioCommissionRecord, readStudioCommission } from "./commission-store.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
@@ -1295,6 +1297,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       const heldForPrice = existing[i];
       if (heldForPrice?.state === "held" && heldForPrice.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE
         && nextOpen.some((entry) => entry.workId === id)) {
+        if (heldForPrice.kind === "make") continue;
         if (choice.choice === "studio" && !await hasFiniteStudioWorkBudget(tx, address, proposal)) continue;
         if (!agentWorkMayRequeue(heldForPrice, expectedEpoch, release) || !reviewedAgentWork(scope, id, proposal.inputBindingDigest, choice.choice)) { reviewBlocked = true; continue; }
         const { budgetId: _oldBudget, ...previous } = heldForPrice;
@@ -1359,7 +1362,10 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         }
         continue;
       }
-      const priceHeld = choice.choice === "studio" && isStudioEditorialStage(proposal.stageId) && !await hasFiniteStudioWorkBudget(tx, address, proposal);
+      const deferredMake = proposal.kind === "make" && (act.kind === "make_ready"
+        || (proposal.startedBy.kind === "decision" && proposal.startedBy.stageId === "cut-review" && (proposal.stageId === "mix" || proposal.stageId === "titles-captions")));
+      const priceHeld = choice.choice === "studio" && isStudioEditorialStage(proposal.stageId)
+        && (deferredMake || !await hasFiniteStudioWorkBudget(tx, address, proposal));
       const work = checkedWork({ schemaVersion: 1, format: STUDIO_AGENT_WORK_FORMAT, workId: id, productionId: address.productionId, ...proposal, authorizedEpoch: expectedEpoch, ...(scope !== undefined ? { releaseHoldId: scope.release.holdId } : holdNew ? { releaseHoldId: expectedEpoch } : {}), executor: null, instructionsDigest: null, contextDigest: null, context: null, state: priceHeld ? "held" : "queued", hold: priceHeld ? { reason: "spend_refused", detail: STUDIO_EDITORIAL_PRICE_LINE } : null, lease: null, operationIds: [], resultId: null, createdAt: at, updatedAt: at });
       const staged = stageChange(work, [...nextOpen, workEntry(work)], priceHeld ? accountItems : [...accountItems, { productionId: address.productionId, workId: id }]);
       if (staged !== "applied") break;
@@ -2467,7 +2473,8 @@ async function queueMakeAgainOnce(rt: StudioRuntime, address: StudioAddress, inp
       }
     }
     // The retry draws on the budget the held work drew on: a retry of work held for want of room is not a new, unpriced start.
-    if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId) && !await hasFiniteStudioWorkBudget(tx, address, previous))
+    if (choice.choice === "studio" && isStudioEditorialStage(previous.stageId)
+      && (previous.hold?.detail === STUDIO_EDITORIAL_PRICE_LINE || !await hasFiniteStudioWorkBudget(tx, address, previous)))
       throw new StateConflict(STUDIO_EDITORIAL_PRICE_LINE);
     const inheritedBudget = await studioActionBudgetId(tx, address, { studioWorkId: previous.workId });
     const attempt = previous.attempt + 1; const id = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, previous.inputBindingDigest, attempt);
@@ -2516,6 +2523,58 @@ export async function queueMakeAgain(rt: StudioRuntime, address: StudioAddress, 
   }
   return answer;
 }
+/** Confirm exactly the displayed price for a held editorial make without authorizing a new unpriced retry. */
+export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address: StudioAddress, input: {
+  readonly person: StudioPerson; readonly stageId: CreativeStation; readonly startsDigest: string | undefined; readonly expectedEpoch: string | null;
+}): Promise<string> {
+  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) throw new StateConflict("not_found");
+  const held = await studioEditorialHeldMake(rt, address, input.stageId);
+  if (held === null) throw new StateConflict("view_changed");
+  const priceFence = await studioPriceFence(rt.db, address);
+  const detail = await studioEditorialHeldMakeStartsDetailed(rt, address, held);
+  const ceiling = detail?.ceilings.accept;
+  if (typeof ceiling !== "number" || !Number.isSafeInteger(ceiling) || ceiling < 0 || detail?.quoteWorkId !== held.workId
+    || input.startsDigest !== studioDigest({ starts: detail.starts, workId: held.workId })) throw new StateConflict("view_changed");
+  const [env, commission] = await Promise.all([prepareEnvironment(rt, address), commissionOf(rt, address)]);
+  if (inputDigest(held.stageId, env, commission, address.productionId)?.digest !== held.inputBindingDigest
+    || held.bases.some((base) => !env.source.snapshots.some((item) => item.artifactId === base.artifactId && item.revision === base.revision && item.digest === base.digest)))
+    throw new StateConflict("view_changed");
+  const canMake = STUDIO_STAGE_MODULES[held.stageId].canMake;
+  if (canMake !== undefined && !(await canMake(rt, address)).ok) throw new StateConflict("view_changed");
+  const now = nowOf(rt);
+  const budgetId = `editorial_make:${held.workId}`;
+  return rt.db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, input.expectedEpoch);
+    await assertStudioPriceFence(tx, address, priceFence);
+    const [index, open, choice, current, storedCommission, existingBudget] = await Promise.all([
+      readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
+      readAgentWork(tx, address, held.workId), tx.get(studioCommissionPath(address)), tx.get(newStudioCallBudget(address, budgetId, ceiling).path),
+      activeProduction(tx, address), assertEnvironment(tx, address, env),
+    ]);
+    if (choice.choice !== "studio" || current === null || studioDigest(current) !== studioDigest(held)
+      || (storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)
+      || existingBudget !== null) throw new StateConflict("view_changed");
+    const entry = index.open.find((item) => item.workId === held.workId);
+    if (!entry || entry.stageId !== held.stageId || entry.kind !== "make" || entry.state !== "held" || entry.executor !== held.executor
+      || open.items.some((item) => item.productionId === address.productionId && item.workId === held.workId)) throw new StateConflict("view_changed");
+    const release = input.expectedEpoch === null ? null : await readStudioReviewedRelease(tx, address, input.expectedEpoch);
+    const next = checkedWork({ ...held, budgetId, state: "queued", hold: null, executor: null, lease: null, updatedAt: new Date(now).toISOString() });
+    if (agentWorkAuthority(next, input.expectedEpoch, "studio", release) === null) throw new StateConflict("view_changed");
+    const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: index.open.map((item) => item.workId === held.workId ? workEntry(next) : item) });
+    const nextOpen = studioAgentWorkOpenSchema.parse({ ...open, items: [...open.items, { productionId: address.productionId, workId: held.workId }] });
+    if (!agentWorkOpenFits(nextOpen)) throw new StateConflict("view_changed");
+    const budget = newStudioCallBudget(address, budgetId, ceiling);
+    const markOpen = await prepareStudioOpenWork(tx, address, now);
+    assertStateMutationBudget([next, nextIndex, nextOpen, budget.value, ...markOpen.documents]);
+    tx.set(agentWorkPath(address, held.workId), next);
+    tx.set(agentWorkIndexPath(address), nextIndex);
+    tx.set(agentWorkOpenPath(address.accountId), nextOpen);
+    tx.create(budget.path, budget.value);
+    markOpen();
+    return held.workId;
+  });
+}
+
 
 /** Persist the served manifest under the current work claim. */
 export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly fence?: StudioAgentInputFence }): Promise<StudioAgentWorkRecord> {

@@ -32,17 +32,24 @@ describe("studio local stack", () => {
 
   test("a scoped test release is local to one in-memory stack and restores the shipped default", async () => {
     const db = new MemoryStateDatabase();
-    const stack = await startStudioLocalStack({ db, bundleDir: await BUNDLE });
-    const other = await startStudioLocalStack({ db, bundleDir: await BUNDLE });
     const release = f3Release();
+    const releaseProbe: StudioRouteModule = [{
+      method: "GET", path: "/test/release",
+      handle: (ctx) => ctx.json(200, { overridden: studioRuntimeOf(ctx.deps).release === release }),
+    }];
+    const stack = await startStudioLocalStack({ db, bundleDir: await BUNDLE, routes: [releaseProbe] });
+    const other = await startStudioLocalStack({ db, bundleDir: await BUNDLE });
+    const probe = async () => JSON.parse((await loopbackRequest(stack.port, { method: "GET", path: "/test/release" })).body) as { overridden: boolean };
     try {
       const runtime = studioRuntimeOf(stack.deps);
       const otherRuntime = studioRuntimeOf(other.deps);
       expect(runtime.release).toBeUndefined();
       expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+      expect(await probe()).toEqual({ overridden: false });
       const restore = stack.setRelease(release);
       expect(runtime.release).toBe(release);
       expect(studioRuntimeOf(stack.deps).release).toBe(release);
+      expect(await probe()).toEqual({ overridden: true });
       expect(otherRuntime.release).toBeUndefined();
       const restoreDefault = stack.setRelease(null);
       expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
@@ -52,6 +59,7 @@ describe("studio local stack", () => {
       restore();
       restore();
       expect(runtime.release).toBeUndefined();
+      expect(await probe()).toEqual({ overridden: false });
       const preset = await startStudioLocalStack({ release, bundleDir: await BUNDLE });
       try {
         expect(studioRuntimeOf(preset.deps).release).toBe(release);

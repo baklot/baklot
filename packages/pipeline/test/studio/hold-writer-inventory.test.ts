@@ -501,6 +501,17 @@ describe("the studio's own writers", () => {
     const file = "packages/pipeline/src/hosted/studio/editorial/price.ts";
     const text = readFileSync(join(REPOSITORY, file), "utf8");
     expect(unfencedWriteSites(file, text)).toEqual([]);
+    const workFile = "packages/pipeline/src/hosted/studio/agent-work.ts";
+    const workText = readFileSync(join(REPOSITORY, workFile), "utf8");
+    const start = workText.indexOf("export async function confirmStudioEditorialHeldMake");
+    const end = workText.indexOf("export async function recordAgentWorkSend", start);
+    expect(start).toBeGreaterThanOrEqual(0);
+    expect(end).toBeGreaterThan(start);
+    const confirm = workText.slice(start, end);
+    expect(unfencedWriteSites(workFile, confirm)).toEqual([]);
+    const unsafeConfirm = confirm.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
+    expect(unsafeConfirm).not.toBe(confirm);
+    expect(unfencedWriteSites(workFile, unsafeConfirm).length).toBeGreaterThan(0);
     const mutated = text.replace("await assertStudioWorkActive(tx, address, input.expectedEpoch);", "");
     expect(mutated).not.toBe(text);
     expect(unfencedWriteSites(file, mutated).length).toBeGreaterThan(0);
