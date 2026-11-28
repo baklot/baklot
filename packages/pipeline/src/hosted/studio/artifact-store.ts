@@ -50,6 +50,7 @@ import { readStudioRightsRecord } from "./rights-ledger.ts";
 import { studioSharedFreezePath } from "./shared-freeze.ts";
 import type { StudioReviewHead, StudioReviewVersionState } from "./review-records.ts";
 import { isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanProvenance } from "./audio/plan-provenance.ts";
 
 export type StudioGenerator = NonNullable<StudioRevision["generator"]>;
 
@@ -439,9 +440,14 @@ export function writePreparedStudioArtifactRevisions(tx: StateTransaction, revis
   }
 }
 
-/** Runs guards before installation. The final argument is internal producer evidence, never request-supplied data. */
-export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[]): Promise<StudioRevision> {
+/** Runs guards before installation. The last arguments are internal producer evidence, never request-supplied data. */
+export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifactWrite, options: StudioStoreOptions = {}, guard?: StudioArtifactWriteGuard, consumedSharedAssets?: readonly StudioConsumedSharedAsset[], audioSources?: StudioAudioPlanProvenance["inputs"]): Promise<StudioRevision> {
   const address = { accountId: write.accountId, productionId: write.productionId };
+  if (audioSources !== undefined && (write.artifactId !== "production-plan" || write.type !== "production-plan" || write.origin !== "transform"
+    || write.author.kind !== "system" || write.author.component !== "studio.compile"
+    || write.content === null || typeof write.content !== "object" || Array.isArray(write.content) || write.content.medium !== "audio")) {
+    refuse("audio provenance belongs only to a compiled audio plan");
+  }
   const production = await db.get<Production>(hostedProductionPath(write.accountId, write.productionId));
   const workFence = production !== null && isStudioState(production.state) ? await assertStudioWorkActive(db, address, options.expectedEpoch) : null;
   const guarded: StateDatabase = workFence === null ? db : {
@@ -467,7 +473,10 @@ export async function writeStudioArtifact(db: StateDatabase, write: StudioArtifa
     const revision = await prepareStudioArtifactRevision(tx, prepared, createdAt, workFence === null ? undefined : workFence.epoch);
     await assertStudioLayerRefusalsCurrent(tx, fences);
     if (options.guard !== undefined) await options.guard(tx);
-    writePreparedStudioArtifactRevisions(tx, [revision]);
+    const ref = { artifactId: revision.record.artifactId, revision: revision.record.revision, digest: revision.record.digest };
+    const provenance = audioSources === undefined ? null : { format: "studio-audio-plan-provenance-v1", plan: ref, inputs: audioSources };
+    if (provenance !== null && readStudioAudioPlanProvenance(provenance, ref, revision.record.inputs) === null) refuse("invalid audio plan provenance");
+    writePreparedStudioArtifactRevisions(tx, [revision], provenance === null ? [] : [{ path: studioAudioPlanProvenancePath(address, ref.revision, ref.digest), value: provenance, create: true }]);
     return revision.record;
   });
 }

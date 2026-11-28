@@ -5,17 +5,268 @@ import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { seedAudioDocuments } from "../../../../apps/studio/proof/fixtures/l-ij-audio.ts";
 import { studioMeasurePortOf } from "../../../../apps/studio/server/measure-port.ts";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
-import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../src/hosted/studio/audio/consent.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioAudioConsentScope } from "../../src/hosted/studio/audio/consent.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath } from "../../src/hosted/studio/audio/plan-provenance.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioArtifactRevisionPath } from "../../src/hosted/studio/contract.ts";
-import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
-import { writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
+import { compileStudioPlanFromState, loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
+import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { assertAgentWorkFenceInTransaction, type AgentWorkLease, type StudioAgentInputFence } from "../../src/hosted/studio/agent-work.ts";
 import { readStageSourceFence } from "../../src/hosted/studio/stage-calls.ts";
+import { hostedProductionPath, type StateDatabase } from "../../src/hosted/production-state.ts";
+import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
+import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { audioRecordingFixture, AUDIO_CLOCK, AUDIO_NOW } from "./fixtures/audio-recording.ts";
 
+const projectLayer = { kind: "project" as const, projectId: "own" };
+const otherCast = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
+type ConsentFixture = { readonly db: StateDatabase; readonly address: StudioAddress; readonly person: StudioPerson };
+
+async function projectCopy(w: ConsentFixture) {
+ const source = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+ if (!source) throw new Error("copy source missing");
+ await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+  layer: projectLayer, artifactId: "cast", type: "cast", baseRevision: null, content: otherCast,
+  author: w.person, origin: "human_edit", summary: "Project cast",
+ }], { clock: AUDIO_CLOCK });
+ const shared = await readStudioLayerArtifact(w.db, w.address.accountId, projectLayer, "cast");
+ if (!shared) throw new Error("project cast missing");
+ const copy = { productionId: w.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+ await w.db.transaction(async (tx) => tx.set(studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", shared.revision.revision), {
+  ...shared.revision, origin: "change_request", proposalId: "share-test", inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+ }));
+ return { source, shared, copy };
+}
+
+async function compiledPlanScope(w: ConsentFixture): Promise<StudioAudioConsentScope> {
+ const compiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
+ expect(compiled.failures).toEqual([]);
+ const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan" });
+ if (!plan) throw new Error("compiled plan missing");
+ return { refs: [{ artifactId: "production-plan", revision: plan.revision.revision, digest: plan.revision.digest }], digests: [] };
+}
+
+async function checkConsent(w: ConsentFixture, scope: StudioAudioConsentScope) {
+ return studioAudioReviewConsent(w.db, w.address, new Date(AUDIO_NOW).toISOString(), await captureStudioAudioConsent(w.db, w.address), scope);
+}
+
 describe("recording consent at worker boundaries", () => {
+ test("compiled provenance does not switch holders after an inherited cast changes and returns", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   const { source, shared, copy } = await projectCopy(w);
+   const foreign = { ...copy, productionId: "another-production" };
+   const sourcePath = studioArtifactRevisionPath(w.address.accountId, foreign.productionId, "cast", source.revision.revision);
+   const projectPath = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", shared.revision.revision);
+   await w.db.transaction(async (tx) => {
+    tx.create(sourcePath, { ...source.revision, inputs: [{ artifactId: "recording/missing/1", revision: 1, digest: `sha256:${"b".repeat(64)}` }] });
+    tx.set(projectPath, {
+     ...shared.revision, origin: "change_request", proposalId: "share-test",
+     inputs: [{ artifactId: foreign.artifactId, revision: foreign.revision, digest: foreign.digest }], copiedFrom: foreign,
+    });
+   });
+   const scope = await compiledPlanScope(w);
+   const write = async (baseRevision: number, name: string) => writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
+    content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
+    author: w.person, origin: "human_edit", summary: "Revise project cast",
+   }], { clock: AUDIO_CLOCK });
+   await write(1, "Temporary");
+   await write(2, "Other Guest");
+   const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan", revision: scope.refs[0]!.revision });
+   if (!plan) throw new Error("original plan missing");
+   const provenance = readStudioAudioPlanProvenance(await w.db.get(studioAudioPlanProvenancePath(w.address, plan.revision.revision, plan.revision.digest)), scope.refs[0]!, plan.revision.inputs);
+   const originalProject = provenance?.inputs.find((input) => input.ref.artifactId === "cast")?.sources.find((row) => row.layer.kind === "project");
+   expect(originalProject?.revision).toBe(1);
+   expect(originalProject?.copies).toEqual([foreign]);
+   expect(originalProject?.complete).toBe(true);
+   const current = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
+   expect(current.changed).toBe(true);
+   expect(current.pointer?.digest).toBe(plan.revision.digest);
+   expect(current.pointer?.revision).toBe(plan.revision.revision + 1);
+   expect(await checkConsent(w, { refs: [{ artifactId: "production-plan", ...current.pointer! }], digests: [] })).toEqual({ covered: true });
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+ test("legacy audio plans without provenance remain held until recompiled", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   const scope = await compiledPlanScope(w);
+   const ref = scope.refs[0]!;
+   await w.db.transaction(async (tx) => tx.delete(studioAudioPlanProvenancePath(w.address, ref.revision, ref.digest)));
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   const recompiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
+   expect(recompiled.changed).toBe(true);
+   expect(recompiled.pointer?.digest).toBe(ref.digest);
+   expect(recompiled.pointer?.revision).toBe(ref.revision + 1);
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   expect(await checkConsent(w, { refs: [{ artifactId: "production-plan", ...recompiled.pointer! }], digests: [] })).toEqual({ covered: true });
+  } finally { await w.close(); }
+ });
+
+ test("a failed provenance create cannot publish the audio plan revision", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   const compiled = compileStudioPlanFromState(await loadStudioBindingState(w.db, w.address));
+   if (!compiled.ok) throw new Error("audio fixture did not compile");
+   const sidecar = studioAudioPlanProvenancePath(w.address, 1, compiled.digest);
+   await w.db.transaction(async (tx) => tx.create(sidecar, { occupied: true }));
+   await expect(recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK })).rejects.toThrow("document already exists");
+   expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan" })).toBeNull();
+   expect(await w.db.get(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "production-plan", 1))).toBeNull();
+  } finally { await w.close(); }
+ });
+
+ test("a copy cycle fails closed", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   const { source } = await projectCopy(w);
+   const copy = { productionId: w.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "cast", copy.revision), {
+    ...source.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: copy.digest,
+    inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+   }));
+   const scope = await compiledPlanScope(w);
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+
+ test("a copied cast checks the original production's plan and recording consent", async () => {
+  const original = await audioRecordingFixture();
+  const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
+  if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("original series state missing");
+  await writeStudioArtifact(original.db, {
+   ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
+   content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } }, author: original.person, origin: "human_edit", summary: "Distinct episode",
+  }, { clock: AUDIO_CLOCK });
+  const target = await audioRecordingFixture({ db: original.db, accountId: original.address.accountId, productionId: "audio-target", locked: false });
+  try {
+   await seedAudioDocuments(original.db, original.address);
+   await seedAudioDocuments(target.db, target.address);
+   await original.grant("ana-ruiz");
+   const recording = await addStudioRecording(original.rt, original.address, { ...original.input, recordingId: "R01" });
+   const source = await readStudioArtifact(original.db, { ...original.address, artifactId: "cast" });
+   if (!source) throw new Error("original cast missing");
+   await original.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(original.address.accountId, original.address.productionId, "cast", source.revision.revision), {
+    ...source.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: `sha256:${original.input.hex}` }],
+   }));
+   const { shared } = await projectCopy(target);
+   const copy = { productionId: original.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+   await target.db.transaction(async (tx) => tx.set(studioLayerArtifactRevisionPath(target.address.accountId, projectLayer, "cast", shared.revision.revision), {
+    ...shared.revision, origin: "change_request", proposalId: "share-test",
+    inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+   }));
+   const scope = await compiledPlanScope(target);
+   expect(await checkConsent(target, scope)).toEqual({ covered: true });
+   await original.withdraw("ana-ruiz");
+   expect(await checkConsent(target, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+   for (const [baseRevision, name] of [[1, "Temporary"], [2, "Other Guest"]] as const) {
+    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{
+     layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
+     content: { ...otherCast, members: [{ ...otherCast.members[0]!, name }] },
+     author: target.person, origin: "human_edit", summary: "Revise project cast",
+    }], { clock: AUDIO_CLOCK });
+   }
+   expect(await checkConsent(target, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+   const next = await recompileStudioPlan(target.db, target.address, { clock: AUDIO_CLOCK });
+   expect(next.changed).toBe(true);
+   expect(next.pointer?.digest).toBe(scope.refs[0]!.digest);
+   expect(await checkConsent(target, { refs: [{ artifactId: "production-plan", ...next.pointer! }], digests: [] })).toEqual({ covered: true });
+  } finally { await target.close(); await original.close(); }
+ });
+
+ test("a historical copy follows its original even after the current source changed", async () => {
+  const original = await audioRecordingFixture({ locked: false });
+  const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
+  if (!series || !series.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("series state missing");
+  await writeStudioArtifact(original.db, {
+   ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
+   content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: `sha256:${"a".repeat(64)}` } },
+   author: original.person, origin: "human_edit", summary: "Distinct episode",
+  }, { clock: AUDIO_CLOCK });
+  const target = await audioRecordingFixture({ db: original.db, accountId: original.address.accountId, productionId: "historic-target", locked: false });
+  try {
+   const source = await readStudioArtifact(original.db, { ...original.address, artifactId: "cast" });
+   const current = await readStudioArtifact(target.db, { ...target.address, artifactId: "cast" });
+   if (!source || !current || current.content === null) throw new Error("cast missing");
+   const copy = { productionId: original.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
+   await target.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(target.address.accountId, target.address.productionId, "cast", current.revision.revision), {
+    ...current.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: copy.digest,
+    inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
+   }));
+   await writeStudioArtifact(target.db, {
+    ...target.address, artifactId: "cast", type: "cast", baseRevision: current.revision.revision, content: current.content,
+    author: target.person, origin: "human_edit", summary: "Newer cast",
+   }, { clock: AUDIO_CLOCK });
+   const sourceRef = { productionId: target.address.productionId, artifactId: "cast", revision: current.revision.revision, digest: current.revision.digest };
+   const snapshot = await captureStudioCopiedConsent(target.db, target.address.accountId, { ...current.revision, copiedFrom: sourceRef });
+   expect(await target.db.transaction((tx) => studioCopiedConsent(tx, snapshot, new Date(AUDIO_NOW).toISOString()))).toEqual({ covered: true });
+   await target.db.transaction(async (tx) => tx.delete(hostedProductionPath(original.address.accountId, original.address.productionId)));
+   expect(await target.db.transaction((tx) => studioCopiedConsent(tx, snapshot, new Date(AUDIO_NOW).toISOString()))).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await target.close(); await original.close(); }
+ });
+
+
+ test("a copied project cast with no recording lineage clears, but a missing copy source holds", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   const { source, shared, copy } = await projectCopy(w);
+   const prior = source.revision.parentRevision === null ? null : await readStudioArtifact(w.db, { ...w.address, artifactId: "cast", revision: source.revision.parentRevision });
+   if (!prior) throw new Error("prior cast missing");
+   const priorCopy = { productionId: w.address.productionId, artifactId: "cast", revision: prior.revision.revision, digest: prior.revision.digest };
+   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "cast", source.revision.revision), {
+    ...source.revision, origin: "transform", author: { kind: "system", component: "test" }, inputDigest: priorCopy.digest,
+    inputs: [{ artifactId: priorCopy.artifactId, revision: priorCopy.revision, digest: priorCopy.digest }], copiedFrom: priorCopy,
+   }));
+   const scope = await compiledPlanScope(w);
+   const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan" });
+   if (!plan) throw new Error("compiled plan missing");
+   const captured = readStudioAudioPlanProvenance(await w.db.get(studioAudioPlanProvenancePath(w.address, plan.revision.revision, plan.revision.digest)), scope.refs[0]!, plan.revision.inputs);
+   expect(captured?.inputs.find((input) => input.ref.artifactId === "cast")?.sources.find((row) => row.layer.kind === "project")?.copies).toEqual([copy, priorCopy]);
+   expect(await checkConsent(w, scope)).toEqual({ covered: true });
+   const path = studioLayerArtifactRevisionPath(w.address.accountId, projectLayer, "cast", shared.revision.revision);
+   const missing = { ...copy, revision: copy.revision + 100 };
+   await w.db.transaction(async (tx) => tx.set(path, {
+    ...shared.revision, origin: "change_request", proposalId: "share-test",
+    inputs: [{ artifactId: missing.artifactId, revision: missing.revision, digest: missing.digest }], copiedFrom: missing,
+   }));
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   const orphan = { ...copy, productionId: "missing-production" };
+   await w.db.transaction(async (tx) => {
+    tx.create(studioArtifactRevisionPath(w.address.accountId, orphan.productionId, orphan.artifactId, orphan.revision), source.revision);
+    tx.set(path, {
+     ...shared.revision, origin: "change_request", proposalId: "share-test",
+     inputs: [{ artifactId: orphan.artifactId, revision: orphan.revision, digest: orphan.digest }], copiedFrom: orphan,
+    });
+   });
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+
+ test("a copied project cast follows its source to a withdrawn recording", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   await w.grant("ana-ruiz");
+   const recording = await addStudioRecording(w.rt, w.address, { ...w.input, recordingId: "R01" });
+   const { source } = await projectCopy(w);
+   const path = studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "cast", source.revision.revision);
+   await w.db.transaction(async (tx) => tx.set(path, {
+    ...source.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: `sha256:${w.input.hex}` }],
+   }));
+   const scope = await compiledPlanScope(w);
+   expect(await checkConsent(w, scope)).toEqual({ covered: true });
+   await w.withdraw("ana-ruiz");
+   expect(await checkConsent(w, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+  } finally { await w.close(); }
+ });
+
  test("effective layered cast resolves to its recorded sources without permitting unknown lineage", async () => {
   const w = await audioRecordingFixture({ locked: false });
   try {

@@ -23,10 +23,10 @@ export const AUDIO_BYTES = Buffer.from("synthetic recording bytes");
 export const AUDIO_HEX = createHash("sha256").update(AUDIO_BYTES).digest("hex");
 export const AUDIO_ID = "interview";
 
-export async function audioRecordingFixture(options: { readonly accountId?: string; readonly db?: MemoryStateDatabase; readonly twoSpeakers?: boolean; readonly locked?: boolean; readonly picture?: boolean; readonly recordingId?: string } = {}) {
+export async function audioRecordingFixture(options: { readonly accountId?: string; readonly productionId?: string; readonly db?: MemoryStateDatabase; readonly twoSpeakers?: boolean; readonly locked?: boolean; readonly picture?: boolean; readonly recordingId?: string } = {}) {
  const db = options.db ?? new MemoryStateDatabase();
  const accountId = options.accountId ?? "audio_owner";
- const address = { accountId, productionId: "audio_production" };
+ const address = { accountId, productionId: options.productionId ?? "audio_production" };
  const person = { kind: "person" as const, accountId };
  await seedStudioStarter(db, address, person, { clock: AUDIO_CLOCK });
  const write = async (artifactId: string, type: ArtifactType, content: Json) => {

@@ -18,7 +18,7 @@ import type { ArtifactRef, EngineGate, EngineStation, HumanStage, UnitKind } fro
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { StudioConsumedSharedAsset } from "../../../../core/src/studio/revision.ts";
+import type { StudioConsumedSharedAsset, StudioRevision } from "../../../../core/src/studio/revision.ts";
 import type { StudioReviewVersion } from "../../../../core/src/studio/review.ts";
 import { studioPipelineFor } from "./pipelines.ts";
 import type { BacklotRunState, StationRunState } from "../../run.ts";
@@ -49,6 +49,7 @@ import {
  studioSubjectKey,
  studioUnitOf,
  studioDigest,
+ studioArtifactRevisionPath,
  type StudioArtifactSnapshot,
  type StudioBindingState,
  type StudioCompileFailure,
@@ -71,6 +72,7 @@ import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDiges
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_HEAD_FORMAT, STUDIO_RUN_FORMAT, isStudioState } from "./kind.ts";
 import { compileStudioPlan, type StudioCompileDocument, type StudioPlanCompileResult } from "./plan-compile.ts";
 import { compileStudioAudioPlan, type StudioAudioPlanCompileResult } from "./plan-compile-audio.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, studioAudioPlanSources } from "./audio/plan-provenance.ts";
 import { productionMedium } from "./commission-store.ts";
 import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
@@ -420,7 +422,16 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   if (!compiled.ok) throw new StudioIntentBindingChanged();
  }
  if (!compiled.ok) return { changed: false, pointer, failures: compiled.failures };
- if (pointer !== null && pointer.digest === compiled.digest) return { changed: false, pointer, failures: [] };
+ const audioSources = "recordings" in compiled.plan ? await studioAudioPlanSources(db, address, state, compiled.inputs) : null;
+ if (pointer !== null && pointer.digest === compiled.digest) {
+  if (audioSources === null) return { changed: false, pointer, failures: [] };
+  const plan = await db.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, PLAN_ARTIFACT, pointer.revision));
+  const previous = plan === null ? null : readStudioAudioPlanProvenance(
+   await db.get(studioAudioPlanProvenancePath(address, pointer.revision, pointer.digest)),
+   { artifactId: PLAN_ARTIFACT, revision: pointer.revision, digest: pointer.digest }, plan.inputs,
+  );
+  if (previous !== null && canonicalStateJson(previous.inputs) === canonicalStateJson(audioSources)) return { changed: false, pointer, failures: [] };
+ }
 
  const inputs = studioArtifactInputDigest(state, PLAN_ARTIFACT);
  if (!inputs.ok) {
@@ -460,6 +471,7 @@ export async function recompileStudioPlan(db: StateDatabase, address: StudioAddr
   },
   undefined,
   "recordings" in compiled.plan ? undefined : consumedByCompiledPlan(state, compiled.plan),
+  audioSources ?? undefined,
  ).catch((error: unknown) => {
   if (options.reviewedCompile !== undefined && (error instanceof StudioArtifactConflict || error instanceof StudioArtifactRefused)) throw new StudioIntentBindingChanged();
   throw error;

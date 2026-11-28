@@ -1,12 +1,12 @@
 import type { ProductionPlanAudioV1 } from "../../../../../core/src/production-plan-audio-v1.ts";
 import { artifactTypeSchema, type ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
-import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../../core/src/studio/revision.ts";
+import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision, type StudioRevisionCopySource } from "../../../../../core/src/studio/revision.ts";
 import type { RightsRecord } from "../../../../../core/src/studio/rights.ts";
-import type { StateDatabase, StateTransaction } from "../../production-state.ts";
+import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { studioArtifactFence } from "../artifact-store.ts";
 import { readStudioCommission } from "../commission-store.ts";
-import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, type StudioArtifactIndex, type StudioEffectiveSource } from "../contract.ts";
+import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, type StudioArtifactIndex, type StudioBindingState } from "../contract.ts";
 import { loadStudioBindingState } from "../controller.ts";
 import { STUDIO_ARTIFACT_INDEX_FORMAT } from "../kind.ts";
 import type { StudioAddress } from "../controller-core.ts";
@@ -15,6 +15,7 @@ import { ledgerRights } from "../production-rights.ts";
 import { studioLayerArtifactRevisionPath } from "../scope-store.ts";
 import { studioRightsCover } from "../rights-ledger.ts";
 import { studioAudioPlanOf } from "./plan.ts";
+import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath, type StudioAudioPlanSource } from "./plan-provenance.ts";
 
 export type StudioRecordingConsent = { readonly covered: true } | {
  readonly covered: false; readonly reason: "rights_missing" | "rights_withdrawn"; readonly withdrawnAt: string | null;
@@ -66,23 +67,76 @@ function studioRecordingUsesConsent(records: readonly RightsRecord[], recordingI
  return missing ?? { covered: true };
 }
 
-type EffectiveConsentInput = { readonly ref: ArtifactRef; readonly sources: readonly StudioEffectiveSource[] };
+type LinkedConsentPlan = { readonly productionId: string; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string };
 export type StudioAudioConsentSnapshot = { readonly medium: "picture" } | {
  readonly medium: "audio"; readonly plan: ProductionPlanAudioV1 | null; readonly fence: string;
- readonly effective: readonly EffectiveConsentInput[];
+ readonly linked: readonly LinkedConsentPlan[];
 };
 
-/** Hydrate the current plan outside transactions; the consuming transaction checks its complete input fence. */
-export async function captureStudioAudioConsent(db: StateDatabase, address: StudioAddress): Promise<StudioAudioConsentSnapshot> {
+/** Hydrate source-production plans outside the transaction; each source fence is checked before its lineage is used. */
+export async function captureStudioAudioConsent(db: StateDatabase, address: StudioAddress, scope?: StudioAudioConsentScope): Promise<StudioAudioConsentSnapshot> {
  if ((await readStudioCommission(db, address))?.medium !== "audio") return { medium: "picture" };
- const fence = await studioArtifactFence(db, address);
- const state = await loadStudioBindingState(db, address);
- const effective: EffectiveConsentInput[] = [];
- for (const [artifactId, sources] of state.layers?.sources ?? []) {
-  const artifact = state.artifacts.get(artifactId);
-  if (artifact && sources.length > 0) effective.push({ ref: { artifactId, revision: artifact.revision, digest: artifact.digest }, sources });
+ const linked: LinkedConsentPlan[] = [];
+ const pending = [address.productionId];
+ const productions = new Set<string>();
+ let primary: LinkedConsentPlan | null = null;
+ while (pending.length > 0 && productions.size < 64) {
+  const productionId = pending.pop()!;
+  if (productions.has(productionId)) continue;
+  productions.add(productionId);
+  const current = { accountId: address.accountId, productionId };
+  const fence = await studioArtifactFence(db, current);
+  let state: StudioBindingState;
+  try { state = await loadStudioBindingState(db, current); }
+  catch (error) {
+   if (productionId === address.productionId) throw error;
+   continue;
+  }
+  const captured = { productionId, fence, plan: studioAudioPlanOf(state) };
+  if (productionId === address.productionId) primary = captured; else linked.push(captured);
+  const sources: StudioAudioPlanSource[] = [];
+  if (productionId === address.productionId && scope !== undefined) {
+   const indexed = await indexedMediaRefs(db, address, scope.digests);
+   for (const ref of [...scope.refs, ...(indexed ?? [])]) sources.push({ layer: { kind: "production", productionId }, ...ref });
+  }
+  for (const rows of state.layers?.sources.values() ?? []) {
+   for (const { layer, artifactId, revision, digest } of rows) sources.push({ layer, artifactId, revision, digest });
+  }
+  for (const { artifactId, revision, digest } of state.artifacts.values()) {
+   sources.push({ layer: { kind: "production", productionId }, artifactId, revision, digest });
+  }
+  const latest = state.artifacts.get("production-plan");
+  for (let revision = 1; revision <= (latest?.revision ?? 0); revision++) {
+   const record = await db.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, productionId, "production-plan", revision));
+   if (!record || !validateStudioRevision(record).valid) continue;
+   const provenance = readStudioAudioPlanProvenance(await db.get(studioAudioPlanProvenancePath(current, revision, record.digest)), {
+    artifactId: "production-plan", revision, digest: record.digest,
+   }, record.inputs);
+   if (provenance !== null) for (const input of provenance.inputs) sources.push(...input.sources);
+  }
+  const seen = new Set<string>();
+  while (sources.length > 0 && seen.size < 4096) {
+   const source = sources.pop()!;
+   const key = JSON.stringify([source.layer, source.artifactId, source.revision, source.digest]);
+   if (seen.has(key)) continue;
+   seen.add(key);
+   const path = source.layer.kind === "project"
+    ? studioLayerArtifactRevisionPath(address.accountId, source.layer, source.artifactId, source.revision)
+    : studioArtifactRevisionPath(address.accountId, source.layer.productionId, source.artifactId, source.revision);
+   const record = await db.get<StudioRevision>(path);
+   if (!record || !validateStudioRevision(record).valid || record.artifactId !== source.artifactId || record.revision !== source.revision || record.digest !== source.digest) continue;
+   if (record.copiedFrom !== undefined) {
+    const copy = record.copiedFrom;
+    if (copy.productionId !== productionId) pending.push(copy.productionId);
+    sources.push({ layer: { kind: "production", productionId: copy.productionId }, artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest });
+   }
+   if (source.layer.kind === "production") {
+    for (const input of record.inputs ?? []) sources.push({ layer: source.layer, ...input });
+   }
+  }
  }
- return { medium: "audio", plan: studioAudioPlanOf(state), fence, effective };
+ if (primary === null) throw new Error("audio consent binding unavailable");
+ return { medium: "audio", plan: primary.plan, fence: primary.fence, linked };
 }
 
 export type StudioAudioConsentScope = { readonly refs: readonly ArtifactRef[]; readonly digests: readonly string[] };
@@ -93,7 +147,8 @@ export async function captureStudioCopiedConsent(db: StateDatabase, accountId: s
  const copy = revision.copiedFrom;
  if (copy === undefined) return null;
  const address = { accountId, productionId: copy.productionId };
- return { address, snapshot: await captureStudioAudioConsent(db, address), scope: { refs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], digests: [] } };
+ const scope = { refs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], digests: [] };
+ return { address, snapshot: await captureStudioAudioConsent(db, address, scope), scope };
 }
 
 export async function studioCopiedConsent(reader: Pick<StateTransaction, "get">, fence: StudioCopiedConsent | null, at: string): Promise<StudioRecordingConsent> {
@@ -111,46 +166,72 @@ export function studioAudioReviewSourceScope(source: StudioReviewSource): Studio
 }
 
 /** Resolve exactly the immutable recording inputs named by this media and its review source. */
-export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, plan: ProductionPlanAudioV1 | null, scope: StudioAudioConsentScope, effective: readonly EffectiveConsentInput[] = []): Promise<StudioRecordingConsent> {
+export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get">, address: StudioAddress, at: string, plan: ProductionPlanAudioV1 | null, scope: StudioAudioConsentScope, linked: readonly LinkedConsentPlan[] = []): Promise<StudioRecordingConsent> {
  const index = await reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, "recording"));
  if (index !== null && (index.format !== STUDIO_ARTIFACT_INDEX_FORMAT || index.type !== "recording" || !index.entries || typeof index.entries !== "object" || Array.isArray(index.entries))) return MISSING;
- const recordings = new Map<string, ArtifactRef>();
- const visited = new Set<string>();
- const pending: { ref: ArtifactRef; root: boolean; source?: StudioEffectiveSource }[] = scope.refs.map((ref) => ({ ref, root: true }));
+ const recordings = new Map<string, { readonly productionId: string; readonly ref: ArtifactRef }>();
+ const checkedSources = new Set<string>();
+ const pending: { ref: ArtifactRef; productionId: string; root: boolean; source?: StudioAudioPlanSource; copies?: readonly StudioRevisionCopySource[]; ancestors: readonly string[] }[] =
+  scope.refs.map((ref) => ({ ref, productionId: address.productionId, root: true, ancestors: [] }));
+ let traversed = 0;
  while (pending.length > 0) {
-  const { ref, root, source } = pending.pop()!;
+  const { ref, productionId, root, source, copies, ancestors } = pending.pop()!;
   const type = ref.artifactId.split("/", 1)[0]!;
   if (!root && (type === "production-plan" || type === "audio-relation")) continue;
-  const key = JSON.stringify([source?.layer ?? null, ref.artifactId, ref.revision, ref.digest]);
-  if (visited.has(key)) continue;
-  visited.add(key);
-  // A merged document's digest identifies the effective view, not any one of its stored source revisions.
-  const merged = source === undefined ? effective.find((item) => item.ref.artifactId === ref.artifactId && item.ref.revision === ref.revision && item.ref.digest === ref.digest) : undefined;
-  if (merged) {
-   for (const row of merged.sources) pending.push({ ref: { artifactId: row.artifactId, revision: row.revision, digest: row.digest }, root, source: row });
+  const layer = source?.layer ?? { kind: "production" as const, productionId };
+  if (layer.kind === "production" && layer.productionId !== productionId) return MISSING;
+  const key = JSON.stringify([layer, ref.artifactId, ref.revision, ref.digest]);
+  if (ancestors.length >= 64 || ancestors.includes(key) || ++traversed > 4096) return MISSING;
+  if (productionId !== address.productionId && !checkedSources.has(productionId)) {
+   const snapshot = linked.find((item) => item.productionId === productionId);
+   const production = await reader.get<Production>(hostedProductionPath(address.accountId, productionId));
+   if (!production || production.id !== productionId) return MISSING;
+   if (!snapshot || await studioArtifactFence(reader, { accountId: address.accountId, productionId }) !== snapshot.fence) return MISSING;
+   checkedSources.add(productionId);
+  }
+  const path = layer.kind === "project"
+   ? studioLayerArtifactRevisionPath(address.accountId, layer, ref.artifactId, ref.revision)
+   : studioArtifactRevisionPath(address.accountId, productionId, ref.artifactId, ref.revision);
+  const record = await reader.get<StudioRevision>(path);
+  if (record === null || !validateStudioRevision(record).valid || record.type !== type || record.artifactId !== ref.artifactId || record.revision !== ref.revision || record.digest !== ref.digest) return MISSING;
+  const nextAncestors = [...ancestors, key];
+  if (record.type === "production-plan") {
+   const provenance = readStudioAudioPlanProvenance(
+    await reader.get(studioAudioPlanProvenancePath({ accountId: address.accountId, productionId }, ref.revision, ref.digest)), ref, record.inputs,
+   );
+   if (provenance === null) return MISSING;
+   for (const input of provenance.inputs) for (const row of input.sources) {
+    if (!row.complete) return MISSING;
+    pending.push({ ref: { artifactId: row.artifactId, revision: row.revision, digest: row.digest }, productionId, root: true, source: row, copies: row.copies, ancestors: nextAncestors });
+   }
    continue;
   }
-  if (source?.layer.kind === "production" && source.layer.productionId !== address.productionId) return MISSING;
-  const path = source?.layer.kind === "project"
-   ? studioLayerArtifactRevisionPath(address.accountId, source.layer, ref.artifactId, ref.revision)
-   : studioArtifactRevisionPath(address.accountId, address.productionId, ref.artifactId, ref.revision);
-  const record = await reader.get<StudioRevision>(path);
-  if (record === null || !validateStudioRevision(record).valid || record.artifactId !== ref.artifactId || record.revision !== ref.revision || record.digest !== ref.digest) return MISSING;
-  // Project inputs and copies have a different scope; without their production lineage they cannot be cleared here.
-  if (source?.layer.kind === "project") {
-   if ((record.inputs?.length ?? 0) !== 0 || record.copiedFrom !== undefined) return MISSING;
+  const copy = record.copiedFrom;
+  if (copies !== undefined) {
+   const expected = copies[0];
+   if (copy === undefined ? expected !== undefined : expected === undefined || copy.productionId !== expected.productionId || copy.artifactId !== expected.artifactId || copy.revision !== expected.revision || copy.digest !== expected.digest) return MISSING;
+  }
+  if (copy !== undefined) {
+   pending.push({
+    ref: { artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest },
+    productionId: copy.productionId, root: true, ancestors: nextAncestors, ...(copies === undefined ? {} : { copies: copies.slice(1) }),
+   });
+  }
+  const remaining = (record.inputs ?? []).filter((input) => copy === undefined || input.artifactId !== copy.artifactId || input.revision !== copy.revision || input.digest !== copy.digest);
+  if (layer.kind === "project") {
+   if (remaining.length !== 0) return MISSING;
    continue;
   }
   if (record.type === "transcript") {
    const match = /^transcript\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(record.artifactId);
    if (!match || !record.inputs?.some((input) => input.artifactId === `recording/${match[1]}/${match[2]}`)) return MISSING;
   }
-  if (record.type === "recording") recordings.set(key, ref);
-  else for (const input of record.inputs ?? []) pending.push({ ref: input, root: false });
+  if (record.type === "recording") recordings.set(key, { productionId, ref });
+  else for (const input of remaining) pending.push({ ref: input, productionId, root: false, ancestors: nextAncestors });
  }
  // Programs can include raw recordings independently of the track's revision lineage.
  for (const digest of new Set(scope.digests)) {
-  if ([...recordings.values()].some((recording) => recording.digest === digest)) continue;
+  if ([...recordings.values()].some((recording) => recording.productionId === address.productionId && recording.ref.digest === digest)) continue;
   for (const [artifactId, entry] of Object.entries(index?.entries ?? {})) {
    if (!entry || typeof entry !== "object") return MISSING;
    if (entry.digest !== digest) continue;
@@ -158,22 +239,27 @@ export async function studioAudioConsentHold(reader: Pick<StateTransaction, "get
    const ref = { artifactId, revision: entry.revision, digest };
    const record = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, artifactId, ref.revision));
    if (record === null || !validateStudioRevision(record).valid || record.type !== "recording" || record.artifactId !== artifactId || record.revision !== ref.revision || record.digest !== digest) return MISSING;
-   recordings.set(JSON.stringify([artifactId, ref.revision, digest]), ref);
+   recordings.set(JSON.stringify([address.productionId, artifactId, ref.revision, digest]), { productionId: address.productionId, ref });
   }
  }
- if (recordings.size === 0) return { covered: true };
- const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, "recording-set"));
- if (pointer !== null) {
-  if (!validateStudioPointer(pointer).valid || pointer.artifactId !== "recording-set" || pointer.type !== "recording-set") return MISSING;
-  const set = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, address.productionId, "recording-set", pointer.revision));
-  if (set === null || !validateStudioRevision(set).valid || set.artifactId !== "recording-set" || set.type !== "recording-set" || set.revision !== pointer.revision || set.digest !== pointer.digest || set.inputs === undefined) return MISSING;
- }
- const records = await ledgerRights(reader, address);
- for (const file of recordings.values()) {
+ const ledgers = new Map<string, RightsRecord[]>();
+ for (const { productionId, ref: file } of recordings.values()) {
+  const original = { accountId: address.accountId, productionId };
+  let records = ledgers.get(productionId);
+  if (records === undefined) {
+   const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, productionId, "recording-set"));
+   if (pointer !== null) {
+    if (!validateStudioPointer(pointer).valid || pointer.artifactId !== "recording-set" || pointer.type !== "recording-set") return MISSING;
+    const set = await reader.get<StudioRevision>(studioArtifactRevisionPath(address.accountId, productionId, "recording-set", pointer.revision));
+    if (set === null || !validateStudioRevision(set).valid || set.artifactId !== "recording-set" || set.type !== "recording-set" || set.revision !== pointer.revision || set.digest !== pointer.digest || set.inputs === undefined) return MISSING;
+   }
+   records = await ledgerRights(reader, original);
+   ledgers.set(productionId, records);
+  }
   const match = /^recording\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([1-9][0-9]*)$/.exec(file.artifactId);
   if (!match) return MISSING;
-  const recordingId = match[1]!;
-  const coverage = studioRecordingConsent(records, recordingId, file, at, plan);
+  const sourcePlan = productionId === address.productionId ? plan : linked.find((item) => item.productionId === productionId)?.plan ?? null;
+  const coverage = studioRecordingConsent(records, match[1]!, file, at, sourcePlan);
   if (!coverage.covered) return coverage;
  }
  return { covered: true };
@@ -186,7 +272,7 @@ export async function studioAudioReviewConsent(reader: Pick<StateTransaction, "g
  if (snapshot.medium !== "audio" || await studioArtifactFence(reader, address) !== snapshot.fence) return MISSING;
  const indexed = await indexedMediaRefs(reader, address, scope.digests);
  if (indexed === null) return MISSING;
- return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests }, snapshot.effective);
+ return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests }, snapshot.linked);
 }
 
 const mediaTypes = artifactTypeSchema.options.filter((type) =>
