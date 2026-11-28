@@ -23,6 +23,14 @@ function boardTile(card: BoardCard): HTMLElement {
       h("span", { class: "study-tag" }, "Sketch"),
     );
   const shows = card.line;
+  // The caption's parts are block elements with a space between them, in the markup itself: the sheet that lays them out is lazy, and
+  // a board drawn without it still reads as "SH01 12 frames The room is bright. Must show: the room", not as one run of words.
+  const parts = [
+    h("div", { class: "board-title" }, card.shotId, " ", h("span", null, `${card.frames} frames`)),
+    shows === "" ? null : h("div", { class: "board-text" }, shows),
+    card.clauses.length === 0 ? null : h("div", { class: "board-must" }, h("strong", null, "Must show: "), card.clauses.join("; ")),
+    card.label === "" ? null : h("div", { class: "small" }, card.label),
+  ].filter((part): part is HTMLElement => part !== null);
   return h(
     "li",
     null,
@@ -30,14 +38,7 @@ function boardTile(card: BoardCard): HTMLElement {
       "figure",
       null,
       frame,
-      h(
-        "figcaption",
-        { class: "board-caption" },
-        h("span", { class: "board-title" }, card.shotId, h("span", null, `${card.frames} frames`)),
-        shows === "" ? null : h("span", { class: "board-text" }, shows),
-        card.clauses.length === 0 ? null : h("span", { class: "board-must" }, h("strong", null, "Must show: "), card.clauses.join("; ")),
-        card.label === "" ? null : h("span", { class: "small" }, card.label),
-      ),
+      h("figcaption", { class: "board-caption" }, parts.flatMap((part, index) => (index === 0 ? [part] : [" ", part]))),
     ),
   );
 }

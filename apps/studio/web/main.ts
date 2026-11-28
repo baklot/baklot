@@ -461,12 +461,13 @@ async function renderConsent(context: RouteContext, signedIn: SessionView): Prom
  * the notice says what was done, under the head, and the keyboard starts on the heading.
  */
 async function renderStudio(context: RouteContext, signedIn: SessionView, notice: StudioNotice | null = null): Promise<void> {
+  // The owner's grouped home draws with the shared sheet, which starts with the read; one that is late or fails leaves it plain.
+  const sheet = signedIn.standing === "owner" ? loadSharedStyles().catch(() => undefined) : undefined;
   const view = await api.studioHome();
   if (context.signal.aborted) return;
   if (view.grouping !== undefined) {
-    const styled = await loadSharedStyles().then(() => true, () => false);
+    await (sheet ?? loadSharedStyles().catch(() => undefined));
     if (context.signal.aborted) return;
-    if (!styled) return showMessage(STUDIO_UPDATED);
   }
   const clients = view.grouping?.showClients === true ? view.grouping.clients : null;
   const openClient = clients === null || !view.canCreate ? null : () => {
@@ -544,9 +545,15 @@ async function createProduction(body: StudioCommissionCreateBody): Promise<void>
   router.navigate(productionPath(created.productionId));
 }
 
-/** The shared screens' chunk and sheet, started together. A page starts them with its own reads and hands them to `sharedScreens`. */
+/** The shared screens' chunk and sheet, started together. A page starts them with its own reads and hands them to `sharedScreens`. A failed chunk is null; a failed sheet is not. */
 function startSharedScreens() {
-  return Promise.all([import("./screens/shared.ts"), loadSharedStyles()]).then(([module]) => module, () => null);
+  // Only a chunk that cannot be imported means the studio was updated under this tab. A sheet that fails or is late (its deadline) leaves
+  // the page plain: it never discards a read that succeeded, and it never shows the update notice.
+  const styled = loadSharedStyles().catch(() => undefined);
+  return import("./screens/shared.ts").then(async (module) => {
+    await styled;
+    return module;
+  }, () => null);
 }
 
 /** A deploy can remove either asset while this tab still runs the old entry, and the sheet has a deadline. Wait for both before drawing. */
