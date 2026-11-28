@@ -51,3 +51,37 @@ export const mp4Bytes = (): Uint8Array => new Uint8Array([0, 0, 0, 24, ...text("
 export const wavBytes = (): Uint8Array => new Uint8Array([...text("RIFF"), ...le32(30), ...text("WAVE"), ...text("fmt "), ...text("a recording")]);
 
 export const withTrailing = (image: Uint8Array, trailing: Uint8Array): Uint8Array => new Uint8Array([...image, ...trailing]);
+
+/** A PNG with an extra chunk of `type` and `data` before IEND (a tEXt, iCCP or unknown chunk that can carry any bytes). */
+export function pngWithChunk(type: string, data: Uint8Array): Uint8Array {
+  const plain = pngBytes();
+  const iend = plain.length - 12;
+  return new Uint8Array([...plain.slice(0, iend), ...pngChunk(type, [...data]), ...plain.slice(iend)]);
+}
+
+/** A JPEG with an extra segment `marker` (0xE1 APP1, 0xFE comment, ...) carrying `data` right after SOI. */
+export function jpegWithSegment(marker: number, data: Uint8Array): Uint8Array {
+  const plain = jpegBytes();
+  const length = data.length + 2;
+  return new Uint8Array([0xff, 0xd8, 0xff, marker, (length >> 8) & 255, length & 255, ...data, ...plain.slice(2)]);
+}
+
+/** A JPEG whose scan has restart markers, each optionally preceded by fill bytes (0xFF 0xFF ...), which T.81 B.1.1.2 allows before any marker. */
+export function jpegWithRestarts(fill: number): Uint8Array {
+  const sof = [0xff, 0xc0, 0, 11, 8, 0, 1, 0, 1, 1, 1, 0x11, 0];
+  const sos = [0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0];
+  const fills = new Array<number>(fill).fill(0xff);
+  return new Uint8Array([0xff, 0xd8, ...sof, ...sos, 0x12, 0xff, 0x00, ...fills, 0xff, 0xd0, 0x34, ...fills, 0xff, 0xd1, 0x56, ...fills, 0xff, 0xd9]);
+}
+
+/** A WebP with a VP8X header (flags `flags`), a lossless image and an extra chunk `type` carrying `data`. */
+export function webpWithChunk(type: string, data: Uint8Array, flags = 0x08): Uint8Array {
+  const vp8x = [...text("VP8X"), ...le32(10), flags, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const image = [...text("VP8L"), ...le32(6), 0x2f, 0, 0, 0, 0, 0];
+  const extra = [...text(type), ...le32(data.length), ...data, ...(data.length % 2 === 1 ? [0] : [])];
+  const body = [...vp8x, ...image, ...extra];
+  return new Uint8Array([...text("RIFF"), ...le32(4 + body.length), ...text("WEBP"), ...body]);
+}
+
+/** An animated WebP: a VP8X with the animation flag and an ANIM chunk. */
+export const webpAnimated = (): Uint8Array => webpWithChunk("ANIM", new Uint8Array([0, 0, 0, 0, 0, 0]), 0x02);
