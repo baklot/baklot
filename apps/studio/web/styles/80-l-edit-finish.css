@@ -1,0 +1,42 @@
+/* Finishing stages (L-EDIT 6.6 to 6.9) and Mix's loudness choice (6.7), loaded with those stages (edit-styles.ts). The
+   choice is a working surface under What was made: its heading is the fieldset's legend, each standard a well cut into the
+   glass, lit when chosen, as the invitation's role choices and the New production tree are. Every rule is scoped. */
+
+.loudness-choice { padding: 20px 24px 24px 26px; }
+.loudness-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.loudness-form legend { padding: 0; }
+.loudness-form legend h2 { font-size: var(--size-h2); }
+.loudness-lead { margin-top: 6px; max-width: 64ch; color: var(--ink-2); line-height: 1.5; }
+.loudness-options { display: grid; margin-top: 14px; }
+/* Each standard: its well beside its name, the numbers under the name in the measuring face. The well is the 44px target. */
+.loudness-option { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; column-gap: 16px; row-gap: 2px; padding: 12px 0; cursor: pointer; }
+.loudness-option + .loudness-option { border-top: 1px solid var(--hair); }
+.loudness-option input[type="radio"] {
+  -webkit-appearance: none;
+  appearance: none;
+  grid-column: 1;
+  grid-row: 1 / span 2;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  font-size: var(--size-body);
+  cursor: pointer;
+  background: rgb(0 0 0 / 0.4);
+  border: 1.5px solid var(--edge);
+  border-radius: 50%;
+  box-shadow: inset 0 2px 8px rgb(0 0 0 / 0.45), 0 1px 0 rgb(255 255 255 / 0.08);
+}
+.loudness-option input[type="radio"]:hover { border-color: var(--ink-2); }
+.loudness-option input[type="radio"]:checked { border-color: var(--xenon); box-shadow: inset 0 0 0 12px rgb(0 0 0 / 0.6), inset 0 0 0 22px var(--xenon), 0 0 14px -4px rgb(241 236 226 / 0.6); }
+.loudness-name { grid-column: 2; align-self: end; font-weight: 650; overflow-wrap: anywhere; }
+.loudness-numbers { grid-column: 2; align-self: start; display: block; font-family: var(--face-code); font-size: var(--size-meta); font-weight: 500; color: var(--ink-2); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.loudness-form > .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px; }
+.loudness-status { margin-top: 10px; font-weight: 650; overflow-wrap: anywhere; }
+.loudness-status:empty { display: none; }
+/* Once chosen, and for everyone but the owner, one line under the made region, on its edge as the server's lines are. */
+.stage-made > :is(.loudness-chosen, .loudness-owner) { padding: 2px 24px 0 26px; }
+
+@media (max-width: 700px) {
+  .loudness-choice { padding: 16px 16px 20px 18px; }
+  .stage-made > :is(.loudness-chosen, .loudness-owner) { padding-inline: 18px 16px; }
+}

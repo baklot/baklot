@@ -658,6 +658,14 @@
       },
       "does": "Finds the pauses in a line.",
       "timeoutMs": 1800000
+    },
+    {
+      "tool": "ffmpeg",
+      "id": "l-edit-filters",
+      "argv": ["ffmpeg", "-hide_banner", "-filters"],
+      "params": {},
+      "does": "Checks whether this ffmpeg can set titles.",
+      "timeoutMs": 1800000
     }
   ]
 }

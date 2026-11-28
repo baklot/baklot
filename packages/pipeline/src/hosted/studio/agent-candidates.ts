@@ -17,7 +17,7 @@ import { validateAgentGeneration, validateAgentMade } from "./agent-validate.ts"
 import { agentWorkChallenge, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, finishAgentWorkInTransaction, prepareAgentWorkFence, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence, type StudioAgentWorkPorts } from "./agent-work.ts";
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, StudioArtifactConflict, writePreparedStudioArtifactRevisions, type StudioArtifactWrite } from "./artifact-store.ts";
 import { applyOperations, studioAfterChange, studioStaleOf } from "./change.ts";
-import { studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioDigest, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "./kind.ts";
@@ -29,6 +29,7 @@ import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, type Stud
 import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack, loadStageBindingSource, noteStates, openNoteBodies, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStageSourceFence, studioStageCallPath, studioStageCallsHeadPath, studioStageNotesHeadPath, StudioStageCallRefused, type StudioNoteState, type StudioStageBinding, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageNoteRecord, type StudioStageSourceFence } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "./review.ts";
+import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export interface StudioAgentCompletionInput {
   readonly output: StudioAgentOutput;
@@ -215,6 +216,8 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     staged.flush();
     return journalToken;
   });
+  try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
+  catch (error) { console.error("Candidate render continuation failed", error instanceof Error ? error.name : typeof error); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", error instanceof Error ? error.name : typeof error); }
   return candidate;
@@ -366,6 +369,20 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
 
 type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null };
 
+/** Bind a candidate's whole document set against one evaluated input snapshot. */
+export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly StudioArtifactWrite[]): StudioArtifactWrite[] {
+  const after = studioAfterChange(bindingState, writes.map((write) => ({
+    artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
+    digest: studioDigest(write.content), content: write.content, inputDigest: null,
+  })));
+  return writes.map((write) => {
+    const inputBinding = studioArtifactInputDigest(after, write.artifactId);
+    if (!inputBinding.ok) throw new StudioStageCallRefused("not_ready", `the candidate's graph inputs are unavailable: ${inputBinding.reasons.join("; ")}`,
+      "The inputs for this candidate are not ready.");
+    return { ...write, inputDigest: inputBinding.digest };
+  });
+}
+
 async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput) {
   requirePerson(address, input.person);
   const state = await activeCandidateViewState(rt, address, input.candidateId, input.ports, input.expectedEpoch);
@@ -373,7 +390,9 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
   if (state.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate view moved");
   assertStageNotesCanAccept(state.notes);
   if (state.candidate.kind !== "made") throw new StudioStageCallRefused("not_ready", "a generation request is not a document to accept");
-  const bindingState = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+  const source = await loadStageBindingSource(rt.db, address, rt.release);
+  if (studioDigest(source.source) !== studioDigest(state.source)) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
+  const bindingState = (await source.productionView()).state;
   const writes: StudioArtifactWrite[] = [];
   for (const doc of state.candidate.documents) {
     if (bindingState.layers?.sources.get(doc.artifactId)?.some((source) => source.layer.kind === "project")) {
@@ -388,14 +407,7 @@ async function prepareCandidateAcceptance(rt: StudioRuntime, address: StudioAddr
       summary: state.candidate.expectedEffects[0] ?? "Agent proposal accepted",
     });
   }
-  const after = studioAfterChange(bindingState, writes.map((write) => ({
-    artifactId: write.artifactId, type: write.type, revision: (write.baseRevision ?? 0) + 1,
-    digest: studioDigest(write.content), content: write.content, inputDigest: null,
-  })));
-  const boundWrites = writes.map((write) => {
-    const inputBinding = studioArtifactInputDigest(after, write.artifactId);
-    return inputBinding.ok ? { ...write, inputDigest: inputBinding.digest } : write;
-  });
+  const boundWrites = bindCandidateInputDigests(bindingState, writes);
   const layerWrites: StudioLayerWrite[] = boundWrites.map(({ accountId: _accountId, productionId, ...write }) => ({
     ...write, content: write.content!, layer: { kind: "production" as const, productionId },
   }));

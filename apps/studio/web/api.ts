@@ -28,8 +28,8 @@ export type {
 
 /** The stage views, as the server's types (type-only: no server code reaches the client). */
 export type {
-  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioLineLink, StudioMadeBy, StudioMediaRef, StudioNoteAnchor,
-  StudioPlayerSource, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
+  StageId, StageLink, StageStamp, StudioBlock, StudioBoard, StudioLineLink, StudioLoudnessChoice, StudioLoudnessOption, StudioMadeBy, StudioMadeRender,
+  StudioMediaRef, StudioNoteAnchor, StudioPlayerSource, StudioSpendView, StudioStageCall, StudioStageChange, StudioStageCost, StudioStageFile,
   StudioStageMade, StudioStageMeasurement, StudioStageNote, StudioStageRead, StudioStageStatus, StudioStageVersion,
 } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 /** The review pages' views and the roles an owner invites, as the server's types. */
@@ -206,6 +206,15 @@ export const api = {
   answerStageNote: (productionId: string, stageId: string, noteId: string, input: { viewDigest: string; body: string }) => postJson<{ noteId: string }>(withZone(`${stagePath(productionId, stageId)}/notes/${encodeURIComponent(noteId)}/answer`), input, sessionToken),
   requestReviewMedia: (productionId: string, stageId: string, input: { viewDigest: string }) => postJson<{ ids: readonly string[]; started: boolean }>(withZone(`${stagePath(productionId, stageId)}/review-media`), input, sessionToken),
   reviewMedia: (productionId: string, stageId: string, recordId: string) => getJson<{ state: "queued" | "running" | "finished" | "failed"; line: string }>(`${stagePath(productionId, stageId)}/review-media/${encodeURIComponent(recordId)}`),
+  /** The owner's loudness standard (L-EDIT 5.7), chosen on the Mix stage the page showed: its view digest and the standard's id. */
+  chooseLoudness: (productionId: string, input: { readonly viewDigest: string; readonly standard: string }) =>
+    postJson<{ readonly policyVersion: number }>(withZone(`${productionPath(productionId)}/loudness`), input, sessionToken),
+  /** The page's fallback for an editorial render (L-EDIT 5.7): asks for the renders the stage shows and lacks, a failed one again. */
+  requestRender: (productionId: string, stageId: string, input: { readonly viewDigest: string }) =>
+    postJson<{ readonly renderIds: readonly string[]; readonly started: boolean }>(withZone(`${stagePath(productionId, stageId)}/render`), input, sessionToken),
+  /** Where one editorial render stands, read while the page waits on it. */
+  render: (productionId: string, renderId: string) =>
+    getJson<{ readonly state: "queued" | "running" | "finished" | "failed" }>(`${productionPath(productionId)}/renders/${encodeURIComponent(renderId)}`),
   stageCall: (productionId: string, stageId: string, input: { viewDigest: string; call: "accept" | "send_back"; candidate?: { candidateId: string; viewDigest: string } }) =>
     postJson<{ callId: string | null }>(`${stagePath(productionId, stageId)}/calls`, { ...input, tz: timeZone() }, sessionToken),
   /** A person's Try again on one shot's held still (on Sources) or take (on Takes): the hold the card showed, named, so a hold that moved is refused. */

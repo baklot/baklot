@@ -16,7 +16,7 @@
     "patterns": [
       "sound-edit"
     ],
-    "primary": "sound-edit"
+    "primary": "edit-decision"
   },
   "maker": {
     "kind": "agent",

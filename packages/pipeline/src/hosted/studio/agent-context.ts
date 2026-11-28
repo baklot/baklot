@@ -19,7 +19,7 @@ import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
+import { CUT_UNIT, shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime, type StudioSubject } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -242,6 +242,13 @@ export function studioAgentRequiredInputs(stage: StudioStageDefinition): readonl
   return stage.inputs[0] === "*" ? [] : stage.inputs.filter((id): id is CreativeStation => id !== "*");
 }
 
+/** Cut reviews are opened over the cut_lock gate binding, while other decisions use their decision-node binding. */
+export function studioAgentDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject) {
+  return stage === "cut" && subject.kind === "production"
+    ? studioGateBinding(state, CUT_UNIT, "cut_lock")
+    : studioDecisionBinding(state, stage, subject);
+}
+
 /** Whether one input stage is accepted under its current binding. Context assembly and the read claim both apply it. */
 export function studioAgentInputAccepted(input: StudioStageDefinition, binding: StudioStageBinding, calls: readonly StageCall[], view: StudioProductionView): boolean {
   if (input.decision === null) return stageCallState(calls, binding.digest)?.call === "accept";
@@ -250,7 +257,7 @@ export function studioAgentInputAccepted(input: StudioStageDefinition, binding: 
     if (decision.stage !== input.decision?.humanStage || decision.actor.kind !== "person") continue;
     const key = studioSubjectKey(decision.stage, decision.subject);
     if (view.review.head?.current[key] !== decision.version) continue;
-    const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
+    const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
     if (!live.ok || !HUMAN_CURRENCY_KEYS.every((slot) => live.binding[slot] === decision.digests[slot])) continue;
     const prior = latest.get(key);
     if (!prior || prior.committedSequence < decision.committedSequence) latest.set(key, decision);
@@ -373,6 +380,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
   }
 
   const selected: typeof source.snapshots[number][] = [];
+  let needsMediaFacts = false;
   const inputMedia: { readonly stageId: CreativeStation; readonly ref: StudioAgentWorkRecord["bases"][number] }[] = [];
   const inputIds = work.subject?.kind === "gate" ? [] : stage.inputs[0] === "*" ? registry.inPhaseOrder.filter((entry) => entry.id !== stage.id).map((entry) => entry.id) : stage.inputs;
   const required = new Set<string>(studioAgentRequiredInputs(stage));
@@ -393,7 +401,14 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
       const matchesInput = primary === null ? input.artifacts.patterns.some((pattern) => matches(artifact.artifactId, pattern)) : artifact.artifactId === primary;
       if (!matchesInput) continue;
       if (artifact.content === null) {
-        if (!isRead || !binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+        if (!binding.artifacts.some((item) => item.artifactId === artifact.artifactId && item.revision === artifact.revision && item.digest === artifact.digest)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+        if (!isRead) {
+          const module = STUDIO_STAGE_MODULES[work.stageId];
+          if (module.makesFromMediaFacts !== true || module.agentContext === undefined) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
+          needsMediaFacts = true;
+          add("input", artifact.artifactId, { revision: artifact.revision, content: null }, artifact.digest);
+          continue;
+        }
         inputMedia.push({ stageId: inputId, ref: { artifactId: artifact.artifactId, revision: artifact.revision, digest: artifact.digest } });
         continue;
       }
@@ -715,6 +730,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
 
   await guardMedia();
   const extra = await STUDIO_STAGE_MODULES[work.stageId].agentContext?.(rt, address, work);
+  if (needsMediaFacts && (extra === null || extra === undefined)) return { kind: "held", reason: "binding_unavailable", detail: STUDIO_AGENT_REVIEW_NOT_READY };
   if (extra !== null && extra !== undefined) add("input", extra.kind, materialValue(extra.value));
   if (isRead && !items.some((item) => isStudioAgentReadMaterialKind(item.kind))) fail("read subject material is unavailable");
   const manifest = items.map(({ kind, id, digest }) => ({ kind, id, digest }));

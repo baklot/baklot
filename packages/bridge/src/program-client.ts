@@ -24,7 +24,7 @@ export interface ProgramInputSource {
 }
 
 export interface ProgramWorkerOutput {
-  readonly name: "program" | "preview" | "text-free";
+  readonly name: "program" | "preview" | "text-free" | "archive";
   readonly digest: string;
   readonly bytes: number;
   readonly mediaType: string;
@@ -73,7 +73,7 @@ const CONTRACTS_DIR = fileURLToPath(new URL("../../../contracts/studio/", import
 const FONT_DIR = fileURLToPath(new URL("../../identity/assets/fonts/", import.meta.url));
 
 function isOutputName(name: string): name is ProgramWorkerOutput["name"] {
-  return name === "program" || name === "preview" || name === "text-free";
+  return name === "program" || name === "preview" || name === "text-free" || name === "archive";
 }
 
 async function runtimeIdToken(audience: string): Promise<string> {

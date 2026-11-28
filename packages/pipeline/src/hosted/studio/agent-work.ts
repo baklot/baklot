@@ -23,7 +23,7 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
-import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
+import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentDecisionBinding, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
@@ -36,7 +36,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, st
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioReviewRenditionRef } from "./model-call.ts";
@@ -187,7 +187,7 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
     }
     const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
       if (decision.stage !== row.stage.decision?.humanStage || decision.actor.kind !== "person" || view.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
-      const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
+      const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
       return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === decision.digests[key]);
     });
     const latestBySubject = new Map<string, (typeof decisions)[number]>();
@@ -970,16 +970,16 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       ? "unverified" : validMediaEvent ? "confirmed" : "none";
   }
 
-  const humanAct = act.kind !== "work_finished" && act.kind !== "media_ready";
+  const humanAct = act.kind !== "work_finished" && act.kind !== "media_ready" && act.kind !== "make_ready";
   const stages = [...env.stages.values()].filter((stage) => act.kind === "work_finished" ? stage.id === finished!.stageId
-    : act.kind === "media_ready" ? stage.id === act.stageId : true);
+    : act.kind === "media_ready" || act.kind === "make_ready" ? stage.id === act.stageId : true);
   for (const stage of stages) {
     if (env.notApplicable.has(stage.id)) continue;
     const task = checkedTask(taskFor, stage.id);
     if (task === null) continue;
     const target = env.bindings.get(stage.id)!;
 
-    if (humanAct && task.make?.enabled && !(task.make.returns === "read" && task.make.gate)) {
+    if ((humanAct || act.kind === "make_ready") && task.make?.enabled && !(task.make.returns === "read" && task.make.gate)) {
       const input = inputDigest(stage.id, env, commission, address.productionId);
       if (input !== null) {
         const targets = task.make.targets;
@@ -991,14 +991,17 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
         });
         if (missing || stale || (task.make.returns === "read" && target.artifacts.length === 0)) {
           const check = STUDIO_STAGE_MODULES[stage.id].canMake;
-          if (!check || (await check(rt, address)).ok) {
-            const candidate = (await stateFor(stage.id)).candidate;
-            const prior = candidate?.state === "current" ? await readAgentWork(rt.db, address, candidate.workId) : null;
+          const state = await stateFor(stage.id);
+          const alreadyWorking = act.kind === "make_ready" && (state.candidate?.state === "current"
+            || state.work.some((work) => work.kind === "make" && (work.state === "queued" || work.state === "running" || work.state === "held")));
+          if (!alreadyWorking && (check ? (await check(rt, address)).ok : act.kind !== "make_ready")) {
+            const prior = state.candidate?.state === "current" ? await readAgentWork(rt.db, address, state.candidate.workId) : null;
             if (!prior || prior.inputBindingDigest !== input.digest) proposals.push({ stageId: stage.id, role: task.make.role, kind: "make", startedBy: input.startedBy, bases: target.artifacts, from: null, subject: null, noteIds: [], notesStageId: null, inputBindingDigest: input.digest, attempt: 1 });
           }
         }
       }
     }
+    if (act.kind === "make_ready") continue;
 
 
     if (humanAct && task.revise?.enabled) {
@@ -1010,7 +1013,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
         if (decision.stage !== stage.decision?.humanStage || decision.actor.kind !== "person"
           || view.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
-        const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
+        const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
         return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === decision.digests[key]);
       });
       const latest = new Map<string, (typeof decisions)[number]>();
@@ -1442,7 +1445,7 @@ async function resumeMediaReads(rt: StudioRuntime, address: StudioAddress, act: 
 }
 
 export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress, act: StudioAgentAct, taskFor: StudioAgentTaskLookup, ports: StudioAgentWorkPorts = {}, expectedEpoch?: string | null, scope?: StudioReplayScope): Promise<StudioAgentAdvanceResult> {
-  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
+  if (!act || !["commission", "stage_call", "decision", "version", "make_again", "work_finished", "media_ready", "make_ready"].includes(act.kind)) return { workIds: [], dispatch: false };
   const fence = await readStudioWorkFence(rt.db, address);
   if (fence.state !== "active" || (expectedEpoch !== undefined && fence.epoch !== expectedEpoch)) {
     if (expectedEpoch !== undefined) throw new StudioWorkStopped(fence);
@@ -1459,7 +1462,7 @@ export async function advanceAgentWork(rt: StudioRuntime, address: StudioAddress
     ...(act.kind === "media_ready" ? { mediaDisposition: mergeMediaDisposition(resumed.mediaDisposition ?? "none", result.mediaDisposition ?? "none") } : {}),
     ...(resumed.incomplete === undefined ? {} : { incomplete: resumed.incomplete, capacity: resumed.capacity })
   };
-  const existingPinned = result.existingPinned === true || (scope === undefined && act.kind !== "media_ready" && !result.dispatch
+  const existingPinned = result.existingPinned === true || (scope === undefined && act.kind !== "media_ready" && act.kind !== "make_ready" && !result.dispatch
     && await pinClaimableStudioWork(rt, address, taskFor, fence.epoch));
   return {
     ...result, ...(result.workIds.length > 0 ? { durablyQueued: true as const } : {}),

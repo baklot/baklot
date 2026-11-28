@@ -293,6 +293,12 @@ export const NOTE_REQUIRED = "Add a note first: say what should change.";
 /** What an invited member reads where a page or an action is the production owner's alone (`not_an_owner`). */
 export const NOT_AN_OWNER = "This is for the production's owner.";
 
+/** What a choice of loudness standard says when none of the listed standards was chosen (`invalid_standard`, L-EDIT 6.7). */
+export const CHOOSE_A_STANDARD = "Choose one of the standards.";
+
+/** What a write says while the studio holds the production's policy for a step (`policy_busy`). */
+export const POLICY_BUSY = "The studio is finishing a step on this production. Try again in a moment.";
+
 /** What a write refused for its CSRF token or its origin says: the page is read again before the write is sent again. */
 export const REQUEST_REFUSED = "The studio refused this request. Reload the page and try again.";
 
@@ -334,7 +340,9 @@ export function stageRefusal(error: unknown): string {
       case "loudness_fixed":
         return "The mix has been made, so this standard stays.";
       case "invalid_standard":
-        return "Choose one of the standards.";
+        return CHOOSE_A_STANDARD;
+      case "policy_busy":
+        return POLICY_BUSY;
       case "not_author":
         return "Only the person who pinned this note can withdraw it.";
       case "already_answered":
@@ -373,7 +381,7 @@ export function invitationRefusal(error: unknown, email: string): string {
       case "screener_conflict":
         return "This person approves on this production, so they cannot also screen it.";
       case "policy_busy":
-        return "The studio is finishing a step on this production. Try again in a moment.";
+        return POLICY_BUSY;
       case "too_many_invitations":
         return "This production has reached its limit of 20 invitations.";
       case "invalid_email":

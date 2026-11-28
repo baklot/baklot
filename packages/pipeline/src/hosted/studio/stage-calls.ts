@@ -380,7 +380,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   ? station : studioEvidenceStation(loadStudioStageRegistry(), station, scope);
  // A decision that shows one document alone is a call on that document, though another stage makes it: the stage binds it without owning it.
  const shown = stage.decision === null ? undefined : STUDIO_SHOWN_DOCUMENTS.only[stage.decision.humanStage];
- const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
+ const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || item.artifactId === stage.artifacts.primary || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
  const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
  if (artifacts.length === 0 || hasPlacedChecks) {

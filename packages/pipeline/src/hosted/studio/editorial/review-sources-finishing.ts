@@ -1,0 +1,68 @@
+import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
+import type { Captions } from "../../../../../core/src/studio/documents/captions.ts";
+import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
+import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
+import { readStageAgentState } from "../agent-records.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import type { StudioRuntime } from "../contract.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import { readStudioProductionView } from "../controller.ts";
+import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { colorReelModel } from "./finishing-candidates.ts";
+import { cutModelOfVersion, type StudioCutModel } from "./cut-model.ts";
+import { editorialRenderFor } from "./renders.ts";
+import { cutReviewSource } from "./review-sources.ts";
+
+type Program = { readonly productionId: string; readonly digest: string };
+
+export function gradeReviewSource(model: StudioCutModel, render: Program & { readonly asCut: string }, stageId: CreativeStation, version: number): StudioReviewSource {
+  return { ...cutReviewSource(model, render, stageId, version), programs: [
+    { key: "AS_CUT", digest: render.asCut, mediaType: "video/mp4" },
+    { key: "GRADED", digest: render.digest, mediaType: "video/mp4" },
+  ] };
+}
+export function mixReviewSource(model: StudioCutModel, render: Program, stageId: CreativeStation, version: number): StudioReviewSource {
+  return cutReviewSource(model, render, stageId, version);
+}
+export function titledReviewSource(model: StudioCutModel, render: Program, stageId: CreativeStation, version: number, captions?: Captions | null): StudioReviewSource {
+  const base = cutReviewSource(model, render, stageId, version);
+  const markers: StudioReviewSource["markers"] = [...base.markers, ...(captions?.cues ?? []).map((cue, index) => ({
+    kind: "caption" as const, id: cue.cueId, label: `Caption ${index + 1}`, text: cue.text,
+    start: cue.fromFrame, duration: cue.toFrame - cue.fromFrame,
+  }))];
+  return { ...base, markers };
+}
+export function finishedReviewSource(model: StudioCutModel, render: Program, stageId: CreativeStation, version: number, captions?: Captions | null): StudioReviewSource {
+  return { ...titledReviewSource(model, render, stageId, version, captions), title: "The finished film" };
+}
+
+/** Resolve the real output and its cut model, never a not-yet-rendered document as playable media. */
+export async function finishingReviewSource(rt: StudioRuntime, address: StudioAddress, version: number, stageId: CreativeStation): Promise<StudioReviewSource | null> {
+  const primaryId = stageId === "picture" ? "picture-treatment" : stageId === "mix" ? "mix" : stageId === "titles-captions" ? "titles" : "finished-cut";
+  const [primary, edit, captionArtifact, agent] = await Promise.all([
+    readStudioArtifact(rt.db, { ...address, artifactId: primaryId }), readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" }),
+    readStudioArtifact(rt.db, { ...address, artifactId: "captions" }),
+    stageId === "qc" ? Promise.resolve(null) : readStageAgentState(rt.db, address, stageId),
+  ]);
+  const candidate = agent?.candidate;
+  const subject = candidate?.state === "current" && version === (primary?.revision.revision ?? 0) + 1 ? candidate.candidateId : version;
+  const record = await editorialRenderFor(rt.db, address, stageId, subject);
+  if (!record || record.state !== "finished" || !record.outcome || (!edit && stageId !== "picture")) return null;
+  const editRef = record.inputs.find((item) => item.artifactId === "edit-decision");
+  const editVersion = editRef?.revision ?? edit?.revision.revision ?? 1;
+  const model = edit ? await cutModelOfVersion(rt.db, address, editVersion)
+    : await colorReelModel(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE)).state);
+  if (!model) return null;
+  const output = record.outcome.outputs.find((item) => item.name === (stageId === "mix" ? "preview" : "program"));
+  if (!output || output.mediaType !== "video/mp4") return null;
+  const program = { productionId: address.productionId, digest: output.digest };
+  if (stageId === "picture") {
+    const cut = edit ? await editorialRenderFor(rt.db, address, "cut", editVersion) : await editorialRenderFor(rt.db, address, "picture", "reel");
+    const original = cut?.outcome?.outputs.find((item) => item.name === "program" && item.mediaType === "video/mp4");
+    return original ? { ...gradeReviewSource(model, { ...program, asCut: original.digest }, stageId, version), title: edit ? "The cut" : "The takes" } : null;
+  }
+  if (stageId === "mix") return mixReviewSource(model, program, stageId, version);
+  const parsed = captionArtifact ? validateCaptions(captionArtifact.content) : null;
+  const captions = parsed?.valid ? parsed.value : null;
+  return stageId === "qc" ? finishedReviewSource(model, program, stageId, version, captions) : titledReviewSource(model, program, stageId, version, captions);
+}

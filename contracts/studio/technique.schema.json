@@ -261,7 +261,7 @@
               "type": "array",
               "minItems": 1,
               "uniqueItems": true,
-              "items": { "enum": ["mechanical-change", "turntable", "shot-from-still", "loop", "speak-line", "intro-compose"] }
+              "items": { "enum": ["mechanical-change", "turntable", "shot-from-still", "loop", "speak-line", "intro-compose", "time-cut-to-narration", "grade-with-a-filter", "fit-music-to-picture"] }
             }
           }
         },

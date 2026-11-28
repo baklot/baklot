@@ -3,6 +3,7 @@ import type { StudioProgramOutcome } from "../../../../../core/src/studio/progra
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
 import type { StudioAddress } from "../controller-core.ts";
+import { assertStudioWorkActive } from "../resume-hold.ts";
 
 /** One probed input: the worker's measurement and the media type the plan gave that input. */
 export type StudioProbedMedia = StudioProgramOutcome["probes"][number] & { readonly mediaType: string };
@@ -37,11 +38,11 @@ export async function readMediaFacts(db: Pick<StateDatabase, "get">, address: St
 }
 
 /**
- * Writes the facts of each probed input that has none yet, inside the caller's transaction. Every read happens before
- * the first write. A record already present is kept: the same media probes to the same facts.
+ * Writes new probe facts and adds silence measurements to existing facts in the caller's transaction.
+ * Every read happens before the first write; previously measured probe values remain unchanged.
  */
 export async function putMediaFacts(
-  tx: Pick<StateTransaction, "get" | "create">,
+  tx: Pick<StateTransaction, "get" | "create" | "set">,
   address: StudioAddress,
   probes: readonly StudioProbedMedia[],
   silences: StudioSilenceReport,
@@ -51,12 +52,22 @@ export async function putMediaFacts(
   const paths = probes.map((probe) => studioMediaFactsPath(address, probe.digest));
   const existing = await Promise.all(paths.map((path) => tx.get<unknown>(path)));
   probes.forEach((probe, index) => {
-    if (existing[index] !== null && existing[index] !== undefined) return;
-    const spans = silences.find((entry) => entry.digest === probe.digest)?.spans ?? null;
+    const spans = silences.find((entry) => entry.digest === probe.digest)?.spans;
+    const prior = existing[index];
+    if (prior !== null && prior !== undefined) {
+      const checkedPrior = validateStudioEditorialMediaFacts(prior);
+      if (!checkedPrior.valid || checkedPrior.value.digest !== probe.digest) throw new StateValueIntegrityError("media facts record does not match its digest");
+      if (spans !== undefined && checkedPrior.value.silences === null) {
+        const updated = validateStudioEditorialMediaFacts({ ...checkedPrior.value, silences: spans });
+        if (!updated.valid) throw new StateValueIntegrityError("media silence facts are invalid");
+        tx.set(paths[index]!, updated.value);
+      }
+      return;
+    }
     const checked = validateStudioEditorialMediaFacts({
       format: "studio-media-facts-v1", schemaVersion: 1, digest: probe.digest, mediaType: probe.mediaType,
       frames: probe.frames, rate: probe.rate, durationSeconds: probe.durationSeconds, width: probe.width, height: probe.height,
-      audio: probe.audio, silences: spans, renderId, probedAt: source.probedAt, tool: source.tool,
+      audio: probe.audio, silences: spans ?? null, renderId, probedAt: source.probedAt, tool: source.tool,
     });
     if (!checked.valid) throw new StateValueIntegrityError("media facts are invalid");
     tx.create(paths[index]!, checked.value);
@@ -71,6 +82,10 @@ export async function writeMediaFacts(
   silences: StudioSilenceReport,
   renderId: string,
   source: StudioMediaFactsSource,
+  expectedEpoch?: string | null,
 ): Promise<void> {
-  await db.transaction((tx) => putMediaFacts(tx, address, probes, silences, renderId, source));
+  await db.transaction(async (tx) => {
+    await assertStudioWorkActive(tx, address, expectedEpoch);
+    await putMediaFacts(tx, address, probes, silences, renderId, source);
+  });
 }

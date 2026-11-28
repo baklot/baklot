@@ -1,6 +1,8 @@
 import { STUDIO_AGENT_ROLES } from "../../../../core/src/studio/agent-roles.ts";
 import { studioAgentReadSchema, type StudioAgentCandidate, type StudioAgentRead } from "../../../../core/src/studio/agent-work.ts";
 import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type CreativeStation, type Principal, type StatusReasonCode, type WorkflowStatus } from "../../../../core/src/studio/common.ts";
+import { STUDIO_LOUDNESS_STANDARDS } from "../../../../core/src/studio/loudness-standards.ts";
+import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
 import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
@@ -173,6 +175,8 @@ export interface StudioStageView {
   readonly call: StudioStageCall;
   readonly made: StudioStageMade;
   readonly candidate?: StudioCandidatePreview | null;
+  /** Mix only (L-EDIT 3.5.2, 6.7): the loudness standards the owner chooses among, and the one the policy names. */
+  readonly loudness?: StudioLoudnessChoice;
   readonly madeWhen: string | null;
   readonly inherited: readonly StudioFrom[];
   readonly share: StudioShareOffer | null;
@@ -221,16 +225,51 @@ export type StudioStageCall = (
   | { readonly kind: "running"; readonly line: string; readonly question: string | null; readonly target: StageLink | null }
   | { readonly kind: "waiting"; readonly line: string; readonly question: string | null; readonly target: StageLink | null; readonly invite: StudioLineLink | null; readonly retry?: boolean }
 ) & { readonly links: readonly StudioLineLink[] };
+/** One standard of contracts/studio/loudness-standards.json, as the Mix stage prints it: `${name}: ${targetLufs} LUFS, loudest peak ${maxTruePeakDbfs} dB`. */
+export interface StudioLoudnessOption {
+  readonly id: string;
+  readonly name: string;
+  readonly targetLufs: number;
+  readonly maxTruePeakDbfs: number;
+}
+/**
+ * How loud the film plays (L-EDIT 6.7): every standard the owner may choose, the standard the production's policy names
+ * (its numbers as the policy recorded them) or null before one is chosen, and whether this reader is the one who chooses.
+ */
+export interface StudioLoudnessChoice {
+  readonly standards: readonly StudioLoudnessOption[];
+  readonly chosen: StudioLoudnessOption | null;
+  readonly canChoose: boolean;
+}
+/**
+ * The editorial render the shown version waits on, or failed in (L-EDIT 5.7, 6.11), and `missing` with no id when none was
+ * asked for. The page reads the render by its id while it is queued or running, asks the render route when there is none,
+ * and its Try again posts the render route; a review copy is not asked for until the render is made.
+ */
+export interface StudioMadeRender {
+  readonly renderId: string | null;
+  readonly state: "missing" | "queued" | "running" | "failed";
+}
 export type StudioStageMade =
   | { readonly kind: "not_applicable"; readonly text: string }
   | { readonly kind: "nothing"; readonly text: string }
   | { readonly kind: "document"; readonly madeBy: StudioMadeBy | null; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "table" | "checks"; readonly madeBy: StudioMadeBy; readonly blocks: readonly StudioBlock[] }
   | { readonly kind: "board"; readonly madeBy: StudioMadeBy; readonly board: StudioBoard }
-  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly StudioBlock[]; readonly callReadiness?: { readonly ready: true } | { readonly ready: false; readonly line: string } };
+  | { readonly kind: "player"; readonly madeBy: StudioMadeBy; readonly player: StudioPlayerSource; readonly blocks: readonly StudioBlock[]; readonly callReadiness?: { readonly ready: true } | { readonly ready: false; readonly line: string }; readonly render?: StudioMadeRender };
 
 export function studioNothingMade(): Extract<StudioStageMade, { readonly kind: "nothing" }> {
   return { kind: "nothing", text: "Nothing here yet." };
+}
+
+/** The Mix stage's loudness choice from the policy and the standards catalog. A policy names only a listed standard (policy.ts). */
+export function studioLoudnessChoice(policy: StudioPolicySnapshot, canChoose: boolean): StudioLoudnessChoice {
+  const standards = STUDIO_LOUDNESS_STANDARDS.standards.map(({ id, name, targetLufs, maxTruePeakDbfs }) => ({ id, name, targetLufs, maxTruePeakDbfs }));
+  const chosen = policy.programLoudness;
+  if (chosen === undefined) return { standards, chosen: null, canChoose };
+  const listed = standards.find((standard) => standard.id === chosen.standard);
+  if (listed === undefined) throw new StateValueIntegrityError(`the policy names loudness standard ${chosen.standard}, which is not listed`);
+  return { standards, chosen: { id: listed.id, name: listed.name, targetLufs: chosen.targetLufs, maxTruePeakDbfs: chosen.maxTruePeakDbfs }, canChoose };
 }
 export type StudioMadeBy =
   | {
@@ -1885,6 +1924,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       craft: selected.definition.craft, purpose: selected.definition.purpose, question: selected.definition.question, kind: selected.definition.kind
     },
     status, version: selected.version, call, made: madeResult, candidate: candidatePreview, inherited: inheritedOf(projection, selected), share: await readStudioShareOffer(rt.db, address, stageId),
+    // The owner chooses how loud the film plays, on Mix alone; the view reads the policy the stage was read under.
+    ...(stageId === "mix" ? { loudness: studioLoudnessChoice(projection.production.state.policy, true) } : {}),
     madeWhen: madeResult.kind === "nothing" || madeResult.kind === "not_applicable" || madeResult.madeBy === null || madeResult.madeBy.at === null ? null : dayMonth(madeResult.madeBy.at, formatter),
     change, notes, tools: [...evidence.tools, ...extraMeasurements], agents: evidence.agents,
     empty: { tools: selected.definition.empty.tools ?? "No tool measures this stage.", agents: selected.definition.empty.agents ?? "No agent has read this stage." },

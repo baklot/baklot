@@ -1,0 +1,177 @@
+import type { SoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
+import { validateSoundEdit } from "../../../../../core/src/studio/documents/sound-edit.ts";
+import type { Timeline } from "../../../../../core/src/studio/documents/timeline.ts";
+import { validateTimeline } from "../../../../../core/src/studio/documents/timeline.ts";
+import type { Script } from "../../../../../core/src/studio/documents/script.ts";
+import { validateScript } from "../../../../../core/src/studio/documents/script.ts";
+import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/editorial-render.ts";
+import { productionPlanV3Schema, type ProductionPlanV3 } from "../../../../../core/src/production-plan-v3.ts";
+import type { StateDatabase } from "../../production-state.ts";
+import { readStudioArtifact } from "../artifact-store.ts";
+import { loadJsonValue } from "../../state-values.ts";
+import { readStageAgentState } from "../agent-records.ts";
+import { studioProductionScope, type StudioRuntime } from "../contract.ts";
+import type { StudioAddress } from "../controller-core.ts";
+import { itemStarts } from "../edit-decision.ts";
+import { readMediaFacts } from "./facts.ts";
+
+export type StudioCutTrack = "V1" | "A1" | "A2" | "A3" | "A4";
+export interface StudioCutSource {
+  readonly artifactId: string;
+  readonly revision: number;
+  readonly digest: string;
+  readonly inFrame: number;
+  readonly outFrame: number;
+}
+export interface StudioCutItem {
+  readonly track: StudioCutTrack;
+  readonly id: string;
+  readonly label: string;
+  readonly description: string | null;
+  readonly start: number;
+  readonly duration: number;
+  readonly source: StudioCutSource | null;
+  readonly shotId: string | null;
+  readonly cueId: string | null;
+  readonly placement: SoundEdit["placements"][string] | null;
+}
+export interface StudioCutModel {
+  readonly fps: number;
+  readonly frames: number;
+  readonly items: readonly StudioCutItem[];
+  readonly joins: readonly { readonly at: number; readonly from: string; readonly to: string; readonly method: string; readonly frames: number }[];
+  readonly silences: SoundEdit["intentionalSilences"];
+  readonly timeline: Timeline;
+  readonly soundEdit: SoundEdit;
+}
+
+/** Build picture and sound spans from the same timeline semantics used by edit-decision. */
+export function cutModelOf(
+  timeline: Timeline,
+  soundEdit: SoundEdit,
+  _facts: ReadonlyMap<string, StudioEditorialMediaFacts>,
+  script: Script | null,
+  plan: ProductionPlanV3 | null = null,
+): StudioCutModel {
+  const starts = itemStarts(timeline);
+  const descriptions = new Map((plan?.shots ?? []).map((shot) => [shot.id, shot.subjectAction ?? shot.narrativePurpose]));
+  const picture: StudioCutItem[] = timeline.items.map((item) => {
+    const id = item.kind === "passage" ? item.passageId : item.shotId;
+    const inFrame = item.kind === "take" ? item.inFrame : 0;
+    const outFrame = item.kind === "take" ? item.outFrame : item.durationInFrames;
+    return {
+      track: "V1", id, label: id, description: descriptions.get(id) ?? null, start: starts.get(id)!, duration: outFrame - inFrame,
+      source: item.kind === "take" ? { ...item.take, inFrame, outFrame } : null,
+      shotId: item.kind === "passage" ? null : item.shotId, cueId: null, placement: null,
+    };
+  });
+  const last = picture[picture.length - 1];
+  const frames = last === undefined ? 0 : last.start + last.duration;
+  const lines = new Map((script?.lines ?? []).map((line, index) => [line.id, { ...line, number: index + 1 }]));
+  const counters = { score: 0, bed: 0, effect: 0 };
+  const sound: StudioCutItem[] = [];
+  for (const [id, placement] of Object.entries(soundEdit.placements)) {
+    const shotStart = starts.get(placement.anchor.shotId);
+    if (shotStart === undefined) throw new Error(`placement ${id} anchors to an absent shot`);
+    const rawStart = shotStart + placement.anchor.offsetFrames;
+    const start = Math.max(0, rawStart);
+    const trim = start - rawStart;
+    const duration = Math.min(placement.durationInFrames - trim, frames - start);
+    if (duration <= 0) continue;
+    const cueId = placement.kind === "voice" ? placement.artifact.artifactId.split("/")[1] ?? id : null;
+    const line = cueId === null ? undefined : lines.get(cueId);
+    let label: string;
+    if (placement.kind === "voice") label = line ? `Line ${line.number}` : id;
+    else {
+      counters[placement.kind]++;
+      const prefix = placement.kind === "score" ? "Music" : placement.kind === "bed" ? "Bed" : "Effect";
+      label = `${prefix} ${counters[placement.kind]}`;
+    }
+    const track = { voice: "A1", score: "A2", bed: "A3", effect: "A4" }[placement.kind] as StudioCutTrack;
+    sound.push({
+      track, id, label, description: line?.text ?? null, start, duration,
+      source: { ...placement.artifact, inFrame: placement.sourceInFrame + trim, outFrame: placement.sourceInFrame + trim + duration },
+      shotId: placement.anchor.shotId, cueId, placement,
+    });
+  }
+  const joins = timeline.transitions.map((join) => ({
+    at: starts.get(join.to)!, from: join.from, to: join.to, method: join.method, frames: join.frames,
+  }));
+  return { fps: timeline.fps, frames, items: [...picture, ...sound], joins, silences: soundEdit.intentionalSilences, timeline, soundEdit };
+}
+
+/** Read the exact document revisions bound by an edit decision, never today's pointers. */
+export async function cutModelOfVersion(db: StateDatabase, address: StudioAddress, version: number): Promise<StudioCutModel | null> {
+  const decision = await readStudioArtifact(db, { ...address, artifactId: "edit-decision", revision: version });
+  if (decision === null) return null;
+  const inputs = decision.revision.inputs ?? [];
+  const timelineRef = inputs.find((ref) => ref.artifactId === "timeline");
+  const soundRef = inputs.find((ref) => ref.artifactId === "sound-edit");
+  if (!timelineRef || !soundRef) throw new Error("edit decision is missing its document inputs");
+  const [timelineRecord, soundRecord, scriptRecord, planRecord] = await Promise.all([
+    readStudioArtifact(db, { ...address, artifactId: timelineRef.artifactId, revision: timelineRef.revision }),
+    readStudioArtifact(db, { ...address, artifactId: soundRef.artifactId, revision: soundRef.revision }),
+    readStudioArtifact(db, { ...address, artifactId: "script" }),
+    readStudioArtifact(db, { ...address, artifactId: "production-plan" }),
+  ]);
+  if (!timelineRecord || !soundRecord || timelineRecord.revision.digest !== timelineRef.digest || soundRecord.revision.digest !== soundRef.digest) {
+    throw new Error("edit decision inputs are missing or do not match their recorded digests");
+  }
+  const timeline = validateTimeline(timelineRecord.content);
+  const sound = validateSoundEdit(soundRecord.content);
+  const script = scriptRecord ? validateScript(scriptRecord.content) : null;
+  const plan = productionPlanV3Schema.safeParse(planRecord?.content);
+  if (!timeline.valid || !sound.valid || (script !== null && !script.valid)) throw new Error("edit decision input document is invalid");
+  const digests = [
+    ...timeline.value.items.map((item) => item.kind === "take" ? item.take.digest : item.digest),
+    ...Object.values(sound.value.placements).map((placement) => placement.artifact.digest),
+  ];
+  const facts = await readMediaFacts(db, address, digests);
+  return cutModelOf(timeline.value, sound.value, facts, script?.valid ? script.value : null, plan.success ? plan.data : null);
+}
+
+/** A waiting candidate is read by its immutable content references, with untouched documents from the current cut. */
+export async function cutModelOfCandidate(rt: StudioRuntime, address: StudioAddress, stageId: "cut" | "sound-edit"): Promise<StudioCutModel | null> {
+  const candidate = (await readStageAgentState(rt.db, address, stageId)).candidate;
+  if (!candidate || candidate.state !== "current") return null;
+  const scope = studioProductionScope(address.accountId, address.productionId);
+  const contents = new Map(await Promise.all(candidate.documents.map(async (document) => [document.artifactId, await loadJsonValue(rt.db, scope, document.content)] as const)));
+  const [currentTimeline, currentSound, currentScript, currentPlan] = await Promise.all([
+    readStudioArtifact(rt.db, { ...address, artifactId: "timeline" }),
+    readStudioArtifact(rt.db, { ...address, artifactId: "sound-edit" }),
+    readStudioArtifact(rt.db, { ...address, artifactId: "script" }),
+    readStudioArtifact(rt.db, { ...address, artifactId: "production-plan" }),
+  ]);
+  const timeline = validateTimeline(contents.get("timeline") ?? currentTimeline?.content);
+  const sound = validateSoundEdit(contents.get("sound-edit") ?? currentSound?.content);
+  const script = currentScript?.content == null ? null : validateScript(currentScript.content);
+  const plan = productionPlanV3Schema.safeParse(currentPlan?.content);
+  if (!timeline.valid || !sound.valid || script !== null && !script.valid) return null;
+  return cutModelOf(timeline.value, sound.value, new Map(), script?.valid ? script.value : null, plan.success ? plan.data : null);
+}
+
+/** Assign overlapping audio items to stable, non-overlapping lanes without changing their spans. */
+export function cutReviewTracks(model: StudioCutModel): { readonly id: string; readonly label: string; readonly kind: "Video" | "Audio"; readonly items: readonly StudioCutItem[] }[] {
+  const tracks: readonly { readonly id: StudioCutTrack; readonly label: string; readonly kind: "Video" | "Audio" }[] = [
+    { id: "V1", label: "Picture", kind: "Video" }, { id: "A1", label: "Narration", kind: "Audio" },
+    { id: "A2", label: "Music", kind: "Audio" }, { id: "A3", label: "Sound bed", kind: "Audio" },
+    { id: "A4", label: "Sound effects", kind: "Audio" },
+  ];
+  const result: { id: string; label: string; kind: "Video" | "Audio"; items: StudioCutItem[] }[] = [];
+  for (const track of tracks) {
+    const items = model.items.filter((item) => item.track === track.id && item.start < model.frames && item.duration > 0)
+      .slice().sort((a, b) => a.start - b.start || a.id.localeCompare(b.id));
+    if (!items.length) continue;
+    if (track.id === "V1") { result.push({ ...track, items }); continue; }
+    const lanes: { cursor: number; items: StudioCutItem[] }[] = [];
+    for (const item of items) {
+      let lane = lanes.find((part) => part.cursor <= item.start);
+      if (!lane) { lane = { cursor: 0, items: [] }; lanes.push(lane); }
+      lane.items.push(item);
+      lane.cursor = item.start + Math.min(item.duration, model.frames - item.start);
+    }
+    lanes.forEach((lane, index) => result.push({ ...track, id: index === 0 ? track.id : `${track.id}.${index + 1}`,
+      label: index === 0 ? track.label : `${track.label} (${index + 1})`, items: lane.items }));
+  }
+  return result;
+}

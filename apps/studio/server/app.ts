@@ -11,6 +11,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
+import { localReleaseScopeOf } from "./local-release.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
 import { passkeyRoutes } from "./routes/passkeys.ts";
@@ -61,14 +62,35 @@ export function studioRenderOutputStore(store: StudioMediaStore, address: Studio
   return store.artifactStore({ ...address, ...owner }, async (tx) => { await assertStudioWorkActive(tx, address, expectedEpoch); });
 }
 
+/** Shared controller and agent ports for the server and the editorial job. No server credentials are needed here. */
+export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock" | "catalog" | "measure" | "media" | "editorial" | "workDispatcher">): StudioRuntime {
+  let predicate: IsProvenPredicate | undefined;
+  const measure = deps.measure ?? deps.media?.measure;
+  return {
+    db: deps.db, clock: () => deps.clock.now(), leaseMs: LEASE_MS, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
+    ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
+    ...(measure === undefined ? {} : { measure }),
+    editJudge: assemblyEditJudge,
+    isProven: (gate, kind, medium) => {
+      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
+      return predicate(gate, kind, medium);
+    },
+    interpreter: null,
+    ...(deps.media === undefined ? {} : { media: deps.media }),
+    agentReviewSource: studioAgentReviewSource,
+    agentReadiness: providersAgentReadiness,
+    ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
+    production: createStudioProductionPort(),
+    ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
+  };
+}
+
 /**
  * The studio runtime one server is built over (front-door.ts). The measurability registry loads on first use, so a start
  * that never asks a gate reads no file (L101).
  */
 export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
-  let predicate: IsProvenPredicate | undefined;
   const media = deps.media;
-  const measure = deps.measure ?? media?.measure;
   const renderUrl = deps.renderUrl;
   const tools: StudioToolPort | undefined = media === undefined || renderUrl === undefined ? undefined : {
     async run(address, job, owner, expectedEpoch) {
@@ -77,8 +99,8 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
       return { ...outcome, values: Object.fromEntries(Object.entries(outcome.values).map(([key, value]) => [key, asJson(value)])) };
     },
   };
-  return {
-    db: deps.db,
+  const runtime: StudioRuntime = {
+    ...studioWorkerRuntimeOf(deps),
     ...(deps.db instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     ...(deps.databaseIdentity === undefined ? {} : {
@@ -89,25 +111,12 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
         ...(deps.holdAttestationPublicKey === undefined ? {} : { attestationPublicKey: deps.holdAttestationPublicKey }),
       },
     }),
-    clock: () => deps.clock.now(),
-    leaseMs: LEASE_MS,
-    maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS,
-    ...(deps.catalog === undefined ? {} : { catalog: deps.catalog }),
-    ...(measure === undefined ? {} : { measure }),
-    editJudge: assemblyEditJudge,
-    isProven: (gate, kind, medium) => {
-      predicate ??= createIsProvenFromRegistry(loadControlsRegistry());
-      return predicate(gate, kind, medium);
-    },
     interpreter: studioChangeInterpreterOf(deps, { maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS }),
-    ...(deps.media === undefined ? {} : { media: deps.media }),
-    agentReviewSource: studioAgentReviewSource,
-    agentReadiness: providersAgentReadiness,
-    ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     ...(tools === undefined ? {} : { tools }),
-    production: createStudioProductionPort(),
-    ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
   };
+  const releaseScope = localReleaseScopeOf(deps);
+  if (releaseScope !== undefined) Object.defineProperty(runtime, "release", { enumerable: true, get: () => releaseScope.read() });
+  return runtime;
 }
 
 /**

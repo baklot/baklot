@@ -12,4 +12,6 @@ export type StudioAct =
   | { readonly kind: "make_again"; readonly stageId: CreativeStation; readonly workId: string }
   | { readonly kind: "work_finished"; readonly workId: string }
   | { readonly kind: "action_finished"; readonly actionId: string }
-  | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number };
+  | { readonly kind: "media_ready"; readonly stageId: CreativeStation; readonly version: number }
+  /** A previously held stage may make once its measured media or chosen policy is ready. */
+  | { readonly kind: "make_ready"; readonly stageId: CreativeStation; readonly cause: "media_facts" | "policy" };

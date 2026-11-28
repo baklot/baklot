@@ -15,6 +15,9 @@ import type { StudioAddress } from "../controller-core.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../media-ports.ts";
 import { assertStudioWorkActive, StudioWorkStopped } from "../resume-hold.ts";
 import { putMediaFacts, type StudioProbedMedia, type StudioSilenceReport } from "./facts.ts";
+import { editorialRenderPath, readEditorialRender as readRecord } from "./render-read.ts";
+
+export { editorialRenderPath, readEditorialRender } from "./render-read.ts";
 
 /** A claimed record runs under this lease, and every step renews it. */
 const LEASE_MS = 10 * 60 * 1000;
@@ -112,10 +115,6 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-/** The record at `<production>/editorialRenders/<base64url(renderId)>`. */
-export function editorialRenderPath(address: StudioAddress, renderId: string): string {
-  return `${hostedProductionPath(address.accountId, address.productionId)}/editorialRenders/${Buffer.from(renderId, "utf8").toString("base64url")}`;
-}
 
 /** The index at `<production>/editorialRenderIndex/current`: the render of each subject, and the renders still open. */
 export function editorialRenderIndexPath(address: StudioAddress): string {
@@ -127,8 +126,8 @@ function subjectKey(subject: Subject): string {
 }
 
 function withRender(index: StudioEditorialRenderIndex, renderId: string, key: string, open: boolean): StudioEditorialRenderIndex {
-  const rest = index.open.filter((id) => id !== renderId);
-  return { ...index, bySubject: { ...index.bySubject, [key]: renderId }, open: open ? [...rest, renderId] : rest };
+  const ids = open ? (index.open.includes(renderId) ? index.open : [...index.open, renderId]) : index.open.filter((id) => id !== renderId);
+  return { ...index, bySubject: { ...index.bySubject, [key]: renderId }, open: ids };
 }
 
 function checkedRecord(value: StudioEditorialRender): StudioEditorialRender {
@@ -143,15 +142,6 @@ function checkedIndex(value: StudioEditorialRenderIndex): StudioEditorialRenderI
   return checked.value;
 }
 
-async function readRecord(reader: Pick<StateTransaction, "get">, address: StudioAddress, renderId: string): Promise<StudioEditorialRender | null> {
-  const raw = await reader.get<unknown>(editorialRenderPath(address, renderId));
-  if (raw === null) return null;
-  const checked = validateStudioEditorialRender(raw);
-  if (!checked.valid || checked.value.renderId !== renderId || checked.value.productionId !== address.productionId) {
-    throw new StateValueIntegrityError("editorial render record does not match its address");
-  }
-  return checked.value;
-}
 
 async function readIndex(reader: Pick<StateTransaction, "get">, address: StudioAddress): Promise<StudioEditorialRenderIndex> {
   const raw = await reader.get<unknown>(editorialRenderIndexPath(address));
@@ -191,7 +181,7 @@ export async function requestEditorialRender(
   rt: StudioEditorialRequestRuntime,
   address: StudioAddress,
   input: StudioEditorialRenderInput,
-  options: { readonly expectedEpoch?: string | null } = {},
+  options: { readonly expectedEpoch?: string | null; readonly retryFailed?: boolean } = {},
 ): Promise<{ readonly renderId: string; readonly state: StudioEditorialRenderState; readonly started: boolean }> {
   const checked = validateStudioProgramPlan(input.plan);
   if (!checked.valid) throw new StudioEditorialRenderRefused("invalid_plan", "the render plan is not valid");
@@ -210,17 +200,17 @@ export async function requestEditorialRender(
   const stamp = iso(now);
   const path = editorialRenderPath(address, renderId);
   // A held or archived production starts no render: its plan is not stored, and no record or job is made.
-  await assertStudioWorkActive(rt.db, address, options.expectedEpoch);
+  const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   if (await rt.db.get<unknown>(path) === null) {
-    // A record is written only after its plan, so the job can always read the plan its record names.
     const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
-    // The store's cache requires an artifact scope around every write, as the board and the media jobs do.
-    const stored = await withArtifactScope({ untilMs: Date.now() + LEASE_MS }, () => rt.media.store.put(owner, new TextEncoder().encode(canonicalStateJson(plan)), "application/json"));
+    const stored = await withArtifactScope({ untilMs: Date.now() + LEASE_MS }, () =>
+      rt.media.store.put(owner, new TextEncoder().encode(canonicalStateJson(plan)), "application/json",
+        async (tx) => { await assertStudioWorkActive(tx, address, epoch); }, undefined, epoch));
     if (stored.digest !== planDigest) throw new StateValueIntegrityError("stored plan digest differs from the plan");
   }
 
   const result = await rt.db.transaction(async (tx) => {
-    const fence = await assertStudioWorkActive(tx, address, options.expectedEpoch);
+    const fence = await assertStudioWorkActive(tx, address, epoch);
     const existing = await readRecord(tx, address, renderId);
     const index = await readIndex(tx, address);
     const indexPath = editorialRenderIndexPath(address);
@@ -234,17 +224,23 @@ export async function requestEditorialRender(
       tx.set(indexPath, checkedIndex(withRender(index, renderId, key, true)));
       return { state: "queued" as const, start: true };
     }
-    const sameInputs = canonicalStateJson([existing.inputs, existing.writes, existing.timeline])
-      === canonicalStateJson([input.inputs, writes, input.timeline]);
+    const sameInputs = canonicalStateJson([existing.subject, existing.inputs, existing.writes, existing.timeline])
+      === canonicalStateJson([subject, input.inputs, writes, input.timeline]);
     // A record requested under another epoch cannot be claimed: any run for it is stopped, so a request under this epoch takes it over.
     const current = existing.workEpoch === fence.epoch;
     const retarget = (value: StudioEditorialRender, open: boolean, start: boolean) => {
-      tx.set(indexPath, checkedIndex(withRender(index, renderId, key, open)));
+      const next = checkedIndex(withRender(index, renderId, key, open));
+      if (canonicalStateJson(next) !== canonicalStateJson(index)) tx.set(indexPath, next);
       return { state: value.state, start };
     };
     switch (existing.state) {
-      case "failed":
-        return retarget(existing, false, false);
+      case "failed": {
+        if (options.retryFailed !== true) return retarget(existing, false, false);
+        const retry = checkedRecord({ ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
+          subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp });
+        tx.set(path, retry);
+        return retarget(retry, true, true);
+      }
       case "running": {
         // A claim whose lease has run out belongs to a task that died. A request starts the record again, and that run takes the claim over under the epoch now in force.
         const expired = existing.lease === null || existing.lease.untilMs <= now;
@@ -253,7 +249,7 @@ export async function requestEditorialRender(
       }
       case "queued": {
         if (!sameInputs) {
-          tx.set(path, checkedRecord({ ...existing, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp }));
+          tx.set(path, checkedRecord({ ...existing, subject, inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp }));
           return retarget(existing, true, !current);
         }
         const stale = !current || now - Date.parse(existing.updatedAt) > RESTART_AFTER_MS;
@@ -265,7 +261,8 @@ export async function requestEditorialRender(
         if (sameInputs && (options.expectedEpoch === undefined || current)) return retarget(existing, false, false);
         // The plan is the same, but the revision it writes must follow the current inputs, so the render runs again.
         const requeued = checkedRecord({
-          ...existing, state: "queued", attempt: 0, lease: null, outcome: null, failure: null,
+          ...existing, subject, state: "queued", attempt: 0, lease: null,
+          outcome: current && existing.outcome?.status === "ok" ? existing.outcome : null, failure: null,
           inputs: [...input.inputs], writes, timeline: input.timeline, workEpoch: fence.epoch, updatedAt: stamp,
         });
         tx.set(path, requeued);
@@ -279,10 +276,6 @@ export async function requestEditorialRender(
   return { renderId, state: result.state, started };
 }
 
-/** The record of one render. Null when it does not exist. */
-export async function readEditorialRender(db: Pick<StateDatabase, "get">, address: StudioAddress, renderId: string): Promise<StudioEditorialRender | null> {
-  return readRecord(db, address, renderId);
-}
 
 /** The render the index shows for a subject: a stage's current version, or one of its candidates. */
 export async function editorialRenderFor(
@@ -471,7 +464,7 @@ async function sourceOf(store: StudioMediaStore, address: StudioAddress, input: 
 /** Stores one worker output from its verified path under the render's owner, and reads it back. */
 async function storeOutput(rt: StudioEditorialRenderRuntime, address: StudioAddress, renderId: string, claim: Claim, output: ProgramWorkerOutput): Promise<StudioStoredMedia> {
   const owner = { accountId: address.accountId, productionId: address.productionId, unitId: "cut", operation: renderId };
-  const stored = await rt.media.store.artifactStore(owner, async (tx) => { await readClaimed(tx, address, renderId, claim); }).put(output.path, output.mediaType);
+  const stored = await rt.media.store.artifactStore(owner, async (tx) => { await readAuthorizedClaim(tx, address, renderId, claim); }).put(output.path, output.mediaType);
   if (stored.digest !== output.digest || stored.bytes !== output.bytes) throw new EditorialFailure("render_failed", "an output changed after it was verified");
   const media = await rt.media.store.stat(address, stored.digest);
   if (media === null) throw new Error("a stored render output is not readable from this production");
@@ -620,6 +613,21 @@ async function recover(
  * holds the work epoch the record was requested under: a production paused, archived or resumed in the meantime stops the
  * run, which writes nothing and puts the claim back on the queue.
  */
+/** Follow-on needs the full application runtime; isolated render callers retain the pure worker contract. */
+async function continueFinishedRender(rt: StudioEditorialRenderRuntime, address: StudioAddress, record: StudioEditorialRender, alreadySettled = false): Promise<StudioEditorialRenderRun> {
+  if ("isProven" in rt && "agentReadiness" in rt && "jobs" in rt.editorial && "jobs" in rt.media && "tool" in rt.media) {
+    try {
+      // Lazy loading keeps the render worker outside the front-door static import closure.
+      const { completeEditorialRender } = await import("./advance.ts");
+      await completeEditorialRender(rt as StudioEditorialRenderRuntime & StudioRuntime, address, record);
+    } catch (error) {
+      if (error instanceof StudioWorkStopped) return { disposition: "held", record };
+      return { disposition: "retry", record, detail: error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 500) : "editorial continuation failed" };
+    }
+  }
+  return { disposition: alreadySettled ? "settled" : "finished", record };
+}
+
 export async function runStudioEditorialRender(
   rt: StudioEditorialRenderRuntime,
   address: StudioAddress,
@@ -628,23 +636,38 @@ export async function runStudioEditorialRender(
 ): Promise<StudioEditorialRenderRun> {
   const now = (): number => (rt.clock ?? Date.now)();
   const claimed = await claimRender(rt, address, renderId, options.runner, now());
-  if (claimed.kind !== "claimed") return { disposition: claimed.kind, record: claimed.record };
+  if (claimed.kind !== "claimed") {
+    if (claimed.kind === "settled" && claimed.record?.state === "finished") return continueFinishedRender(rt, address, claimed.record, true);
+    return { disposition: claimed.kind, record: claimed.record };
+  }
   const { record, claim } = claimed;
   let work: ProgramWorkerResult | null = null;
+  let result: StudioEditorialRenderRun;
   try {
     const plan = await readPlan(rt.media.store, address, record);
     const sources: ProgramInputSource[] = [];
     for (const input of plan.inputs) sources.push(await sourceOf(rt.media.store, address, input));
     await renewClaim(rt, address, renderId, claim, now);
-    const worker = rt.editorial.worker;
-    if (worker === null) throw new EditorialFailure("worker_unavailable", "this process cannot reach the render worker");
-    work = await renderUnderLease(rt, address, renderId, claim, now, () => worker.render(plan, sources));
-    await renewClaim(rt, address, renderId, claim, now);
-    return await conclude(rt, address, record, claim, plan, work, now);
+    const cached = record.kind === "cut" && record.outcome?.status === "ok" ? record.outcome : null;
+    if (cached !== null) {
+      const program = cached.outputs.find((output) => output.name === "program");
+      const stored = program === undefined ? null : await rt.media.store.stat(address, program.digest);
+      if (!program || !stored || stored.bytes !== program.bytes || stored.mediaType !== program.mediaType) throw new EditorialFailure("source_missing", "the prior render output is missing");
+      await writeRevision(rt, address, record, claim, stored);
+      const finished = await settleClaim(rt, address, renderId, claim, now, { state: "finished", outcome: cached, failure: null });
+      result = { disposition: "finished", record: finished };
+    } else {
+      const worker = rt.editorial.worker;
+      if (worker === null) throw new EditorialFailure("worker_unavailable", "this process cannot reach the render worker");
+      work = await renderUnderLease(rt, address, renderId, claim, now, () => worker.render(plan, sources));
+      await renewClaim(rt, address, renderId, claim, now);
+      result = await conclude(rt, address, record, claim, plan, work, now);
+    }
   } catch (error) {
     if (error instanceof EditorialClaimLost) return { disposition: "lost", record: null };
     return await recover(rt, address, record, claim, now, error, work?.outcome ?? null);
   } finally {
     if (work !== null) await work.release().catch((error: unknown) => { console.error("Editorial render output release failed", error); });
   }
+  return result.disposition === "finished" && result.record !== null ? continueFinishedRender(rt, address, result.record) : result;
 }

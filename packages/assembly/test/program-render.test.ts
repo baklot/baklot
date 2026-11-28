@@ -143,7 +143,8 @@ describe("editorial renderer", () => {
     });
     const result = await renderProgram(sound, { directory: dir, fonts: FONTS, run: runner, ffmpegVersion });
     expect(result.outcome.detail).toBe("");
-    expect(measured(result.outcome, "before", "peakDb")).toBeLessThan(-60);
+    const before = result.outcome.measurements.find((measurement) => measurement.id === "before")?.values["peakDb"];
+    expect(before === "-inf" || typeof before === "number" && before < -60).toBe(true);
     // ffmpeg's sine source is 18 dB below full scale, so an audible voice reads well below 0 dBFS.
     expect(measured(result.outcome, "during", "peakDb")).toBeGreaterThan(-30);
   }, 120_000);

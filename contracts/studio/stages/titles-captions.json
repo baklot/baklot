@@ -18,7 +18,7 @@
       "titles",
       "captions"
     ],
-    "primary": null
+    "primary": "titles"
   },
   "maker": {
     "kind": "agent",

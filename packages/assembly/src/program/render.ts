@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { stat, writeFile } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { deliveryConformFilter } from "../assemble.ts";
 import { validateStudioProgramPlan, type StudioProgramOutcome, type StudioProgramPlan } from "../../../core/src/studio/program-render.ts";
+import { createProgramTimelineArchive } from "./archive.ts";
 import { dissolveGraph, pieceGraph, titlesGraph, type PictureFilter, type TitleSpec } from "./picture.ts";
-import { linearGainGraph, soundMixGraph, type SoundKind, type SoundPlacement } from "./sound.ts";
+import { linearGainGraph, soundMixGraph, type SoundKind, type SoundMixInput, type SoundPlacement } from "./sound.ts";
 import { joinFrames, parseAstatsPeak, parseEbur128, parseProbe, parseScdet, parseSignalstats, parseSilences, summarizeJoins, type ProbeFacts } from "./measure.ts";
 import { gopFor, PROGRAM_PICTURE_PROFILES, timescaleFor, type PictureEncode } from "./profiles.ts";
 
@@ -46,7 +47,7 @@ export interface RenderOptions {
 }
 
 export interface RenderedFile {
-  readonly name: "program" | "preview" | "text-free";
+  readonly name: "program" | "preview" | "text-free" | "archive";
   readonly path: string;
   readonly digest: string;
   readonly bytes: number;
@@ -112,11 +113,25 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
   const registry = new Map<string, { readonly path: string; readonly digest: string; readonly mediaType: string }>();
   const workspace: ProgramWorkspace = { directory: options.directory, resolveInput: async (name) => registry.get(name) ?? null };
   const directory = options.directory;
+  const measurements: Measurement[] = [];
+  let gradeStep = 0;
   const run: Run = async (tool, id, params) => {
     const result = await options.run(tool, id, params, workspace);
     if (result.exitCode !== 0) {
       const message = excerpt(result.stderr);
       throw new Refusal(/timed out/.test(message) ? "timeout" : "render_failed", `${id} exited ${result.exitCode}: ${message}`);
+    }
+    if (plan.kind === "graded" && id === "l-edit-picture-piece" && typeof params.input === "string") {
+      const source = registry.get(params.input);
+      if (!source) throw new Refusal("input_mismatch", "the graded picture source is missing");
+      measurements.push({ id: `technique-grade-${++gradeStep}`,
+        command: id, argv: [...result.argv], input: source.digest, values: { output: String(params.output) } });
+    }
+    if (plan.kind === "mix" && id === "l-edit-sound-mix" && (params.output === "sound.wav" || params.output === "sound-pass.wav")
+      && plan.sound !== null && !("program" in plan.sound)) {
+      const score = plan.sound.placements.find((item) => item.kind === "score");
+      if (score) measurements.push({ id: `technique-music-${params.output === "sound.wav" ? "final" : "pass"}`,
+        command: id, argv: [...result.argv], input: score.input, values: { output: String(params.output) } });
     }
     return result;
   };
@@ -133,10 +148,7 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
     return name;
   };
   const files: RenderedFile[] = [];
-  const measurements: Measurement[] = [];
   try {
-    if (plan.archive !== null) throw new Refusal("invalid_plan", "the timeline archive is not packed in this build");
-    if (plan.measure.stems) throw new Refusal("invalid_plan", "stem levels are not measured in this build");
     for (const item of plan.inputs) {
       const name = localInputName(item.digest);
       const path = join(directory, name);
@@ -145,10 +157,18 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
       if ((await hashFile(path)).digest !== item.digest) throw new Refusal("input_mismatch", `input ${item.digest} does not match its digest`);
       registry.set(name, { path, digest: item.digest, mediaType: item.mediaType });
     }
+    if ((plan.picture?.titles.length ?? 0) > 0) {
+      const filters = await run("ffmpeg", "l-edit-filters", {});
+      if (!/^\s*[A-Z.]{2,3}\s+drawtext\b/m.test(filters.stdout.toString("utf8"))) {
+        throw new Refusal("render_failed", "this machine's ffmpeg has no drawtext filter");
+      }
+    }
     const probes: StudioProgramOutcome["probes"][number][] = [];
     for (const digest of plan.measure.probe) {
-      const facts = await probeOf(run, nameOf(digest));
+      const measured = await run("ffprobe", "l-edit-probe", { input: nameOf(digest) });
+      const facts = parseProbe(measured.stdout.toString("utf8"));
       probes.push({ digest, frames: facts.frames, rate: facts.rate, durationSeconds: facts.durationSeconds, width: facts.width, height: facts.height, audio: facts.audio });
+      measurements.push({ id: "probe", command: "l-edit-probe", argv: [...measured.argv], input: digest, values: { ...facts } });
     }
     const silences: StudioProgramOutcome["silences"][number][] = [];
     for (const digest of plan.measure.pauses) {
@@ -192,7 +212,8 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
     let facts: StudioProgramOutcome["facts"] = null;
     const program = outputs.find((output) => output.name === "program");
     if (program !== undefined) {
-      const probe = await probeOf(run, program.file);
+      const measured = await run("ffprobe", "l-edit-probe", { input: program.file });
+      const probe = parseProbe(measured.stdout.toString("utf8"));
       const frames = probe.frames ?? Math.round(probe.durationSeconds * plan.fps);
       if (plan.frames !== null && frames !== plan.frames) {
         throw new Refusal(frames < plan.frames ? "short_source" : "render_failed", `the program has ${frames} frames, not ${plan.frames}`);
@@ -201,6 +222,8 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
         frames, fps: probe.rate ?? plan.fps, width: probe.width, height: probe.height,
         videoCodec: probe.videoCodec, audioCodec: probe.audioCodec, sampleRate: probe.sampleRate, channels: probe.channels,
       };
+      if (plan.measure.frames) measurements.push({ id: "frames", command: "l-edit-probe", argv: [...measured.argv],
+        input: (await hashFile(join(directory, program.file))).digest, values: { ...facts } });
     }
     if (plan.measure.loudness && soundFile !== null) {
       const result = await run("ffmpeg", "l-edit-ebur128", { input: soundFile });
@@ -229,7 +252,21 @@ export async function renderProgram(input: StudioProgramPlan, options: RenderOpt
         start: seconds(span.startFrame, plan.fps), duration: seconds(span.durationInFrames, plan.fps), input: source,
       });
       const peak = parseAstatsPeak(result.stderr.toString("utf8"));
-      measurements.push({ id: span.id, command: "l-edit-astats", argv: [...result.argv], input: (await hashFile(join(directory, source))).digest, values: { peakDb: peak } });
+      measurements.push({ id: span.id, command: "l-edit-astats", argv: [...result.argv], input: (await hashFile(join(directory, source))).digest, values: { peakDb: peak === Number.NEGATIVE_INFINITY ? "-inf" : peak } });
+    }
+    if (plan.measure.stems && plan.sound !== null && !("program" in plan.sound)) {
+      await measureStems(plan, { run, register, writeText, nameOf }, directory, measurements);
+    }
+    if (plan.archive !== null) {
+      if (plan.kind !== "finished") throw new Refusal("invalid_plan", "only a finished render creates a timeline archive");
+      await createProgramTimelineArchive({
+        timeline: await readFile(join(directory, nameOf(plan.archive.timeline)), "utf8"), timelineDigest: plan.archive.timeline,
+        media: plan.inputs.filter((item) => item.digest !== plan.archive!.timeline).map((item) => ({
+          digest: item.digest, path: join(directory, nameOf(item.digest)),
+        })),
+        output: join(directory, "finished.otioz"),
+      });
+      outputs.push({ name: "archive", file: "finished.otioz", mediaType: "application/zip" });
     }
     for (const output of outputs) {
       const measured = await hashFile(join(directory, output.file));
@@ -342,6 +379,35 @@ interface SoundContext {
   readonly nameOf: (digest: string) => string;
 }
 
+function soundInput(plan: StudioProgramPlan, nameOf: SoundContext["nameOf"]): SoundMixInput {
+  const sound = plan.sound;
+  if (sound === null || "program" in sound || plan.frames === null) throw new Refusal("invalid_plan", "stem measurement needs placed sound and picture length");
+  const placements: SoundPlacement[] = sound.placements.map((placement) => ({
+    id: placement.id, kind: placement.kind as SoundKind, file: nameOf(placement.input),
+    sourceInFrame: placement.sourceInFrame, startFrame: placement.startFrame, durationInFrames: placement.durationInFrames,
+    volume: placement.volume, duckTo: placement.duckTo, fadeInFrames: placement.fadeInFrames,
+    fadeOutFrames: placement.fadeOutFrames, loop: placement.loop ?? false,
+  }));
+  return { placements, silences: sound.silences, duckRampFrames: sound.duckRampFrames, frames: plan.frames, fps: plan.fps, stems: sound.stems };
+}
+
+/** Measure the actual stem with the same ducking, fades and silences used in the program. */
+async function measureStems(plan: StudioProgramPlan, context: SoundContext, directory: string, measurements: Measurement[]): Promise<void> {
+  const input = soundInput(plan, context.nameOf);
+  for (const kind of ["voice", "score", "bed", "effect"] as const) {
+    if (!input.placements.some((item) => item.kind === kind)) continue;
+    const name = `stem-${kind}.wav`, graph = `stem-${kind}.graph`;
+    await context.writeText(graph, soundMixGraph(input, null, kind));
+    await context.run("ffmpeg", "l-edit-sound-mix", { graph, output: name });
+    await context.register(name, "audio/wav");
+    const measured = await context.run("ffmpeg", "l-edit-ebur128", { input: name });
+    const values = parseEbur128(measured.stderr.toString("utf8"));
+    if (values === null) throw new Refusal("render_failed", `the ${kind} stem loudness summary was not printed`);
+    measurements.push({ id: `stem-${kind}`, command: "l-edit-ebur128", argv: [...measured.argv],
+      input: (await hashFile(join(directory, name))).digest, values: { ...values } });
+  }
+}
+
 /**
  * Mixes the sound to one WAV file: every placement through the graph, then the loudness rule. A program sound is used as
  * it is. A normalize rule uses the delivery chain; a linear rule measures the mix and applies one gain and a ceiling.
@@ -350,25 +416,7 @@ async function buildSound(plan: StudioProgramPlan, context: SoundContext): Promi
   const { run, register, writeText, nameOf } = context;
   const sound = plan.sound!;
   if ("program" in sound) return nameOf(sound.program);
-  const fps = plan.fps;
-  if (plan.frames === null) throw new Refusal("invalid_plan", "a sound needs the picture's frame count");
-  const placements: SoundPlacement[] = sound.placements.map((placement) => ({
-    id: placement.id,
-    kind: placement.kind as SoundKind,
-    file: nameOf(placement.input),
-    sourceInFrame: placement.sourceInFrame,
-    startFrame: placement.startFrame,
-    durationInFrames: placement.durationInFrames,
-    volume: placement.volume,
-    duckTo: placement.duckTo,
-    fadeInFrames: placement.fadeInFrames,
-    fadeOutFrames: placement.fadeOutFrames,
-    loop: placement.loop ?? false,
-  }));
-  const mix = {
-    placements, silences: sound.silences, duckRampFrames: sound.duckRampFrames, frames: plan.frames, fps,
-    stems: sound.stems === null ? null : { voice: sound.stems.voice, score: sound.stems.score, bed: sound.stems.bed, effect: sound.stems.effect },
-  };
+  const mix = soundInput(plan, nameOf);
   const mixOnce = async (name: string, graph: string): Promise<void> => {
     await writeText(`${name}.graph`, graph);
     await run("ffmpeg", "l-edit-sound-mix", { graph: `${name}.graph`, output: name });
