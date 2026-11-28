@@ -309,6 +309,10 @@ export function stageRefusal(error: unknown): string {
         return "That choice is not open for this shot any more. Reload and choose again.";
       case "model_not_eligible":
         return "That model cannot make this shot on your keys.";
+      case "price_unconfirmed":
+        return "This decision starts paid work with no price shown. The owner must confirm the price.";
+      case "price_changed":
+        return "The price changed since you opened this stage. Reload to see the new amount, then make the call again.";
       case "view_changed":
       case "binding_moved":
       case "version_superseded":

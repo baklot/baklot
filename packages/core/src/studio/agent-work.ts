@@ -11,7 +11,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 
 /** SHA-256 pins for the three persisted record schemas. */
-export const AGENT_WORK_SCHEMA_SHA256 = "98ec8320765fbec0bbc85c390a61ea0780d0fb101fae595d8556b44fb3ba7186";
+export const AGENT_WORK_SCHEMA_SHA256 = "53820eb27c9d59cc28550c63c4c255143dbdcfe6de166d7b098d3ce178645859";
 export const AGENT_CANDIDATE_SCHEMA_SHA256 = "4224b77d361f0227b0a1cd1ffa694c7f2ca47024597eac3a7cfbc3fe5523d31d";
 export const AGENT_READ_SCHEMA_SHA256 = "47a3a97d1bcdb73f7120b7f87a7a328c27d06102a4e0086cd29a513ba7bad69e";
 
@@ -65,6 +65,11 @@ export const studioAgentWorkRecordSchema = z.object({
   noteIds: z.array(nonEmptyStringSchema),
   notesStageId: creativeStationSchema.nullable(),
   inputBindingDigest: digestSchema,
+  /**
+   * The confirmed price this work draws on when it differs from the call or decision that started it: a read of a study draws on
+   * the budget of the action that made the study, and a retry keeps the budget of the work it replaces.
+   */
+  budgetId: nonEmptyStringSchema.optional(),
   /** Epoch in which this work was created; absent on legacy records. */
   authorizedEpoch: workEpochSchema.optional(),
   /** Release whose replay created this work; creation-only. */

@@ -67,6 +67,8 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
     h("h2", { id: "made-h" }, "What was made"),
     by === null ? null : h("p", { class: "made-by" }, view.madeWhen === null || made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.at === null ? by : [...by, `, ${view.madeWhen}`]),
     inUse ? h("p", { class: "made-in-use" }, `Version ${view.version} is in use.`) : null,
+    made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.maker.kind !== "generation" || made.madeBy.maker.technique === null ? null
+      : h("p", { class: "made-with" }, "Made with ", h("a", { href: `/techniques/${encodeURIComponent(made.madeBy.maker.technique.id)}` }, made.madeBy.maker.technique.name)),
   );
   const content = changeWork(view, session, actions, head, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
   return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);

@@ -14,7 +14,7 @@ const root = fileURLToPath(new URL("../../../../contracts/studio/", import.meta.
 const read = (path: string): unknown => JSON.parse(readFileSync(join(root, path), "utf8")) as unknown;
 const tools = loadStudioToolRegistry();
 const guarantees = read("guarantees.json");
-const roles = new Set(["brand", "editor"]);
+const roles = new Set(["brand", "editor", "art-director"]);
 const availability: StudioTechniqueAvailability = { toolAvailable: () => true, modelPrice: async () => ({ kind: "priced", totalMicros: 0 }) };
 function technique(id: string, kind: "tools_only" | "with_model", extra = false): StudioTechnique {
   return {
@@ -39,9 +39,15 @@ describe("tool and technique registries", () => {
   test("loads the shipped records once and keeps unbuilt instruments pending", () => {
     expect(loadStudioToolRegistry()).toBe(tools);
     expect(loadStudioTechniqueRegistry()).toBe(loadStudioTechniqueRegistry());
-    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark", "assemble-listening-rough"]) {
+    for (const id of ["mechanical-fix", "edit-by-note", "turntable", "stage-real-product", "composite-real-product", "place-the-mark", "assemble-listening-rough", "sketch-each-shot"]) {
       expect(Object.hasOwn(loadStudioTechniqueRegistry().byId, id)).toBe(true);
     }
+    const sketch = loadStudioTechniqueRegistry().byId["sketch-each-shot"]!;
+    expect(sketch.guarantees).toEqual([
+      { id: "sketch-per-shot", checkedBy: { kind: "instrument", id: "board-index" } },
+      { id: "sketch-keeps-the-look", checkedBy: { kind: "agent", role: "art-director" } },
+    ]);
+    expect(sketch.stages).toEqual(["proof-of-concept", "storyboard"]);
     const unregistered = { isRegistered: () => false, isArmed: () => true };
     const unarmed = { isRegistered: () => true, isArmed: () => false };
     const armed = { isRegistered: () => true, isArmed: () => true };

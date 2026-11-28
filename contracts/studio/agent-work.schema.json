@@ -226,6 +226,10 @@
       "type": "string",
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
+    "budgetId": {
+      "$comment": "The confirmed call or decision price this work draws on when that is not the budget of its origin (a retry, a review of a generated study); the value 'unpriced' marks work that draws on none.",
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
     "instructionsDigest": {
       "anyOf": [
         {

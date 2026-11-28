@@ -7,6 +7,7 @@
 export const ACCEPT_WRITING_COMMITS: string[][] = [
   [
     "create hostedAccounts/ZjMtYWNjb3VudA/productions/ZjMtcHJvZHVjZQ/stageCalls/shot-plan/records/call_<id>",
+    "create hostedAccounts/ZjMtYWNjb3VudA/productions/ZjMtcHJvZHVjZQ/callBudgets/stage_call-call_<id>",
     "set hostedAccounts/ZjMtYWNjb3VudA/productions/ZjMtcHJvZHVjZQ/stageCalls/shot-plan",
     "set studioOpenWork/index",
     "set studioOpenWork/index/entries/df86c3017c56193573adf2344abeb41408cb09a0aef7d488fefc7fe18a9e10a8",
