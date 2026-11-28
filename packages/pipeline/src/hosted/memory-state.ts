@@ -1,5 +1,6 @@
 import type { Action, StateDatabase, StateTransaction } from "./production-state.ts";
 import { assertOutsideStateTransaction, runStateTransactionBody } from "./state-transaction-guard.ts";
+import { assertFirestoreDocumentPath } from "./firestore-path.ts";
 
 /** Local test adapter only. Share one instance between clients to model durable state. */
 export class MemoryStateDatabase implements StateDatabase {
@@ -18,15 +19,17 @@ export class MemoryStateDatabase implements StateDatabase {
       const result = await runStateTransactionBody(() => body({
         get: async <V>(path: string): Promise<V | null> => {
           if (wrote) throw new Error("Firestore transactions require all reads before writes");
+          assertFirestoreDocumentPath(path);
           return documents.has(path) ? structuredClone(documents.get(path)) as V : null;
         },
         create: <V>(path: string, value: V): void => {
+          assertFirestoreDocumentPath(path);
           wrote = true;
           if (documents.has(path)) throw new Error("document already exists");
           documents.set(path, structuredClone(value));
         },
-        set: <V>(path: string, value: V): void => { wrote = true; documents.set(path, structuredClone(value)); },
-        delete: (path: string): void => { wrote = true; documents.delete(path); },
+        set: <V>(path: string, value: V): void => { assertFirestoreDocumentPath(path); wrote = true; documents.set(path, structuredClone(value)); },
+        delete: (path: string): void => { assertFirestoreDocumentPath(path); wrote = true; documents.delete(path); },
       }));
       this.documents = documents;
       return structuredClone(result);
@@ -35,6 +38,7 @@ export class MemoryStateDatabase implements StateDatabase {
   async get<T>(path: string): Promise<T | null> {
     assertOutsideStateTransaction();
     await this.queue;
+    assertFirestoreDocumentPath(path);
     return this.documents.has(path) ? structuredClone(this.documents.get(path)) as T : null;
   }
   async listActions(accountKey: string, productionId?: string): Promise<Action[]> {

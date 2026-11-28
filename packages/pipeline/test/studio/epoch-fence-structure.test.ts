@@ -52,6 +52,10 @@ export interface Excused {
  * lands. The test fails when an entry stops matching an unpinned call, so a fixed call cannot stay excused.
  */
 export const EXCUSED: readonly Excused[] = [
+  {
+    file: "packages/pipeline/src/hosted/studio/import/write.ts", enclosing: "runImport", callee: "fenceStudioWorkDatabase", kind: "stopped",
+    reason: "An import has no work epoch of its own to expect: it reads the epoch current when each production's write begins and writes through that fence, so a paused or stopped hold refuses it. Nothing earlier chose the epoch.",
+  },
 ];
 
 export interface Call {
