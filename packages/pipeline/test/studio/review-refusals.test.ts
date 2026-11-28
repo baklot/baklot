@@ -111,7 +111,7 @@ async function replacedBoard(): Promise<{ readonly db: StateDatabase; readonly c
   return { db, challengeId: prepared.challengeId, error: await refusedWith(record(db, prepared.challengeId, APPROVER)) };
 }
 
-const refusalHeadPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/reviewRefusalHead`;
+const refusalHeadPath = `${hostedProductionPath(ACCOUNT, PRODUCTION)}/reviewRefusals/head`;
 
 /** Counts every write a transaction makes, so a refusal can be shown to have written nothing. */
 function countingWrites(db: StateDatabase): { readonly db: StateDatabase; readonly writes: string[] } {

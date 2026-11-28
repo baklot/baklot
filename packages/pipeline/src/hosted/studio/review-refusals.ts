@@ -3,7 +3,7 @@
  *
  * A passkey decision the review engine refuses as stale (the version it was prepared on is no longer current, or what it was
  * prepared on moved) writes no decision. The owner still needs to know that a call was attempted, so the refusal is kept at
- * `<production>/reviewRefusals/<id>` with a head at `<production>/reviewRefusalHead`. A refusal is history and never
+ * `<production>/reviewRefusals/<id>` with a head at `<production>/reviewRefusals/head` (a refusal id is `refusal-` and 64 hex, so it is never `head`). A refusal is history and never
  * authority: nothing that judges a gate, a decision or a stage reads it, it does not consume the challenge, and it holds no
  * reason text, no passkey data and no payload beyond what was attempted. Only the owner's Notes & calls lists it.
  *
@@ -75,7 +75,7 @@ export function studioReviewRefusalPath(address: StudioAddress, id: string): str
   return `${rootOf(address)}/reviewRefusals/${id}`;
 }
 export function studioReviewRefusalHeadPath(address: StudioAddress): string {
-  return `${rootOf(address)}/reviewRefusalHead`;
+  return `${rootOf(address)}/reviewRefusals/head`;
 }
 
 function parseStored<T>(schema: z.ZodType<T>, value: unknown, what: string): T {
