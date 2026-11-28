@@ -104,18 +104,19 @@ export async function studioAudioNotedUnits(ctx: Pick<StudioStageContext, "rt" |
   return units.filter((unit) => keys.has(unit.key));
 }
 
-/** What the call starts, as the cost-ceiling enumerator prices it: Accept starts nothing; Send back remakes the noted units, one try each. */
+/**
+ * What the call starts, as the cost-ceiling enumerator prices it: Accept starts nothing; Send back remakes the noted units, one try each.
+ * Each unit is one admitted operation, and admission refuses an operation above its class cap, so the ceiling's quantity is the count of
+ * operations (one per unit), never the characters or seconds the vendor bills by: those set the quote under the cap, not the bound over it.
+ */
 export async function studioAudioStartItems(ctx: StudioStageContext, stage: StudioAudioStage, call: "accept" | "send_back" | "choose"): Promise<readonly StudioStartsItem[]> {
   if (call !== "send_back") return [];
   const state = (await readStudioProductionView(ctx.rt.db, ctx.address, ctx.reads.release)).state;
   const listed = studioAudioUnitsOf(state, stage);
   if (listed.kind !== "ready" || !state.plan.ok) return [];
   const noted = await studioAudioNotedUnits(ctx, stage, listed.units, state.plan.plan);
-  return noted.map((unit): StudioStartsItem => {
-    if (stage === "voice") return { stageId: "voice", operationClass: "final-voice", quantity: [...unit.text].length, attempts: 1 };
-    if (stage === "score") return { stageId: "score", operationClass: "score", quantity: 1, attempts: 1 };
-    return { stageId: "sound", operationClass: "sound-effect", quantity: Math.ceil(unit.seconds ?? 1), attempts: 1 };
-  });
+  const operationClass = stage === "voice" ? "final-voice" : stage === "score" ? "score" : "sound-effect";
+  return noted.map((): StudioStartsItem => ({ stageId: stage, operationClass, quantity: 1, attempts: 1 }));
 }
 
 /** The review source of one version of a stage's audio reel, or null while its media or its inputs are not the current ones. */
