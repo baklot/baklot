@@ -2,15 +2,47 @@ import { describe, expect, test } from "bun:test";
 import { IsolatedMediaClient } from "../../../bridge/src/isolated-media.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import type { ArtifactStore } from "../../../core/src/ports.ts";
+import { seedAudioDocuments } from "../../../../apps/studio/proof/fixtures/l-ij-audio.ts";
 import { studioMeasurePortOf } from "../../../../apps/studio/server/measure-port.ts";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
-import { captureStudioAudioConsent } from "../../src/hosted/studio/audio/consent.ts";
+import { captureStudioAudioConsent, studioAudioReviewConsent } from "../../src/hosted/studio/audio/consent.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { studioArtifactRevisionPath } from "../../src/hosted/studio/contract.ts";
+import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
+import { writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
 import { assertAgentWorkFenceInTransaction, type AgentWorkLease, type StudioAgentInputFence } from "../../src/hosted/studio/agent-work.ts";
 import { readStageSourceFence } from "../../src/hosted/studio/stage-calls.ts";
 import { audioRecordingFixture, AUDIO_CLOCK, AUDIO_NOW } from "./fixtures/audio-recording.ts";
 
 describe("recording consent at worker boundaries", () => {
+ test("effective layered cast resolves to its recorded sources without permitting unknown lineage", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   await writeStudioLayerArtifacts(w.db, w.address.accountId, [{
+    layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast", baseRevision: null,
+    content: { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] },
+    author: w.person, origin: "human_edit", summary: "A project cast member.",
+   }], { clock: AUDIO_CLOCK });
+   const compiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
+   expect(compiled.failures).toEqual([]);
+   const plan = await readStudioArtifact(w.db, { ...w.address, artifactId: "production-plan" });
+   const cast = await readStudioArtifact(w.db, { ...w.address, artifactId: "cast" });
+   if (!plan || !cast || !plan.revision.inputs) throw new Error("compiled plan or cast missing");
+   const effectiveCast = plan.revision.inputs.find((input) => input.artifactId === "cast");
+   expect(effectiveCast?.digest).not.toBe(cast.revision.digest);
+   const scope = { refs: [{ artifactId: "production-plan", revision: plan.revision.revision, digest: plan.revision.digest }], digests: [] };
+   const snapshot = await captureStudioAudioConsent(w.db, w.address);
+   const at = new Date(AUDIO_NOW).toISOString();
+   expect(await studioAudioReviewConsent(w.db, w.address, at, snapshot, scope)).toEqual({ covered: true });
+   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, "production-plan", plan.revision.revision), {
+    ...plan.revision, inputs: plan.revision.inputs!.map((input) => input.artifactId === "cast" ? { ...input, digest: `sha256:${"a".repeat(64)}` } : input),
+   }));
+   expect(await studioAudioReviewConsent(w.db, w.address, at, snapshot, scope)).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+
  test("a withdrawn take fails the connected and hosted agent send fence", async () => {
   const w = await audioRecordingFixture();
   try {

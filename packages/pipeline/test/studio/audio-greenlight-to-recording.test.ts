@@ -19,7 +19,7 @@ import { enqueueStudioGateAction, finishStudioGateAction, loadStudioBindingState
 import { loadStudioRun, readStudioHead, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { lockStudioIntent } from "../../src/hosted/studio/lock.ts";
+import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { STUDIO_MEDIA_PREFIX } from "../../src/hosted/studio/media-store.ts";
 import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
 import { prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
@@ -124,8 +124,8 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       await passFixtureGate(w.db, w.address, "screening", "instrument");
       const screening = await approve(w.db, w.address, "screening", screener);
       expect(screening.decision).toBe("approve");
-      const locked = await lockStudioIntent(w.db, w.address, leaseOptions);
-      expect([...locked.units].sort()).toEqual(["audio", "cut"]);
+      const step = await advanceStudioProduction(rt, w.address, { kind: "work_finished" });
+      expect(step.held).toEqual([]);
       const head = await readStudioHead(w.db, w.address);
       if (!head) throw new Error("intent head missing");
       const run = await loadStudioRun(w.db, w.address, head);

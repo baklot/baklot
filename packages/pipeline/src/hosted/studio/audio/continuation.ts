@@ -13,6 +13,10 @@ import { HUMAN_CURRENCY_KEYS, loadStudioReviewState, studioCurrentVersion } from
 import { readStudioPreparedPrice } from "../price-fence.ts";
 import { readStageCalls, readStageCallsHead } from "../stage-calls.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
+import { studioReviewMediaFor, studioViewingDigests } from "../review-media.ts";
+import { StudioRoundRefused, studioRoundStanding } from "../rounds.ts";
+import { openStudioScreening, SCREENING_ROUND } from "../screening.ts";
+import { StudioStageCallRefused } from "../stage-calls.ts";
 import { readStudioListeningAcceptance, type StudioListeningAcceptance } from "./acceptance-order.ts";
 import { makeStudioListeningRough, readStudioListeningRoughAcceptance, StudioListeningRoughRefused, type StudioListeningRoughProgress } from "./listening-rough.ts";
 
@@ -64,12 +68,38 @@ async function listeningBudget(
   }
   return latest.budgetId;
 }
+/** A finished sound review opens for its current independent screeners, just as a picture animatic does. */
+export async function advanceStudioListeningScreening(rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null): Promise<void> {
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const rough = state.artifacts.get("animatic");
+  if (state.medium !== "audio" || !rough?.animatic?.audio || !studioArtifactCurrency(state, "animatic").current) return;
+  const media = await studioReviewMediaFor(rt.db, address, "screening", rough.revision);
+  if (media === null || studioViewingDigests(media).length === 0) return;
+  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const owner = { kind: "person" as const, accountId: address.accountId };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const { view, standing } = await studioRoundStanding(rt, address, owner, SCREENING_ROUND, reads);
+      const named = standing.frozen !== null && standing.frozen.length === standing.live.length
+        && standing.frozen.every((id, index) => id === standing.live[index]);
+      if ((view.version !== null && (named || standing.current.decisions > 0)) || standing.live.length === 0) return;
+      await openStudioScreening(rt, address, { ...(expectedEpoch === undefined ? {} : { expectedEpoch }), replaces: standing.current });
+      return;
+    } catch (error) {
+      if (error instanceof StudioRoundRefused && error.code === "not_ready") return;
+      if ((error instanceof StudioRoundRefused || error instanceof StudioStageCallRefused) && error.code === "view_changed" && attempt < 2) continue;
+      throw error;
+    }
+  }
+}
+
 
 /** An act wakes at most the next source or render under that act's work epoch. */
 export async function advanceStudioListeningRoughAfterAct(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null): Promise<StudioListeningRoughProgress | null> {
   if (rt.media?.tool?.listeningRough === undefined) return null;
   const fenced = await fenceStudioWorkDatabase(rt.db, address, expectedEpoch);
   const runtime = { ...rt, db: fenced.db };
+  await advanceStudioListeningScreening(runtime, address, fenced.epoch);
   const startedBy = await dueApproval(runtime, address);
   if (startedBy === null) return null;
   const accepted = await readStudioListeningRoughAcceptance(runtime, address);

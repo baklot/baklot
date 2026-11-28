@@ -102,6 +102,7 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
   const fal = createFalWireFake({ apiKey: FAL_KEY, statusScript: ["COMPLETED"], imageBytes: (_path, width, height) => syntheticPng(width, height) });
   const atlasCloud = createAtlasWireFake();
   let syntheticAtlas: AtlasWireFake | null = null;
+  let syntheticKie: KieWireFake | null = null;
   let syntheticAudio: Uint8Array<ArrayBuffer> | null = null;
   let audioMode = false;
   // The KIE result is the lane's own five-second mp4: the fake's default bytes are not decodable video, and the store measures them.
@@ -119,7 +120,7 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
         return new Response(syntheticAudio!, { status: response.status, headers: { "content-type": "audio/mpeg", "content-length": String(syntheticAudio!.byteLength) } });
       },
     })),
-    ...STUDIO_FAKE_HOSTS.kie.map((host) => ({ host, fetch: kie.fetch })),
+    ...STUDIO_FAKE_HOSTS.kie.map((host) => ({ host, fetch: (input: string | URL | Request, init?: RequestInit) => (audioMode ? syntheticKie! : kie).fetch(input, init) })),
     ...STUDIO_FAKE_HOSTS.oxen.map((host) => ({ host, fetch: oxen.fetch })),
     ...STUDIO_FAKE_HOSTS.gemini.map((host) => ({ host, fetch: gemini.fetch })),
     ...STUDIO_FAKE_HOSTS.elevenLabs.map((host) => ({
@@ -180,7 +181,7 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
     };
   }
   return {
-    wireFakes, io, fal, get atlasCloud() { return audioMode ? syntheticAtlas! : atlasCloud; }, kie, oxen, elevenLabs, gemini, video, lipSyncAudio,
+    wireFakes, io, fal, get atlasCloud() { return audioMode ? syntheticAtlas! : atlasCloud; }, get kie() { return audioMode ? syntheticKie! : kie; }, oxen, elevenLabs, gemini, video, lipSyncAudio,
     pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: 600_000 },
     affiliates: { kie: { link: REFERRAL, program: "local proof", enrolledOn: "2026-11-18" } },
     setAddress(value: StudioAddress) { address = value; },
@@ -188,6 +189,7 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
       if (enabled && syntheticAudio === null) {
         syntheticAudio = new Uint8Array(Buffer.from((await exec("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-ac", "2", "-f", "mp3", "pipe:1"], { encoding: "buffer", maxBuffer: 1024 * 1024 })).stdout));
         syntheticAtlas = createAtlasWireFake({ syntheticAudio: true });
+        syntheticKie = createKieWireFake({ apiKey: KIE_KEY, outputBytes: syntheticAudio, steps: [{ state: "success" }] });
       }
       audioMode = enabled;
     },
