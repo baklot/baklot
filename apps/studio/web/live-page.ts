@@ -63,19 +63,22 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
 
 /**
  * One queued look at the page. `queue` arms it unless one is already armed; `arm` returns how to take the trigger back, and `run` runs once
- * when the trigger fires. `cancel` takes it back (the route was left), so no timer outlives the page that asked for it.
+ * when the trigger fires. `cancel` takes it back and disarms it for good (the page was let go of): a check that was still reading when that
+ * happened may resume and ask again, and that asking must arm nothing, or a timer would outlive the page that asked for it.
  */
 export function oneRecheck(arm: (run: () => void) => () => void, run: () => void): { readonly queue: () => void; readonly cancel: () => void } {
   let cancelArmed: (() => void) | null = null;
+  let disarmed = false;
   return {
     queue() {
-      if (cancelArmed !== null) return;
+      if (disarmed || cancelArmed !== null) return;
       cancelArmed = arm(() => {
         cancelArmed = null;
         run();
       });
     },
     cancel() {
+      disarmed = true;
       cancelArmed?.();
       cancelArmed = null;
     },
