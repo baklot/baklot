@@ -1,7 +1,7 @@
 import type { StudioProductionFrameView, StudioStageView } from "./api.ts";
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
-import { keptWordsWaiting } from "./player/mount.ts";
+import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -24,6 +24,10 @@ export interface LivePage {
 export interface PageCheckUi {
   /** Whether a person has typed words into the stage page, which a redraw would take out. */
   readonly typedWords: () => boolean;
+  /** Whether words a refused pin kept are waiting for the player of the reread to put them back, so no field shows them yet. */
+  readonly keptWordsWaiting: () => boolean;
+  /** Asks for one more look at the page when those words are put back or the wait for them ends. Asking again while one is queued does nothing. */
+  readonly recheckWhenSettled: () => void;
   /** Says the stage has a new version, beside the words being typed. */
   readonly newVersion: (version: number | null) => void;
 }
@@ -45,10 +49,37 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
       if (viewChanged) ui.newVersion(view.version);
       return;
     }
+    if (ui.keptWordsWaiting()) {
+      // Nothing shows the words yet, and a redraw would take them out. Look again when they are put back or the wait for them ends: no other
+      // change may arrive to prompt it, and the page would be left showing a stage that has moved on.
+      ui.recheckWhenSettled();
+      return;
+    }
     await page.redraw();
   } catch {
     // A read that failed says nothing about the page: the connection says so when it is lost.
   }
+}
+
+/**
+ * One queued look at the page. `queue` arms it unless one is already armed; `arm` returns how to take the trigger back, and `run` runs once
+ * when the trigger fires. `cancel` takes it back (the route was left), so no timer outlives the page that asked for it.
+ */
+export function oneRecheck(arm: (run: () => void) => () => void, run: () => void): { readonly queue: () => void; readonly cancel: () => void } {
+  let cancelArmed: (() => void) | null = null;
+  return {
+    queue() {
+      if (cancelArmed !== null) return;
+      cancelArmed = arm(() => {
+        cancelArmed = null;
+        run();
+      });
+    },
+    cancel() {
+      cancelArmed?.();
+      cancelArmed = null;
+    },
+  };
 }
 
 /** A page asks again for a change at most this often. */
@@ -107,13 +138,17 @@ export function holdLive(page: LivePage): void {
     if (kept !== null) kept.textContent = words;
     else (field.closest("form") ?? field).after(h("p", { class: "status-line live-new-version", role: "status" }, words));
   };
+  const env = browserLiveEnv(page.csrfToken);
   const check = (viewNamed: boolean): Promise<void> => checkPage(page, frameJson, {
-    // Words a refused pin kept count as typed until the player drawn for the reread has put them back: until then no field shows them.
-    typedWords: () => typedField() !== null || keptWordsWaiting(page.productionId, page.stageId),
+    typedWords: () => typedField() !== null,
+    keptWordsWaiting: () => keptWordsWaiting(keptKey(page.productionId, page.stageId)),
+    recheckWhenSettled: () => recheck.queue(),
     newVersion,
   }, viewNamed);
   // One read at a time and at most one in 500 ms; a change that arrives while a read runs queues one more after it, so none is lost.
-  const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: browserLiveEnv(page.csrfToken).after });
+  const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
+  // A change that arrived while a refused pin's words were waiting to be put back is looked at again once they are, or the wait ends.
+  const recheck = oneRecheck((run) => whenKeptWordsSettle(keptKey(page.productionId, page.stageId), env.after, run), () => refresh.touch(true));
   const onChange = (event: LiveEvent): void => refresh.touch(event.stages === "all" || event.stages.includes(page.stageId));
 
   const live = startLive(page.productionId, {
@@ -124,6 +159,7 @@ export function holdLive(page: LivePage): void {
   const stop = (): void => {
     live.stop();
     refresh.stop();
+    recheck.cancel();
     window.clearTimeout(backTimer);
     if (letGo === stop) letGo = null;
   };

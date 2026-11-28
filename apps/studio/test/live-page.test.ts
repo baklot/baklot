@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { StudioProductionFrameView, StudioStageView } from "../web/api.ts";
-import { checkPage, type LivePage } from "../web/live-page.ts";
+import { checkPage, oneRecheck, type LivePage } from "../web/live-page.ts";
+import { keptKey, keptWordsWaiting, leaveKept, takeKept, whenKeptWordsSettle, KEPT_WAIT_MS } from "../web/player/kept-words.ts";
 import { coalescedRefresh } from "../web/live.ts";
 import { RenderOrder } from "../web/render-order.ts";
 
@@ -25,6 +26,7 @@ function clock() {
       return promise;
     },
     now: () => now,
+    pending: () => timers.filter((timer) => timer.live).length,
     async advance(ms: number): Promise<void> {
       const target = now + ms;
       for (;;) {
@@ -70,7 +72,7 @@ describe("a page that is kept current by live changes", () => {
     };
     const refresh = coalescedRefresh({
       gapMs: 500, after: c.after,
-      read: (viewNamed) => checkPage(live, JSON.stringify(live.frame), { typedWords: () => typing, newVersion: () => { log.newVersion++; } }, viewNamed),
+      read: (viewNamed) => checkPage(live, JSON.stringify(live.frame), { typedWords: () => typing, keptWordsWaiting: () => false, recheckWhenSettled: () => undefined, newVersion: () => { log.newVersion++; } }, viewNamed),
     });
     return { c, refresh, log, route };
   }
@@ -133,5 +135,116 @@ describe("a page that is kept current by live changes", () => {
     refresh.touch(true);
     await c.advance(5000);
     expect(log.started).toBe(1);
+  });
+});
+
+describe("a live change that arrives while a refused pin's words wait to be put back", () => {
+  let stages = 0;
+  /**
+   * A page held as the live page holds it: the check, the one recheck it may queue, and the route's end taking both back. The server always says
+   * the stage moved on. `typed` is what the stage page's text field holds: empty until the player of the reread has put the words back.
+   */
+  function kept() {
+    const c = clock();
+    const route = new AbortController();
+    const key = keptKey("p", `stage-${++stages}`);
+    const log = { redraws: 0, newVersion: 0 };
+    const state = { typed: false };
+    const live: LivePage = {
+      signal: route.signal, csrfToken: "csrf", productionId: "p", stageId: "storyboard", view: viewOf("seen"), frame: frameOf("seen"), baseline: null,
+      readFrame: async () => frameOf("changed"), readView: async () => viewOf("changed"),
+      redraw: async () => { log.redraws++; },
+    };
+    const recheck = oneRecheck((run) => whenKeptWordsSettle(key, c.after, run, c.now), () => refresh.touch(true));
+    const refresh = coalescedRefresh({
+      gapMs: 500, after: c.after,
+      read: (viewNamed) => checkPage(live, JSON.stringify(live.frame), {
+        typedWords: () => state.typed,
+        keptWordsWaiting: () => keptWordsWaiting(key, c.now()),
+        recheckWhenSettled: () => recheck.queue(),
+        newVersion: () => { log.newVersion++; },
+      }, viewNamed),
+    });
+    route.signal.addEventListener("abort", () => { refresh.stop(); recheck.cancel(); }, { once: true });
+    const leave = () => leaveKept(key, { frame: 0, draft: { body: "kept words", anchor: null }, at: c.now() });
+    return { c, refresh, log, state, key, route, leave };
+  }
+
+  test("a lone change while the words wait, and they never come back, ends with the page drawn once the wait is over", async () => {
+    const { c, refresh, log, leave } = kept();
+    leave();
+    await c.advance(1000);
+    refresh.touch(true);
+    await c.advance(1000);
+    // The words are waiting: nothing is drawn over them, and the page says nothing yet.
+    expect(log.redraws).toBe(0);
+    // Other changes in the meantime do not queue more than the one look.
+    refresh.touch(true);
+    refresh.touch(true);
+    await c.advance(KEPT_WAIT_MS - 3000);
+    expect(log.redraws).toBe(0);
+    // The wait is over and nothing put the words back: the page is looked at again and drawn.
+    await c.advance(2000);
+    expect(log.redraws).toBe(1);
+    await c.advance(120_000);
+    expect(log.redraws).toBe(1);
+    expect(c.pending()).toBe(0);
+  });
+
+  test("a lone change while the words wait, and they are put back, ends with the new-version notice beside them and no redraw", async () => {
+    const { c, refresh, log, state, leave, key } = kept();
+    leave();
+    await c.advance(1000);
+    refresh.touch(true);
+    await c.advance(1000);
+    expect(log.newVersion).toBe(0);
+    // The player of the reread mounts and puts the words back into its field.
+    await c.advance(3000);
+    state.typed = true;
+    takeKept(key);
+    await c.advance(1000);
+    expect(log.newVersion).toBe(1);
+    expect(log.redraws).toBe(0);
+    await c.advance(120_000);
+    expect(log.newVersion).toBe(1);
+    expect(c.pending()).toBe(0);
+  });
+
+  test("a recheck still waiting when the route is left runs nothing and leaves no timer behind", async () => {
+    const { c, refresh, log, route, leave } = kept();
+    leave();
+    refresh.touch(true);
+    await c.advance(1000);
+    expect(c.pending()).toBeGreaterThan(0);
+    route.abort();
+    expect(c.pending()).toBe(0);
+    await c.advance(120_000);
+    expect(log.redraws).toBe(0);
+    expect(log.newVersion).toBe(0);
+  });
+
+  test("no words kept means no wait: a change is drawn at once", async () => {
+    const { c, refresh, log } = kept();
+    refresh.touch(true);
+    await c.advance(500);
+    expect(log.redraws).toBe(1);
+  });
+
+  test("one recheck is armed however often it is asked for, and again once it has run", async () => {
+    const c = clock();
+    let armed = 0;
+    let ran = 0;
+    const recheck = oneRecheck((run) => { armed++; return c.after(100, run); }, () => { ran++; });
+    recheck.queue();
+    recheck.queue();
+    recheck.queue();
+    expect(armed).toBe(1);
+    await c.advance(100);
+    expect(ran).toBe(1);
+    recheck.queue();
+    expect(armed).toBe(2);
+    recheck.cancel();
+    await c.advance(100);
+    expect(ran).toBe(1);
   });
 });

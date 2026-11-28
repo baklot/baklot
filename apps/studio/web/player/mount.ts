@@ -18,6 +18,7 @@ import { h, replaceChildren } from "../dom.ts";
 import { stageRefusal } from "../refusals.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
 import { readTimeline, type PlayerTimelineModel } from "./otio.ts";
+import { keptKey, leaveKept, takeKept, type Kept } from "./kept-words.ts";
 import { createPlayer, type Player, type PlayerAnchor, type PlayerPinDetail, type PlayerTimeline, type PlayerWholeProgramme } from "./player.ts";
 import { PICTURE_DID_NOT_LOAD, PLAY, timecode } from "./words.ts";
 
@@ -65,28 +66,7 @@ export interface StagePlayer {
   noteActions(note: StudioStageNote): HTMLElement | null;
 }
 
-/** What a pin leaves for the next mount of the same stage: where the playhead was and, after a stage changed, what was typed. */
-interface Kept {
-  readonly frame: number;
-  readonly draft: { readonly body: string; readonly anchor: PlayerAnchor | null } | null;
-  /** When it was left: words nobody has put back for this long are not waited for. */
-  readonly at: number;
-}
-
-/** How long a page waits for the player drawn after a refused pin to put the kept words back before a live redraw may draw over it. */
-const KEPT_WAIT_MS = 30_000;
-
 const mounts = new WeakMap<StudioStageView, StagePlayer>();
-const kept = new Map<string, Kept>();
-
-/**
- * Whether words a refused pin kept are still waiting for the player of the reread to put them back. Until it has, the page has no text field
- * to show they exist, so a live redraw that took the page for empty would draw a player without them over the one about to receive them.
- */
-export function keptWordsWaiting(productionId: string, stageId: string, now = Date.now()): boolean {
-  const waiting = kept.get(`${productionId}\n${stageId}`);
-  return waiting !== undefined && waiting.draft !== null && now - waiting.at < KEPT_WAIT_MS;
-}
 
 /** The player the made region of this stage view drew, or null when it drew none. */
 export function stagePlayerOf(view: StudioStageView): StagePlayer | null {
@@ -342,7 +322,7 @@ export function mountStagePlayer(view: StudioStageView, actions: StageScreenActi
     host.append(h("p", { class: "made-error glass-pane", role: "alert" }, PICTURE_DID_NOT_LOAD));
     return host;
   }
-  const key = `${view.productionId}\n${view.stage.id}`;
+  const key = keptKey(view.productionId, view.stage.id);
   const models = new Map<number, PlayerTimelineModel>();
   let mounting = source.state === "ready";
   let mounted: Player | null = null;
@@ -359,7 +339,7 @@ export function mountStagePlayer(view: StudioStageView, actions: StageScreenActi
       // The stage changed: it is read again, and the player drawn for it opens the note form with what was typed.
       draft = { body: detail.body, anchor: detail.anchor };
     }
-    kept.set(key, { frame: player.state().frame, draft, at: Date.now() });
+    leaveKept(key, { frame: player.state().frame, draft, at: Date.now() });
     await actions.reload();
     player.destroy();
   };
@@ -368,8 +348,7 @@ export function mountStagePlayer(view: StudioStageView, actions: StageScreenActi
     try {
       const timelines = await readTimelines(view, source);
       for (const timeline of timelines) models.set(timeline.version, timeline.model);
-      const keep = kept.get(key) ?? null;
-      kept.delete(key);
+      const keep = takeKept(key);
       const player = createPlayer(host, {
         id: view.stage.id, title: source.title, timelines, current: source.current, focus: source.focus, range: source.range,
         notes: source.pins, frame: keep?.frame ?? null, emphasize: source.emphasize, shotDetails: source.shotDetails,
