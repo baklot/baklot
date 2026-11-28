@@ -675,11 +675,15 @@ async function openProduction(context: RouteContext): Promise<void> {
   router.navigate(`${productionPath(productionId)}/${encodeURIComponent(frame.waiting)}`, { replace: true });
 }
 
+/** The stage render most recently started: a render that finishes reading after a later one began is out of date and draws nothing. */
+let stageRenderTicket = 0;
+
 /**
  * A stage inside its production's frame: the top bar with the production, the rail, and the stage page in the work column.
  * A stage id the production does not have is the frame's not-found page, which lists every stage.
  */
 async function renderStage(context: RouteContext, signedIn: SessionView, notice = "", keepScroll = false): Promise<void> {
+  const ticket = ++stageRenderTicket;
   const productionId = context.params.productionId ?? "";
   const stageId = context.params.stageId ?? "";
   // Where the page stands in the production's log, read before the frame and the stage: the connection opens after it, so a change
@@ -687,10 +691,13 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   const frame = await api.productionFrame(productionId);
   const known = frame.phases.some((phase) => phase.stages.some((stage) => stage.id === stageId));
-  if (!known) return showStageNotFound(frame);
+  if (!known) return ticket === stageRenderTicket ? showStageNotFound(frame) : undefined;
   const view = await api.stage(productionId, stageId);
   // The storyboard viewer's sheet is lazy: it is in before the board is drawn, so the board never shows unstyled.
   if (view.stage.id === "storyboard") await loadBoardStyles();
+  // A page drawn again from a live change, and one drawn again for a refused pin, can both be reading at once. The one that began last is the one
+  // the person is waiting on and the one the kept words are put back into: drawing the other over it, after it, would take them out again.
+  if (ticket !== stageRenderTicket) return;
   const stage = stageScreen(view, signedIn, {
     reload: (message) => renderStage(context, signedIn, message ?? "", true).catch((error: unknown) => failed(error, context.signal)),
     go: (path) => router.navigate(path),

@@ -375,7 +375,7 @@ describe("what a person is told is what they may see", () => {
     expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
   });
 
-  test("a price fence or a call budget is the owner's alone: a delegate is told of neither, and neither moves their cursor, on the poll or the stream", async () => {
+  test("a call budget is the owner's alone, and a price fence is told to nobody: a delegate is told of neither, and neither moves their cursor, on the poll or the stream", async () => {
     const live = withStudioLiveFeed(db, { clock: () => Date.now() });
     const invited = await call("POST", `/api/studio/productions/${productionId}/invitations`, owner, { email: "pricing-delegate@example.com", role: "delegate" });
     expect(invited.status).toBe(200);
@@ -387,9 +387,12 @@ describe("what a person is told is what they may see", () => {
     const delegateStream = await open(events(), delegate);
     await ownerStream.waitFor((frame) => frame.event === "ready");
     expect(seqOf(await delegateStream.waitFor((frame) => frame.event === "ready"))).toBe(baseline.seq);
-    // What pricing a call writes (price-fence.ts, call-budget.ts): a family of records no page but the owner's shows.
+    // What pricing a call writes (price-fence.ts, call-budget.ts): a fence is a person's private preparation, a budget a record only the owner's page shows.
     const production = hostedProductionPath(owner.accountId, productionId);
-    for (const family of ["priceFences", "callBudgets"]) {
+    await live.transaction(async (tx) => { tx.set(`${production}/priceFences/${Buffer.from("priceFences-1", "utf8").toString("base64url")}`, { priced: true }); });
+    await live.flushLive();
+    expect(await poll(owner, ownerBaseline.seq)).toEqual({ seq: ownerBaseline.seq, events: [], reset: false, presence: [] });
+    for (const family of ["callBudgets"]) {
       await live.transaction(async (tx) => { tx.set(`${production}/${family}/${Buffer.from(`${family}-1`, "utf8").toString("base64url")}`, { priced: true }); });
       await live.flushLive();
     }
