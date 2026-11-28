@@ -70,6 +70,9 @@ export const STUDIO_IMAGE_INPUTS: readonly RegExp[] = [
 /** A change to any of these gives the full run. What no import or path literal can show, or what every test depends on. */
 export const FULL_RUN_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/^\.github\/(workflows\/(pr|ci-gate|studio-deploy|worker-image)\.yml|CODEOWNERS)$/, "the CI definition"],
+  // A local action (every file of it) and the scripts and data the verify jobs run are read by no test and no import, so only a full run proves them.
+  [/^\.github\/actions\//, "a local action the CI jobs use"],
+  [/^scripts\/ci\//, "a script or data file the verify jobs run"],
   [/^(package\.json|bun\.lock|bunfig\.toml|tsconfig[^/]*\.json|Dockerfile|\.dockerignore)$/, "root build and dependency configuration"],
   [/(^|\/)(package\.json|package-lock\.json|tsconfig[^/]*\.json)$/, "a workspace manifest or tsconfig"],
   [/^scripts\/(ci-|run-|otio-|verify-otio)/, "a script the CI itself runs"],
