@@ -283,9 +283,32 @@ async function graphBinding(db: StateDatabase, address: StudioAddress, operation
   const bound = state.artifacts.get(artifactId);
   if (bound === undefined) continue;
   const own = await readStudioArtifact(db, { ...address, artifactId, revision: bound.revision });
-  if (own !== null && own.revision.digest === bound.digest) inputs.push({ artifactId, revision: bound.revision, digest: bound.digest });
+  if (own !== null && (own.revision.digest === bound.digest || (state.medium === "audio" && artifactId === "cast"))) {
+   inputs.push({ artifactId, revision: own.revision.revision, digest: own.revision.digest });
+  }
  }
  return { digest: binding.digest, inputs };
+}
+
+/** Every generated sound-only artifact binds the exact plan whose text informed it. */
+async function audioMediaPlanInput(db: StateDatabase, address: StudioAddress): Promise<ArtifactRef | null> {
+ if (await productionMedium(db, address) !== "audio") return null;
+ const plan = await readStudioArtifact(db, { ...address, artifactId: "production-plan" });
+ if (plan === null) throw new StudioAdmissionHeld("prohibition", "The sound production plan is unavailable. Nothing was sent or reserved.");
+ return { artifactId: "production-plan", revision: plan.revision.revision, digest: plan.revision.digest };
+}
+
+function withAudioPlan(inputs: readonly ArtifactRef[], plan: ArtifactRef | null): readonly ArtifactRef[] {
+ if (plan === null) return inputs;
+ let found = false;
+ for (const input of inputs) {
+  if (input.artifactId !== "production-plan") continue;
+  if (found || input.revision !== plan.revision || input.digest !== plan.digest) {
+   throw new StudioAdmissionHeld("prohibition", "The sound production plan changed. Nothing was sent or reserved.");
+  }
+  found = true;
+ }
+ return found ? inputs : [...inputs, plan];
 }
 
 /** The accepted call cannot move between scheduling, admission, and dispatch. */
@@ -375,14 +398,20 @@ async function planStudioMediaJob(db: StateDatabase, address: StudioAddress, val
 }> {
  const { logicalStepId, actionId } = mediaStep(address, value);
  if (Buffer.byteLength(logicalStepId, "utf8") > 500) throw new StateConflict("media logical step id exceeds the operation store limit");
- const boardBinding = await graphBinding(db, address, value.operationClass, value.result);
+ const audioPlan = await audioMediaPlanInput(db, address);
+ if (audioPlan !== null && !value.result.inputs.some((input) => input.artifactId === "production-plan")) {
+  throw new StudioAdmissionHeld("prohibition", "The sound production plan is not bound to this job. Nothing was sent or reserved.");
+ }
+ withAudioPlan(value.result.inputs, audioPlan);
+ const graph = await graphBinding(db, address, value.operationClass, value.result);
+ const boardBinding = graph === null ? null : { ...graph, inputs: withAudioPlan(graph.inputs, audioPlan) };
  if (value.plannedInputDigest !== undefined && boardBinding !== null && boardBinding.digest !== value.plannedInputDigest) throw new StudioAdmissionHeld("prohibition", "The animatic's inputs changed since this source was planned. Nothing was sent or reserved.");
  const { plannedInputDigest: _planned, ...unplanned } = value;
  const normalized = { ...unplanned, requiredCapabilities: value.requiredCapabilities ?? [] };
  const { priorOutcome: _priorOutcome, studyAuthorization, requiresGreenlight: _requiresGreenlight, listeningAuthorization: _listeningAuthorization, ...bindingInput } = normalized;
  const stableAuthorization = studyAuthorization === undefined ? {} : { studyAuthorization: { stageId: studyAuthorization.stageId, callId: studyAuthorization.callId, bindingDigest: studyAuthorization.bindingDigest, callsHeadDigest: studyAuthorization.callsHeadDigest } };
- const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }) });
- const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), ...(boardBinding === null ? {} : { inputs: boardBinding.inputs }) };
+ const inputDigest = studioDigest({ ...bindingInput, ...stableAuthorization, ...(boardBinding === null ? {} : { artifactInputDigest: boardBinding.digest }), ...(audioPlan === null ? {} : { audioPlan }) });
+ const result = { ...value.result, artifactId: studioMediaResultArtifactId(value.scope, value.result.artifactId), inputs: withAudioPlan(boardBinding?.inputs ?? value.result.inputs, audioPlan) };
  return { logicalStepId, boardBinding, normalized, result, inputDigest, actionId };
 }
 
@@ -649,6 +678,10 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   if (request.actionId !== actionId) throw new StateConflict("asset generation action changed");
  }
  assertTechniqueImage(payload, true);
+ const audioPlan = await audioMediaPlanInput(db, address);
+ if (audioPlan !== null && !payload.result.inputs.some((input) => input.artifactId === audioPlan.artifactId && input.revision === audioPlan.revision && input.digest === audioPlan.digest)) {
+  throw new StudioAdmissionHeld("prohibition", "The sound production plan changed. Nothing was sent or reserved.");
+ }
  if (await db.transaction((tx) => studioProviderInputHasRecording(tx, address, mediaConsentScope(payload)))) throw new StudioAdmissionHeld("prohibition", "Recording-derived provider inputs are unavailable. Nothing was sent or reserved.");
  const consent = await captureStudioAudioConsent(db, address);
  if (!(await db.transaction((tx) => studioAudioReviewConsent(tx, address, new Date((runtime.clock ?? Date.now)()).toISOString(), consent, mediaConsentScope(payload)))).covered) {
@@ -685,7 +718,7 @@ async function prepareMedia(db: StateDatabase, address: StudioAddress, payload: 
   }
  }
  const bound = await graphBinding(db, address, payload.operationClass, payload.result);
- if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(bound.inputs))) {
+ if (bound !== null && (payload.artifactInputDigest !== bound.digest || studioDigest(payload.result.inputs) !== studioDigest(withAudioPlan(bound.inputs, audioPlan)))) {
   throw new StudioAdmissionHeld("prohibition", payload.operationClass === "board-study" ? "The storyboard inputs changed. Nothing was sent or reserved." : "The animatic inputs changed. Nothing was sent or reserved.");
  }
  const result = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });

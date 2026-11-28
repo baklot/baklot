@@ -86,6 +86,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
       });
       const compiled = await recompileStudioPlan(w.db, w.address, { clock: AUDIO_CLOCK });
       expect(compiled.failures).toEqual([]);
+      if (!compiled.pointer) throw new Error("compiled audio plan missing");
       await startStudioIntent(w.db, w.address, { clock: AUDIO_CLOCK });
       await passFixtureGate(w.db, w.address, "plan", "instrument");
       await passFixtureGate(w.db, w.address, "plan", "agent");
@@ -102,7 +103,7 @@ describe("sound intent through recording with a worker-rendered seeded rough", (
         const binding = studioArtifactInputDigest(state, id);
         if (!binding.ok) throw new Error(binding.reasons.join("; "));
         await writeStudioArtifact(w.db, { ...w.address, artifactId: id, type, baseRevision: null, content: null, digest: media.digest,
-          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [], inputDigest: binding.digest }, { clock: AUDIO_CLOCK });
+          author: { kind: "system", component: "audio-proof-fixture" }, origin: "transform", summary: "Seeded local audio", inputs: [{ artifactId: "production-plan", revision: compiled.pointer.revision, digest: compiled.pointer.digest }], inputDigest: binding.digest }, { clock: AUDIO_CLOCK });
       }
       for (const id of ["pages", "bridges"] as const) {
         const { binding } = await readStageBinding(w.db, w.address, loadStudioStageRegistry().byId[id], release);

@@ -7,6 +7,7 @@ import type { StudioPerson } from "../../../packages/pipeline/src/hosted/studio/
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
 import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
 import { AUDIO_BYTES, AUDIO_CLOCK, audioRecordingFixture } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
+import { inheritedRecordingRough } from "../../../packages/pipeline/test/studio/fixtures/audio-plan-lineage.ts";
 import { studioSharedRoutes } from "../server/routes/shared.ts";
 import { sessionPath } from "../server/session.ts";
 import { signIn, withServer, type SignedIn } from "./agent-support.ts";
@@ -169,6 +170,32 @@ test("owner Library holds a withdrawn recording and its derived media, but keeps
    expect(independent.status).toBe(200);
    expect(independent.body).toBe(SYNTHETIC_BYTES.toString("utf8"));
    for (const row of [recording, derived, copy, synthetic]) expect(row.held).toBeNull();
+  });
+ } finally { await w.close(); }
+});
+
+test("Library holds a listening rough whose nested plan inherited a withdrawn recording", async () => {
+ const w = await audioRecordingFixture();
+ try {
+  const deps = testDeps({ db: w.db, clock: { now: AUDIO_CLOCK } });
+  const owner = await signIn(deps, w.address.accountId);
+  const { rough, bytes } = await inheritedRecordingRough(w);
+  await withServer(deps, [studioSharedRoutes(w.rt)], async (port) => {
+   const before = itemId(await items(port, w, owner), rough.artifactId);
+   const url = mediaUrl(before);
+   expect(before.held).toBeNull();
+   const playable = await get(port, url, owner);
+   expect(playable.status).toBe(200);
+   expect(playable.body).toBe(bytes.toString("utf8"));
+   await w.withdraw("ana-ruiz");
+   const after = itemId(await items(port, w, owner), rough.artifactId);
+   const whole = await get(port, url, owner);
+   const range = await get(port, url, owner, { range: "bytes=0-7" });
+   expect({ item: after, whole: whole.status, range: range.status }).toMatchObject({
+    item: { held: "rights_withdrawn", media: null, text: null }, whole: 404, range: 404,
+   });
+   expectNoBytes(whole, bytes);
+   expectNoBytes(range, bytes);
   });
  } finally { await w.close(); }
 });

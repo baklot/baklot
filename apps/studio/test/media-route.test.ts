@@ -18,6 +18,7 @@ import { studioHeadPath, studioPolicyPath, type StudioRuntime } from "../../../p
 import { createStudioProduction } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { audioRecordingFixture, AUDIO_NOW } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
+import { inheritedRecordingRough } from "../../../packages/pipeline/test/studio/fixtures/audio-plan-lineage.ts";
 import { planStudioInvitation } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { createStudioMediaStore, studioMediaRef } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import type { StudioMediaOwner, StudioMediaStore, StudioMediaRuntime } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
@@ -543,6 +544,55 @@ describe("studio media route", () => {
           expectError(await request(port, raw, owner, { range: "bytes=0-5" }), 404, "not_found");
           expectError(await request(port, review, owner), 404, "not_found");
           expectError(await request(port, reviewAudio, owner, { range: "bytes=0-4" }), 404, "not_found");
+        });
+      } finally { await audio.close(); }
+    });
+  });
+
+  test("nested plan consent controls rough playback, review copies and the screening stage", async () => {
+    await withWorld(async (w) => {
+      const audio = await audioRecordingFixture({ accountId: "acct_audio_nested_owner", db: w.db });
+      try {
+        const owner = await signIn(w.deps, audio.address.accountId);
+        const { rough, source, bytes } = await inheritedRecordingRough(audio);
+        const rt: StudioReviewRuntime = { ...audio.rt, media: audio.media };
+        expect(await STUDIO_AUDIO_STAGE_MODULES.screening!.reviewSource!(rt, audio.address, 1, "screening")).toEqual(source);
+        const requested = await requestStudioReviewMedia(rt, audio.address, source, null);
+        const copyOwner = { ...audio.address, unitId: "audio", operation: "nested-plan-review-copy" };
+        const timeline = await audio.store.put(copyOwner, Buffer.from("review timeline"), "application/json");
+        const proxy = await audio.store.put(copyOwner, Buffer.from("private listening review"), "audio/mp4");
+        await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(audio.address.accountId, audio.address.productionId)}/reviewMedia/${requested.id}/state/current`, {
+          ...requested.state, state: "finished", outputs: {
+            rate: 25, frames: 50, timeline: { digest: timeline.digest, bytes: timeline.bytes },
+            proxies: [{ key: "DEFAULT_MEDIA", digest: proxy.digest, mediaType: "audio/mp4", bytes: proxy.bytes, frames: 50, width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
+            windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null,
+          },
+        }));
+        const ref = studioMediaRef({ productionId: audio.address.productionId, stageId: "brief", ...rough, kind: "audio" });
+        w.show("brief", [ref], audio.address.productionId);
+        await detachFixtureEngine(w.db, audio.address);
+        const access = await studioAccessOf(w.db, { accountId: audio.address.accountId, email: `${audio.address.accountId}@example.test` }, audio.address.productionId);
+        await withServer(w.deps, [studioMediaRoutes(rt), studioReviewRoutes(rt)], async (port) => {
+          const raw = w.path("brief", rough.digest, audio.address.productionId);
+          const review = `/api/studio/productions/${audio.address.productionId}/stages/screening/review-media/${requested.id}`;
+          const proxyUrl = w.path("screening", proxy.digest, audio.address.productionId);
+          const playable = await request(port, raw, owner, { range: "bytes=0-7" });
+          expect(playable.status).toBe(206);
+          expect(playable.body).toEqual(bytes.subarray(0, 8));
+          expect((await request(port, review, owner)).status).toBe(200);
+          expect((await request(port, proxyUrl, owner, { range: "bytes=0-7" })).status).toBe(206);
+          const before = await readScopedStudioStageView(rt, access, "screening", OPTIONS, ownerAgentGrants);
+          expect(before.made).toMatchObject({ kind: "player", player: { state: "ready" } });
+          await audio.withdraw("ana-ruiz");
+          const rawHeld = await request(port, raw, owner, { range: "bytes=0-7" });
+          const reviewHeld = await request(port, review, owner);
+          const proxyHeld = await request(port, proxyUrl, owner, { range: "bytes=0-7" });
+          const held = await readScopedStudioStageView(rt, access, "screening", OPTIONS, ownerAgentGrants);
+          expect({ raw: rawHeld.status, review: reviewHeld.status, proxy: proxyHeld.status, made: held.made }).toMatchObject({
+            raw: 404, review: 404, proxy: 404,
+            made: { kind: "document", blocks: [{ type: "read", text: "Words withheld because consent is not on record." }] },
+          });
+          for (const response of [rawHeld, reviewHeld, proxyHeld]) expectError(response, 404, "not_found");
         });
       } finally { await audio.close(); }
     });

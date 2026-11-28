@@ -1,14 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { IsolatedMediaClient } from "../../../bridge/src/isolated-media.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
+import type { ArtifactRef } from "../../../core/src/studio/common.ts";
 import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { seedAudioDocuments } from "../../../../apps/studio/proof/fixtures/l-ij-audio.ts";
 import { studioMeasurePortOf } from "../../../../apps/studio/server/measure-port.ts";
 import { studioModelPortOf } from "../../../../apps/studio/server/model-port.ts";
-import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, type StudioAudioConsentScope } from "../../src/hosted/studio/audio/consent.ts";
+import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioCopiedConsent, studioProviderInputHasRecording, type StudioAudioConsentScope } from "../../src/hosted/studio/audio/consent.ts";
 import { readStudioAudioPlanProvenance, studioAudioPlanProvenancePath } from "../../src/hosted/studio/audio/plan-provenance.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { studioArtifactRevisionPath } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactRevisionPath, studioDigest } from "../../src/hosted/studio/contract.ts";
 import { compileStudioPlanFromState, loadStudioBindingState, recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { readStudioLayerArtifact, studioLayerArtifactRevisionPath, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { addStudioRecording } from "../../src/hosted/studio/audio/recordings.ts";
@@ -18,6 +19,7 @@ import { hostedProductionPath, type StateDatabase } from "../../src/hosted/produ
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { audioRecordingFixture, AUDIO_CLOCK, AUDIO_NOW } from "./fixtures/audio-recording.ts";
+import { inheritedRecordingPlan } from "./fixtures/audio-plan-lineage.ts";
 
 const projectLayer = { kind: "project" as const, projectId: "own" };
 const otherCast = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
@@ -107,6 +109,122 @@ describe("recording consent at worker boundaries", () => {
   } finally { await w.close(); }
  });
 
+ test("nested plan provenance holds every derived audio revision after copied-cast consent is withdrawn", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const { plan, recording } = await inheritedRecordingPlan(w);
+   const refs: ArtifactRef[] = [];
+   let input = plan;
+   for (const artifactId of ["scratch-narration/line-1", "temp-score", "audio-relation/interview~outro", "animatic", "program-mix", "edit-decision", "master/audio"]) {
+    const ref = { artifactId, revision: 1, digest: studioDigest(artifactId) };
+    await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, artifactId, 1), {
+     ...ref, type: artifactId.split("/")[0], parentRevision: null, baseDigest: null, schemaVersion: null,
+     createdAt: new Date(AUDIO_NOW).toISOString(), author: w.person, origin: "human_edit", summary: "Derived audio", inputs: [input],
+    }));
+    refs.push(ref);
+    input = ref;
+   }
+   const transcript = { artifactId: "transcript/R01/1", revision: 1, digest: studioDigest("transcript") };
+   await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, transcript.artifactId, 1), {
+    ...transcript, type: "transcript", parentRevision: null, baseDigest: null, schemaVersion: null,
+    createdAt: new Date(AUDIO_NOW).toISOString(), author: w.person, origin: "human_edit", summary: "Transcript", inputs: [recording, plan],
+   }));
+   refs.push(transcript);
+   for (const ref of refs) expect(await checkConsent(w, { refs: [ref], digests: [] })).toEqual({ covered: true });
+   await w.withdraw("ana-ruiz");
+   const outcomes = [];
+   for (const ref of refs) outcomes.push({ artifactId: ref.artifactId, consent: await checkConsent(w, { refs: [ref], digests: [] }) });
+   expect(outcomes).toEqual(refs.map(({ artifactId }) => ({
+    artifactId, consent: { covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() },
+   })));
+  } finally { await w.close(); }
+ });
+
+ test("nested plan without its provenance holds derived audio even with live consent", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const { plan } = await inheritedRecordingPlan(w);
+   const ref = { artifactId: "animatic", revision: 1, digest: studioDigest("missing-sidecar-rough") };
+   await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, ref.artifactId, ref.revision), {
+    ...ref, type: "animatic", parentRevision: null, baseDigest: null, schemaVersion: null,
+    createdAt: new Date(AUDIO_NOW).toISOString(), author: w.person, origin: "human_edit", summary: "Listening rough", inputs: [plan],
+   }));
+   expect(await checkConsent(w, { refs: [ref], digests: [] })).toEqual({ covered: true });
+   await w.db.transaction(async (tx) => tx.delete(studioAudioPlanProvenancePath(w.address, plan.revision, plan.digest)));
+   expect(await checkConsent(w, { refs: [ref], digests: [] })).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+   await w.db.transaction(async (tx) => tx.set(studioAudioPlanProvenancePath(w.address, plan.revision, plan.digest), { format: "invalid" }));
+   expect(await checkConsent(w, { refs: [ref], digests: [] })).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+
+ test("generated audio with no traceable plan or recording is held", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   await inheritedRecordingPlan(w);
+   const script = await readStudioArtifact(w.db, { ...w.address, artifactId: "script" });
+   if (!script) throw new Error("script missing");
+   const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
+   const refs = [];
+   for (const artifactId of ["scratch-narration/legacy", "temp-score", "audio-relation/old~next", "animatic", "voice-take/line/1", "score-take/score/1", "program-mix", "edit-decision", "master/audio"]) {
+    const ref = { artifactId, revision: 1, digest: studioDigest(artifactId) };
+    await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, artifactId, 1), {
+     ...ref, type: artifactId.split("/")[0], parentRevision: null, baseDigest: null, schemaVersion: null,
+     createdAt: new Date(AUDIO_NOW).toISOString(), author: { kind: "system", component: "audio-test" },
+     origin: "transform", summary: "Unproven audio", inputs: [scriptRef], inputDigest: scriptRef.digest,
+    }));
+    refs.push(ref);
+   }
+   const outcomes = [];
+   for (const ref of refs) outcomes.push({ artifactId: ref.artifactId, consent: await checkConsent(w, { refs: [ref], digests: [] }) });
+   expect(outcomes).toEqual(refs.map(({ artifactId }) => ({
+    artifactId, consent: { covered: false, reason: "rights_missing", withdrawnAt: null },
+   })));
+  } finally { await w.close(); }
+ });
+
+ test("one traceable source cannot clear a different untraceable generated branch", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const { plan } = await inheritedRecordingPlan(w);
+   const script = await readStudioArtifact(w.db, { ...w.address, artifactId: "script" });
+   if (!script) throw new Error("script missing");
+   const scriptRef = { artifactId: "script", revision: script.revision.revision, digest: script.revision.digest };
+   const good = { artifactId: "temp-score", revision: 1, digest: studioDigest("traceable-score") };
+   const bad = { artifactId: "voice-take/line/1", revision: 1, digest: studioDigest("untraceable-voice") };
+   const master = { artifactId: "master/audio", revision: 1, digest: studioDigest("mixed-master") };
+   for (const [ref, inputs] of [[good, [plan]], [bad, [scriptRef]], [master, [good, bad]]] as const) {
+    await w.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(w.address.accountId, w.address.productionId, ref.artifactId, ref.revision), {
+     ...ref, type: ref.artifactId.split("/")[0], parentRevision: null, baseDigest: null, schemaVersion: null,
+     createdAt: new Date(AUDIO_NOW).toISOString(), author: { kind: "system", component: "audio-test" },
+     origin: "transform", summary: "Generated audio", inputs, inputDigest: studioDigest(inputs),
+    }));
+   }
+   expect(await checkConsent(w, { refs: [good], digests: [] })).toEqual({ covered: true });
+   expect(await checkConsent(w, { refs: [master], digests: [] })).toEqual({ covered: false, reason: "rights_missing", withdrawnAt: null });
+  } finally { await w.close(); }
+ });
+
+ test("provider input scan resolves layered plan holders and fails closed when the sidecar is missing", async () => {
+  const w = await audioRecordingFixture({ locked: false });
+  try {
+   await seedAudioDocuments(w.db, w.address);
+   await projectCopy(w);
+   const scope = await compiledPlanScope(w);
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(false);
+   const plan = scope.refs[0]!;
+   await w.db.transaction(async (tx) => tx.delete(studioAudioPlanProvenancePath(w.address, plan.revision, plan.digest)));
+   expect(await studioProviderInputHasRecording(w.db, w.address, scope)).toBe(true);
+  } finally { await w.close(); }
+ });
+
+ test("provider input scan detects recording lineage behind a live layered plan", async () => {
+  const w = await audioRecordingFixture();
+  try {
+   const { plan } = await inheritedRecordingPlan(w);
+   expect(await studioProviderInputHasRecording(w.db, w.address, { refs: [plan], digests: [] })).toBe(true);
+  } finally { await w.close(); }
+ });
+
  test("a failed provenance create cannot publish the audio plan revision", async () => {
   const w = await audioRecordingFixture({ locked: false });
   try {
@@ -162,9 +280,17 @@ describe("recording consent at worker boundaries", () => {
     inputs: [{ artifactId: copy.artifactId, revision: copy.revision, digest: copy.digest }], copiedFrom: copy,
    }));
    const scope = await compiledPlanScope(target);
+   const rough = { artifactId: "animatic", revision: 1, digest: studioDigest("cross-production-rough") };
+   await target.db.transaction(async (tx) => tx.create(studioArtifactRevisionPath(target.address.accountId, target.address.productionId, rough.artifactId, rough.revision), {
+    ...rough, type: "animatic", parentRevision: null, baseDigest: null, schemaVersion: null,
+    createdAt: new Date(AUDIO_NOW).toISOString(), author: target.person, origin: "human_edit", summary: "Listening rough", inputs: scope.refs,
+   }));
+   const roughScope = { refs: [rough], digests: [] };
    expect(await checkConsent(target, scope)).toEqual({ covered: true });
+   expect(await checkConsent(target, roughScope)).toEqual({ covered: true });
    await original.withdraw("ana-ruiz");
    expect(await checkConsent(target, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+   expect(await checkConsent(target, roughScope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
    for (const [baseRevision, name] of [[1, "Temporary"], [2, "Other Guest"]] as const) {
     await writeStudioLayerArtifacts(target.db, target.address.accountId, [{
      layer: projectLayer, artifactId: "cast", type: "cast", baseRevision,
@@ -173,6 +299,7 @@ describe("recording consent at worker boundaries", () => {
     }], { clock: AUDIO_CLOCK });
    }
    expect(await checkConsent(target, scope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
+   expect(await checkConsent(target, roughScope)).toEqual({ covered: false, reason: "rights_withdrawn", withdrawnAt: new Date(AUDIO_NOW - 1000).toISOString() });
    const next = await recompileStudioPlan(target.db, target.address, { clock: AUDIO_CLOCK });
    expect(next.changed).toBe(true);
    expect(next.pointer?.digest).toBe(scope.refs[0]!.digest);

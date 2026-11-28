@@ -169,11 +169,12 @@ export async function makeStudioListeningRough(
   const castArtifact = state.artifacts.get("cast"), recordingArtifact = state.artifacts.get("recording-plan"), directionArtifact = state.artifacts.get("directions");
   const cast = validateCast(castArtifact?.content), voice = validateVoiceDirection(voiceArtifact?.content), directions = validateDirections(directionArtifact?.content);
   if (!planArtifact || !script || !voiceArtifact || !castArtifact || !recordingArtifact || !directionArtifact || !cast.valid || !voice.valid || !directions.valid || !directions.value.chosen) return { kind: "held", detail: "The recording plan, cast, voice direction or chosen direction is unavailable." };
+  const planRef = { artifactId: "production-plan", revision: planArtifact.revision, digest: planArtifact.digest };
   const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
-  const authoringRefs = (await Promise.all([script, voiceArtifact, castArtifact, recordingArtifact, directionArtifact].map(async ({ artifactId, revision }) => {
+  const authoringRefs = [planRef, ...(await Promise.all([script, voiceArtifact, castArtifact, recordingArtifact, directionArtifact].map(async ({ artifactId, revision }) => {
     const own = await readStudioArtifact(rt.db, { ...address, artifactId, revision });
     return own === null ? null : { artifactId, revision, digest: own.revision.digest };
-  }))).filter((ref): ref is ArtifactRef => ref !== null);
+  }))).filter((ref): ref is ArtifactRef => ref !== null)];
   const chosen = directions.value.alternatives[directions.value.chosen];
   const narrator = cast.value.members.find((member) => member.role === "narrator");
   if (!chosen || !narrator || narrator.role !== "narrator" || (narrator.provider !== "elevenLabs" && narrator.provider !== "atlasCloud")) return { kind: "held", detail: "The narrator's supported voice is unavailable." };
@@ -217,7 +218,7 @@ export async function makeStudioListeningRough(
       draft: { kind: "speech", text: line.text, voice: { provider: narrator.provider, id: narrator.voiceId }, languageCode: null, settings: null },
       technique: null, pin: null, attempt: (previous?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
-      result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
+      result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [planRef] },
     };
     const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
     return { kind: "queued", actionId: queued.actionId };
@@ -232,7 +233,7 @@ export async function makeStudioListeningRough(
       draft: { kind: "music", brief: chosen.text.slice(0, 1000), title: `${plan.title}, temporary score`.slice(0, 80), durationSeconds: listeningRoughScoreSeconds(plan), instrumental: true },
       technique: null, pin: null, attempt: (oldScore?.revision ?? 0) + 1, plannedInputDigest: binding.digest, requiresGreenlight: true,
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
-      result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the listening rough", inputs: [] },
+      result: { artifactId: "temp-score", type: "temp-score", summary: "Temporary score for the listening rough", inputs: [planRef] },
     };
     const queued = await enqueueStudioMediaJob(rt.db, address, job, { ...(rt.clock ? { clock: rt.clock } : {}), ...(rt.release === undefined ? {} : { release: rt.release }), ...(options.spendBudgetId === undefined ? {} : { spendBudgetId: options.spendBudgetId }), expectedWorkEpoch: epoch, guard: assertSpend });
     return { kind: "queued", actionId: queued.actionId };
