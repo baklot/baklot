@@ -1,7 +1,10 @@
 import type { StudioMedium } from "../../../../core/src/studio/common.ts";
 import { validateStudioCommission, type StudioCommission } from "../../../../core/src/studio/commission.ts";
-import { hostedProductionPath, type StateDatabase } from "../production-state.ts";
+import { validateImportedProductionState } from "../../../../core/src/studio/imported-production.ts";
+import { hostedProductionPath, type Production } from "../production-state.ts";
+import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { STUDIO_COMMISSION_FORMAT } from "./kind.ts";
 
 export type StudioCommissionRecord = {
@@ -30,6 +33,14 @@ export async function readStudioCommission(db: StudioReader, address: StudioAddr
  return parseStudioCommissionRecord(await db.get<unknown>(studioCommissionPath(address)), address);
 }
 
-export async function productionMedium(db: StateDatabase, address: StudioAddress): Promise<StudioMedium> {
- return (await readStudioCommission(db, address))?.medium ?? "picture";
+export async function productionMedium(db: StudioReader, address: StudioAddress): Promise<StudioMedium> {
+ const commission = await readStudioCommission(db, address);
+ if (commission !== null) return commission.medium;
+ const production = await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+ if (production !== null && isImportedState(production.state)) {
+  const state = validateImportedProductionState(production.state);
+  if (!state.valid) throw new StateValueIntegrityError("the imported production state is invalid");
+  return state.value.medium;
+ }
+ return "picture";
 }

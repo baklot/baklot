@@ -2,6 +2,7 @@ import { uploadStudioRecording, type StudioBlock } from "../api.ts";
 import { h } from "../dom.ts";
 import { recordingRefusal } from "../refusals.ts";
 import { linkedLine } from "./head.ts";
+import { recordsBlock } from "./records.ts";
 
 /** One row of a record: what it is on the left, the fact on the right (the mock's `.rule`). */
 export function ruleRow(label: string, value: Node | string): HTMLElement {
@@ -146,6 +147,8 @@ export function genericBlock(block: StudioBlock): HTMLElement | null {
           ),
         ),
       );
+    case "records":
+      return recordsBlock(block);
     default:
       return null;
   }

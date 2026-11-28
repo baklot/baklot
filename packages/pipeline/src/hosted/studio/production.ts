@@ -14,6 +14,7 @@ import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict
 import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, studioPolicyPath } from "./contract.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT, isStudioState } from "./kind.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
@@ -322,12 +323,6 @@ export interface AmendMembershipsInput {
   readonly writes?: (tx: StateTransaction, read: ReadonlyMap<string, Json | null>) => void;
 }
 
-/** Imported productions have a separate state format but retain a policy for their memberships. */
-function isMembershipImport(state: Json): boolean {
-  if (typeof state !== "object" || state === null || Array.isArray(state)) return false;
-  return state.hostedAdmission === "imported-v1" && state.stateFormat === "imported-state-v1";
-}
-
 /** Membership amendments cannot alter account grants or create another owner. */
 function assertMembershipAuthority(
   current: StudioPolicySnapshot,
@@ -381,7 +376,7 @@ export async function amendStudioMemberships(
   if (!Number.isSafeInteger(nowMs) || nowMs < 0 || !Number.isFinite(new Date(nowMs).getTime())) throw new Error("invalid server clock");
 
   const current = await readStudioProduction(db, input.address);
-  if (current === null || (!isStudioState(current.state) && !isMembershipImport(current.state))) {
+  if (current === null || (!isStudioState(current.state) && !isImportedState(current.state))) {
     throw new StateConflict("studio production not found");
   }
   const currentVersion = policyVersionOf(current.state);
@@ -416,7 +411,7 @@ export async function amendStudioMemberships(
     assertMembershipAuthority(base.value, policy.value, input.actor, accountId);
     return { production: current, policy: policy.value, replayed: true };
   }
-  const imported = isMembershipImport(current.state);
+  const imported = isImportedState(current.state);
   if (current.status === "cancelled" || (imported ? current.status !== "completed" : current.status === "completed")) {
     throw new StateConflict("production is terminal");
   }
@@ -431,9 +426,9 @@ export async function amendStudioMemberships(
     const currentPolicyValue = await tx.get<Json>(basePath);
     if (production === null || production.revision !== current.revision) throw new StateConflict("production revision changed before the amendment");
     if (policyVersionOf(production.state) !== input.expectedVersion) throw new StateConflict("policy version is not the expected version");
-    if (!isStudioState(production.state) && !isMembershipImport(production.state)) throw new StateConflict("studio production not found");
+    if (!isStudioState(production.state) && !isImportedState(production.state)) throw new StateConflict("studio production not found");
     if (isStudioState(production.state) && await isStudioProductionArchived(tx, input.address)) throw new StateConflict("production archived");
-    const isImported = isMembershipImport(production.state);
+    const isImported = isImportedState(production.state);
     if (production.status === "cancelled" || (isImported ? production.status !== "completed" : production.status === "completed")) {
       throw new StateConflict("production is terminal");
     }

@@ -5,7 +5,7 @@ import { assertStateMutationBudget, StateValueIntegrityError } from "../state-va
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { isStudioMediaAnchor } from "./anchors.ts";
 import { readStageAgentState, studioCandidateTargetDigest } from "./agent-records.ts";
-import { readStudioCommission } from "./commission-store.ts";
+import { productionMedium } from "./commission-store.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioReader } from "./controller-core.ts";
 import { studioReviewMediaFrom, studioViewingDigests } from "./review-media.ts";
@@ -63,8 +63,7 @@ export async function assertStudioNoteStageAccess(reader: StudioReader, access: 
   await assertStudioAccessCurrent(reader, access);
   if (!creativeStationSchema.safeParse(stageId).success) throw new StudioAccessRefused();
   if (access.viewer.kind === "owner" || access.viewer.role === "delegate") return;
-  const [review, commission] = await Promise.all([loadStudioReviewState(reader, access.address), readStudioCommission(reader, access.address)]);
-  const medium = commission?.medium ?? "picture";
+  const [review, medium] = await Promise.all([loadStudioReviewState(reader, access.address), productionMedium(reader, access.address)]);
   const visible = studioVisibleStages(loadStudioStageRegistry(), access.viewer, shownDocuments(access, review, medium), medium);
   if (!visible.has(stageId)) throw new StudioAccessRefused();
 }
@@ -174,8 +173,7 @@ export async function readStudioNotesCalls(rt: StudioRuntime, access: StudioAcce
   const registry = loadStudioStageRegistry();
   const snapshot = await rt.db.transaction(async (tx) => {
     await assertStudioAccessCurrent(tx, access);
-    const [review, commission] = await Promise.all([loadStudioReviewState(tx, access.address), readStudioCommission(tx, access.address)]);
-    const medium = commission?.medium ?? "picture";
+    const [review, medium] = await Promise.all([loadStudioReviewState(tx, access.address), productionMedium(tx, access.address)]);
     const visible = studioVisibleStages(registry, access.viewer, shownDocuments(access, review, medium), medium);
     const stages = registry.inPhaseOrder.filter((stage) => visible.has(stage.id)
       && !(access.viewer.kind === "member" && access.viewer.role === "screener" && stage.id !== "screening"))

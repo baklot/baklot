@@ -12,6 +12,7 @@ import { assertStudioAssetGenerationSlotFree } from "./asset-generation-slot.ts"
 import { prepareStudioArtifactRevision, prepareStudioArtifactWrite, readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writePreparedStudioArtifactRevisions, type StudioArtifactRead, type StudioFailure, type StudioPreparedArtifactRevision, type StudioPreparedArtifactWrite } from "./artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, type StudioArtifactIndex, type StudioArtifactSnapshot } from "./contract.ts";
 import { matchStudioArtifactId } from "./graph.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState, STUDIO_ARTIFACT_INDEX_FORMAT } from "./kind.ts";
 import { calculateStudioPlacement, checkedStudioProjects, legacyStudioScopesPath, studioNearestSeries, studioPlacementOf, studioProjectUsers, studioProjectsPath, StudioProjectUnplaced, type StudioPlacementEntry } from "./projects.ts";
 import { prepareStudioSharedWriteAuthorization } from "./shared-proposal-write.ts";
@@ -513,7 +514,7 @@ export async function migrateStudioProductionScopes(db: StateDatabase, address: 
   if (await reader.get(legacyStudioScopesPath(accountId)) !== null) throw new Error(`STUDIO MIGRATION scopes: account ${accountId} has a scopes document from an earlier build; nothing was written`);
   const production = await reader.get<Production>(hostedProductionPath(accountId, productionId));
   if (production === null) throw new StateConflict("production not found");
-  if (object(production.state) && production.state.hostedAdmission === "imported-v1" && production.state.stateFormat === "imported-state-v1") return { kind: "skipped_import" };
+  if (isImportedState(production.state)) return { kind: "skipped_import" };
   if (!isStudioState(production.state) || production.status === "cancelled" || production.status === "completed") throw new StateConflict("production is not an active studio production");
   const workFence = await assertStudioWorkActive(db, address);
   const guarded: StateDatabase = {

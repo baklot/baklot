@@ -9,7 +9,8 @@ import { h } from "../dom.ts";
 import { invitationRefusal, NOT_AN_OWNER } from "../refusals.ts";
 import { workspaceHead } from "./notes-calls.ts";
 
-const ROLES: readonly { readonly role: StudioInvitedRole; readonly name: string; readonly hint: string }[] = [
+/** What each role is called and does, in the words Invite someone and Team both print. */
+export const ROLES: readonly { readonly role: StudioInvitedRole; readonly name: string; readonly hint: string }[] = [
   { role: "approver", name: "Approver", hint: "Makes the calls you make on the board, the stills, the cut and the release." },
   { role: "screener", name: "Screener", hint: "Watches the animatic straight through and says if it is ready. A screener is never the owner or an approver." },
   { role: "delegate", name: "Delegate", hint: "Reads every stage and answers notes for you. Makes no calls." },

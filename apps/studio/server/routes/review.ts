@@ -1,9 +1,10 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import { validateReviewMediaRecord, type ReviewMediaFailure } from "../../../../packages/core/src/studio/review-media.ts";
-import { hostedProductionPath } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioAudioReviewSourceScope, type StudioAudioConsentScope } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { productionMedium } from "../../../../packages/pipeline/src/hosted/studio/commission-store.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { StudioGreenlightRefused } from "../../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { loadStudioReviewState, StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/studio/review.ts";
@@ -166,6 +167,10 @@ export function studioReviewRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         await guarded(async () => {
           const stageId = stageOf(ctx), access = await accessOf(rt, ctx, session.accountId);
+          // An import shows its records and is never played: no review copy is made for it, whatever stage or digest is named. This
+          // comes before the view is read, so the answer does not depend on what the stage has to show (LANE-RECONCILE 185).
+          const stored = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
+          if (stored !== null && isImportedState(stored.state)) throw new HttpError(409, "read_only");
           const epoch = await rt.db.transaction(async (tx) => {
             await assertStudioNoteStageAccess(tx, access, stageId);
             return (await assertStudioWorkActive(tx, access.address)).epoch;
