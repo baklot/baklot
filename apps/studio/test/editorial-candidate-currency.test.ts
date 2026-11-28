@@ -11,9 +11,11 @@ import { assembleAgentContext } from "../../../packages/pipeline/src/hosted/stud
 import { acceptStudioAgentCandidate, readStudioAgentCandidateView } from "../../../packages/pipeline/src/hosted/studio/agent-candidates.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { studioDigest, studioProductionScope } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioStageCall } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { readStudioProductionView } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { graphStateOf } from "../../../packages/pipeline/src/hosted/studio/evaluation.ts";
 import { studioArtifactCurrency } from "../../../packages/pipeline/src/hosted/studio/graph.ts";
+import { readStudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioStageModule } from "../../../packages/pipeline/src/hosted/studio/stages/generic.ts";
 import { makeEditorialFixture, EDITORIAL_LINE_IDS, EDITORIAL_SHOT_IDS } from "../proof/fixtures/editorial.ts";
@@ -70,6 +72,11 @@ describe("editorial candidate acceptance currency", () => {
         tx.set(agentCandidateHeadPath(seed, "cut"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId });
       });
       const view = await readStudioAgentCandidateView(rt, seed, { person: owner, candidateId });
+      const options = { reads: { release: seed.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+      const page = await readStudioStageView(rt, seed, owner, "cut", options);
+      await expect(studioStageCall(rt, seed, { person: owner, stageId: "cut", call: "accept", viewDigest: page.viewDigest,
+        candidate: { candidateId, viewDigest: view.viewDigest } }, options)).rejects.toMatchObject({ code: "not_ready" });
+      expect(page.call).toMatchObject({ kind: "decide", accept: { enabled: false } });
       const accepted = await acceptStudioAgentCandidate(rt, seed, { person: owner, candidateId, viewDigest: view.viewDigest });
       expect(accepted.revisions.map((item) => item.artifactId)).toEqual(["timeline", "sound-edit"]);
       const state = (await readStudioProductionView(db, seed, seed.release)).state;

@@ -23,7 +23,7 @@ import { readStudioAgentReviewSource } from "./agent-review-source.ts";
 import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import type { StudioStoredMedia } from "./media-ports.ts";
 import { studioGrantedMediaFrom } from "./media-store.ts";
-import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentDecisionBinding, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
+import { assembleAgentContext, effectiveSources, STUDIO_AGENT_REVIEW_NOT_READY, studioAgentGateNodes, studioAgentInputAccepted, studioAgentMediaOwner, studioAgentRequiredInputs, studioAgentStageScope, type StudioAgentContextPart } from "./agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkIndexPath, agentWorkOpenFits, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, effectiveAgentExecutor, pruneTerminalAgentWork, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState, studioCandidateTargetDigest, type StudioStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
@@ -36,7 +36,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, st
 import { assertActive, outstandingStudioActions, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
-import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
+import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import type { StudioReviewRenditionRef } from "./model-call.ts";
@@ -187,7 +187,7 @@ async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Pr
     }
     const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
       if (decision.stage !== row.stage.decision?.humanStage || decision.actor.kind !== "person" || view.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
-      const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
+      const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
       return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === decision.digests[key]);
     });
     const latestBySubject = new Map<string, (typeof decisions)[number]>();
@@ -1013,7 +1013,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
       const decisions = view.review.versions.flatMap((entry) => entry.decisions).filter((decision) => {
         if (decision.stage !== stage.decision?.humanStage || decision.actor.kind !== "person"
           || view.review.head?.current[studioSubjectKey(decision.stage, decision.subject)] !== decision.version) return false;
-        const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
+        const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
         return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === decision.digests[key]);
       });
       const latest = new Map<string, (typeof decisions)[number]>();

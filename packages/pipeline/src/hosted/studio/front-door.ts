@@ -25,7 +25,7 @@ import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefus
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioGreenlight, recordStudioGreenlight } from "./greenlight.ts";
-import { assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
+import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
@@ -93,8 +93,9 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (input.candidate !== undefined) {
   if (view.decisionStage) throw new StudioStageCallRefused("passkey_required", "this stage needs a passkey decision");
   if (agent.candidate?.state !== "current" || agent.candidate.candidateId !== input.candidate.candidateId) throw new StudioStageCallRefused("view_changed", "the candidate changed");
+  assertStageCallReady(view);
   const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
-  const candidate = { person: input.person, ...input.candidate, expectedEpoch, ...(ports === undefined ? {} : { ports }) };
+  const candidate = { person: input.person, ...input.candidate, expectedEpoch, guard: (reader: StudioReader) => assertStageCallReviewMediaCurrent(reader, address, view), ...(ports === undefined ? {} : { ports }) };
   if (input.call === "send_back") {
    const sent = await sendBackStudioAgentCandidate(rt, address, candidate);
    await deliverAcceptedAct(rt, address, sent.token, sent.epoch);

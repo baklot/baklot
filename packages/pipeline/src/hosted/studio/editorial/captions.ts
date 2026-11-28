@@ -1,6 +1,7 @@
 import { STUDIO_CAPTION_RULES, type StudioCaptionRules } from "../../../../../core/src/studio/caption-rules.ts";
 import type { Captions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateScript, type Script } from "../../../../../core/src/studio/documents/script.ts";
+import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
 import { StateConflict, type StateDatabase } from "../../production-state.ts";
 import { canonicalStateJson } from "../../state-values.ts";
 import { writeStudioArtifact } from "../artifact-store.ts";
@@ -128,10 +129,10 @@ export function deriveStudioCaptions(locked: StudioCutModel, script: Script, pau
 }
 
 /** Derive only against a current lock and measured pauses; the write checks the same source and hold epoch. */
-export async function writeStudioCaptions(db: StateDatabase, address: StudioAddress, options: StudioClockOptions = {}): Promise<{ readonly changed: boolean; readonly waiting: boolean }> {
+export async function writeStudioCaptions(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly release?: StudioGateRelease } = {}): Promise<{ readonly changed: boolean; readonly waiting: boolean }> {
   const fence = await assertStudioWorkActive(db, address, options.expectedEpoch);
   const source = await readStageSourceFence(db, address);
-  const view = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE);
   const locked = view.state.qualified?.get("locked")?.get("cut");
   const decision = view.state.artifacts.get("edit-decision");
   const script = view.state.artifacts.get("script");

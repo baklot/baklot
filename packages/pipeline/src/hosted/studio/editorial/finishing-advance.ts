@@ -176,7 +176,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
       const audioRefs = sources.refs.filter((item) => waiting.has(item.digest));
       if (audio.length === waiting.size) await requestEditorialRender(reqRt, address, { kind: "pauses", subject: { stageId: "titles-captions", version: decision.revision, candidateId: null },
         plan: pausesPlan({ fps: model.fps, inputs: audio }), inputs: [ref(decision), ...audioRefs], writes: null, timeline: null }, { expectedEpoch: epoch });
-    } else if (voices.length) await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) });
+    } else if (voices.length) await writeStudioCaptions(rt.db, address, { expectedEpoch: epoch, ...(rt.release ? { release: rt.release } : {}), ...(rt.clock ? { clock: rt.clock } : {}) });
   }
   const gradeAccepted = currentGrade.valid && picture && await accepted("picture") ? currentGrade.value : null;
   if (stageWanted("mix") && state.policy.programLoudness) {

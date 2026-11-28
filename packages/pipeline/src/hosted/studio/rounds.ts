@@ -196,7 +196,7 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
     else if ((stage === "still" || stage === "take") && subject.kind === "shot") {
       unit = shotUnit(subject.shotId); gate = stage === "still" ? "still" : "review";
     }
-    const binding = stage === "escalation" ? studioDecisionBinding(state, stage, subject)
+    const binding = stage === "escalation" || stage === "cut" ? studioDecisionBinding(state, stage, subject)
       : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
     const selectors: string[] = stage === "escalation"
       ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
@@ -228,7 +228,7 @@ function currentBinding(production: StudioProductionView, record: StudioReviewVe
     });
   }
   const target = reviewTargetsOf(version)[0];
-  if (target === undefined) {
+  if (target === undefined || version.stage === "cut") {
     const live = studioDecisionBinding(production.state, version.stage, version.subject);
     return live.ok && HUMAN_CURRENCY_KEYS.every((key) => live.binding[key] === version.binding[key]);
   }

@@ -12,25 +12,27 @@ import { assertStudioWorkActive } from "../resume-hold.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageSourceFence, stageCallState, studioStageCallPath, studioStageCallsHeadPath } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 
-/** Complete the person's accepted candidate as a stage call after its edit decision is derived. */
+/** Complete each person's accepted editorial candidate as a stage call on its current inputs. */
 export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: StudioAddress, expectedEpoch: string | null): Promise<void> {
   const journal = await readStudioActJournal(rt.db, address);
-  const entries = Object.values(journal?.entries ?? {}).filter((entry) => entry.act.kind === "version" && (entry.act.stageId === "cut" || entry.act.stageId === "sound-edit"));
+  const stages = ["cut", "sound-edit", "picture", "mix", "titles-captions"] as const;
+  const entries = Object.values(journal?.entries ?? {}).filter((entry) => entry.act.kind === "version" && stages.some((stage) => stage === entry.act.stageId));
   for (const entry of entries) {
     if ((entry.authorizedEpoch ?? null) !== expectedEpoch) continue;
     const act = entry.act;
-    if (act.kind !== "version" || (act.stageId !== "cut" && act.stageId !== "sound-edit")) continue;
+    if (act.kind !== "version" || !stages.some((stage) => stage === act.stageId)) continue;
     const stageId = act.stageId;
     const state = await readStageAgentState(rt.db, address, stageId);
     const candidate = state.candidate;
     if (!candidate || candidate.state !== "accepted") continue;
     const first = candidate.documents[0];
     if (!first || first.artifactId !== act.artifactId || (first.base?.revision ?? 0) + 1 !== act.revision) continue;
-    const required = stageId === "cut" ? ["timeline", "sound-edit"] : ["sound-edit"];
+    const required = stageId === "cut" ? ["timeline", "sound-edit"] : stageId === "sound-edit" ? ["sound-edit"]
+      : stageId === "picture" ? ["picture-treatment"] : stageId === "mix" ? ["mix"] : ["titles"];
     if (!required.every((id) => candidate.documents.some((doc) => doc.artifactId === id))) continue;
-    const decision = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" });
-    if (!decision) throw new StateConflict("the accepted cut is waiting for its edit decision");
-    const inputs = decision.revision.inputs ?? [];
+    const decision = stageId === "cut" || stageId === "sound-edit" ? await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" }) : null;
+    if ((stageId === "cut" || stageId === "sound-edit") && !decision) throw new StateConflict("the accepted cut is waiting for its edit decision");
+    const inputs = decision?.revision.inputs ?? [];
     const docs = await Promise.all(candidate.documents.map((doc) => readStudioArtifact(rt.db, { ...address, artifactId: doc.artifactId, revision: (doc.base?.revision ?? 0) + 1 })));
     if (docs.some((doc, index) => {
       const candidateDoc = candidate.documents[index]!;
@@ -38,7 +40,7 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
         || doc.revision.origin !== "agent_proposal" || doc.revision.proposalId !== candidate.candidateId
         || doc.revision.author.kind !== "person" || doc.revision.author.accountId !== address.accountId;
     })) continue;
-    if (docs.some((doc) => !inputs.some((input) => input.artifactId === doc!.revision.artifactId && input.revision === doc!.revision.revision && input.digest === doc!.revision.digest))) {
+    if (decision && docs.some((doc) => !inputs.some((input) => input.artifactId === doc!.revision.artifactId && input.revision === doc!.revision.revision && input.digest === doc!.revision.digest))) {
       throw new StateConflict("the accepted cut is waiting for its edit decision");
     }
     const author = docs[0]!.revision.author;
@@ -48,7 +50,7 @@ export async function recordAcceptedEditorialCalls(rt: StudioRuntime, address: S
     const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId[stageId], rt.release ?? undefined);
     const callId = `call_${studioDigest({ stageId, candidateId: candidate.candidateId }).slice(7, 39)}`;
     const call = validateStageCall({ schemaVersion: 1, id: callId, productionId: address.productionId, stageId, call: "accept",
-      binding: binding.binding, version: decision.revision.revision, noteIds: [], actor: author, createdAt: docs[0]!.revision.createdAt });
+      binding: binding.binding, version: decision?.revision.revision ?? docs[0]!.revision.revision, noteIds: [], actor: author, createdAt: docs[0]!.revision.createdAt });
     if (!call.valid) throw new StateConflict("the accepted candidate cannot form a stage call");
     const token = await rt.db.transaction(async (tx) => {
       await assertStudioWorkActive(tx, address, expectedEpoch);

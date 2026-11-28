@@ -1879,6 +1879,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
       call = await callOf(rt, person, projection, { ...selected, status, notes: candidateView.notes }, options, formatter);
+      if (madeResult.kind === "player" && madeResult.callReadiness?.ready === false && call.kind === "decide") {
+        call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, sendBack: { ...call.sendBack, enabled: false } };
+      }
       if (call.kind === "decide") {
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);

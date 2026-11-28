@@ -278,9 +278,9 @@ export async function run(stack: LaneStack): Promise<StudioLaneResult> {
       const titleResult = await submitDocuments(client, titleWork, [{ artifactId: "titles", value: titles }]);
       requireThat(titleResult.result === "candidate", `titles were refused: ${JSON.stringify(titleResult)}`);
     }
+    // Same-role candidate reads are excluded by the studio's maker-independence rule.
     for (const stageId of (drawtext ? ["picture", "mix", "titles-captions"] : ["picture", "mix"])) {
       await waitStage(page, root, stageId, (view) => view.candidate != null && view.call.kind === "decide" && view.call.accept.enabled);
-      await completeRead(client, seed.productionId, stageId);
     }
     await visit(page, stack.local.origin, seed.productionId, "picture");
     await waitForPlayer(page, "picture");

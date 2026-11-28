@@ -367,7 +367,7 @@ export async function prepareStudioCandidateNoteTarget(rt: StudioRuntime, addres
   };
 }
 
-type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null };
+type CandidateActInput = { readonly person: StudioPerson; readonly candidateId: string; readonly viewDigest: string; readonly ports?: StudioAgentWorkPorts; readonly expectedEpoch?: string | null; readonly guard?: (reader: StudioReader) => Promise<void> };
 
 /** Bind a candidate's whole document set against one evaluated input snapshot. */
 export function bindCandidateInputDigests(bindingState: StudioBindingState, writes: readonly StudioArtifactWrite[]): StudioArtifactWrite[] {
@@ -426,6 +426,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
     committed = await rt.db.transaction(async (raw) => {
       const staged = bufferedTransaction(raw); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
+      await input.guard?.(tx);
       const preparedRevisions = await Promise.all(published.map((item) => prepareStudioArtifactRevision(tx, item, new Date((rt.clock ?? Date.now)()).toISOString(), state.workEpoch)));
       await assertStudioLayerRefusalsCurrent(tx, layerFence);
       const first = preparedRevisions[0]?.record;
@@ -530,6 +531,7 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
   if (!checked.valid) throw new StateConflict("invalid candidate stage call");
   const token = await rt.db.transaction(async (tx) => {
     await assertCandidateFence(tx, address, state);
+    await input.guard?.(tx);
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };

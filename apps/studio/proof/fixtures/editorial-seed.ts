@@ -124,7 +124,7 @@ export async function seedEditorialProduction(stack: LaneStack, fixture: Editori
   for (const stage of ["takes", "voice", "score", "sound"] as const) {
     await withArtifactScope({ untilMs: Date.now() + 10 * 60 * 1000 }, () => renderStudioReel(reelRuntime, address, stage, null));
   }
-  for (const stage of ["takes", "voice", "score", "sound"] as const) await acceptStage(db, stage, seeded.release, address, actor);
+  for (const stage of ["takes", "voice", "score", "sound", "direction-book", "pages"] as const) await acceptStage(db, stage, seeded.release, address, actor);
   return {
     ...address, release: seeded.release, shotIds: EDITORIAL_SHOT_IDS, lineIds: EDITORIAL_LINE_IDS,
     takes: refs as Record<EditorialShotId, ArtifactRef>, voices,

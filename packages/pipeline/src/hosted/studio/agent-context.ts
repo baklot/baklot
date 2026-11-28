@@ -19,7 +19,7 @@ import type { StageCall } from "../../../../core/src/studio/stage-call.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { readStudioCommission } from "./commission-store.ts";
-import { CUT_UNIT, shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime, type StudioSubject } from "./contract.ts";
+import { shotUnit, studioDigest, studioProductionScope, studioSubjectKey, studioUnitOf, type StudioArtifactSnapshot, type StudioBindingState, type StudioEffectiveSource, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { readStudioEffectiveDocument } from "./effective.ts";
 import { studioProduction, type StudioAddress } from "./controller-core.ts";
 import { parseStudioSelector, resolveStudioSelector, studioDecisionBinding, studioEntrySnapshot, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
@@ -244,12 +244,6 @@ export function studioAgentRequiredInputs(stage: StudioStageDefinition): readonl
   return stage.inputs[0] === "*" ? [] : stage.inputs.filter((id): id is CreativeStation => id !== "*");
 }
 
-/** Cut reviews are opened over the cut_lock gate binding, while other decisions use their decision-node binding. */
-export function studioAgentDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject) {
-  return stage === "cut" && subject.kind === "production"
-    ? studioGateBinding(state, CUT_UNIT, "cut_lock")
-    : studioDecisionBinding(state, stage, subject);
-}
 
 /** Whether one input stage is accepted under its current binding. Context assembly and the read claim both apply it. */
 export function studioAgentInputAccepted(input: StudioStageDefinition, binding: StudioStageBinding, calls: readonly StageCall[], view: StudioProductionView): boolean {
@@ -259,7 +253,7 @@ export function studioAgentInputAccepted(input: StudioStageDefinition, binding: 
     if (decision.stage !== input.decision?.humanStage || decision.actor.kind !== "person") continue;
     const key = studioSubjectKey(decision.stage, decision.subject);
     if (view.review.head?.current[key] !== decision.version) continue;
-    const live = studioAgentDecisionBinding(view.state, decision.stage, decision.subject);
+    const live = studioDecisionBinding(view.state, decision.stage, decision.subject);
     if (!live.ok || !HUMAN_CURRENCY_KEYS.every((slot) => live.binding[slot] === decision.digests[slot])) continue;
     const prior = latest.get(key);
     if (!prior || prior.committedSequence < decision.committedSequence) latest.set(key, decision);

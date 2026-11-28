@@ -149,4 +149,16 @@ describe("editorial production seed", () => {
       { id: "score", stamp: "passed" }, { id: "sound", stamp: "passed" },
     ]);
   });
+
+  test("Color and Titles start from accepted authored direction and pages", async () => {
+    const rt: StudioRuntime = { ...runtimeOver(db, null), release: seeded.release,
+      media: { store, notify: async () => {}, tool: null, jobs: { start: async () => false } } };
+    const options = { reads: { release: seeded.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+    const person = { kind: "person" as const, accountId };
+    const color = await readStudioStageView(rt, seeded, person, "picture", options);
+    const titles = await readStudioStageView(rt, seeded, person, "titles-captions", options);
+    if (color.inputs === "every" || titles.inputs === "every") throw new Error("finishing inputs are not explicit");
+    expect(color.inputs.find((item) => item.id === "direction-book")?.stamp).toBe("passed");
+    expect(titles.inputs.find((item) => item.id === "pages")?.stamp).toBe("passed");
+  });
 });
