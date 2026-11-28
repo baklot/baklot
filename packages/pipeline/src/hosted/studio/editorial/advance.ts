@@ -34,7 +34,7 @@ import { requestEditorialRender } from "./renders.ts";
 import { cutReviewSource } from "./review-sources.ts";
 import { programOtio } from "./timeline-file.ts";
 import { advanceSoundNoteMeasurements } from "./sound-notes.ts";
-import { acceptedEditorialMedia } from "./timing.ts";
+import { acceptedEditorialMedia, firstCutMediaComplete } from "./timing.ts";
 
 interface Requested { readonly stageId: string; readonly renderId: string; readonly started: boolean }
 export interface EditorialAdvanceOptions { readonly expectedEpoch?: string | null; readonly stageId?: CreativeStation; readonly retryFailed?: boolean }
@@ -129,7 +129,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   const inputRefs = currentMedia(state);
   const facts = await readMediaFacts(rt.db, address, inputRefs.map((item) => item.digest));
   const missing = inputRefs.filter((item) => !facts.has(item.digest));
-  if (missing.length > 0 && (options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId))) {
+  if (missing.length > 0 && firstCutMediaComplete(state) && (options.stageId === undefined || ["cut", "continuity", "sound-edit", "cut-review"].includes(options.stageId))) {
     const inputs = await sourceInputs(rt, address, missing);
     if (inputs) await requestEditorialRender(requestRt, address, { kind: "probe", subject: { stageId: "takes", version: state.artifacts.get("edit-decision")?.revision ?? 1, candidateId: null },
       plan: probePlan({ fps: state.plan.plan.fps, inputs }), inputs: missing, writes: null, timeline: null }, { expectedEpoch: epoch });

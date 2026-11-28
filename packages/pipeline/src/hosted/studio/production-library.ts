@@ -101,10 +101,15 @@ function mediaKindOf(mediaType: string): StudioProductionLibraryMediaKind {
   return "other";
 }
 
+/** A render is never in a stage's patterns (a render landing must not move a call), so the library names the stage that shows it. */
+const RENDER_STAGE: Readonly<Record<string, StageId>> = { "cut-proxy": "cut", "program-mix": "mix", "finished-cut": "qc" };
+
 function stageOf(productionId: string, artifactId: string, type: ArtifactType): StudioProductionLibraryItem["stage"] {
   if (!matchesMediaIdentity(type, artifactId)) return null;
   const parts = artifactId.split("/");
-  const stage = loadStudioStageRegistry().inPhaseOrder.find(({ artifacts }) => artifacts.patterns.some((pattern) => {
+  const registry = loadStudioStageRegistry();
+  const shown = RENDER_STAGE[artifactId];
+  const stage = shown !== undefined ? registry.byId[shown] : registry.inPhaseOrder.find(({ artifacts }) => artifacts.patterns.some((pattern) => {
     const expected = pattern.split("/");
     return expected.length === parts.length && expected.every((part, index) => part === "*" || part === parts[index]);
   }));

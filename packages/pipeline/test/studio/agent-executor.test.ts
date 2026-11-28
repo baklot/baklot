@@ -6,7 +6,7 @@ import { studioAgentWorkRecordSchema, type StudioAgentWorkRecord } from "../../.
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
-import { listAgentWorkForExecutor, readAgentExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { listAgentWorkForExecutor, readAgentExecutor, reholdUnconfirmedEditorialWork, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
@@ -205,6 +205,19 @@ describe("account executor choice", () => {
       expect((await readAgentWork(db, address, work!.workId))?.executor).toBe(winner === "claim" ? "assistant" : null);
       expect((await readAgentExecutor(db, ADDRESS.accountId)).choice).toBe("studio");
     }
+  });
+  test("a switch opens no re-hold transaction for a production with no editorial make in flight", async () => {
+    const db = await startedProduction(); const [work] = await seed(db, 1, 1);
+    const address = { accountId: ADDRESS.accountId, productionId: work!.productionId };
+    let transactions = 0;
+    const counted: StateDatabase = {
+      get: (path) => db.get(path), listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+      transaction: (body) => { transactions++; return db.transaction(body); },
+    };
+    await reholdUnconfirmedEditorialWork(runtimeOver(counted, null), address);
+    expect(transactions).toBe(0);
+    await setAgentExecutor(runtimeOver(counted, null), address, { person: OWNER, executor: "studio", expectedRevision: 0 });
+    expect(transactions).toBe(1);
   });
   test("terminal work is filtered by a read-only list and closed by a claim", async () => {
     const db = await startedProduction(); const works = await seed(db, 2, 2); const rt = runtimeOver(db, null);

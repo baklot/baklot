@@ -3,16 +3,19 @@ import { readFile } from "node:fs/promises";
 import type { ProductionPlanAudioV1 } from "../../../core/src/production-plan-audio-v1.ts";
 import type { ArtifactRef } from "../../../core/src/studio/common.ts";
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
-import { validateReviewSource } from "../../../core/src/studio/review-media.ts";
+import { validateReviewSource, type ReviewMediaState, type StudioReviewSource } from "../../../core/src/studio/review-media.ts";
+import { readStudioAgentReviewSource } from "../../src/hosted/studio/agent-review-source.ts";
 import { readStudioArtifact, loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioAnimaticEvidencePath } from "../../src/hosted/studio/animatic-record.ts";
-import { INTENT_UNIT, studioArtifactPointerPath, studioDigest, type StudioBindingState, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import type { StudioAddress } from "../../src/hosted/studio/controller-core.ts";
+import { INTENT_UNIT, studioArtifactPointerPath, studioDigest, studioHeadPath, studioProductionScope, type StudioBindingState, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { loadStudioRun, readStudioHead, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_AUDIO_INTENT_GATE_RECORDS } from "../../src/hosted/studio/audio/policy.ts";
+import { studioPipelineFor } from "../../src/hosted/studio/pipelines.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import type { StudioBlock, StudioStageMade } from "../../src/hosted/studio/stage-view.ts";
 import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
 import { ledgerRights } from "../../src/hosted/studio/production-rights.ts";
@@ -266,6 +269,77 @@ describe("sound-only studio stage modules", () => {
     if (bridges.kind !== "player") throw new Error("transitions player missing");
     expect(bridges.player).toMatchObject({ stageId: "bridges", title: "The listening rough", focus: "sound", current: 1 });
     expect(await STUDIO_AUDIO_STAGE_MODULES.bridges!.reviewSource!(w.rt, w.address, 1, "bridges")).toMatchObject({ stageId: "bridges", joins: source.joins });
+  });
+
+  test("recording and listening reviews bind their own audio without an edit decision", async () => {
+    const w = await world();
+    const brief = await readStudioArtifact(w.db, { ...w.address, artifactId: "brief" });
+    if (!brief || !brief.content || typeof brief.content !== "object" || Array.isArray(brief.content)) throw new Error("brief missing");
+    await writeStudioArtifact(w.db, { ...w.address, artifactId: "brief", type: "brief", baseRevision: brief.revision.revision,
+      content: { ...brief.content, form: "podcast" }, author: w.person, origin: "human_edit", summary: "Audio brief." }, { clock: AUDIO_CLOCK });
+    await w.grant("person-a"); await w.grant("person-b");
+    const added = await addStudioRecording(w.rt, w.address, w.input);
+    // The intake fixture needs only a locked station; the agent view evaluates the full workflow.
+    const head = await readStudioHead(w.db, w.address);
+    if (!head) throw new Error("studio head missing");
+    const run = await loadStudioRun(w.db, w.address, head);
+    const pipeline = studioPipelineFor("audio");
+    const at = new Date(AUDIO_CLOCK()).toISOString();
+    const stations = pipeline.stations.map((station, index) => ({
+      slug: station.slug, status: index === 0 ? "locked" : "pending", lockedAt: index === 0 ? at : null, units: [],
+    }));
+    const runRef = await publishJsonValue(w.db, studioProductionScope(w.address.accountId, w.address.productionId), "studio-run",
+      { ...run, run: { schemaVersion: 1, id: `run-${w.address.productionId}`, pipelineId: pipeline.id, status: "active", activeStationIndex: 1, stations, createdAt: at, updatedAt: at } } as unknown as Json);
+    await w.db.transaction(async (tx) => tx.set(studioHeadPath(w.address.accountId, w.address.productionId), { ...head, runRef }));
+    const set = await readStudioArtifact(w.db, { ...w.address, artifactId: "recording-set" });
+    if (!set || !w.rt.media) throw new Error("recording set or media missing");
+    const rt: StudioReviewRuntime = { ...w.rt, media: w.rt.media };
+    const assertReady = async (stageId: "voice" | "screening", subject: ArtifactRef, source: StudioReviewSource) => {
+      const requested = await requestStudioReviewMedia(rt, w.address, source, null);
+      const copy = await w.store.put({ ...w.address, unitId: `review-media/${stageId}`, operation: requested.id }, Buffer.from(`review ${stageId}`), "audio/mp4");
+      const state: ReviewMediaState = {
+        schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: new Date(AUDIO_CLOCK()).toISOString(), failure: null,
+        outputs: { rate: 30, frames: 30, timeline: { digest: copy.digest, bytes: copy.bytes },
+          proxies: [{ key: "DEFAULT_MEDIA", digest: copy.digest, bytes: copy.bytes, mediaType: "audio/mp4", frames: 30, width: null, height: null, audio: true, keyframeInterval: null, bFrames: 0, moovFirst: true }],
+          windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null },
+      };
+      await w.db.transaction(async (tx) => tx.set(`${hostedProductionPath(w.address.accountId, w.address.productionId)}/reviewMedia/${requested.id}/state/current`, state));
+      const input = { stageId, subject: { kind: "revision" as const, ...subject }, version: null };
+      const expected = { kind: "ready" as const, version: source.version, reviewMediaId: requested.id, sourceDigest: studioDigest(source) };
+      expect(await readStudioAgentReviewSource(rt, w.address, input, "state")).toEqual(expected);
+      expect(await readStudioAgentReviewSource(rt, w.address, input, "execution")).toEqual(expected);
+      return input;
+    };
+    const recording = await STUDIO_AUDIO_STAGE_MODULES.voice!.reviewSource!(rt, w.address, added.setRevision, "voice");
+    if (!recording) throw new Error("recording source missing");
+    const recordingInput = await assertReady("voice", { artifactId: "recording-set", revision: set.revision.revision, digest: set.revision.digest }, recording);
+
+    const rough = await w.store.put({ ...w.address, unitId: "intent", operation: "rough-review" }, Buffer.from("{}"), "audio/mp4");
+    const animatic = await writeStudioArtifact(w.db, { ...w.address, artifactId: "animatic", type: "animatic", baseRevision: null,
+      content: null, digest: rough.digest, author: w.person, origin: "human_edit", summary: "Listening rough." }, { clock: AUDIO_CLOCK });
+    const ref = { artifactId: "animatic", revision: animatic.revision, digest: animatic.digest };
+    const listening: StudioReviewSource = {
+      schemaVersion: 1, productionId: w.address.productionId, stageId: "screening", version: ref.revision, label: "Version 1", title: "The listening rough",
+      rate: 25, frames: 50, programs: [{ key: "DEFAULT_MEDIA", digest: rough.digest, mediaType: "audio/mp4" }],
+      tracks: [{ id: "A1", kind: "Audio", label: "Voices", items: [{ id: "line", label: "Line", description: null, start: 0, duration: 50, source: { ...ref, start: 0, duration: 50 } }] }],
+      markers: [], joins: null,
+    };
+    const measurement = {
+      format: "studio-animatic-measurement-v1", animatic: ref, plan: { revision: 1, digest: digest("plan"), frames: 50, fps: 25 },
+      frames: 50, fps: 25, endGapFrames: 0, integratedLufs: -16, truePeakDbtp: -1, lines: [],
+      bundleDigest: rough.digest, commands: [{ id: "rough", line: "ffmpeg", inputs: ["fixture"], outputSha256: rough.digest }],
+    };
+    await w.db.transaction(async (tx) => tx.set(studioAnimaticEvidencePath(w.address, ref.revision), {
+      format: "studio-animatic-evidence-v1", planRevision: 1, measurement, timeline: "{}", media: {},
+      render: { renderId: `render_${"a".repeat(32)}`, program: { digest: rough.digest, bytes: rough.bytes, mediaType: "audio/mp4" } },
+      audio: { cueSheet: { rate: 48_000, totalSamples: 96_000, lines: [], relations: [] }, reviewSource: listening },
+    }));
+    const projected = await STUDIO_AUDIO_STAGE_MODULES.screening!.reviewSource!(rt, w.address, ref.revision, "screening");
+    if (!projected) throw new Error("listening source missing");
+    await assertReady("screening", ref, projected);
+    expect(await readStudioArtifact(w.db, { ...w.address, artifactId: "edit-decision" })).toBeNull();
+    await w.withdraw("person-a");
+    expect(await readStudioAgentReviewSource(rt, w.address, recordingInput, "execution")).toEqual({ kind: "waiting" });
   });
 
   test("Recording offers each planned file and does not hide a missing consent", async () => {
