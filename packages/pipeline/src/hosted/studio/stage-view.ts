@@ -1947,10 +1947,13 @@ export async function prepareStudioStageDocumentHold<T extends Pick<StudioStageV
   }
   if (patterns.includes("@series") && state.series !== null && state.series !== undefined) {
     const layer = { kind: "project" as const, projectId: state.series.seriesId };
+    // A released production reads the series revisions it froze. The series' own pointer is free to move on, so the frozen revision is
+    // held by its digest alone; an unfrozen production reads the pointer, so a pointer that moved is a view that changed.
+    const frozen = state.layers?.freeze !== undefined && state.layers.freeze !== null;
     for (const artifact of state.series.artifacts.values()) {
       const original = await readStudioLayerArtifact(rt.db, address.accountId, layer, artifact.artifactId, artifact.revision);
       if (original === null || original.revision.digest !== artifact.digest
-        || original.pointer.revision !== artifact.revision || original.pointer.digest !== artifact.digest) {
+        || (!frozen && (original.pointer.revision !== artifact.revision || original.pointer.digest !== artifact.digest))) {
         throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       }
       copies.push(await captureStudioCopiedConsent(rt.db, address.accountId, original.revision));
