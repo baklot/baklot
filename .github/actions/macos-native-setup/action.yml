@@ -1,0 +1,115 @@
+name: macOS native media setup
+description: Installs the native tools, models and Python environments the macOS verify jobs share. The caller checks out the repository and installs Bun first (pr.yml pins the Bun version).
+
+runs:
+  using: composite
+  steps:
+  - name: Read pinned OTIO Python version
+    id: otio_python
+    shell: bash
+    run: |
+      set -euo pipefail
+      version="$(cat scripts/otio-python-version.txt)"
+      [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid OTIO Python version"; exit 1; }
+      printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  - uses: astral-sh/setup-uv@v5
+    with:
+      python-version: ${{ steps.otio_python.outputs.version }}
+
+  - name: Check native fixture prerequisites
+    shell: bash
+    run: |
+      test "$(uname -m)" = arm64
+      test "$(brew --prefix)" = /opt/homebrew
+      command -v say
+      command -v swiftc
+      say -v '?' > "$RUNNER_TEMP/backlot-voices.txt"
+      cat "$RUNNER_TEMP/backlot-voices.txt"
+      grep -E '^Samantha[[:space:]]' "$RUNNER_TEMP/backlot-voices.txt"
+
+  - name: Install native media tools
+    shell: bash
+    run: |
+      brew install ffmpeg-full imagemagick librsvg whisper.cpp tesseract
+      ffmpeg_bin="$(brew --prefix ffmpeg-full)/bin"
+      "$ffmpeg_bin/ffmpeg" -hide_banner -filters > "$RUNNER_TEMP/ffmpeg-filters.txt"
+      grep -q ' drawtext ' "$RUNNER_TEMP/ffmpeg-filters.txt"
+      echo "$ffmpeg_bin" >> "$GITHUB_PATH"
+      brew install --cask blender
+
+  - name: Install Python fixture dependencies
+    shell: bash
+    run: |
+      # setup-uv already creates the configured Python environment.
+      .venv/bin/python --version
+      uv pip install --python .venv/bin/python Pillow numpy
+      echo "${{ github.workspace }}/.venv/bin" >> "$GITHUB_PATH"
+
+  - name: Install calibrated speech models
+    shell: bash
+    run: |
+      mkdir -p "$HOME/.cache/whisper-models" "$HOME/.cache/whisper"
+      curl -fsSL https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin \
+        -o "$HOME/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin"
+      curl -fsSL https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin \
+        -o "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin"
+      printf '%s  %s\n' \
+        '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2' "$HOME/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin" \
+        '29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf' "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" \
+        | shasum -a 256 -c -
+
+  - name: Install dependencies
+    shell: bash
+    run: bun install --frozen-lockfile
+
+  - name: Preinstall Remotion headless browser
+    shell: bash
+    run: bun run packages/assembly/src/remotion/ensure-browser.ts
+
+  - name: Install the headless browser used by otio:prove
+    shell: bash
+    run: bunx playwright install --only-shell chromium
+
+  - name: Prepare pinned OTIO parser virtual environment
+    shell: bash
+    run: |
+      uv venv .backlot/otio-verify --python .venv/bin/python
+      uv pip install \
+        --python .backlot/otio-verify/bin/python \
+        -r scripts/otio-verify-requirements.txt
+      .backlot/otio-verify/bin/python -c \
+        'import opentimelineio as o; assert o.__version__ == "0.18.1"'
+
+  - name: Record tool versions, model hashes, and resources
+    shell: bash
+    run: |
+      echo "=== System architecture & resources ==="
+      uname -a
+      sw_vers
+      sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+      df -h
+
+      echo "=== Native tool versions ==="
+      bun --version
+      uv --version
+      python3 --version
+      .venv/bin/python --version
+      .venv/bin/python -c "import PIL, numpy; print('Pillow:', PIL.__version__, 'numpy:', numpy.__version__)"
+      ffmpeg -version
+      ffprobe -version
+      magick -version
+      rsvg-convert -v
+      tesseract --version
+      blender --version
+      which whisper-cli || which whisper.cpp || which whisper || true
+      whisper-cli --version 2>&1 || true
+
+      echo "=== Calibrated model hashes ==="
+      shasum -a 256 \
+        "$HOME/.cache/whisper-models/ggml-large-v3-turbo-q5_0.bin" \
+        "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin"
+
+      echo "=== OTIO parser verification ==="
+      .backlot/otio-verify/bin/python -c \
+        'import opentimelineio as o; print("OTIO version:", o.__version__)'

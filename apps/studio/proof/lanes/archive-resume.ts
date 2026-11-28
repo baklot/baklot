@@ -744,7 +744,8 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
 
     await member.session.page.goto(`${local.origin}/studio/${F3_PRODUCTION_ID}/storyboard`, { waitUntil: "load" });
     try {
-      await member.session.page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 10_000 });
+      // 30 seconds, as l-k waits for the same screen: 10 seconds was a race on a loaded macOS runner (the page had rendered by the time the failure read it).
+      await member.session.page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]', { timeout: 30_000 });
     } catch (error) {
       const main = member.session.page.locator("main");
       throw new Error(`member paused Storyboard unavailable at ${member.session.page.url()}: ${await main.innerText().catch(() => "no main")}`, { cause: error });
