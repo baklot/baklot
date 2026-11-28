@@ -13,6 +13,8 @@ import { studioArtifactRevisionPath, studioDigest, type StudioArtifactSnapshot, 
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import { documentControlsSchema, runDocumentControls } from "../../src/hosted/studio/instruments/controls.ts";
 import { STUDIO_ADMISSION, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
+
+const MANIFESTS = new URL("../../../../manifests/studio-controls/", import.meta.url);
 const ADDRESS = { accountId: "voice-continuity-account", productionId: "voice-continuity-film" };
 const DEPS = { isProven: () => true };
 const VOICE = { provider: "elevenLabs", voiceId: "narrator-voice", settings: { stability: 0.6, style: { warm: true } } };
@@ -41,7 +43,7 @@ const PLAN = {
 } as unknown as ProductionPlanV3;
 
 type Voice = { provider: string; voiceId: string; settings: Json };
-function take(line: string, number: number, voice?: Voice): StudioArtifactSnapshot {
+function take(line: string, number: number | string, voice?: Voice): StudioArtifactSnapshot {
  const artifactId = `voice-take/${line}/${number}`;
  return { artifactId, type: "voice-take", revision: 1, digest: studioDigest(artifactId), content: null, inputDigest: null, ...(voice === undefined ? {} : { voice }) };
 }
@@ -88,6 +90,7 @@ describe("voice continuity over the binding state", () => {
  test("uses the numerically latest take, including when its voice is unavailable", () => {
   expect(run(state([take("line", 1, { ...VOICE, voiceId: "old" }), take("line", 10, VOICE), take("line", 2, { ...VOICE, voiceId: "older" })])).result).toBe("pass");
   held(state([take("line", 1, VOICE), take("line", 2)]), "voice");
+  expect(run(state([take("line", 1, VOICE), take("line", "9007199254740993", { ...VOICE, voiceId: "new" })])).result).toBe("fail");
   expect(run(state([take("line", 1, VOICE), take("line", 2, { ...VOICE, voiceId: "new" })])).result).toBe("fail");
  });
 });
@@ -96,7 +99,7 @@ describe("voice continuity over the binding state", () => {
 describe("document and candidate controls", () => {
  test("the real registry runs each good, bad and unavailable document control", () => {
   const file = "manifests/studio-controls/voice-continuity.json";
-  const json = JSON.parse(readFileSync(file, "utf8"));
+  const json = JSON.parse(readFileSync(new URL("voice-continuity.json", MANIFESTS), "utf8"));
   const manifest = documentControlsSchema.parse(json);
   const entry = STUDIO_INSTRUMENTS["voice-continuity"];
   if (entry === undefined || entry.kind === "media") throw new Error("missing document instrument");
@@ -107,10 +110,9 @@ describe("document and candidate controls", () => {
   expect(entry.runControl({ cast: {}, operations: [], lines: [] }, DEPS).result).toBe("held");
  });
  test("the unarmed candidate references the exact synthetic controls and preserves both outcomes", () => {
-  const file = "manifests/studio-controls/voice-continuity.json";
-  const bytes = readFileSync(file);
+  const bytes = readFileSync(new URL("voice-continuity.json", MANIFESTS));
   const sourceDigest = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
-  const candidate = validateStudioMediaControls(JSON.parse(readFileSync("manifests/studio-controls/candidates/voice-continuity.document.json", "utf8")));
+  const candidate = validateStudioMediaControls(JSON.parse(readFileSync(new URL("candidates/voice-continuity.document.json", MANIFESTS), "utf8")));
   expect(candidate.valid).toBe(true);
   if (!candidate.valid) throw new Error(JSON.stringify(candidate.failures));
   const source = documentControlsSchema.parse(JSON.parse(bytes.toString("utf8")));
@@ -257,6 +259,16 @@ describe("voice facts loaded from revision lineage", () => {
    await db.transaction(async (tx) => changed === null ? tx.delete(path) : tx.set(path, changed));
    expect((await snapshots(db))[0]).not.toHaveProperty("voice");
   }
+ });
+ test("an explicitly null speech setting is retained rather than treated as absent", async () => {
+  const db = await fixture();
+  await generation(db, "voice-take/line/1", "voice-take", "direct");
+  const path = hostedActionPath(ADDRESS.accountId, "action-direct");
+  const action = (await db.get<Action>(path))!;
+  await db.transaction(async (tx) => {
+   tx.set(path, { ...action, payload: { format: STUDIO_MEDIA_ACTION_FORMAT, draft: { kind: "speech", voice: { provider: VOICE.provider, id: VOICE.voiceId }, settings: null } } });
+  });
+  expect((await snapshots(db))[0]).toHaveProperty("voice", { ...VOICE, settings: null });
  });
  test("the referenced scratch revision must exist and match the input identity and digest", async () => {
   const db = await fixture();
