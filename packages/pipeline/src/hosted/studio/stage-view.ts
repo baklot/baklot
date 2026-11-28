@@ -322,6 +322,8 @@ export interface StudioRecordItem {
   readonly summary: string; readonly recordedAt: string | null; readonly held: boolean;
   /** A held image, video or audio file, served like any media of the stage. */
   readonly media: StudioMediaRef | null;
+  /** Why a held recording is not played, in the words the page shows; null when it is playable or is not a recording. */
+  readonly playbackHold: string | null;
   readonly durationSeconds: number | null;
   /** Where a held document's text is read; null for every other record. */
   readonly textUrl: string | null;

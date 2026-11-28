@@ -7,3 +7,4 @@
 .records button { white-space: nowrap; }
 .record-text { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--face-code); font-size: var(--size-meta); line-height: 1.55; }
 .made-doc .imported-records .item-list, .made-doc .imported-records .made-heading + .item-list { margin-top: 12px; }
+.imported-records .record-media { display: block; max-width: 100%; height: auto; margin: 8px 0; }
