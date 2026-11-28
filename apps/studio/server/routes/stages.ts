@@ -1,6 +1,9 @@
 import { anchorSchema, creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
 import type { StageNoteAnchor } from "../../../../packages/core/src/studio/stage-note.ts";
-import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { isImportedState } from "../../../../packages/pipeline/src/hosted/studio/imported-kind.ts";
+import { readImportedRecordText } from "../../../../packages/pipeline/src/hosted/studio/imported.ts";
+import { isStudioState } from "../../../../packages/pipeline/src/hosted/studio/kind.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
@@ -26,7 +29,7 @@ import { StudioDecisionRefused } from "../../../../packages/pipeline/src/hosted/
 import { assertStageCallReady, StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "../../../../packages/pipeline/src/hosted/studio/stages/index.ts";
-import { studioProductionOf, StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
+import { StudioViewRefused } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { createStudioAssertionVerifier, hasStudioPasskey, relyingPartyOf } from "../passkeys.ts";
@@ -100,7 +103,9 @@ async function addressOf(rt: StudioRuntime, ctx: StudioContext, accountId: strin
   const productionId = ctx.params["id"] ?? "";
   if (!PRODUCTION_ID.test(productionId)) throw new HttpError(404, "not_found");
   const address = { accountId, productionId };
-  await studioProductionOf(rt.db, address);
+  // An import is read and reviewed by its owner: its calls and notes are recorded and start nothing.
+  const production = await rt.db.get<Production>(hostedProductionPath(accountId, productionId));
+  if (production === null || !(isStudioState(production.state) || isImportedState(production.state))) throw new HttpError(404, "not_found");
   if (await isStudioProductionArchived(rt.db, address)) throw new HttpError(404, "not_found");
   return address;
 }
@@ -243,6 +248,21 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
           const access = await accessOf(rt, ctx, session);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
           ctx.json(200, await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
+        });
+      },
+    },
+    {
+      // The text of a held document of an imported production, which the stage's records block opens with Read the record (L-K 4.5).
+      method: "GET", path: "/api/studio/productions/:id/stages/:stageId/imported/:recordId",
+      handle: async (ctx) => {
+        const stageId = stageOf(ctx);
+        const session = await requireBrowserSession(ctx, { members: true });
+        await guarded(async () => {
+          const access = await accessOf(rt, ctx, session);
+          const recordId = ctx.params["recordId"] ?? "";
+          const record = /^r-[0-9a-f]{24}$/.test(recordId) ? await readImportedRecordText(rt.db, access.address, stageId, recordId) : null;
+          if (record === null) throw new HttpError(404, "not_found");
+          ctx.json(200, record);
         });
       },
     },

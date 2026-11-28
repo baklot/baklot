@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-imported-record-v1",
+  "recordId": "r-0123456789abcdef01234569",
+  "stages": ["archive"],
+  "name": "Unsupported file",
+  "kind": "other",
+  "source": "example/source.xyz",
+  "recordedAt": null,
+  "bytes": 100,
+  "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "mediaType": "application/example",
+  "held": false,
+  "content": null,
+  "durationSeconds": null,
+  "summary": "The studio does not keep files of this type (application/example).",
+  "views": [],
+  "acceptance": null,
+  "checks": [],
+  "costMicros": null
+}

@@ -21,6 +21,7 @@ import { readStudioProductionView, type StudioProductionView } from "./controlle
 import { studioEvidenceNodes } from "./graph.ts";
 import { prepareStudioStudyRequest, studioStudyForCall } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
+import { isImportedState } from "./imported-kind.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { STUDIO_SHOWN_DOCUMENTS } from "./shown-documents.ts";
@@ -138,6 +139,8 @@ export interface StudioStageCallView {
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
  readonly fence: StudioStageCallFence;
+ /** True for a stage of an imported production (imported.ts): a plain call, never a decision, and it starts nothing. */
+ readonly imported?: true;
 }
 export interface StudioStageBindingRead { readonly binding: StudioStageBinding; readonly source: StudioStageSourceFence }
 
@@ -326,6 +329,8 @@ export async function readStageSourceFence(reader: StudioReader, address: Studio
   Promise.resolve().then(() => studioReviewSequence(reader, address)),
  ] as const);
  const production = settledValue(productionResult);
+ // An import has no controller, artifacts or reviews. Its record is the source: a re-import changes its digest.
+ if (production !== null && isImportedState(production.state)) return { artifacts: studioDigest(null), production: studioDigest(production), controller: studioDigest(null), reviewSequence: null, series: null };
  if (production === null || !isStudioState(production.state)) refuse("not_found", "studio production not found");
  const controller = settledValue(controllerResult);
  const seriesIndex = settledValue(seriesResult);
@@ -347,7 +352,8 @@ function sameBinding(a: WorkflowBinding, b: WorkflowBinding): boolean {
  const keys: readonly (keyof WorkflowBinding)[] = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest", "implementationDigest"];
  return keys.every((key) => a[key] === b[key]);
 }
-function bindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { readonly id: string; readonly inputDigest: string }[]): StudioStageBinding {
+/** One stage's binding: its artifact refs and evidence, sorted and unique by id, with their digest. */
+export function studioStageBindingOf(artifacts: readonly ArtifactRef[], evidence: readonly { readonly id: string; readonly inputDigest: string }[]): StudioStageBinding {
  const refs = [...artifacts].sort((a, b) => a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0);
  const items = [...evidence].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
  if (new Set(refs.map((item) => item.artifactId)).size !== refs.length || new Set(items.map((item) => item.id)).size !== items.length) throw new StateValueIntegrityError("duplicate stage binding id");
@@ -452,7 +458,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   }));
   evidence.push(...items.flatMap((result) => settledValue(result)));
  }
- return bindingOf(artifacts, evidence);
+ return studioStageBindingOf(artifacts, evidence);
 }
 
 /** Refuses a shared source whose artifact, controller, review, production or series pointers moved. */
@@ -500,7 +506,8 @@ async function checkView(reader: StudioReader, address: StudioAddress, person: S
  const commission = await readStudioCommission(reader, address);
  const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null } as const;
  const stage = effectiveStageDefinition(loadStudioStageRegistry(), view.stageId, scope).definition;
- if ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage)) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
+ // An import's stages are never decisions, whatever the registry says of the stage in a studio production.
+ if (view.imported !== true && ((stage.decision === null && view.decisionStage) || (stage.decision !== null && stage.decision.applies === "always" && !view.decisionStage))) throw new StateValueIntegrityError("stage decision status disagrees with the registry");
  return stage;
 }
 function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], action: "note" | "accept" | "send_back"): void {
@@ -542,9 +549,40 @@ export async function assertStageCallReviewMediaCurrent(
 }
 function nextId(prefix: "call" | "note"): string { return `${prefix}_${randomBytes(16).toString("hex")}`; }
 
-export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView; readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>; /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */ readonly ceilingMicros?: StudioCallCeiling }): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+/** What a call is recorded from. */
+export interface StageCallInput {
+ readonly person: StudioPerson; readonly call: "accept" | "send_back"; readonly clientViewDigest: string; readonly view: StudioStageCallView;
+ readonly expectedEpoch?: string | null; readonly guard?: (tx: StateTransaction) => Promise<void>;
+ /** The amount the person was shown the call can cost, which the work it starts then counts against. Null: no number was shown (it could not be bounded, or nothing spends). */
+ readonly ceilingMicros?: StudioCallCeiling;
+}
+
+/**
+ * A call on a studio production's stage: recorded with its continuation (the act journal entry that carries the call on to the
+ * work it starts), which the caller then delivers. A call on an import is `recordImportedStageCall`, and this refuses it.
+ */
+export async function recordStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly continuation: StudioActToken; readonly epoch: string | null }> {
+ if (input.view.imported === true) throw new StateValueIntegrityError("a call on an import is recorded by recordImportedStageCall: it has no continuation");
+ const recorded = await recordCall(rt, address, input, input.expectedEpoch);
+ if (recorded.continuation === null) throw new StateValueIntegrityError("a call on a studio production has a continuation");
+ return { callId: recorded.callId, continuation: recorded.continuation, epoch: recorded.epoch };
+}
+
+/**
+ * A call on an import records a review and starts nothing (K3, 08 row 9): no study, whatever the stage would start in a studio
+ * production, and no act journal entry, so no continuation exists to deliver and no open-work entry puts the import in a sweep.
+ */
+export async function recordImportedStageCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput): Promise<{ readonly callId: string; readonly epoch: string | null }> {
+ if (input.view.imported !== true) throw new StateValueIntegrityError("recordImportedStageCall records a call on an import");
+ // An import starts nothing, so nothing is priced: a ceiling here would persist a call budget for work that cannot exist.
+ if (input.ceilingMicros !== undefined && input.ceilingMicros !== null) throw new StateValueIntegrityError("a call on an import starts nothing, so it carries no price");
+ const { callId, epoch } = await recordCall(rt, address, input, input.expectedEpoch);
+ return { callId, epoch };
+}
+
+async function recordCall(rt: StudioRuntime, address: StudioAddress, input: StageCallInput, expectedEpoch: string | null | undefined): Promise<{ readonly callId: string; readonly continuation: StudioActToken | null; readonly epoch: string | null }> {
  if (input.person.kind !== "person" || input.person.accountId !== address.accountId) refuse("not_found", "studio production not found");
- const workFence = await assertStudioWorkActive(rt.db, address, input.expectedEpoch).catch((error: unknown) => {
+ const workFence = await assertStudioWorkActive(rt.db, address, expectedEpoch).catch((error: unknown) => {
   if (error instanceof StudioWorkStopped && error.fence.state === "archived") refuse("not_found", "studio production not found");
   throw error;
  });
@@ -565,16 +603,17 @@ export async function recordStageCall(rt: StudioRuntime, address: StudioAddress,
   const checked = validateStageCall(candidate);
   if (!checked.valid) throw new StateValueIntegrityError(`invalid stage call: ${JSON.stringify(checked.failures)}`);
   const head: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: input.view.stageId, callIds: [...(current.callsHead?.callIds ?? []), callId] };
-  const journal = await prepareStudioActJournal(tx, address, now, workFence.epoch);
-  const continuation = journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
-  const study = studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
+  const imported = input.view.imported === true;
+  const journal = imported ? null : await prepareStudioActJournal(tx, address, now, workFence.epoch);
+  const continuation = journal === null ? null : journal.append({ kind: "stage_call", stageId: input.view.stageId, callId });
+  const study = imported ? null : studioStudyForCall({ stageId: input.view.stageId, call: input.call, callId });
   const studyWrite = study === null ? null : await prepareStudioStudyRequest(tx, address, { ...study, authorizedEpoch: workFence.epoch });
   const budget = input.ceilingMicros === undefined || input.ceilingMicros === null ? null : newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros === "unbounded" ? null : input.ceilingMicros);
-  assertStateMutationBudget([head, checked.value, ...journal.mutationDocuments(), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
+  assertStateMutationBudget([head, checked.value, ...(journal?.mutationDocuments() ?? []), ...(studyWrite?.documents ?? []), ...(budget === null ? [] : [budget.value])]);
   tx.create(studioStageCallPath(address, input.view.stageId, callId), checked.value);
   if (budget !== null) tx.create(budget.path, budget.value);
   tx.set(studioStageCallsHeadPath(address, input.view.stageId), head);
-  journal.write();
+  journal?.write();
   studyWrite?.write(tx);
   return { callId, continuation, epoch: workFence.epoch };
  });

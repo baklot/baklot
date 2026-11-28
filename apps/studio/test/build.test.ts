@@ -13,6 +13,7 @@ const SHARED_STYLES = /^l-assets-[a-f0-9]{64}\.css$/;
 const BOARD_STYLES = /^l-board-[a-f0-9]{64}\.css$/;
 const CHECKS_STYLES = /^l-g-[a-f0-9]{64}\.css$/;
 const EDIT_STYLES = /^l-edit-[a-f0-9]{64}\.css$/;
+const WORKSPACE_STYLES = /^l-workspace-[a-f0-9]{64}\.css$/;
 /** A lazy chunk: its module's name (words joined by hyphens, as `check-set`), then Bun's 8-character hash. */
 const CHUNK = /^[a-z]+(?:-[a-z]+)*-[0-9a-z]{8}\.js$/;
 let work = "";
@@ -94,8 +95,8 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => CHUNK.test(name));
-    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || EDIT_STYLES.test(name));
-    expect(sheets).toHaveLength(4);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name));
+    expect(sheets).toHaveLength(5);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
@@ -150,6 +151,23 @@ describe("studio client build", () => {
     const app = await readFile(path.join(first, "app.css"), "utf8");
     expect(app).not.toContain(".no-sketch");
     expect(app).not.toContain(".board-exclusions");
+    expect(SHELL_HTML).not.toContain(sheet);
+    const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js")).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
+    expect(scripts).toContain(`/${sheet}`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("Team, Production settings and the Checkpoints load their own provenanced stylesheet on demand, and app.css carries none of it", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => WORKSPACE_STYLES.test(name));
+    expect(sheets).toHaveLength(1);
+    const sheet = sheets[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-workspace-${sha256(css).slice(7)}.css`);
+    expect(css.toString()).toContain(".workspace-page .rule");
+    expect(css.toString()).toContain(".team-confirm");
+    const app = await readFile(path.join(first, "app.css"), "utf8");
+    expect(app).not.toContain(".workspace-page");
+    expect(app).not.toContain(".team-confirm");
     expect(SHELL_HTML).not.toContain(sheet);
     const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js")).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(scripts).toContain(`/${sheet}`);
@@ -282,7 +300,7 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || EDIT_STYLES.test(name))) {
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name))) {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }

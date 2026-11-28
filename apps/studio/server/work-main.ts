@@ -7,6 +7,7 @@ import { loadStudioAgentTasks } from "../../../packages/pipeline/src/hosted/stud
 import { requestAgentWorkDispatch } from "../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { completeStudioAgentOutput } from "../../../packages/pipeline/src/hosted/studio/agent-reads.ts";
 import { FirestoreStateDatabase } from "../../../packages/pipeline/src/hosted/firestore-state.ts";
+import { withStudioLiveFeed, type StudioLiveDatabase } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioAgentTaskLookup } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
 import { readAgentExecutor } from "../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
@@ -317,11 +318,14 @@ export async function startDeployedWork(env: Readonly<Record<string, string | un
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env, args: readonly string[] = process.argv.slice(2)): Promise<void> {
   const secrets = new SecretManagerServiceClient();
   let firestore: Firestore | undefined;
+  let live: StudioLiveDatabase | undefined;
   try {
     await startDeployedWork(env, args, {
       openDatabase: (projectId, databaseId) => {
         firestore = new Firestore({ projectId, databaseId });
-        return new FirestoreStateDatabase(firestore);
+        // The work's writes leave an entry in the production's live feed, so a page open on it learns that the work moved.
+        live = withStudioLiveFeed(new FirestoreStateDatabase(firestore), { clock: () => Date.now() });
+        return live;
       },
       secrets: {
         async access(name) {
@@ -333,6 +337,8 @@ export async function main(env: Readonly<Record<string, string | undefined>> = p
       },
     });
   } finally {
+    // The feed's entries are written after the work's transactions commit: they land before the connection goes.
+    await live?.flushLive();
     await Promise.all([firestore?.terminate(), secrets.close()]);
   }
 }

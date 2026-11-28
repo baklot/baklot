@@ -6,7 +6,7 @@ import type { StudioAgentCandidate } from "../../../../core/src/studio/agent-wor
 import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
-import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
+import { StateConflict, type Json, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
@@ -25,7 +25,7 @@ import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefus
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
 import { prepareStudioGreenlight, recordStudioGreenlight } from "./greenlight.ts";
-import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
+import { assertStageCallReady, assertStageCallReviewMediaCurrent, assertStageNotesCanAccept, assertStageNotesCanSendBack, noteStates, openNoteBodies, pinStageNote, readStageCalls, readStageCallsHead, readStageNoteSends, readStageNotes, readStageNotesHead, readStagePinsFence, readStageSourceFence, recordImportedStageCall, recordStageCall, stageCallFence, StudioStageCallRefused, withdrawStageNote, type StudioNoteState, type StudioStageCallView, type StudioStageDecisionHandler } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioHomeView, readStudioProductionFrame, readStudioStageCallView, readStudioStageView, type StageId, type StudioHomeView, type StudioProductionFrameView, type StudioStageView, type StudioStageViewOptions } from "./stage-view.ts";
 import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
@@ -128,16 +128,19 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   await deliverAcceptedAct(rt, address, accepted.token, accepted.epoch);
   return { callId: null };
  }
- const recorded = await recordStageCall(rt, address, {
+ const callInput = {
   person: input.person, call: input.call, clientViewDigest: input.viewDigest, view, expectedEpoch,
   // The amount the page showed is the price the call is confirmed at: the work it starts counts against it.
   ceilingMicros: (input.call === "accept" ? view.startsCeilings?.accept : view.startsCeilings?.sendBack) ?? null,
-  guard: async (tx) => {
+  guard: async (tx: StateTransaction) => {
    await assertStudioPriceFence(tx, address, priceFence);
    const current = await readStageAgentState(tx, address, input.stageId);
    if (current.candidate?.state === "current") throw new StudioStageCallRefused("view_changed", "a candidate is waiting for a call");
   },
- });
+ };
+ // A call on an import records a review and has no continuation to deliver (K3, 08 row 9).
+ if (view.imported === true) return { callId: (await recordImportedStageCall(rt, address, callInput)).callId };
+ const recorded = await recordStageCall(rt, address, callInput);
  await deliverAcceptedAct(rt, address, recorded.continuation, recorded.epoch);
  return { callId: recorded.callId };
 }

@@ -12,6 +12,7 @@ import { linkedLine, stageHead } from "../stage/head.ts";
 import { type ComposerState, stageNotes } from "../stage/notes.ts";
 import { shareOffer } from "../stage/share.ts";
 import { STUDIO_CLIENT_STAGE_MODULES } from "../stages/index.ts";
+import { genericStage } from "../stages/generic.ts";
 
 export interface StageScreenActions {
   /** Fetch the stage again and draw it, with an optional notice line at the top of the stage. */
@@ -70,7 +71,8 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
     made.kind === "not_applicable" || made.kind === "nothing" || made.madeBy === null || made.madeBy.maker.kind !== "generation" || made.madeBy.maker.technique === null ? null
       : h("p", { class: "made-with" }, "Made with ", h("a", { href: `/techniques/${encodeURIComponent(made.madeBy.maker.technique.id)}` }, made.madeBy.maker.technique.name)),
   );
-  const content = changeWork(view, session, actions, head, STUDIO_CLIENT_STAGE_MODULES[view.stage.id].made({ view, session, actions }));
+  // An imported production has no stage module: every stage of it is drawn with the generic blocks and its records.
+  const content = changeWork(view, session, actions, head, ("imported" in view && view.imported === true ? genericStage : STUDIO_CLIENT_STAGE_MODULES[view.stage.id]).made({ view, session, actions }));
   return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);
 }
 
